@@ -1,35 +1,3 @@
-//! Foreign Data Wrapper framework (Phase 3.2 PG parity).
-//!
-//! Allows RedDB to expose external data sources (CSV files, remote
-//! PostgreSQL / MySQL databases, S3 Parquet, etc.) as "foreign tables"
-//! that queries can reference in SELECT / JOIN / subquery positions
-//! alongside native RedDB collections.
-//!
-//! # Architecture
-//!
-//! 1. `ForeignDataWrapper` — a trait implemented per data-source kind.
-//!    Each wrapper exposes `scan(options, filter) -> Vec<UnifiedRecord>`
-//!    plus (optional) `insert` / `delete` for writable wrappers.
-//! 2. `ForeignServer` — a named instance of a wrapper, configured with
-//!    options (connection string, base path, credentials). Created via
-//!    `CREATE SERVER name FOREIGN DATA WRAPPER kind OPTIONS (...)`.
-//! 3. `ForeignTable` — a named logical table backed by a server. Created
-//!    via `CREATE FOREIGN TABLE name (cols) SERVER srv OPTIONS (...)`.
-//!    When a query references the table, the runtime's rewriter swaps
-//!    the reference for the wrapper's scan result.
-//! 4. `ForeignTableRegistry` — in-memory catalog of servers + tables.
-//!    Phase 3.2 keeps definitions in memory only; persistence across
-//!    restarts is a 3.2.2 follow-up that mirrors the view registry.
-//!
-//! # Wrappers shipped in Phase 3.2
-//!
-//! * `csv` — read a CSV file on local disk. Reuses the RFC-4180 parser
-//!   from `storage::import::csv`.
-//!
-//! Additional wrappers (`postgres_fdw`, `mysql_fdw`, `s3_parquet_fdw`)
-//! live behind feature flags to avoid pulling their client libraries
-//! into every build.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -39,9 +7,6 @@ pub mod csv;
 
 pub use csv::CsvForeignWrapper;
 
-/// Options bag for `CREATE SERVER ... OPTIONS (key 'value', ...)` and
-/// `CREATE FOREIGN TABLE ... OPTIONS (key 'value', ...)`. Key-value
-/// strings mirror PG's generic-options model.
 #[derive(Debug, Clone, Default)]
 pub struct FdwOptions {
     pub values: HashMap<String, String>,
@@ -61,28 +26,18 @@ impl FdwOptions {
         self.values.get(key).map(|s| s.as_str())
     }
 
-    /// Fetch an option, returning a structured error when absent.
-    /// Wrappers call this at scan time so callers get a clear message
-    /// instead of a silent `None`.
     pub fn require(&self, key: &str) -> Result<&str, FdwError> {
         self.get(key)
             .ok_or_else(|| FdwError::MissingOption(key.to_string()))
     }
 }
 
-/// Errors raised by wrappers. Wrapper-specific subclasses collapse into
-/// `Custom` so the runtime can surface them uniformly.
 #[derive(Debug)]
 pub enum FdwError {
-    /// A required option was not set on the server or foreign table.
     MissingOption(String),
-    /// The wrapper kind referenced by `CREATE SERVER` is not registered.
     UnknownWrapper(String),
-    /// The foreign table / server referenced by a statement doesn't exist.
     NotFound(String),
-    /// I/O or transport failure (file read, HTTP fetch, database call).
     Io(String),
-    /// Arbitrary wrapper-specific error.
     Custom(String),
 }
 
@@ -111,27 +66,13 @@ impl From<FdwError> for crate::api::RedDBError {
     }
 }
 
-/// Immutable per-instance state a wrapper produces once when the server
-/// is created. Stored on `ForeignServer::wrapper_state` so concurrent
-/// scans don't re-initialise (e.g. re-open file handles, re-parse certs).
 pub trait WrapperState: Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
-/// Core trait every FDW implements.
-///
-/// Phase 3.2 is read-only — `scan` is mandatory; `insert` / `delete`
-/// are defaulted to "not supported" so wrappers can opt-in. Filter
-/// pushdown is also opt-in via `supports_pushdown`; the runtime
-/// checks that before handing the wrapper the predicate AST.
 pub trait ForeignDataWrapper: Send + Sync {
-    /// Unique identifier for the wrapper kind (e.g. "csv", "postgres").
-    /// Matches the `FOREIGN DATA WRAPPER <name>` clause in DDL.
     fn kind(&self) -> &'static str;
 
-    /// Validate + materialise a server's options. Called once on
-    /// `CREATE SERVER` and cached on `ForeignServer`. Wrappers that
-    /// don't need per-server state return `Ok(None)`.
     fn build_server_state(
         &self,
         _options: &FdwOptions,
@@ -139,9 +80,6 @@ pub trait ForeignDataWrapper: Send + Sync {
         Ok(None)
     }
 
-    /// Validate a foreign table's options, merged like the ones for `scan`,
-    /// when it is created. `scan` still has to apply every rule itself: the
-    /// data source can change in between.
     fn validate_table(
         &self,
         _server_state: Option<&Arc<dyn WrapperState>>,
@@ -150,26 +88,16 @@ pub trait ForeignDataWrapper: Send + Sync {
         Ok(())
     }
 
-    /// Stream rows from the foreign table. `table_options` merges the
-    /// server's options with the table's options (table takes priority
-    /// on conflicts). `filter` is opaque to the wrapper unless it
-    /// advertises pushdown via `supports_pushdown`.
     fn scan(
         &self,
         server_state: Option<&Arc<dyn WrapperState>>,
         table_options: &FdwOptions,
     ) -> Result<Vec<UnifiedRecord>, FdwError>;
 
-    /// Whether the wrapper can evaluate a SQL WHERE predicate natively.
-    /// When true, the planner will hand the AST to `scan_with_filter`;
-    /// when false, the runtime applies the filter after the scan.
     fn supports_pushdown(&self) -> bool {
         false
     }
 
-    /// Estimated row count — drives planner cost. `None` means the
-    /// wrapper has no cheap way to estimate and the planner falls back
-    /// to its default assumption.
     fn estimated_row_count(
         &self,
         _server_state: Option<&Arc<dyn WrapperState>>,
@@ -179,7 +107,6 @@ pub trait ForeignDataWrapper: Send + Sync {
     }
 }
 
-/// Registered CREATE SERVER instance.
 #[derive(Clone)]
 pub struct ForeignServer {
     pub name: String,
@@ -189,7 +116,6 @@ pub struct ForeignServer {
     pub wrapper_state: Option<Arc<dyn WrapperState>>,
 }
 
-/// Registered CREATE FOREIGN TABLE instance.
 #[derive(Clone)]
 pub struct ForeignTable {
     pub name: String,
@@ -201,13 +127,10 @@ pub struct ForeignTable {
 #[derive(Debug, Clone)]
 pub struct ForeignColumn {
     pub name: String,
-    /// Declared SQL type as a string (coerced opportunistically at scan time).
     pub data_type: String,
     pub not_null: bool,
 }
 
-/// Central registry: maps wrapper kinds to implementations, server names
-/// to server records, foreign table names to their definitions.
 pub struct ForeignTableRegistry {
     wrappers: parking_lot::RwLock<HashMap<String, Arc<dyn ForeignDataWrapper>>>,
     servers: parking_lot::RwLock<HashMap<String, ForeignServer>>,
@@ -215,16 +138,12 @@ pub struct ForeignTableRegistry {
 }
 
 impl ForeignTableRegistry {
-    /// Create an empty registry populated with Phase 3.2 built-in wrappers.
     pub fn with_builtins() -> Self {
         let reg = Self {
             wrappers: parking_lot::RwLock::new(HashMap::new()),
             servers: parking_lot::RwLock::new(HashMap::new()),
             tables: parking_lot::RwLock::new(HashMap::new()),
         };
-        // CSV is the only built-in shipped in Phase 3.2 — external
-        // wrappers (postgres_fdw, mysql_fdw, s3_parquet_fdw) live behind
-        // optional cargo features to avoid pulling client libraries in.
         reg.register_wrapper(Arc::new(CsvForeignWrapper));
         reg
     }
@@ -261,7 +180,6 @@ impl ForeignTableRegistry {
     }
 
     pub fn drop_server(&self, name: &str) -> bool {
-        // Cascade: drop every foreign table pointing at this server.
         let mut tables = self.tables.write();
         tables.retain(|_, t| t.server_name != name);
         drop(tables);
@@ -296,8 +214,6 @@ impl ForeignTableRegistry {
         self.servers.read().get(name).cloned()
     }
 
-    /// Scan a foreign table — called by the runtime when a SELECT
-    /// references the table by name.
     pub fn scan(&self, table_name: &str) -> Result<Vec<UnifiedRecord>, FdwError> {
         let table = self
             .foreign_table(table_name)
@@ -321,7 +237,6 @@ impl ForeignTableRegistry {
     }
 }
 
-/// Server options with the table's on top (table wins).
 fn merged_options(server: &ForeignServer, table: &ForeignTable) -> FdwOptions {
     let mut merged = server.options.clone();
     for (k, v) in &table.options.values {

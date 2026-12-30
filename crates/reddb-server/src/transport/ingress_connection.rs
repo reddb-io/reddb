@@ -7,7 +7,6 @@ use tokio::net::TcpStream;
 
 use crate::runtime::node_load_telemetry::ConnectionGuard;
 
-/// Keep the metrics guard with the socket through TLS, RPCs and HTTP upgrades.
 pub(crate) struct IngressConnection {
     pub(crate) stream: TcpStream,
     pub(crate) _connection: ConnectionGuard,

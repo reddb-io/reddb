@@ -179,8 +179,6 @@ test("cargo run arguments do not accidentally acquire the build lease", async (t
   assert.equal(result.status, 0, "long-lived run would wait for/hold the build lease");
 });
 
-// Inspect the declared harness graph without compiling the engine. This catches
-// nonexistent curated targets and both missing and duplicate harness ownership.
 test("curated modules exist and test files have one harness owner", () => {
   const manifest = fs.readFileSync(path.join(root, "Cargo.toml"), "utf8");
   const targets = new Map([...manifest.matchAll(/\[\[test\]\]\s*name\s*=\s*"([^"]+)"\s*path\s*=\s*"([^"]+)"/g)]

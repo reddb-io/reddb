@@ -1,5 +1,3 @@
-//! File-level deployment profile vocabulary.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileProfile {
     Embedded,

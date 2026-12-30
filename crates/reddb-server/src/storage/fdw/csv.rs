@@ -1,24 +1,3 @@
-//! CSV foreign-data wrapper (Phase 3.2 PG parity).
-//!
-//! Exposes a CSV file on local disk as a read-only foreign table. The
-//! wrapper re-uses the RFC 4180 parser + type coercion from
-//! `storage::import::csv` so behaviour matches `COPY FROM 'path'`.
-//!
-//! # Options (table-level)
-//!
-//! | Option            | Required | Default | Description                   |
-//! |-------------------|:--------:|---------|-------------------------------|
-//! | `path`            | yes      | —       | File, relative to `base_path` |
-//! | `delimiter`       | no       | `,`     | Single byte field separator   |
-//! | `header`          | no       | `true`  | Whether first row is names    |
-//! | `quote`           | no       | `"`     | Quote character               |
-//! | `treat_empty_as_null` | no   | `true`  | Empty field → Value::Null     |
-//!
-//! The server-level `base_path` option is required. It is the directory the
-//! administrator opens to everyone who may create a foreign table, so a table
-//! never reads a file outside it: `path` cannot be absolute or contain `..`,
-//! and a link that leads outside is refused.
-
 use std::path::{Component, Path, PathBuf};
 
 use super::{FdwError, FdwOptions, ForeignDataWrapper, WrapperState};
@@ -26,18 +5,12 @@ use crate::storage::import::csv::{guess_value, CsvRecords};
 use crate::storage::query::unified::UnifiedRecord;
 use reddb_types::Value;
 
-/// The CSV wrapper registers under the kind `"csv"`:
-/// `CREATE SERVER srv FOREIGN DATA WRAPPER csv OPTIONS (base_path '/data/csv')`.
 pub struct CsvForeignWrapper;
 
-/// Server-level cached state. Only `base_path` lives here today;
-/// encoding / quote are per-table so they stay on the scan options.
 struct CsvServerState {
     base_path: PathBuf,
 }
 
-/// The server's directory and the table's path below it. Checks the names
-/// only, not the file system.
 fn table_location<'a>(
     server_state: Option<&'a std::sync::Arc<dyn WrapperState>>,
     table_options: &'a FdwOptions,
@@ -47,7 +20,6 @@ fn table_location<'a>(
         .map(|state| state.base_path.as_path())
         .ok_or_else(|| FdwError::MissingOption("base_path".to_string()))?;
     let path = Path::new(table_options.require("path")?);
-    // A root or a drive prefix would replace `base` when joined.
     if path
         .components()
         .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
@@ -57,8 +29,6 @@ fn table_location<'a>(
     Ok((base, path))
 }
 
-/// The file behind a foreign table, with every link resolved. Errors name the
-/// path as the table declares it and never the server's directory.
 fn resolve_table_file(base: &Path, path: &Path) -> Result<PathBuf, FdwError> {
     let base = std::fs::canonicalize(base)
         .map_err(|error| FdwError::Io(format!("open the server's base_path: {error}")))?;
@@ -114,7 +84,6 @@ impl ForeignDataWrapper for CsvForeignWrapper {
     ) -> Result<(), FdwError> {
         let (base, path) = table_location(server_state, table_options)?;
         match resolve_table_file(base, path) {
-            // The file may be delivered after the table is declared.
             Err(FdwError::Io(_)) | Ok(_) => Ok(()),
             Err(error) => Err(error),
         }
@@ -127,8 +96,6 @@ impl ForeignDataWrapper for CsvForeignWrapper {
     ) -> Result<Vec<UnifiedRecord>, FdwError> {
         let (base, path) = table_location(server_state, table_options)?;
         let file = resolve_table_file(base, path)?;
-
-        // Translate FDW options → CsvConfig.
         let delimiter = table_options
             .get("delimiter")
             .and_then(|s| s.as_bytes().first().copied())
@@ -188,8 +155,6 @@ impl ForeignDataWrapper for CsvForeignWrapper {
         server_state: Option<&std::sync::Arc<dyn WrapperState>>,
         table_options: &FdwOptions,
     ) -> Option<usize> {
-        // Cheap estimate: file bytes / average row length (128 bytes).
-        // Doesn't open the file twice — `scan` re-reads on demand.
         let (base, path) = table_location(server_state, table_options).ok()?;
         std::fs::metadata(resolve_table_file(base, path).ok()?)
             .ok()
@@ -202,7 +167,6 @@ mod tests {
     use super::*;
     use crate::storage::fdw::FdwOptions;
 
-    /// A directory with `data.csv` in it, and a server on that directory.
     fn served(contents: &str) -> (tempfile::TempDir, Option<std::sync::Arc<dyn WrapperState>>) {
         let dir = tempfile::tempdir().expect("directory");
         std::fs::write(dir.path().join("data.csv"), contents).expect("write csv");
@@ -252,7 +216,6 @@ mod tests {
         let root = tempfile::tempdir().expect("directory");
         let base = root.path().join("allowed");
         std::fs::create_dir_all(base.join("sub")).expect("base");
-        // Shares the name prefix of `allowed`.
         std::fs::create_dir(root.path().join("allowed-not")).expect("sibling");
         for (file, value) in [
             ("allowed/inside.csv", "INSIDE"),
@@ -279,7 +242,6 @@ mod tests {
         let absolute = |file: &str| root.path().join(file).display().to_string();
         for path in [
             absolute("outside.csv"),
-            // Even a file inside is only reachable by its relative path.
             absolute("allowed/inside.csv"),
             "../outside.csv".to_string(),
             "sub/../../outside.csv".to_string(),
@@ -297,7 +259,6 @@ mod tests {
             }
             assert_eq!(wrapper.estimated_row_count(state.as_ref(), &options), None);
         }
-        // Not a file, and not there (yet).
         assert!(wrapper.scan(state.as_ref(), &options("sub")).is_err());
         wrapper
             .validate_table(state.as_ref(), &options("later.csv"))
@@ -331,7 +292,6 @@ mod tests {
                 .is_err());
             assert!(wrapper.scan(state.as_ref(), &options(path)).is_err());
         }
-        // Declared while it was harmless, replaced afterwards.
         wrapper
             .validate_table(state.as_ref(), &options("inside.csv"))
             .expect("inside");
@@ -340,8 +300,6 @@ mod tests {
         assert!(wrapper
             .scan(state.as_ref(), &options("inside.csv"))
             .is_err());
-
-        // A link that stays inside works, and so does a linked base path.
         std::fs::write(base.join("real.csv"), "note\nINSIDE\n").expect("csv");
         symlink("real.csv", base.join("alias.csv")).expect("link");
         symlink(&base, root.path().join("linked")).expect("link");

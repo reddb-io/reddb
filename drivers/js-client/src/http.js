@@ -1,56 +1,9 @@
-/**
- * HTTP transport for the JS driver.
- *
- * Mirrors the public surface of `RpcClient` (call, close) but talks
- * straight to the RedDB HTTP server via fetch() — no binary spawn.
- * Each `RedDB` method is mapped to a REST endpoint; method names
- * stay identical to the JSON-RPC ones so `RedDB` doesn't need to
- * know which transport it's using.
- *
- * Endpoint mapping (server-side defined in src/server/routing.rs):
- *
- *   query / explain     → POST /query, POST /query/explain
- *   insert              → POST /collections/:name/rows
- *   bulk_insert         → POST /collections/:name/bulk/rows
- *   get                 → GET  /collections/:name/{id}      (entity scan + filter)
- *   delete              → DELETE /collections/:name/{id}
- *   health              → GET  /health
- *   version             → GET  /admin/version
- *   auth.login          → POST /auth/login
- *   auth.whoami         → GET  /auth/whoami
- *   auth.create_api_key → POST /auth/api-keys
- *   auth.revoke_api_key → DELETE /auth/api-keys/:key
- *   auth.change_password→ POST /auth/change-password
- *
- *   cache.get               → GET    /cache/ns/:ns/:key
- *   cache.put               → PUT    /cache/ns/:ns/:key
- *   cache.mget              → POST   /cache/ns/:ns/mget
- *   cache.mput              → POST   /cache/ns/:ns/mput
- *   cache.exists            → GET    /cache/ns/:ns/:key/exists
- *   cache.expiry            → PATCH  /cache/ns/:ns/:key/ttl
- *   cache.invalidate        → DELETE /cache/ns/:ns/:key
- *   cache.invalidate_prefix → DELETE /cache/ns/:ns?prefix=...
- *   cache.invalidate_tags   → POST   /cache/ns/:ns/invalidate-tags (body: {tags})
- *   cache.flush_namespace   → POST   /cache/ns/:ns/flush
- *
- * Auth: every request after construction carries `Authorization:
- * Bearer <token>` (when set). `setToken(token)` updates it in
- * place — used by the login flow that exchanges credentials for
- * a fresh bearer.
- */
-
 import { RedDBError } from './protocol.js'
 import { classifyNdjsonFrame, splitLines } from './core/ndjson.js'
 import { normalizeQueryResult } from './core/result.js'
 import { normalizeExactNumbers, serializeJsonValue } from './core/serialization.js'
 
 export class HttpRpcClient {
-  /**
-   * @param {object} opts
-   * @param {string} opts.baseUrl   Server origin, e.g. 'https://reddb.example.com:55555'
-   * @param {string} [opts.token]   Bearer token / API key
-   * @param {boolean} [opts.readOnly] Enforce per-request `X-RedDB-Read-Only: true`
-   */
   constructor({ baseUrl, token, readOnly = false }) {
     if (typeof baseUrl !== 'string' || baseUrl.length === 0) {
       throw new TypeError('HttpRpcClient: baseUrl required')
@@ -65,13 +18,8 @@ export class HttpRpcClient {
   }
 
   async close() {
-    // HTTP is stateless — nothing to close.
   }
 
-  /**
-   * Generic RPC entry point. Routes the named method to the
-   * corresponding HTTP endpoint and returns the parsed JSON body.
-   */
   async call(method, params = {}) {
     const route = ROUTES[method]
     if (!route) {
@@ -86,8 +34,6 @@ export class HttpRpcClient {
       return null
     }
     if (method === 'query') {
-      // Keep the whole envelope: `statement` and `affected_rows` sit next to
-      // `result`, which is all the generic unwrap below would return.
       return normalizeQueryResult(await parseResponse(response, { envelope: true }))
     }
     return parseResponse(response)
@@ -118,16 +64,6 @@ export class HttpRpcClient {
     return headers
   }
 
-  /**
-   * Open a streaming read against `POST /query/stream`. Returns an async
-   * iterable of typed frames (see streaming.js) plus a `cancel(reason)`
-   * that aborts the underlying fetch. A non-streaming refusal (e.g. a
-   * non-read-only statement) is surfaced as a rejected `RedDBError`
-   * before any frame is yielded, so callers can tell "never accepted"
-   * from a mid-stream failure.
-   *
-   * @param {{ sql?: string, cursor?: string, signal?: AbortSignal }} opts
-   */
   async streamSelect({ sql, cursor, signal } = {}) {
     const controller = new AbortController()
     linkSignal(signal, controller)
@@ -154,20 +90,11 @@ export class HttpRpcClient {
         try {
           await reader.cancel()
         } catch {
-          // best-effort
         }
       },
     }
   }
 
-  /**
-   * Open a streaming write against `POST /streams/input`. The request
-   * body is an NDJSON stream: an `open` frame (target + columns), then
-   * one `row` frame per record. Backpressure flows through the request
-   * body's writer. The terminal envelope is returned by `close()`.
-   *
-   * @param {{ target: string, columns?: string[], signal?: AbortSignal }} opts
-   */
   async streamInput({ target, columns, signal } = {}) {
     const controller = new AbortController()
     linkSignal(signal, controller)
@@ -180,8 +107,6 @@ export class HttpRpcClient {
       duplex: 'half',
       signal: controller.signal,
     })
-    // Surface a connection/refusal failure on the write path too, rather
-    // than leaving the promise unhandled if the caller never calls close().
     fetchPromise.catch(() => {})
 
     let opened = false
@@ -219,7 +144,6 @@ export class HttpRpcClient {
         try {
           await writer.abort(reason)
         } catch {
-          // best-effort — the abort above already tore the request down.
         }
       },
     }
@@ -251,7 +175,6 @@ async function throwHttpStreamRefusal(response) {
   throw new RedDBError(code, message, body)
 }
 
-/** Async iterator over NDJSON frames from a web ReadableStream reader. */
 async function* ndjsonFrameIterator(reader, controller) {
   const decoder = new TextDecoder()
   let buffer = ''
@@ -275,7 +198,6 @@ async function* ndjsonFrameIterator(reader, controller) {
   }
 }
 
-/** Read the input-stream response body and return its terminal envelope. */
 async function readInputTerminal(response) {
   const text = await response.text()
   if (!response.ok) {
@@ -324,8 +246,6 @@ async function parseResponse(response, { envelope = false } = {}) {
     }
     throw new RedDBError(code, message, body)
   }
-  // RedDB envelope is `{ ok, result, error? }` for some endpoints
-  // and bare JSON for others. Unwrap the envelope when present.
   if (body && typeof body === 'object' && 'ok' in body) {
     if (body.ok === false) {
       const code = body.error_code || 'RPC_ERROR'
@@ -335,10 +255,6 @@ async function parseResponse(response, { envelope = false } = {}) {
   }
   return normalizeExactNumbers(body)
 }
-
-// ---------------------------------------------------------------------------
-// Method → HTTP route mapping
-// ---------------------------------------------------------------------------
 
 const ROUTES = {
   topology: (base, { transport = new URL(base).protocol.slice(0, -1) }) => ({
@@ -362,8 +278,6 @@ const ROUTES = {
   }),
   insert: (base, { collection, payload }) => ({
     url: `${base}/collections/${encodeURIComponent(collection)}/rows`,
-    // The server reads the row from `fields` (`row create payload must contain
-    // an object field named 'fields'`); a bare object is a 400.
     init: { method: 'POST', body: JSON.stringify({ fields: serializeJsonValue(payload) }) },
   }),
   bulk_insert: (base, { collection, payloads }) => ({

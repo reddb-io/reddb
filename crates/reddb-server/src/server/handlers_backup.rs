@@ -1,7 +1,6 @@
 use super::*;
 
 impl RedDBServer {
-    /// GET /changes?since_lsn=0&limit=100 — poll CDC events.
     pub(crate) fn handle_cdc_poll(&self, query: &BTreeMap<String, String>) -> HttpResponse {
         let since_lsn = query
             .get("since_lsn")
@@ -14,7 +13,6 @@ impl RedDBServer {
             .min(10_000);
 
         let mut events = self.runtime.cdc_poll(since_lsn, limit);
-        // The cursor also moves past the changes this caller may not see.
         let next_lsn = events.last().map(|e| e.lsn).unwrap_or(since_lsn);
         if let Err(err) = self.runtime.retain_readable_changes(&mut events) {
             return json_error(500, err.to_string());
@@ -53,7 +51,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(object))
     }
 
-    /// GET /backup/status — backup scheduler status.
     pub(crate) fn handle_backup_status(&self) -> HttpResponse {
         let status = self.runtime.backup_status();
         let gate = self.runtime.write_gate();
@@ -65,13 +62,6 @@ impl RedDBServer {
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
         object.insert("running".to_string(), JsonValue::Bool(status.running));
-        // Issue #519 — graceful read-only mode triggered by WAL
-        // archive lag. `paused_archive_lag` means the engine has
-        // transitioned to read-only because the archiver has not made
-        // progress within `REDDB_BACKUP_PAUSE_ON_LAG_SECS`. Note: this
-        // field reflects only the auto-pause state. A separate
-        // operator-set read-only flag (see `/admin/readonly`) is
-        // tracked independently and is sticky across archive recovery.
         object.insert(
             "pause_state".to_string(),
             JsonValue::String(pause_state.to_string()),
@@ -115,7 +105,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(object))
     }
 
-    /// POST /backup/trigger — force an immediate backup.
     pub(crate) fn handle_backup_trigger(&self) -> HttpResponse {
         crate::server::transport::run_use_case(
             || self.runtime.trigger_backup(),
@@ -152,7 +141,6 @@ impl RedDBServer {
         }
     }
 
-    /// GET /recovery/restore-points — list available restore points.
     pub(crate) fn handle_restore_points(&self) -> HttpResponse {
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));

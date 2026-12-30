@@ -1,5 +1,3 @@
-// Experimental single-owner service on an isolated benchmark network.
-// The fixture uses fresh, unversioned integer counters and one backend identity.
 import { createServer } from 'node:http'
 import { connect } from '@reddb-io/client'
 
@@ -21,8 +19,6 @@ async function execute(batch) {
       stats.increments += batch.length
       stats.backendIncrements++
       stats.largestBatch = Math.max(stats.largestBatch, batch.length)
-      // The database assigns the range atomically. Release each individual
-      // reply only after the backend has acknowledged the durable write.
       batch.forEach((item, i) => item.resolve(last - batch.length + i + 1))
     } else {
       let result
@@ -81,8 +77,6 @@ createServer(async (req, res) => {
     const commands = JSON.parse(body)
     if (!Array.isArray(commands) || commands.length < 1 || commands.length > maxBatch
         || !commands.every(valid)) throw new Error('invalid fixture request')
-    // The load driver sends one command per HTTP request. Arrays also let
-    // the barrier check supply an unambiguous arrival order on one key.
     res.end(JSON.stringify(await Promise.all(commands.map(submit))))
   } catch (error) {
     res.statusCode = error.data?.status === 503 ? 503 : 500

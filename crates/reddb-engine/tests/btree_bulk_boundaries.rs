@@ -427,7 +427,6 @@ fn reference_dictionary_survives_page_moves_and_reopen() {
         for _ in 0..5 {
             let start = Instant::now();
             for i in 0..records.len() {
-                // An odd stride visits each of the 4096 keys exactly once.
                 let (key, value) = &records[(i * 4051) % records.len()];
                 assert_eq!(
                     tree.get(key).expect("lookup").as_deref(),
@@ -448,8 +447,6 @@ fn reference_dictionary_survives_page_moves_and_reopen() {
         let elapsed = start.elapsed().as_micros();
         let freed = pager.free_page_count().expect("free count") - free_before;
         assert!(freed > 1, "fixture must reclaim merged tree pages");
-        // Move a surviving record to a different vocabulary and back through
-        // both upsert paths before verifying every persisted survivor.
         tree.upsert(&records[0].0, &records[1].1)
             .expect("new vocabulary");
         assert_eq!(

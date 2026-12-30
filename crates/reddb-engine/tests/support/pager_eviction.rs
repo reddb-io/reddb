@@ -54,9 +54,6 @@ fn seed<W: WalBarrier>(barrier: W, lsn: u64) -> (Pager<MemoryFile, W>, Vec<u32>)
     )
     .expect("create pager");
     let mut ids = Vec::new();
-    // More than one cache generation leaves published pages available for
-    // read/write admissions as well as new allocations. The last generation
-    // fills every shard, so no test depends on the SIEVE victim choice.
     for _ in 0..pager.cache_capacity() * 2 {
         let id = pager
             .allocate_page(PageType::BTreeLeaf)
@@ -119,8 +116,6 @@ pub fn pager_dirty_eviction_recovers_a_torn_home_write() {
                 )
             })
             .expect("capture crash state");
-        // A new write must not erase the only intact DWB image or publish a
-        // new root after the evicted dirty image has left the cache.
         assert!(pager.flush().is_err());
         assert!(pager.write_page(ids[0], page(ids[0], b"later", 0)).is_err());
         assert!(pager.allocate_page(PageType::BTreeLeaf).is_err());
@@ -132,7 +127,6 @@ pub fn pager_dirty_eviction_recovers_a_torn_home_write() {
             })
             .expect("no subsequent publication");
         drop(pager);
-        // Model both survival and loss of the pending partial home write.
         for crashed in [pending, durable] {
             let reopened = Pager::open_owned(
                 MemoryFile::from_bytes(crashed),

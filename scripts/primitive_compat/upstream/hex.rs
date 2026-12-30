@@ -1,5 +1,3 @@
-//! Adapted from hex 0.4.3, src/lib.rs and src/error.rs.
-//! Use RedDB's concrete functions in place of FromHex and ToHex.
 use primitive_compat::hexadecimal::{append, decode, decode_to_slice, encode, DecodeError};
 
 #[test]

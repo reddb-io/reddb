@@ -113,7 +113,6 @@ fn replica_relay_manifest_corruption_fails_closed() {
 fn replica_checks_retained_segments_at_promotion_and_recovery() {
     let data_path = primary_replica_file::temp_data_path("relay_history");
     let mut options = RedDBOptions::persistent(&data_path).with_bounded_disk_residency(false);
-    // Seed the file locally. A replica with no base image must fetch a snapshot.
     let runtime = RedDBRuntime::with_options(options.clone()).expect("open fixture database");
     options.replication =
         reddb_server::replication::ReplicationConfig::replica("http://127.0.0.1:1");
@@ -256,7 +255,6 @@ fn replica_relay_runtime_write_survives_atomic_crash_points() {
             .replica_relay_manifest("replica-a")
             .expect("read internal relay manifest")
             .expect("read initial relay manifest");
-        // The child is the next writer; an embedded store admits one at a time.
         drop(runtime);
 
         let child = Command::new(std::env::current_exe().expect("current test exe"))
@@ -336,8 +334,6 @@ fn replica_relay_records_and_validates_on_promoted_timeline_ge_2() {
     assert_eq!(manifest.timeline, reddb_file::TimelineId(2));
     assert_eq!(manifest.applied_lsn, 12);
     assert_eq!(manifest.segments.len(), 2);
-
-    // Promotion on timeline 2 must validate the timeline-2 relay segments cleanly.
     let history = runtime
         .record_failover_timeline_promotion("replica-tl2", 12)
         .expect("promote timeline 2 -> 3");
@@ -352,7 +348,6 @@ fn replica_relay_prunes_oldest_applied_segments_above_cap() {
     let data_path = primary_replica_file::temp_data_path("replica_relay_bounded_pruning");
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime boots");
-    // SAFETY: unique process-local cap test; restored before exit.
     unsafe {
         std::env::set_var("RED_REPLICA_RELAY_MAX_SEGMENTS", "3");
     }

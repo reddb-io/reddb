@@ -243,7 +243,6 @@ test('b118d: Bun driver BLAKE3 golden vectors, Hello.read_only, strict no-primar
   const clusterHttpSeed = `http://127.0.0.1:${httpAddr.port}`
 
   try {
-    // 1. Strict ReadOnly sends Hello.read_only=true, routes to replica, rejects writes.
     const ro = await connect(primary.hostPort, { mode: 'read-only', maxLagMs: 50 })
     assert.equal(ro.connectionMode, 'read-only')
     assert.equal(ro.effectiveRoutingMode, 'direct')
@@ -253,14 +252,12 @@ test('b118d: Bun driver BLAKE3 golden vectors, Hello.read_only, strict no-primar
     await assert.rejects(ro.query('INSERT INTO t VALUES (1)'), (err: any) => err.code === 'READ_ONLY')
     ro.close()
 
-    // 2. Unhealthy replica + default allowPrimaryFallback=false fails closed without hitting primary.
     replicaHealthy = false
     const roStrict = await connect(`${primary.hostPort}?mode=read-only`)
     await assert.rejects(roStrict.query('SELECT 1'), (err: any) => err.code === 'READ_ONLY')
     assert.equal(primary.queries.length, 0)
     roStrict.close()
 
-    // 3. Single-endpoint pins to seed with zero peer dials!
     replicaHealthy = true
     const replicaHellosBefore = replica.hellos.length
     const se = await connect(primary.hostPort, { mode: 'read-only', routing: 'single-endpoint' })
@@ -269,7 +266,6 @@ test('b118d: Bun driver BLAKE3 golden vectors, Hello.read_only, strict no-primar
     assert.equal(replica.hellos.length, replicaHellosBefore, 'single-endpoint must not dial peers')
     se.close()
 
-    // 4. Sharded direct routing: 0x31 MOVED + hot_mirror_replicas + never retry dropped write.
     const shardedRw = await connect(primary.hostPort, { routing: 'direct', clusterHttpSeed })
     assert.equal(JSON.parse(await shardedRw.queryForKey('orders', 'orders:1001', "SELECT 'TRIGGER_MOVED'")).label, 'replica')
     assert.equal(movedOnce, true)

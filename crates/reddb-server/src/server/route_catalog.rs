@@ -7,9 +7,6 @@ use crate::auth::policies::{self, EvalContext, Policy, ResourceRef};
 
 use super::{transport_surface, HttpResponse, RedDBServer};
 
-/// The buffered HTTP request handed to a route's handler, alongside the
-/// catalog match that selected it (so handlers read their path params from
-/// `matched.params` instead of re-parsing the path).
 pub(crate) struct RouteRequest<'a> {
     pub(crate) matched: &'a RouteMatch<'a>,
     pub(crate) method: &'a str,
@@ -19,9 +16,6 @@ pub(crate) struct RouteRequest<'a> {
     pub(crate) body: &'a [u8],
 }
 
-/// A route's buffered handler. Every non-streaming [`RouteEntry`] binds one
-/// at declaration time, so a declared route cannot reach dispatch without a
-/// handler behind it.
 pub(crate) type RouteHandler =
     for<'a, 'b> fn(&'a RedDBServer, &'b RouteRequest<'b>) -> Option<HttpResponse>;
 
@@ -145,12 +139,6 @@ pub(crate) enum CommandStability {
 
 pub(crate) type RouteStability = CommandStability;
 
-/// Transport-neutral payload shape carried by one command declaration.
-///
-/// Dispatchers may translate these shapes into HTTP bodies, protobuf
-/// messages, MCP values, or wire frames. `Unspecified` is accepted by the
-/// Rust type so catalog construction can report a useful error instead of
-/// forcing every declaration through a macro.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CommandShape {
     Unspecified,
@@ -227,9 +215,6 @@ pub(crate) struct CommandSpec {
     pub(crate) stability: CommandStability,
     pub(crate) aliases: &'static [RouteAlias],
     pub(crate) middlewares: &'static [RouteMiddleware],
-    /// `None` only for the streaming-served commands, whose responses are
-    /// written by [`RedDBServer::try_route_streaming`] before buffered
-    /// dispatch runs.
     pub(crate) handler: Option<RouteHandler>,
 }
 
@@ -292,10 +277,6 @@ impl RouteEntry {
         }
     }
 
-    /// A route whose response is written by the streaming entry
-    /// ([`RedDBServer::try_route_streaming`]), which runs before buffered
-    /// dispatch and never falls through to it. Declaring the absence of a
-    /// buffered handler is the only way to get one.
     pub(crate) const fn streaming(
         id: &'static str,
         method: RouteMethod,
@@ -548,16 +529,6 @@ impl CommandCatalog {
     }
 }
 
-/// Render the canonical command-by-transport review artifact.
-///
-/// Regenerate with
-/// `cargo run --locked -p reddb-io-server --bin command-coverage > command-coverage.md`.
-///
-/// HTTP owns the declarations that seed this catalog, so every catalogued
-/// command is served there. Every other column is joined on command id against
-/// that transport's own binding table (see [`transport_surface`]), so a
-/// dispatcher change moves this artifact. `undeclared` is a coverage gap, not
-/// an explicit unsupported decision.
 pub(crate) fn render_command_coverage_matrix(catalog: &CommandCatalog) -> String {
     let grpc_ids = transport_surface::grpc_command_ids();
     let mcp_ids = transport_surface::mcp_command_ids();
@@ -617,8 +588,6 @@ fn stdio_coverage(command_id: &str) -> String {
     }
 }
 
-/// The provenance note above the table. stdio names both implemented and
-/// explicitly unsupported remote dispositions so neither reads as a gap.
 fn render_column_sources() -> String {
     let stdio_local = transport_surface::stdio_local_methods();
     let stdio_remote = transport_surface::stdio_remote_methods();
@@ -644,10 +613,6 @@ fn render_column_sources() -> String {
 
 pub(crate) type RouteCatalog = CommandCatalog;
 
-/// Changes the graph projections, the analytics jobs or the stored files of the
-/// server. HTTP and gRPC ask the same right for these: `write` on the command.
-/// A checkpoint stays open to every writer, because schedulers send it. Work on
-/// the indexes or vectors of a collection checks the rights on the collection.
 pub(crate) fn needs_right_on_command(command: &CommandSpec) -> bool {
     command.method != RouteMethod::Get
         && (command.id.starts_with("graph.jobs.")
@@ -664,9 +629,6 @@ pub(crate) fn needs_right_on_command(command: &CommandSpec) -> bool {
             ))
 }
 
-/// Whether the command `id`, which changes something, works on the whole
-/// server: its files, its graph projections or its analytics jobs. No access
-/// policy gives that to a user with a tenant, over HTTP or gRPC.
 pub(crate) fn reaches_beyond_a_tenant(id: &str) -> bool {
     ["physical.", "graph.jobs.", "graph.projections."]
         .iter()
@@ -677,20 +639,14 @@ pub(crate) fn reaches_beyond_a_tenant(id: &str) -> bool {
         )
 }
 
-/// Whether the command `id` needs a login also where requests may come without
-/// one. These work on the files of the server, with the rows of every tenant.
 pub(crate) fn needs_a_login(id: &str) -> bool {
     reaches_beyond_a_tenant(id) && !id.starts_with("graph.")
 }
 
-/// Boundary to the ADR 0021 policy engine. Dispatchers supply a context and
-/// command id to [`CommandAuthorizer`]; this is the only seam that receives
-/// the command's authentication requirement and audience.
 pub(crate) trait CommandPolicyEngine {
     fn allows(&self, ctx: &OperationContext, command: &CommandSpec) -> bool;
 }
 
-/// Adapter from command declarations to the ADR 0021 IAM evaluator.
 pub(crate) struct IamCommandPolicyEngine<'a> {
     policies: &'a [Arc<Policy>],
 }
@@ -717,9 +673,6 @@ impl CommandPolicyEngine for IamCommandPolicyEngine<'_> {
             principal_tenant: ctx.tenant.clone(),
             current_tenant: ctx.tenant.clone(),
             now_ms: crate::auth::now_ms(),
-            // OperationContext carries the request's tenant override, not the
-            // principal's scope; an absent override must never satisfy
-            // `platform_scoped` policy conditions meant for platform operators.
             principal_is_platform_scoped: false,
             ..EvalContext::default()
         };
@@ -728,8 +681,6 @@ impl CommandPolicyEngine for IamCommandPolicyEngine<'_> {
         match policies::evaluate(&policies, policy.action, &resource, &eval_context) {
             policies::Decision::Deny { .. } => false,
             policies::Decision::Allow { .. } => true,
-            // AdminBypass is documented dead ("treat admin as an ordinary
-            // principal") and must never become an automatic allow.
             policies::Decision::DefaultDeny | policies::Decision::AdminBypass => {
                 policy.default_allow
             }
@@ -739,9 +690,6 @@ impl CommandPolicyEngine for IamCommandPolicyEngine<'_> {
 
 struct CommandPolicy {
     action: &'static str,
-    /// Commands whose auth requirement is `Public`/`OptionalUser` need no
-    /// matching Allow policy — but explicit Deny guardrails still apply,
-    /// so the evaluator is always consulted.
     default_allow: bool,
 }
 
@@ -997,10 +945,6 @@ impl RoutePattern {
             }
             return Some(params);
         }
-
-        // A request can probe many patterns. Borrow the unmatched suffix so
-        // a static mismatch needs neither a segment vector nor a full scan.
-        // None means exhausted. Some("") preserves a trailing slash.
         let mut rest = (path != "/").then_some(&path[1..]);
         let mut params = BTreeMap::new();
 
@@ -1310,8 +1254,6 @@ mod tests {
         );
     }
 
-    /// Two commands with deliberately opposite non-HTTP coverage, so the join
-    /// is pinned in both directions rather than only where it says `served`.
     fn two_command_matrix() -> String {
         let catalog = CommandCatalog::build(vec![
             RouteSpec {
@@ -1334,12 +1276,9 @@ mod tests {
         assert!(
             matrix.contains("| command | auth requirement | HTTP | gRPC | MCP | stdio | RedWire |")
         );
-        // `health.live` is an MCP tool, two stdio methods and the RedWire
-        // Ping/Bye binding, but no gRPC rpc carries it.
         assert!(matrix.contains(
             "| health.live | public | served | undeclared | served | version: local+remote<br>close: local+remote | served |\n"
         ));
-        // `ops.health.aggregate` is the gRPC and stdio health operation.
         assert!(matrix.contains(
             "| ops.health.aggregate | public | served | served | undeclared | health: local+remote | undeclared |\n"
         ));
@@ -1560,17 +1499,12 @@ mod tests {
             ..spec("health.get", RouteMethod::Get, "/health")
         }])
         .expect("command catalog");
-
-        // Without the guardrail a Public command is allowed by default,
-        // even anonymously.
         let no_policies: Vec<Arc<Policy>> = vec![];
         let open_engine = IamCommandPolicyEngine::new(&no_policies);
         let anon = OperationContext::read_only("request-1");
         assert!(CommandAuthorizer::new(&catalog, &open_engine)
             .authorize(&anon, "health.get")
             .is_ok());
-
-        // An explicit Deny wins for anonymous and authenticated callers alike.
         let deny_policies = vec![deny];
         let deny_engine = IamCommandPolicyEngine::new(&deny_policies);
         assert!(matches!(
@@ -1586,9 +1520,6 @@ mod tests {
 
     #[test]
     fn iam_policy_engine_never_grants_platform_scoped_conditions() {
-        // The allow policy is restricted to platform-scoped principals.
-        // OperationContext carries no principal scope, so a request without
-        // a tenant override must NOT satisfy the condition.
         let allow = Arc::new(
             Policy::from_json_str(
                 r#"{"id":"platform-only","version":1,"statements":[

@@ -1,4 +1,3 @@
-//! Static result descriptions and codecs for PostgreSQL extended queries.
 use super::parameters::declared_type_oid;
 use super::protocol::ColumnDescriptor;
 use super::types::{append_text, PgOid};
@@ -60,7 +59,6 @@ pub(super) fn describe(runtime: &RedDBRuntime, shape: &QueryExpr) -> Option<Vec<
     Some(columns)
 }
 
-/// Describe direct columns of a declared relation even when no rows exist.
 pub(super) fn describe_table_fields(
     runtime: &RedDBRuntime,
     shape: &QueryExpr,
@@ -125,7 +123,6 @@ pub(super) fn describe_table_fields(
         .collect()
 }
 
-/// The declared parameter type also describes a bare parameter projection.
 pub(super) fn describe_parameter_projection(
     shape: &QueryExpr,
     param_oids: &[u32],
@@ -166,12 +163,10 @@ pub(super) fn column_descriptor(name: &str, oid: u32) -> ColumnDescriptor {
     };
     ColumnDescriptor {
         name: name.to_owned(),
-        table_oid: 0,
-        column_attr: 0,
         type_oid: oid,
         type_size: size,
         type_mod: -1,
-        format: 0,
+        ..Default::default()
     }
 }
 
@@ -207,8 +202,6 @@ pub(super) fn bind_formats(
     Ok(())
 }
 
-/// Build the entire DataRow before writing any part of it. A failed binary
-/// conversion must not leave the client in the middle of a frame.
 pub(super) fn encode_row<'a>(
     out: &mut Vec<u8>,
     fields: impl ExactSizeIterator<Item = (Option<&'a ColumnDescriptor>, Option<&'a Value>)>,
@@ -217,9 +210,6 @@ pub(super) fn encode_row<'a>(
     append_encoded_row(out, fields)
 }
 
-/// Append one complete PostgreSQL `DataRow` frame directly into `out` without
-/// clearing prior batched rows. On error, `out` is truncated back to its
-/// pre-row length so partial frames can never reach the socket.
 pub(super) fn append_encoded_row<'a>(
     out: &mut Vec<u8>,
     fields: impl ExactSizeIterator<Item = (Option<&'a ColumnDescriptor>, Option<&'a Value>)>,
@@ -228,7 +218,6 @@ pub(super) fn append_encoded_row<'a>(
     let res = (|| -> Result<(), String> {
         let count =
             u16::try_from(fields.len()).map_err(|_| "too many PostgreSQL result columns")?;
-        // Header plus a length and a typical four-byte value per column.
         out.reserve(7 + 8 * usize::from(count));
         out.extend_from_slice(&[b'D', 0, 0, 0, 0]);
         out.extend_from_slice(&count.to_be_bytes());

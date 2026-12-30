@@ -1,36 +1,3 @@
-//! Auth-related DDL parsers — `GRANT`, `REVOKE`, `ALTER USER`.
-//!
-//! These statements live alongside the rest of DDL but their AST nodes
-//! and downstream dispatch are in `crate::auth::privileges`. The
-//! parser is intentionally thin: every shape the user types maps
-//! directly onto the [`GrantStmt`] / [`RevokeStmt`] / [`AlterUserStmt`]
-//! AST so the runtime can apply the change in one match arm.
-//!
-//! Grammar (conservative — defers the long-tail PG modifiers):
-//! ```text
-//!   GRANT { privilege_list | ALL [PRIVILEGES] }
-//!         [ ( column_list ) ]
-//!         ON [ TABLE | SCHEMA | DATABASE | FUNCTION ] object_list
-//!         TO grant_principal_list
-//!         [ WITH GRANT OPTION ]
-//!
-//!   REVOKE [ GRANT OPTION FOR ] { privilege_list | ALL [PRIVILEGES] }
-//!         [ ( column_list ) ]
-//!         ON [ TABLE | SCHEMA | DATABASE | FUNCTION ] object_list
-//!         FROM grant_principal_list
-//!
-//!   ALTER USER name
-//!         [ VALID UNTIL 'timestamp' ]
-//!         [ CONNECTION LIMIT n ]
-//!         [ ENABLE | DISABLE ]
-//!         [ SET search_path = 'csv' ]
-//!         [ PASSWORD 'plaintext' ]
-//! ```
-//!
-//! `name` accepts `tenant.username` form so a platform admin can target
-//! a tenant-scoped account. `PUBLIC` is recognised as a reserved
-//! principal.
-
 use crate::ast::{
     AlterUserAttribute, AlterUserStmt, CreateUserStmt, GrantObject, GrantObjectKind,
     GrantPrincipalRef, GrantStmt, LintPolicySource, PolicyPrincipalRef, PolicyResourceRef,
@@ -40,8 +7,6 @@ use crate::lexer::Token;
 use crate::parser::{ParseError, Parser};
 
 impl<'a> Parser<'a> {
-    /// Parse `CREATE USER name [WITH] PASSWORD 'plaintext' [ROLE role]`.
-    /// `role` defaults to `read`, the least-privileged RedDB role.
     pub fn parse_create_user_statement(&mut self) -> Result<CreateUserStmt, ParseError> {
         if !self.consume_ident_ci("USER")? {
             return Err(ParseError::expected(
@@ -77,11 +42,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse a `GRANT` statement. Caller must have already verified the
-    /// current token is the `GRANT` ident (it is not a lexer keyword —
-    /// the lexer maps it to `Token::Ident("GRANT")`).
     pub fn parse_grant_statement(&mut self) -> Result<GrantStmt, ParseError> {
-        // Eat `GRANT`.
         self.advance()?;
 
         let (actions, all, columns) = self.parse_privilege_list()?;
@@ -104,13 +65,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse a `REVOKE` statement. Caller must have already verified the
-    /// current token is the `REVOKE` ident.
     pub fn parse_revoke_statement(&mut self) -> Result<RevokeStmt, ParseError> {
-        // Eat `REVOKE`.
         self.advance()?;
-
-        // Optional `GRANT OPTION FOR`.
         let grant_option_for = self.consume_grant_option_for_prefix()?;
 
         let (actions, all, columns) = self.parse_privilege_list()?;
@@ -131,10 +87,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse `ALTER USER name <attrs>`. Caller has just consumed
-    /// `Token::Alter`.
     pub fn parse_alter_user_statement(&mut self) -> Result<AlterUserStmt, ParseError> {
-        // `ALTER` was already consumed by the dispatcher; expect USER ident.
         if !self.consume_ident_ci("USER")? {
             return Err(ParseError::expected(
                 vec!["USER"],
@@ -171,7 +124,6 @@ impl<'a> Parser<'a> {
             } else if self.consume(&Token::Disable)? {
                 attributes.push(AlterUserAttribute::Disable);
             } else if self.consume(&Token::Set)? {
-                // SET search_path = 'csv'  |  SET search_path TO 'csv'
                 if !self.consume_ident_ci("SEARCH_PATH")? {
                     return Err(ParseError::expected(
                         vec!["search_path"],
@@ -240,14 +192,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    // -----------------------------------------------------------------
-    // IAM policy DDL — CREATE / DROP / ATTACH / DETACH / SHOW / SIMULATE
-    // -----------------------------------------------------------------
-
-    /// Parse `CREATE POLICY '<id>' AS '<json>'`. Caller has consumed
-    /// `CREATE POLICY` already and confirmed the next token is a
-    /// string literal (the IAM-flavoured form). Returns the
-    /// `QueryExpr::CreateIamPolicy` variant.
     pub fn parse_create_iam_policy_after_keywords(&mut self) -> Result<QueryExpr, ParseError> {
         let id = self.parse_string()?;
         if !self.consume(&Token::As)? && !self.consume_ident_ci("AS")? {
@@ -261,18 +205,13 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::CreateIamPolicy { id, json })
     }
 
-    /// Parse `DROP POLICY '<id>'`. Caller has consumed `DROP POLICY`
-    /// and verified the next token is a string literal.
     pub fn parse_drop_iam_policy_after_keywords(&mut self) -> Result<QueryExpr, ParseError> {
         let id = self.parse_string()?;
         Ok(QueryExpr::DropIamPolicy { id })
     }
 
-    /// Parse `ATTACH POLICY '<id>' TO { USER | GROUP } <name>`.
-    /// Caller has consumed nothing — leading `ATTACH` is still on
-    /// the token stream.
     pub fn parse_attach_policy(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // ATTACH
+        self.advance()?;
         if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
             return Err(ParseError::expected(
                 vec!["POLICY"],
@@ -289,9 +228,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse `DETACH POLICY '<id>' FROM { USER | GROUP } <name>`.
     pub fn parse_detach_policy(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // DETACH
+        self.advance()?;
         if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
             return Err(ParseError::expected(
                 vec!["POLICY"],
@@ -308,9 +246,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse `SIMULATE <name> ACTION <verb> ON <kind>:<name>`.
     pub fn parse_simulate_policy(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // ident "SIMULATE"
+        self.advance()?;
         let user = self.parse_iam_user_ref()?;
         if !self.consume_ident_ci("ACTION")? {
             return Err(ParseError::expected(
@@ -329,11 +266,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse `MIGRATE POLICY MODE TO '<mode>' [DRY RUN]`. Caller has
-    /// just observed the leading `MIGRATE` ident; the token is still
-    /// queued. Issue #714.
     pub fn parse_migrate_policy_mode(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // ident "MIGRATE"
+        self.advance()?;
         if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
             return Err(ParseError::expected(
                 vec!["POLICY"],
@@ -371,11 +305,8 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::MigratePolicyMode { target, dry_run })
     }
 
-    /// Parse `LINT POLICY '<id>'` or `LINT POLICY JSON '<json>'`. Caller
-    /// has just observed the `LINT` ident; the leading token is still
-    /// queued. Issue #710.
     pub fn parse_lint_policy(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // ident "LINT"
+        self.advance()?;
         if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
             return Err(ParseError::expected(
                 vec!["POLICY"],
@@ -383,9 +314,6 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-        // Disambiguate the two forms by the next token:
-        //   * `JSON '<...>'`     → lint the supplied JSON literal.
-        //   * `'<id>'`           → fetch by id from the AuthStore.
         if self.consume(&Token::Json)? || self.consume_ident_ci("JSON")? {
             let json = self.parse_string()?;
             return Ok(QueryExpr::LintPolicy {
@@ -398,13 +326,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse `SHOW POLICIES [FOR USER <name> | FOR GROUP <name>]` or
-    /// `SHOW EFFECTIVE PERMISSIONS FOR <name> [ON <kind>:<name>]`.
-    /// Caller has just consumed `SHOW`.
     pub fn parse_show_iam_after_show(&mut self) -> Result<Option<QueryExpr>, ParseError> {
-        // Disambiguate: SHOW POLICIES vs SHOW EFFECTIVE
         if self.consume_ident_ci("POLICIES")? {
-            // Optional FOR USER / FOR GROUP
             if self.consume(&Token::For)? || self.consume_ident_ci("FOR")? {
                 let principal = self.parse_iam_principal_kind()?;
                 return Ok(Some(QueryExpr::ShowPolicies {
@@ -439,8 +362,6 @@ impl<'a> Parser<'a> {
         Ok(None)
     }
 
-    // ----- helpers used by the IAM policy parsers -----
-
     pub(crate) fn parse_iam_principal_kind(&mut self) -> Result<PolicyPrincipalRef, ParseError> {
         if self.consume_ident_ci("USER")? {
             let user = self.parse_iam_user_ref()?;
@@ -463,17 +384,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_iam_resource_ref(&mut self) -> Result<PolicyResourceRef, ParseError> {
-        // Two accepted forms:
-        //   * `<kind>:<name>` as one string literal
-        //   * `<kind>:<dotted_name>` as `kind ':' part ('.' part)*`
         if matches!(self.peek(), Token::String(_)) {
             let raw = self.parse_string()?;
             let (kind, name) = raw.split_once(':').ok_or_else(|| {
                 ParseError::new(
-                    // F-05: `raw` is caller-controlled string-literal bytes.
-                    // Render via `{:?}` so CR/LF/NUL/quotes are escaped
-                    // before the message reaches the downstream JSON /
-                    // audit / log / gRPC sinks.
                     format!("resource must be `kind:name`, got {raw:?}"),
                     self.position(),
                 )
@@ -483,9 +397,6 @@ impl<'a> Parser<'a> {
                 name: name.to_string(),
             });
         }
-        // Normalise both halves to lowercase so the kernel's allowlist
-        // (`table`, `function`, …) lines up regardless of how the SQL
-        // tokens were cased / promoted by the lexer.
         let kind = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         if !self.consume(&Token::Colon)? {
             return Err(ParseError::expected(
@@ -494,8 +405,6 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-        // Accept dotted resource names — `public.orders` arrives as
-        // `Ident("public")`, `Dot`, `Ident("orders")` from the lexer.
         let mut name = self.expect_ident_or_keyword()?;
         while self.consume(&Token::Dot)? {
             let next = self.expect_ident_or_keyword()?;
@@ -509,8 +418,6 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Token::String(_)) {
             return self.parse_string();
         }
-        // SELECT / INSERT / UPDATE / DELETE are real tokens; everything
-        // else is exposed as an `Ident` by the lexer.
         match self.peek() {
             Token::Select => {
                 self.advance()?;
@@ -528,9 +435,6 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok("delete".into())
             }
-            // #1374 — DDL action verbs tokenize as their own keyword tokens,
-            // not Ident; accept them as action names. Literals (numbers, etc.)
-            // and structural tokens still error with "expected: action keyword".
             Token::Drop => {
                 self.advance()?;
                 Ok("drop".into())
@@ -555,25 +459,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // -----------------------------------------------------------------
-    // Helpers
-    // -----------------------------------------------------------------
-
-    /// Parse a comma-separated privilege list (`SELECT, INSERT, ...`)
-    /// or `ALL [PRIVILEGES]`. Returns `(actions, is_all, columns?)`.
-    /// Column-level lists are accepted at parse time but enforcement is
-    /// deferred — see `auth::privileges` module docstring.
     fn parse_privilege_list(
         &mut self,
     ) -> Result<(Vec<String>, bool, Option<Vec<String>>), ParseError> {
-        // ALL [PRIVILEGES]
         if self.consume(&Token::All)? || self.consume_ident_ci("ALL")? {
             let _ = self.consume_ident_ci("PRIVILEGES")?;
             let columns = self.parse_optional_column_list()?;
             return Ok((vec!["ALL".to_string()], true, columns));
         }
-
-        // Privilege list.
         let mut actions = Vec::new();
         loop {
             actions.push(self.parse_privilege_keyword()?);
@@ -585,9 +478,6 @@ impl<'a> Parser<'a> {
         Ok((actions, false, columns))
     }
 
-    /// Recognise SELECT / INSERT / UPDATE / DELETE / TRUNCATE /
-    /// REFERENCES / EXECUTE / USAGE. SELECT/INSERT/UPDATE/DELETE are
-    /// real tokens; the rest are idents.
     fn parse_privilege_keyword(&mut self) -> Result<String, ParseError> {
         match self.peek() {
             Token::Select => {
@@ -637,8 +527,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Optional `( col1, col2, ... )` after a privilege list. Returns
-    /// `None` when the next token isn't `(`.
     fn parse_optional_column_list(&mut self) -> Result<Option<Vec<String>>, ParseError> {
         if !self.check(&Token::LParen) {
             return Ok(None);
@@ -655,9 +543,6 @@ impl<'a> Parser<'a> {
         Ok(Some(cols))
     }
 
-    /// Parse the optional `[ TABLE | SCHEMA | DATABASE | FUNCTION ]`
-    /// keyword between `ON` and the object list. Defaults to `TABLE`
-    /// when absent (matches PG).
     fn parse_grant_object_kind(&mut self) -> Result<GrantObjectKind, ParseError> {
         if self.consume(&Token::Table)? {
             Ok(GrantObjectKind::Table)
@@ -668,20 +553,16 @@ impl<'a> Parser<'a> {
         } else if self.consume_ident_ci("FUNCTION")? {
             Ok(GrantObjectKind::Function)
         } else {
-            // Default: TABLE
             Ok(GrantObjectKind::Table)
         }
     }
 
-    /// Parse a comma-separated list of `[schema.]name` objects.
     fn parse_grant_object_list(
         &mut self,
         kind: &GrantObjectKind,
     ) -> Result<Vec<GrantObject>, ParseError> {
         let mut out = Vec::new();
         loop {
-            // DATABASE objects use the database name as the object —
-            // accept a single ident.
             if matches!(kind, GrantObjectKind::Database) {
                 let name = self.expect_ident()?;
                 out.push(GrantObject { schema: None, name });
@@ -702,10 +583,6 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
-    /// Parse a comma-separated principal list. Each principal is one of:
-    ///   * `PUBLIC` — every authenticated user.
-    ///   * `GROUP groupname` — role-as-group (parsed, not enforced).
-    ///   * `username` or `tenant.username` — a specific user.
     fn parse_grant_principal_list(&mut self) -> Result<Vec<GrantPrincipalRef>, ParseError> {
         let mut out = Vec::new();
         loop {
@@ -725,7 +602,6 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
-    /// Parse a `user` or `tenant.user` form. Returns `(tenant, name)`.
     fn parse_user_name(&mut self) -> Result<(Option<String>, String), ParseError> {
         let first = self.expect_ident()?;
         if self.consume(&Token::Dot)? {
@@ -736,7 +612,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Recognise the optional `WITH GRANT OPTION` suffix on a GRANT.
     fn consume_grant_option_suffix(&mut self) -> Result<bool, ParseError> {
         if self.consume(&Token::With)? {
             if !self.consume_ident_ci("GRANT")? {
@@ -759,20 +634,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Recognise the optional `GRANT OPTION FOR` prefix on a REVOKE.
     fn consume_grant_option_for_prefix(&mut self) -> Result<bool, ParseError> {
-        // `GRANT` is an ident, not a keyword — we must peek the ident
-        // text without consuming until we know the full prefix matches.
         let saved_pos = self.position();
         if !matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("GRANT")) {
             return Ok(false);
         }
-        // Consume GRANT.
         self.advance()?;
         if !self.consume_ident_ci("OPTION")? {
-            // Not the prefix we expected — but `REVOKE GRANT ...`
-            // makes no other sense, so this is a parse error rather
-            // than a non-match.
             return Err(ParseError::expected(vec!["OPTION"], self.peek(), saved_pos));
         }
         if !self.consume(&Token::For)? && !self.consume_ident_ci("FOR")? {

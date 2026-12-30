@@ -1,5 +1,3 @@
-//! Append-only segment publication, validation, and retention.
-
 use reddb_types::encoding::hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -48,7 +46,6 @@ impl<V: Vfs> OperationalManifest<V> {
         )
     }
 
-    /// The caller must derive both bounds from every row using `timestamp_column`.
     pub fn publish_append_only_segment_with_retention_column(
         &self,
         collection: &str,
@@ -202,8 +199,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
     }
 
-    /// Retire a bounded batch using one pending and one final manifest publish.
-    /// The caller must serialize this operation with all manifest writers.
     pub fn retire_append_only_retention_batch(
         &self,
         cutoffs: &BTreeMap<String, (i64, String)>,
@@ -302,8 +297,6 @@ impl<V: Vfs> OperationalManifest<V> {
             .unwrap_or_default())
     }
 
-    /// Select one segment whose bounds were not proven for the current column.
-    /// The cursor rotates over candidates, including ones that cannot be decoded.
     pub fn next_unverified_append_only_segment(
         &self,
         columns: &BTreeMap<String, (i64, String)>,
@@ -316,9 +309,6 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(next_unverified_from_manifest(&manifest, columns, after))
     }
 
-    /// Read one immutable segment within explicit compressed and decoded limits.
-    /// Returns `None` when the file exceeds the compressed-byte limit. A body
-    /// over the decoded-byte limit is rejected without publishing bounds.
     pub fn read_append_only_segment_bounded(
         &self,
         entry: &AppendOnlySegmentManifestEntry,
@@ -347,7 +337,6 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(Some(decoded))
     }
 
-    /// Open an immutable artifact for resumable, checksum-verified reading.
     pub fn open_append_only_segment_stream(
         &self,
         entry: &AppendOnlySegmentManifestEntry,
@@ -363,8 +352,6 @@ impl<V: Vfs> OperationalManifest<V> {
         )
     }
 
-    /// Publish bounds derived from every row of this exact immutable entry.
-    /// The caller must fence manifest writers while validating and publishing.
     pub fn publish_revalidated_append_only_bounds(
         &self,
         expected: &AppendOnlySegmentManifestEntry,
@@ -409,8 +396,6 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(true)
     }
 
-    /// Select bounded retention candidates without cloning segment checksums,
-    /// bloom filters or other payload-sized metadata into the runtime.
     pub fn append_only_retention_candidates(
         &self,
         cutoffs: &BTreeMap<String, (i64, String)>,

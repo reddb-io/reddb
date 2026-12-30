@@ -17,10 +17,8 @@ from urllib.request import urlopen
 
 from reddb_native_metrics_smoke import loopback_ports, request
 
-
 PROMETHEUS = "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06"
 SCRAPE_CONFIG = Path(__file__).resolve().parents[1] / "testdata/compose/reddb-native-metrics.prometheus.yml"
-
 
 def wait_for(check, process, label):
     deadline = time.monotonic() + 45
@@ -33,11 +31,9 @@ def wait_for(check, process, label):
         time.sleep(0.2)
     raise RuntimeError(f"{label} did not become ready.")
 
-
 def prom_ready(port):
     with urlopen(f"http://127.0.0.1:{port}/api/v1/query?query=up", timeout=2) as response:
         return any(row["value"][1] == "1" for row in json.load(response)["data"]["result"])
-
 
 def run(args, state):
     http_port, grpc_port = loopback_ports(2)
@@ -101,7 +97,6 @@ def run(args, state):
                                         token=token, expected=404)
                             time.sleep(0.6)
                 except (OSError, HTTPException) as error:
-                    # A failed synthetic request must leave Prometheus and its history up.
                     print(f"Tráfego de teste interrompido, tentando novamente ({error}).",
                           file=sys.stderr, flush=True)
                     time.sleep(1)
@@ -110,7 +105,6 @@ def run(args, state):
                 subprocess.run(["docker", "stop", docker_name], stdout=subprocess.DEVNULL, check=False)
             server.terminate()
             server.wait(timeout=15)
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -128,7 +122,6 @@ def main():
             run(args, Path(directory))
         except KeyboardInterrupt:
             pass
-
 
 if __name__ == "__main__":
     main()

@@ -1,4 +1,3 @@
-//! Immutable catalog reader snapshots; host metadata I/O stays outside cache locks.
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -32,22 +31,14 @@ impl CacheState {
     }
 }
 
-/// Immutable reader snapshots with single-flight cold-start/post-DDL rebuild
-/// coalescing (`Wave 5F-C`); metadata I/O never holds the reader `RwLock`.
 #[derive(Default)]
 pub struct CollectionContractCache {
     state: RwLock<CacheState>,
-    /// Serializes concurrent cache-miss loaders so a 1,000-connection
-    /// reconnect storm builds ONE shared `Arc<ContractMap>` instead of 1,000
-    /// duplicate scans. Mutators (`invalidate`/`insert`/`remove`) only take
-    /// `state.write()`, so they never block behind an in-flight load.
     load_lock: Mutex<()>,
     singleflight_coalesced: AtomicU64,
 }
 
 impl CollectionContractCache {
-    /// Total concurrent cache-miss callers that coalesced onto an in-flight
-    /// rebuild and received the already-published immutable `Arc<ContractMap>`.
     pub fn singleflight_coalesced_total(&self) -> u64 {
         self.singleflight_coalesced.load(Ordering::Relaxed)
     }
@@ -56,14 +47,6 @@ impl CollectionContractCache {
         self.get_or_load_or_bypass(false, load)
     }
 
-    /// Look up or populate the immutable catalog snapshot.
-    ///
-    /// When `bypass_if_contended` is `true` (used when the caller already holds
-    /// an outer storage publication fence such as `vault_publication_lock`),
-    /// attempts non-blocking `load_lock.try_lock()` instead of blocking behind
-    /// another cache-miss loader that may itself be waiting for that outer
-    /// fence (`B-56` AB-BA deadlock). Non-holding callers continue to use full
-    /// single-flight coalescing.
     pub fn get_or_load_or_bypass(
         &self,
         bypass_if_contended: bool,
@@ -104,8 +87,6 @@ impl CollectionContractCache {
             if let Some(published) = &state.contracts {
                 return Arc::clone(published);
             }
-            // Metadata may have changed after load() took its snapshot. Never
-            // publish that snapshot across an invalidation or definition edit.
             if state.generation != generation {
                 continue;
             }
@@ -114,7 +95,6 @@ impl CollectionContractCache {
         }
     }
 
-    /// Derived from the same catalog generation as the forward table definitions.
     pub fn has_foreign_keys(
         &self,
         table: Option<&str>,
@@ -123,8 +103,6 @@ impl CollectionContractCache {
         self.has_foreign_keys_or_bypass(table, false, load)
     }
 
-    /// Like [`Self::has_foreign_keys`], bypassing `load_lock` when contended if
-    /// the caller already owns an outer storage publication fence (`B-56`).
     pub fn has_foreign_keys_or_bypass(
         &self,
         table: Option<&str>,
@@ -165,9 +143,6 @@ impl CollectionContractCache {
         }
     }
 
-    /// Whether any graph has rules for its nodes and edges. Every `COMMIT` asks,
-    /// so the answer is kept until a definition changes. `bypass_if_contended`
-    /// is the one of [`Self::get_or_load_or_bypass`].
     pub fn has_graph_rules_or_bypass(
         &self,
         bypass_if_contended: bool,

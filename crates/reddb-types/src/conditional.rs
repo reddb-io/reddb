@@ -1,5 +1,3 @@
-//! Type and value rules for SQL conditional expressions.
-
 use std::cmp::Ordering;
 
 use crate::types::{DataType, Value};
@@ -39,8 +37,6 @@ impl ConditionalFunction {
             if arguments.next().is_some() {
                 return None;
             }
-            // The integer-versus-bigint equality operator accepts both types.
-            // NULLIF retains the type of the first operand in that case.
             if matches!(first, DataType::Integer | DataType::BigInt)
                 && matches!(second, DataType::Integer | DataType::BigInt)
             {
@@ -104,7 +100,6 @@ fn text_if_untyped(result: DataType) -> DataType {
     }
 }
 
-/// Resolve the common type of the arguments of a SQL conditional or array constructor.
 pub fn common_expression_type(arguments: impl IntoIterator<Item = DataType>) -> Option<DataType> {
     let mut arguments = arguments.into_iter();
     let first = arguments.next()?;

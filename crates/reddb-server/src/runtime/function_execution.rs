@@ -1,4 +1,3 @@
-//! CALL runs under the invoker identity through the ordinary statement pipeline.
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use reddb_rql::ast::{Expr, QueryExpr};
@@ -157,9 +156,6 @@ impl RedDBRuntime {
                 )
             })
             .collect::<RedDBResult<Vec<_>>>()?;
-
-        // Pure bodies cannot access storage. Other effects pin one SI snapshot,
-        // or enter a savepoint in the invoker's existing transaction.
         let transactional = function.definition.effect != FunctionEffect::Pure;
         let owns_transaction = transactional
             && !self
@@ -192,8 +188,6 @@ impl RedDBRuntime {
         }
 
         let execution = self.execute_function_body(function, &parameters);
-        // Deadline/result checks happen before success, but commit and rollback
-        // must finish even after the execution budget has been exhausted.
         let execution = super::function_budget::charge(0).and(execution);
         drop(budget);
         let mut result = match execution {
@@ -220,8 +214,6 @@ impl RedDBRuntime {
         result.query = source.to_string();
         result.engine = "runtime-function";
         result.statement = "call";
-        // Never cache CALL results: schema replacement and nested writes are
-        // resolved afresh, even when the final statement happens to be SELECT.
         result.statement_type = "call";
         if function.definition.effect == FunctionEffect::Write {
             self.invalidate_result_cache();

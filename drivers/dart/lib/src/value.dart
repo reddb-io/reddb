@@ -1,9 +1,5 @@
 import 'dart:typed_data';
 
-/// Explicit wrappers for parameter values whose Dart native shape is ambiguous.
-///
-/// Plain strings bind as Text and `List<double>` binds as Vector, so JSON arrays
-/// and UUIDs use wrappers to select the corresponding engine Value tag.
 class Value {
   const Value._(this.kind, this.value);
 

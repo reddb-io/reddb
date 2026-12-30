@@ -19,14 +19,10 @@ pub(crate) struct ReadGeneration {
     pub(super) completed: u64,
 }
 
-/// Serialize durable changes without holding the heartbeat/read lock across fsync.
 #[derive(Default)]
 pub(super) struct SnapshotInstalls {
-    // Some(path) proves the entire current pending set was synced there.
-    // A returning member fences all ranges in memory before the first write.
     durable_at: Mutex<Option<PathBuf>>,
     state: RwLock<State>,
-    // Set when nothing was left to install once. Never cleared.
     all_finished: AtomicBool,
 }
 
@@ -113,8 +109,6 @@ impl SnapshotInstalls {
         Ok(())
     }
 
-    // The committed split replays on restart, including when the node was offline.
-    // Don't inherit an install that began after this historical split.
     pub(super) fn split(&self, retained: &WireRangeOwnership, moved: &WireRangeOwnership) {
         let mut durable = self.durable_at.lock();
         let mut state = self.state.write();
@@ -146,8 +140,6 @@ impl LiveClusterCoordinator {
             .contains_key(collection)
     }
 
-    // Displacement leaves the fence in place for a future reassignment.
-    // A new mirror may already be installing before catalog admission.
     pub(super) fn only_displaced_installs(&self, collection: &CollectionId) -> bool {
         let catalog = self.catalog.read();
         let state = self.snapshot_installs.state.read();
@@ -163,8 +155,6 @@ impl LiveClusterCoordinator {
         })
     }
 
-    /// Non-blocking check for whether this receiving node still has at least
-    /// one non-displaced incomplete range snapshot install (`B-37`).
     pub(super) fn has_active_incomplete_snapshot_installs(&self) -> bool {
         let Some(state) = self.snapshot_installs.state.try_read() else {
             return true;
@@ -192,8 +182,6 @@ impl LiveClusterCoordinator {
         })
     }
 
-    /// Whether every range that this node held at its start was checked or
-    /// copied. Only asked after the runtime is attached, which marks them.
     pub(super) fn start_copies_done(&self) -> bool {
         let installs = &self.snapshot_installs;
         if !installs.were_all_finished() && !self.has_active_incomplete_snapshot_installs() {

@@ -2,6 +2,8 @@
 
 #[path = "grouped/http_grpc_auth/e2e_issue_547_cross_transport_envelope.rs"]
 mod e2e_issue_547_cross_transport_envelope;
+#[path = "support/runtime_ext.rs"]
+pub mod runtime_ext;
 
 #[path = "grouped/http_grpc_auth/grpc_batch_insert.rs"]
 mod grpc_batch_insert;

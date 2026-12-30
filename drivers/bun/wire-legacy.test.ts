@@ -2,8 +2,6 @@ import { strict as assert } from 'node:assert'
 import { createServer } from 'node:net'
 import { connect, RedDBError } from './index'
 
-// The old protocol is intentionally summary-only. A small protocol peer lets
-// us exercise capability negotiation without installing an obsolete engine.
 const queries: number[] = []
 const server = createServer((socket) => {
   socket.setTimeout(5_000, () => socket.destroy())

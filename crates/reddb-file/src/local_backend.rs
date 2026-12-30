@@ -1,8 +1,3 @@
-//! Local filesystem backend file operations.
-//!
-//! Runtime crates own remote-backend policy. This module owns the local
-//! filesystem artifact choreography for downloads and atomic uploads.
-
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -32,12 +27,6 @@ pub fn local_backend_atomic_upload(
         let _ = fs::remove_file(&temp);
         return Err(err);
     }
-    // Re-open for *write* before syncing: `File::open` is read-only, and
-    // while POSIX permits `fsync` on a read-only descriptor, Windows'
-    // `FlushFileBuffers` requires write access and fails with
-    // `ERROR_ACCESS_DENIED`. That made every local-backend upload fail on
-    // Windows — the durability barrier is the whole point of this step, so it
-    // cannot simply be ignored.
     if let Err(err) = fs::OpenOptions::new()
         .write(true)
         .open(&temp)
@@ -50,8 +39,6 @@ pub fn local_backend_atomic_upload(
         let _ = fs::remove_file(&temp);
         return Err(err);
     }
-    // POSIX-only: see `Vfs::sync_dir`. Already best-effort, but on
-    // Windows it can only ever fail, so do not pretend to try.
     #[cfg(not(windows))]
     if let Some(parent) = dest.parent() {
         let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
@@ -59,8 +46,6 @@ pub fn local_backend_atomic_upload(
     Ok(())
 }
 
-/// Atomically create an exclusive lock file (`O_CREAT | O_EXCL`) with caller-supplied
-/// metadata body and flush it durably to the filesystem (used for NFS CAS fencing).
 pub fn local_backend_create_exclusive_lock_file(lock_path: &Path, body: &str) -> io::Result<()> {
     use std::io::Write;
     let mut file = fs::OpenOptions::new()

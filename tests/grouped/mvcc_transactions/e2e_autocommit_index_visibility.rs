@@ -1,19 +1,15 @@
-//! Concurrent autocommit reads must retain a visible row while it is updated.
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use std::sync::{Arc, Barrier};
 
 #[test]
 fn indexed_reads_keep_row_visible_during_autocommit_updates() {
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime"));
-    runtime
-        .execute_query(
-            "CREATE TABLE concurrent_snapshot_read (id TEXT PRIMARY KEY, revision BIGINT NOT NULL)",
-        )
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO concurrent_snapshot_read (id, revision) VALUES ('routing', 0)")
-        .expect("seed");
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+    runtime.exec(
+        "CREATE TABLE concurrent_snapshot_read (id TEXT PRIMARY KEY, revision BIGINT NOT NULL)",
+    );
+    runtime.exec("INSERT INTO concurrent_snapshot_read (id, revision) VALUES ('routing', 0)");
     let start = Arc::new(Barrier::new(4));
     let mut workers = Vec::new();
     for worker in 0..4 {
@@ -24,10 +20,10 @@ fn indexed_reads_keep_row_visible_during_autocommit_updates() {
             start.wait();
             for _ in 0..120 {
                 if worker < 2 {
-                    let result = runtime.execute_query("SELECT revision FROM concurrent_snapshot_read WHERE id = 'routing'").expect("read");
+                    let result = runtime.exec("SELECT revision FROM concurrent_snapshot_read WHERE id = 'routing'");
                     assert_eq!(result.result.records.len(), 1, "a committed row became invisible");
                 } else {
-                    runtime.execute_query("UPDATE concurrent_snapshot_read SET revision = revision + 1 WHERE id = 'routing'").expect("update");
+                    runtime.exec("UPDATE concurrent_snapshot_read SET revision = revision + 1 WHERE id = 'routing'");
                 }
             }
             clear_current_connection_id();
@@ -36,8 +32,7 @@ fn indexed_reads_keep_row_visible_during_autocommit_updates() {
     for worker in workers {
         worker.join().expect("worker");
     }
-    let final_read = runtime
-        .execute_query("SELECT revision FROM concurrent_snapshot_read WHERE id = 'routing'")
-        .expect("final read");
+    let final_read =
+        runtime.exec("SELECT revision FROM concurrent_snapshot_read WHERE id = 'routing'");
     assert_eq!(final_read.result.records.len(), 1);
 }

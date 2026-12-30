@@ -1,43 +1,15 @@
-//! Pure-Rust, zero-dependency Linux `io_uring` WAL write+fsync accelerator.
-//!
-//! Uses direct `libc::syscall` (`SYS_io_uring_setup = 425`, `SYS_io_uring_enter = 426`)
-//! and `libc::mmap` against Linux's frozen UAPI ring layout (`x86_64` and `aarch64`)
-//! so `reddb-file` gains single-syscall linked `IORING_OP_WRITE | IOSQE_IO_LINK` +
-//! `IORING_OP_FSYNC` durability without pulling in external crates or C toolchains.
-//!
-//! Safety and portability guarantees:
-//! - On non-Linux targets (Windows, macOS, WASI, ESP32 `nano`), compiles to a
-//!   zero-sized stub whose [`IoUringWalHandle::try_probe`] returns `None`.
-//! - On Linux, probes both `io_uring_setup` and a no-op `io_uring_enter` at open
-//!   time; any `ENOSYS`, `EPERM` (e.g. Docker default seccomp), or `ENOMEM`
-//!   returns `None` so callers fall back silently to standard `pwrite` + `fdatasync`.
-//! - Can be explicitly disabled with `REDDB_WAL_IO_URING=0|false|off`.
-
 use std::io;
 
-/// Durability barrier paired with an `io_uring` positional write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoUringSyncMode {
-    /// No follow-up `IORING_OP_FSYNC` SQE (e.g. preallocated `O_DSYNC`
-    /// write-through WAL or volatile `tmpfs`).
     None,
-    /// Link `IORING_OP_WRITE | IOSQE_IO_LINK` with
-    /// `IORING_OP_FSYNC(IORING_FSYNC_DATASYNC)` in one `io_uring_enter` syscall.
     DataSync,
-    /// Link `IORING_OP_WRITE | IOSQE_IO_LINK` with `IORING_OP_FSYNC(0)` (full
-    /// metadata + data `fsync`) in one `io_uring_enter` syscall.
     FullSync,
 }
 
-/// Outcome of a single [`IoUringWalHandle::write_and_sync`] call.
 #[derive(Debug)]
 pub enum IoUringWriteError {
-    /// The kernel rejected the `io_uring` operation before mutating the file
-    /// (e.g. `ENOSYS`, `EPERM`, or an older <5.6 kernel lacking `IORING_OP_WRITE`).
-    /// Callers may disable `io_uring` and retry via standard `VfsFile` I/O.
     Unsupported(io::Error),
-    /// A real I/O failure occurred during or after submission; callers must
-    /// treat the WAL tail as uncertain and fence the writer.
     Io(io::Error),
 }
 
@@ -52,33 +24,21 @@ mod linux_impl {
     use std::os::unix::io::RawFd;
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
-
-    // Frozen Linux UAPI syscall numbers (identical on x86_64 and aarch64).
     const SYS_IO_URING_SETUP: libc::c_long = 425;
     const SYS_IO_URING_ENTER: libc::c_long = 426;
-
-    // Ring mmap offsets (`include/uapi/linux/io_uring.h`).
     const IORING_OFF_SQ_RING: libc::off_t = 0;
     const IORING_OFF_CQ_RING: libc::off_t = 0x8000_0000;
     const IORING_OFF_SQES: libc::off_t = 0x1000_0000;
-
-    // Features / enter / SQE / fsync flags.
     const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
     const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
     const IOSQE_IO_LINK: u8 = 1 << 2;
     const IORING_FSYNC_DATASYNC: u32 = 1 << 0;
-
-    // Opcodes (`enum io_uring_op`).
     const IORING_OP_NOP: u8 = 0;
     const IORING_OP_FSYNC: u8 = 3;
     const IORING_OP_WRITE: u8 = 23;
-
-    // Tag bits in `user_data` to pair CQEs cleanly.
     const TAG_WRITE: u64 = 1;
     const TAG_FSYNC: u64 = 2;
     const TAG_NOP: u64 = 3;
-
-    // Cap each single `IORING_OP_WRITE` SQE at 1 GiB (`len` is `u32`).
     const MAX_SQE_WRITE_LEN: usize = 1024 * 1024 * 1024;
 
     #[repr(C)]
@@ -150,10 +110,6 @@ mod linux_impl {
         flags: u32,
     }
 
-    /// Exclusive per-`WalWriter` Linux `io_uring` ring handle.
-    ///
-    /// Owns the ring fd and its three `mmap` regions; all operations require
-    /// `&mut self`, making `Send` (but not `Sync`) sound.
     pub struct IoUringWalHandle {
         ring_fd: RawFd,
         sq_ring_ptr: *mut u8,
@@ -172,9 +128,6 @@ mod linux_impl {
         cq_mask: u32,
         cq_cqes_off: usize,
     }
-
-    // SAFETY: `IoUringWalHandle` has unique ownership of the kernel ring fd
-    // and its `mmap` regions and exposes only `&mut self` methods.
     unsafe impl Send for IoUringWalHandle {}
 
     impl Drop for IoUringWalHandle {
@@ -207,19 +160,11 @@ mod linux_impl {
             )
         }
 
-        /// Probe kernel support and initialize a compact 8-slot `io_uring`
-        /// ring dedicated to WAL writes.
-        ///
-        /// Returns `None` cleanly if disabled via `REDDB_WAL_IO_URING=0` or if
-        /// the kernel / container seccomp policy rejects `io_uring_setup` or
-        /// `io_uring_enter`.
         pub fn try_probe() -> Option<Self> {
             if Self::env_disabled() {
                 return None;
             }
             let mut params = IoUringParams::default();
-            // SAFETY: `params` is a zero-initialized `IoUringParams` with exact
-            // kernel UAPI layout; kernel fills ring sizes and offsets on success.
             let fd = unsafe {
                 libc::syscall(
                     SYS_IO_URING_SETUP,
@@ -311,8 +256,6 @@ mod linux_impl {
                 }
                 return None;
             }
-
-            // SAFETY: offsets returned by kernel lie within the mapped rings.
             let sq_mask = unsafe {
                 ptr::read_volatile(
                     sq_ring_ptr
@@ -346,8 +289,6 @@ mod linux_impl {
                 cq_mask,
                 cq_cqes_off: params.cq_off.cqes as usize,
             };
-
-            // Verify `io_uring_enter` itself is allowed by seccomp via a NOP.
             if handle.probe_nop().is_err() {
                 return None;
             }
@@ -356,25 +297,21 @@ mod linux_impl {
 
         #[inline]
         fn sq_head(&self) -> &AtomicU32 {
-            // SAFETY: valid 4-byte aligned offset inside kernel-mapped SQ ring.
             unsafe { AtomicU32::from_ptr(self.sq_ring_ptr.add(self.sq_head_off).cast()) }
         }
 
         #[inline]
         fn sq_tail(&self) -> &AtomicU32 {
-            // SAFETY: valid 4-byte aligned offset inside kernel-mapped SQ ring.
             unsafe { AtomicU32::from_ptr(self.sq_ring_ptr.add(self.sq_tail_off).cast()) }
         }
 
         #[inline]
         fn cq_head(&self) -> &AtomicU32 {
-            // SAFETY: valid 4-byte aligned offset inside kernel-mapped CQ ring.
             unsafe { AtomicU32::from_ptr(self.cq_ring_ptr.add(self.cq_head_off).cast()) }
         }
 
         #[inline]
         fn cq_tail(&self) -> &AtomicU32 {
-            // SAFETY: valid 4-byte aligned offset inside kernel-mapped CQ ring.
             unsafe { AtomicU32::from_ptr(self.cq_ring_ptr.add(self.cq_tail_off).cast()) }
         }
 
@@ -389,7 +326,6 @@ mod linux_impl {
                 }
                 tail = tail.wrapping_add(1);
             }
-            // Publish SQEs before advancing SQ tail for kernel visibility.
             self.sq_tail().store(tail, Ordering::Release);
             sqes.len() as u32
         }
@@ -422,7 +358,6 @@ mod linux_impl {
                     .load(Ordering::Relaxed)
                     .wrapping_sub(self.sq_head().load(Ordering::Acquire));
                 let need = (total - collected) as u32;
-                // SAFETY: `ring_fd` is valid; null sigset with size 0 is standard UAPI.
                 let rc = unsafe {
                     libc::syscall(
                         SYS_IO_URING_ENTER,
@@ -473,8 +408,6 @@ mod linux_impl {
             Ok(())
         }
 
-        /// Write `data` at `offset` on `fd` and optionally issue a linked
-        /// `IORING_OP_FSYNC` barrier in a single `io_uring_enter` syscall.
         pub fn write_and_sync(
             &mut self,
             fd: RawFd,
@@ -542,13 +475,11 @@ mod linux_impl {
                     offset = offset.saturating_add(written as u64);
                     remaining = &remaining[written..];
                     if !remaining.is_empty() {
-                        // Short write cancels linked fsync (`-ECANCELED`); loop to finish tail + sync.
                         continue;
                     }
                     if fsync_res < 0 {
                         let errno = -fsync_res;
                         if errno == libc::EINTR {
-                            // Data is written; execute standalone fsync SQE.
                             return self.submit_standalone_fsync(fd, sync_mode);
                         }
                         return Err(IoUringWriteError::Io(io::Error::from_raw_os_error(errno)));
@@ -654,16 +585,13 @@ mod stub_impl {
     use super::{IoUringSyncMode, IoUringWriteError};
     use std::io;
 
-    /// Non-Linux / unsupported-arch stub so callers share one type without `#[cfg]` noise.
     pub struct IoUringWalHandle;
 
     impl IoUringWalHandle {
-        /// Always returns `None` outside Linux `x86_64` / `aarch64`.
         pub fn try_probe() -> Option<Self> {
             None
         }
 
-        /// Unreachable because [`Self::try_probe`] always returns `None` on this target.
         pub fn write_and_sync(
             &mut self,
             _fd: i32,
@@ -708,8 +636,6 @@ mod tests {
         ))]
         {
             assert_eq!(linux_impl::abi_struct_sizes(), (40, 40, 120, 64, 16));
-            // On Linux hosts where io_uring is allowed (not blocked by seccomp),
-            // verify an end-to-end linked WRITE + FSYNC roundtrip against a temp file.
             if let Some(mut ring) = probed {
                 use std::io::Read;
                 use std::os::unix::io::AsRawFd;

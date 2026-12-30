@@ -1,28 +1,23 @@
-//! `VECTOR SEARCH v SIMILAR TO $1` finds the same vectors as the same search
-//! with its values in the text (B-766).
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::query_request::{
     ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
 use reddb_server::storage::query::UnifiedRecord;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
-// As in a downstream crate, name every public field from v1.62.24. An
-// additional required field would prevent this code from compiling.
 #[test]
 fn a_vector_query_literal_does_not_need_parameter_state() {
     use reddb_rql::ast::{VectorQuery, VectorSearchMode, VectorSource};
     let search = VectorQuery {
         mode: VectorSearchMode::Exact,
-        alias: None,
         collection: "v".into(),
         query_vector: VectorSource::Literal(vec![1.0]),
         k: 10,
-        filter: None,
-        metric: None,
-        include_vectors: false,
         include_metadata: true,
-        threshold: None,
+        ..Default::default()
     };
     let expected = VectorQuery::new("v", VectorSource::Literal(vec![1.0]));
     assert_eq!(format!("{search:?}"), format!("{expected:?}"));
@@ -52,22 +47,18 @@ fn text(vector: &[f32]) -> String {
 
 fn open(path: &std::path::Path) -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open");
-    runtime
-        .execute_query("CREATE VECTOR v DIM 8 METRIC cosine")
-        .unwrap();
+    runtime.exec("CREATE VECTOR v DIM 8 METRIC cosine");
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
     for i in 0..300 {
         let vector = text(&random.vector());
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO v VECTOR (embedding, content, metadata) VALUES \
+        runtime.exec(&format!(
+            "INSERT INTO v VECTOR (embedding, content, metadata) VALUES \
                  ({vector}, 'c{i}', '{{\"kind\":\"k{}\",\"n\":{},\"score\":{}.5,\"live\":{}}}')",
-                i % 7,
-                i % 40,
-                i % 9,
-                i % 2 == 0
-            ))
-            .unwrap();
+            i % 7,
+            i % 40,
+            i % 9,
+            i % 2 == 0
+        ));
     }
     runtime
 }
@@ -96,7 +87,6 @@ fn a_search_with_parameters_finds_the_same_vectors() {
         let score = random.below(20) as f64 / 2.0;
         let limit = 1 + random.below(12) as i64;
         let mode = ["", " MODE EXACT", " MODE APPROXIMATE"][random.below(3) as usize];
-        // The numbers of the parameters follow the list of values below.
         let (condition, written) = [
             (String::new(), String::new()),
             (" WHERE kind = $3".into(), format!(" WHERE kind = '{kind}'")),
@@ -125,7 +115,6 @@ fn a_search_with_parameters_finds_the_same_vectors() {
             Value::Float(score),
             Value::Boolean(true),
         ];
-        // Give only the values that this search uses, numbered from 1.
         let mut sql = format!("VECTOR SEARCH v SIMILAR TO $1{condition}{mode} LIMIT $2");
         let mut params = Vec::new();
         for (i, value) in values.iter().enumerate() {
@@ -168,9 +157,9 @@ fn an_answer_belongs_to_its_values() {
     for _ in 0..3 {
         for vector in &searches {
             let params = [Value::Vector(vector.clone())];
-            let got = found(runtime.execute_query_with_params(sql, &params).unwrap());
+            let got = found(runtime.exec_params(sql, &params));
             let same = format!("VECTOR SEARCH v SIMILAR TO {} LIMIT 1", text(vector));
-            assert_eq!(got, found(runtime.execute_query(&same).unwrap()));
+            assert_eq!(got, found(runtime.exec(&same)));
             let values = vec![ParamValue::Vector(vector.clone())];
             let again = QueryRequestExecutor::new(&runtime, &registry)
                 .execute(QueryRequest::prepared(prepared.id, values))
@@ -212,13 +201,11 @@ fn wrong_or_missing_values_are_refused() {
             .to_string();
         assert!(error.contains(message), "{sql} {params:?}: {error}");
     }
-    // JSON clients can write a count as `2.0`.
     let two = "VECTOR SEARCH v SIMILAR TO [1, 0, 0, 0, 0, 0, 0, 0] LIMIT $1";
     let found = runtime
         .execute_query_with_params(two, &[Value::Float(2.0)])
         .expect(two);
     assert_eq!(found.result.records.len(), 2);
-    // Without values the places are empty, and must not find every vector.
     for sql in [
         search,
         "VECTOR SEARCH v SIMILAR TO [1, 0, 0, 0, 0, 0, 0, 0] WHERE kind <> $1",

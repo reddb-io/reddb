@@ -1,24 +1,9 @@
-//! AST → SQL/RQL renderer (partial subset for property round-trip tests).
-//!
-//! Covers the three query categories exercised by the property test:
-//! - `SELECT col, … FROM table [WHERE simple-filter]`
-//! - `INSERT INTO table (cols) VALUES (vals)`
-//! - `QUEUE PUSH queue value`
-//!
-//! Run the round-trip property test with:
-//! ```text
-//! cargo test -p reddb-server property_round_trip
-//! ```
-
 use crate::ast::{
     BinOp, CompareOp, DeleteQuery, Expr, FieldRef, Filter, InsertQuery, Projection, QueryExpr,
     QueueCommand, TableQuery, UpdateQuery, UpdateTarget,
 };
 use reddb_types::types::Value;
 
-/// Render a `QueryExpr` back into canonical SQL/RQL.
-///
-/// Returns an empty string for variants outside the supported subset.
 pub fn render(expr: &QueryExpr) -> String {
     match expr {
         QueryExpr::Table(tq) => render_table(tq),
@@ -31,7 +16,6 @@ pub fn render(expr: &QueryExpr) -> String {
     }
 }
 
-/// Preserve ordinary names; quote keywords and names requiring delimiters.
 pub fn render_identifier(identifier: &str) -> String {
     let mut lexer = crate::lexer::Lexer::new(identifier);
     let contextual_keyword = matches!(
@@ -51,8 +35,6 @@ pub fn render_identifier(identifier: &str) -> String {
     }
 }
 
-// Dotted collection names normalize to paths, including a quoted whole name.
-// Field paths still require separate segments; their quoting is not retained.
 fn render_identifier_path(path: &str) -> String {
     path.split('.')
         .map(render_identifier)
@@ -222,10 +204,6 @@ fn render_delete(dq: &DeleteQuery) -> String {
 
 fn render_update_target(target: UpdateTarget) -> Option<&'static str> {
     match target {
-        // Row/document/KV updates render unmarked (ADR 0067, #1711): the model
-        // markers were removed and the catalog resolves the model. `Documents`
-        // / `Kv` only arise from runtime catalog inference, never from parsed
-        // SQL, so rendering them back to text must stay unmarked to round-trip.
         UpdateTarget::Rows | UpdateTarget::Documents | UpdateTarget::Kv => None,
         UpdateTarget::Nodes => Some("NODES"),
         UpdateTarget::Edges => Some("EDGES"),
@@ -378,18 +356,12 @@ fn render_filter(filter: &Filter) -> String {
     }
 }
 
-/// Render a `Value` as a SQL literal suitable for embedding in a query string.
-/// Only the subset used by property tests is handled; others fall back to NULL.
-///
-/// `pub` (was `pub(crate)`) so server runtime call-sites can import it directly
-/// without duplicating the rendering logic (#1103).
 pub fn render_value_sql(v: &Value) -> String {
     match v {
         Value::Null => "NULL".to_string(),
         Value::Integer(i) => i.to_string(),
         Value::UnsignedInteger(u) => u.to_string(),
         Value::Float(f) => {
-            // Ensure the rendered form parses back as Float, not Integer.
             if f.fract() == 0.0 {
                 format!("{:.1}", f)
             } else {
@@ -404,12 +376,7 @@ pub fn render_value_sql(v: &Value) -> String {
             }
         }
         Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
-        // JSON bytes are stored as canonical compact JSON; emit them raw so
-        // the lexer picks them up as a JsonLiteral token on re-parse.
         Value::Json(bytes) => String::from_utf8_lossy(bytes).to_string(),
-        // Array literals render back to `[...]` so a comparison against an
-        // array literal re-parses losslessly (issue #1708) rather than
-        // collapsing to NULL.
         Value::Array(items) => {
             let rendered: Vec<String> = items.iter().map(render_value_sql).collect();
             format!("[{}]", rendered.join(", "))

@@ -1,5 +1,3 @@
-//! Independent authority for raw DWB frames. The owner serializes this module
-//! with ordinary superblock publication, including cache eviction writes.
 use super::*;
 use reddb_file::file_format::{self as f, DwbPhase, DwbPublication};
 
@@ -24,8 +22,6 @@ fn selected_slot<F: VfsFile>(
 > {
     let zone = read_superblock_zone(file)?;
     let Some(selected) = reddb_file::select_paged_superblock(&zone) else {
-        // Raw-I/O bootstrap fixtures precede creation of the superblock pair.
-        // Pager hosts validate the pair before entering ordinary page I/O.
         return Ok(None);
     };
     let start = selected.copy_index * PAGED_SUPERBLOCK_SLOT_SIZE;
@@ -69,8 +65,6 @@ impl GuardedAuthority {
         Ok(())
     }
 
-    /// Publish to both superblock slots (used for `Preparing` and `Consumed`
-    /// fences so neither slot can fall back to an incompatible phase).
     pub(super) fn publish_both(
         &mut self,
         file: &mut impl VfsFile,
@@ -79,12 +73,6 @@ impl GuardedAuthority {
         self.write_next(file, publication, reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT)
     }
 
-    /// Publish `Ready` to the next stale superblock slot only (1 fsync instead
-    /// of 2). Safe because `publish_both(Preparing(digest))` already fenced
-    /// both slots to the exact same digest and the DWB frame already crossed
-    /// its sync barrier: if the newer `Ready` slot is damaged, fallback sees
-    /// `Preparing(digest)` with a complete matching DWB frame and `plan()`
-    /// still returns `Recovery::Apply`.
     pub(super) fn publish_ready_single(
         &mut self,
         file: &mut impl VfsFile,
@@ -155,8 +143,6 @@ pub(super) fn plan<F: VfsFile>(
     let decoded = reddb_file::decode_paged_dwb_frame(buffer);
     if !matches {
         if authority.phase != DwbPhase::Ready && decoded.is_err() {
-            // Preparing cannot have touched homes; Consumed proves the homes
-            // crossed their barrier before any clearing could begin.
             return Ok(Some(Recovery::Discard(authority)));
         }
         return Err(invalid(

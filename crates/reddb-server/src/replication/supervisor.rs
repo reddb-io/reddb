@@ -1,15 +1,3 @@
-//! Live Raft-equivalent Supervisor engine for automatic failover, lease
-//! self-fencing, Witness voting, SignalPlane transport, and control-plane log
-//! replication (ADR 0030 / ADR 0052 / ADR 0058 / ADR 0073).
-//!
-//! Every data-bearing node runs [`SupervisorNode`] alongside [`RedDBRuntime`]
-//! and exposes [`reddb_grpc_proto::supervisor::red_db_supervisor_server::RedDbSupervisorServer`]
-//! on the same gRPC listener as `RedDbServer`.
-//!
-//! Witness nodes (`--role witness`) construct [`SupervisorNode::new_witness`]
-//! with [`RuntimeProfile::Witness`] and mount ONLY `RedDbSupervisorServer` —
-//! never booting [`RedDBRuntime`], a pager, or a `.rdb` database file.
-
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -59,7 +47,6 @@ use crate::runtime::RedDBRuntime;
 const MAX_RECEIVED_SIGNALS: usize = 512;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 1_000;
 
-/// One voting peer known to the supervisor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisorPeer {
     pub id: String,
@@ -92,59 +79,31 @@ impl SupervisorPeer {
     }
 }
 
-/// Operating mode of a [`SupervisorNode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SupervisorMode {
-    /// Classic single-writer Primary ↔ Replica HA topology where the elected
-    /// supervisor leader promotes/demotes the local `RedDBRuntime` globally.
     #[default]
     PrimaryReplica,
-    /// Multi-writer sharded cluster topology where every data member writes its
-    /// own hash-slot ranges concurrently while the Supervisor leader coordinates
-    /// the replicated `ShardOwnershipCatalog`, leases, and per-range failover.
     ShardedCluster,
 }
 
-/// Configuration for the live [`SupervisorNode`] and background [`SupervisorLoop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisorConfig {
-    /// Stable node identity in the cluster membership namespace.
     pub node_id: String,
-    /// Reachable gRPC URL peers and replicas use to contact this node
-    /// (e.g. `http://127.0.0.1:55055`).
     pub advertise_addr: String,
-    /// All known voting peers (including or excluding self; self is
-    /// deduplicated automatically).
     pub peers: Vec<SupervisorPeer>,
-    /// Leader heartbeat cadence in milliseconds.
     pub heartbeat_interval_ms: u64,
-    /// Base election timeout before a replica triggers a pre-vote/vote round.
     pub election_timeout_base_ms: u64,
-    /// Upper bound of randomized jitter added to `election_timeout_base_ms`.
     pub election_timeout_jitter_ms: u64,
-    /// Leader lease window advertised in heartbeats.
     pub lease_window_ms: u64,
-    /// Safety margin after which a partitioned primary self-fences writes if
-    /// majority heartbeat contact is lost.
     pub lease_safety_margin_ms: u64,
-    /// When `true` (default), a primary with configured peers self-fences
-    /// writes via `WriteGate` if majority contact is lost beyond
-    /// `lease_safety_margin_ms`.
     pub self_fence_on_quorum_loss: bool,
-    /// Optional shared bearer token required on inbound/outbound supervisor
-    /// RPCs. When `None`, runs without bearer enforcement (dev / `--no-auth`).
     pub shared_secret: Option<String>,
-    /// Operating mode (`PrimaryReplica` vs `ShardedCluster`).
     pub mode: SupervisorMode,
-    /// Optional cluster identifier persisted into durable witness identity records.
     pub cluster_id: Option<String>,
-    /// Optional failure-domain labels persisted into durable witness identity records.
     pub failure_domains: BTreeMap<String, String>,
 }
 
 impl SupervisorConfig {
-    /// Build a supervisor configuration deriving timing defaults from a
-    /// validated [`FailoverProfile`].
     pub fn from_failover_profile(
         node_id: impl Into<String>,
         advertise_addr: impl Into<String>,
@@ -173,8 +132,6 @@ impl SupervisorConfig {
         }
     }
 
-    /// Resolve a live [`SupervisorConfig`] from environment variables when
-    /// `REDDB_SUPERVISOR_PEERS` is configured (or always for Witness nodes).
     pub fn from_env(
         default_node_id: &str,
         default_advertise_addr: &str,
@@ -260,7 +217,6 @@ impl SupervisorConfig {
         self
     }
 
-    /// Return remote peers (excluding self by `node_id`).
     pub fn remote_peers(&self) -> Vec<SupervisorPeer> {
         self.peers
             .iter()
@@ -270,9 +226,6 @@ impl SupervisorConfig {
     }
 }
 
-/// Parse a comma-separated peer specification string:
-/// `node-1=http://127.0.0.1:5001,node-2=http://127.0.0.1:5002,witness-1=http://127.0.0.1:5003|witness`
-/// (also supports `witness:witness-1=http://127.0.0.1:5003`).
 pub fn parse_supervisor_peers(raw: &str) -> Result<Vec<SupervisorPeer>, String> {
     let mut peers = Vec::new();
     for entry in raw.split(',') {
@@ -309,7 +262,6 @@ pub fn parse_supervisor_peers(raw: &str) -> Result<Vec<SupervisorPeer>, String> 
         if addr_raw.trim().is_empty() {
             return Err(format!("supervisor peer `{entry}` has an empty address"));
         }
-        // The peer stays a member, so that the number of votes doesn't change.
         let addr = reddb_wire::grpc_endpoint(addr_raw).unwrap_or_else(|message| {
             tracing::error!("supervisor peer `{id}`: {message}; nothing connects to it");
             String::new()
@@ -329,7 +281,6 @@ pub fn parse_supervisor_peers(raw: &str) -> Result<Vec<SupervisorPeer>, String> 
     Ok(peers)
 }
 
-/// Empty for an address that can't be used, so that nothing connects to it.
 fn normalize_endpoint_addr(raw: &str) -> String {
     reddb_wire::grpc_endpoint(raw).unwrap_or_default()
 }
@@ -361,8 +312,6 @@ enum SupervisorProfileInner {
     },
 }
 
-/// A clock that only this process reads. It begins at the time of day, so that
-/// an answer from before a restart never looks like a new one.
 static LEASE_CLOCK: LazyLock<(Instant, u64)> = LazyLock::new(|| {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     (
@@ -376,7 +325,6 @@ fn lease_clock_ms() -> u64 {
     start_ms + start.elapsed().as_millis() as u64
 }
 
-/// When this node sent the answer with `clock_ms`. `None` if it sent none.
 fn lease_clock_instant(clock_ms: u64) -> Option<Instant> {
     let (start, start_ms) = *LEASE_CLOCK;
     if clock_ms > lease_clock_ms() {
@@ -394,27 +342,14 @@ struct SupervisorTracker {
     cluster_lease_deadline: Option<Instant>,
     peers_reachable: u32,
     peer_last_seen: HashMap<String, Instant>,
-    /// The newest `lease_clock_ms` in a peer's answers.
     peer_lease_clock: HashMap<String, u64>,
     heartbeat_seq: u64,
     peer_heartbeat_seq: HashMap<String, u64>,
     peer_range_watermarks: HashMap<(String, String, u64), (u64, u64, u64, bool)>,
     peer_watermark_requested_at: HashMap<String, Instant>,
-    /// Per-peer acknowledged control-plane log progress on the leader:
-    /// `peer_id -> (term, matched_last_index)`. Cleared on term/leadership
-    /// transitions so every term begins with a full-prefix sync before
-    /// switching to O(1) delta/empty heartbeats.
     peer_control_match_index: HashMap<String, (u64, u64)>,
-    /// Tracks consecutive same-term rejections of delta/empty heartbeats from
-    /// an already-synced peer (`peer_id -> (term, reject_count)`) so we
-    /// distinguish a one-time peer restart from an older managed follower.
     peer_delta_rejects: HashMap<String, (u64, u8)>,
-    /// Peers pinned to full-log heartbeats for `term` for wire compatibility
-    /// with older managed followers that reject delta/empty heartbeats.
     peer_requires_full_control_log: HashMap<String, u64>,
-    /// Follower-side record of `(leader_id, term)` whose full control-plane
-    /// prefix has already been validated and accepted during this process
-    /// lifetime.
     synced_control_leader: Option<(String, u64)>,
     election_round: u64,
     commit_watermark_cache: u64,
@@ -458,8 +393,6 @@ impl SupervisorTracker {
         enforce_peer_id: bool,
     ) {
         let Some(reply) = reply else {
-            // Transport failure / timeout: force a full-prefix resync when the
-            // peer reconnects so a restarted/wiped node converges in 1 RTT.
             self.peer_control_match_index.remove(peer_id);
             return;
         };
@@ -484,8 +417,6 @@ impl SupervisorTracker {
                         .insert(peer_id.to_owned(), (term, sent_last_index));
                 }
             } else {
-                // Peer accepted liveness but did not persist up to
-                // `sent_last_index` (e.g. disk error or gap): force full resync.
                 self.peer_control_match_index.remove(peer_id);
             }
         } else {
@@ -515,8 +446,6 @@ impl SupervisorTracker {
         term: u64,
         reply: &SupervisorHeartbeatReply,
     ) {
-        // Heartbeats can finish out of order. A late pre-reset reply must not
-        // restore promotion evidence withdrawn by a newer heartbeat.
         if self
             .peer_watermark_requested_at
             .get(peer)
@@ -544,34 +473,16 @@ impl SupervisorTracker {
     }
 }
 
-/// Thread-safe live supervisor backing both the `RedDbSupervisor` gRPC server
-/// and the background election/heartbeat/lease loop.
 pub struct SupervisorNode {
     config: SupervisorConfig,
-    // Managed clusters use only the fixed bootstrap set for elections and
-    // quorum. Additional data peers still receive the complete control log.
     inventory_id: Option<String>,
-    // Serialize managed self-votes and remote ballots. A freshly granted
-    // vote needs time to produce its first heartbeat, even at bootstrap.
     managed_ballot: Mutex<Option<(u64, Instant)>>,
     profile: SupervisorProfileInner,
     tracker: Mutex<SupervisorTracker>,
-    /// Optional weak reference to the attached live sharded cluster coordinator
-    /// (weak to prevent a reference cycle since `LiveClusterCoordinator` owns
-    /// `Arc<SupervisorNode>`).
     cluster_coordinator: Mutex<Option<Weak<crate::cluster::LiveClusterCoordinator>>>,
-    /// Persistent multiplexed HTTP/2 client channels per peer address so
-    /// heartbeats and votes avoid per-RPC TCP/HTTP2 handshake overhead.
     peer_channels: Mutex<HashMap<String, tonic::transport::Channel>>,
-    /// Dynamically joined peers added online via cluster membership events
-    /// (`JoinMember`) without restarting existing nodes.
     dynamic_peers: Mutex<Vec<SupervisorPeer>>,
-    /// Peers removed online via `RemoveMember` / `ForceRemoveMember` so static
-    /// bootstrap config entries no longer vote or receive heartbeats.
     removed_peers: Mutex<HashSet<String>>,
-    /// In-memory mirror of `control_log.commit_index` so hot-path cluster
-    /// queries skip disk I/O (`FileControlPlaneLog::load_state`) whenever no
-    /// new control-plane entry has been committed.
     cached_cp_commit_index: AtomicU64,
     outbound_auth: ReplicaRequestAuth,
     shutdown: Arc<AtomicBool>,
@@ -579,21 +490,12 @@ pub struct SupervisorNode {
     loop_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
-// Connect also covers cached channels that failed before emitting a request frame.
 pub(crate) enum ForwardQueryError {
     Connect(String),
     Dispatched(String),
-    /// The request or its answer is larger than one message may be. The peer is
-    /// healthy and would say the same again. `sent` is false if it never got the
-    /// request.
-    TooLarge {
-        message: String,
-        sent: bool,
-    },
+    TooLarge { message: String, sent: bool },
 }
 
-/// Every client for calls between servers. Tonic alone refuses an answer above
-/// 4 MiB, while the listeners send up to `grpc_max_message_bytes`.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn supervisor_client<T>(channel: T) -> RedDbSupervisorClient<T>
 where
@@ -608,7 +510,6 @@ where
         .max_encoding_message_size(max_message)
 }
 
-/// Both sides report a message above their limit with this code and text.
 pub(crate) fn is_message_too_large(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::OutOfRange
         && status.message().contains("message length too large")
@@ -623,11 +524,6 @@ pub(crate) fn answer_too_large(status: &tonic::Status) -> String {
 }
 
 impl SupervisorNode {
-    /// Construct a supervisor attached to a live data-bearing [`RedDBRuntime`].
-    ///
-    /// Persists durable last-vote, commit-watermark, and control-plane log
-    /// artifacts under `reddb_file`'s canonical `primary_replica_root` beside
-    /// the runtime's data path (surviving snapshot/rebootstrap swaps).
     pub fn new_data(runtime: RedDBRuntime, config: SupervisorConfig) -> Arc<Self> {
         Self::new_data_with_inventory(runtime, config, None)
     }
@@ -655,26 +551,18 @@ impl SupervisorNode {
         );
         let watermark_store = FileWatermarkStore::new(&watermark_path);
         let control_log = FileControlPlaneLog::new(&cp_log_path);
-
-        // Reconcile durable term between FileLastVoteStore and runtime's SharedTermStore
-        // so a restart after casting a vote never forgets the higher term.
         if let Ok(vote) = last_vote_store.load() {
             if vote.term > runtime.current_replication_term() {
                 let _ = runtime.adopt_replication_term(vote.term);
             }
         }
         let persisted_wm = watermark_store.load_file().unwrap_or(0);
-        // Standalone has no replica loop advancing the global cursor. Preserve
-        // any inherited value once; sharded writes advance per-range watermarks.
         let standalone_heartbeat_lsn = (config.mode == SupervisorMode::ShardedCluster
             && matches!(runtime.replication_role(), ReplicationRole::Standalone))
         .then(|| runtime.current_durable_logical_lsn());
         let initial_cp_commit_index = control_log.commit_index().unwrap_or(0);
         let (initial_leader_id, initial_leader_addr, is_control_leader) =
             if config.mode == SupervisorMode::ShardedCluster && inventory_id.is_none() {
-                // Deterministic initial Supervisor leader at bootstrap: lowest
-                // lexicographic data `node_id`. Higher-term heartbeats or Raft
-                // elections immediately supersede this if a cluster is already live.
                 let mut data_ids: Vec<&str> = config
                     .peers
                     .iter()
@@ -776,9 +664,6 @@ impl SupervisorNode {
         })
     }
 
-    /// Construct a vote-only Witness supervisor (`RuntimeProfile::Witness`)
-    /// storing durable last-vote, term, watermark, and control-plane log under
-    /// `state_dir`. Structurally NEVER opens a [`RedDBRuntime`] or `.rdb` file.
     pub fn new_witness(state_dir: &Path, config: SupervisorConfig) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(state_dir)
             .map_err(|err| format!("create witness state dir {}: {err}", state_dir.display()))?;
@@ -904,9 +789,6 @@ impl SupervisorNode {
         !self.removed_peers.lock().contains(id)
     }
 
-    /// Return all remote peers (static startup config + dynamically joined
-    /// members), deduplicated by `node_id` and excluding `self` and removed
-    /// members.
     pub fn remote_peers(&self) -> Vec<SupervisorPeer> {
         let removed = self.removed_peers.lock();
         let mut out: Vec<SupervisorPeer> = self
@@ -930,8 +812,6 @@ impl SupervisorNode {
         out
     }
 
-    /// Register or update a peer dynamically added online (e.g., scale-out
-    /// `POST /cluster/join`) and immediately wake the supervisor heartbeat loop.
     pub fn add_dynamic_peer(&self, peer: SupervisorPeer) {
         if peer.id == self.config.node_id {
             return;
@@ -953,9 +833,6 @@ impl SupervisorNode {
         self.wake.notify_waiters();
     }
 
-    /// Remove a cluster member from dynamic/remote peer tracking, evict any
-    /// cached HTTP/2 channel, and purge its liveness, watermark, and
-    /// control-plane match-index state.
     pub fn remove_dynamic_peer(&self, node_id: &str) {
         if node_id.is_empty() || node_id == self.config.node_id {
             return;
@@ -1066,8 +943,6 @@ impl SupervisorNode {
             .collect()
     }
 
-    // A blocked batch can span an ownership change. This hint only orders
-    // already eligible repairs and is replaced on every accepted heartbeat.
     pub(crate) fn peer_pending_write(
         &self,
         peer: &str,
@@ -1117,8 +992,6 @@ impl SupervisorNode {
             .collect()
     }
 
-    /// Lock-free cached `FileControlPlaneLog` commit index for hot-path
-    /// freshness checks (zero disk I/O when no new entry has committed).
     pub fn cached_control_plane_commit_index(&self) -> u64 {
         self.cached_cp_commit_index.load(Ordering::Acquire)
     }
@@ -1133,9 +1006,6 @@ impl SupervisorNode {
         Ok((state.commit_index, state.entries))
     }
 
-    /// Propose a control-plane entry to the current Supervisor leader (handling
-    /// locally if this node IS the leader, or forwarding to `leader_addr` over
-    /// the pooled HTTP/2 channel otherwise).
     pub async fn propose_to_leader(
         self: &Arc<Self>,
         kind: DurableControlPlaneKind,
@@ -1289,12 +1159,6 @@ impl SupervisorNode {
             })
     }
 
-    /// Atomically persist BOTH `FileTermStore(new_term)` AND
-    /// `FileLastVoteStore(LastVote { term: new_term, voted_for: Some(self_id) })`
-    /// BEFORE any real `RequestVote` RPC leaves the candidate.
-    ///
-    /// This prevents a crashed-and-restarted candidate from forgetting its
-    /// own self-vote and double-voting in `new_term`.
     pub fn persist_self_vote_and_term(&self, new_term: u64) -> Result<(), String> {
         let ballot = self
             .inventory_id
@@ -1404,9 +1268,6 @@ impl SupervisorNode {
         tracker.received_signals.drain(..).collect()
     }
 
-    /// Build a live ADR 0058 ownership proof for the reserved global system
-    /// range (`system.global/0`) if this data node is currently the active
-    /// leased Primary.
     pub fn system_range_owner_proof(&self) -> Option<SystemRangeOwnerProof> {
         let SupervisorProfileInner::Data { runtime, .. } = &self.profile else {
             return None;
@@ -1435,7 +1296,6 @@ impl SupervisorNode {
         })
     }
 
-    /// Authorize an inbound supervisor RPC against `shared_secret` when configured.
     pub fn verify_inbound_auth(
         &self,
         metadata: &tonic::metadata::MetadataMap,
@@ -1481,8 +1341,6 @@ impl SupervisorNode {
         req
     }
 
-    /// Handle inbound `RedDbSupervisor::RequestVote` (supports both `dry_run`
-    /// pre-vote and real durable vote).
     pub fn handle_request_vote(&self, req: SupervisorVoteRequest) -> SupervisorVoteReply {
         self.handle_vote_rpc(Request::new(req))
     }
@@ -1515,7 +1373,6 @@ impl SupervisorNode {
                 ..Default::default()
             };
         }
-        // A heartbeat can advance the durable term without changing our last vote.
         let voter_term = self.current_term();
         if req.term < voter_term {
             return SupervisorVoteReply {
@@ -1525,9 +1382,6 @@ impl SupervisorNode {
                 ..Default::default()
             };
         }
-        // A data LSN does not cover committed ownership changes. Compare the
-        // durable log tips during both rounds, including the uncommitted tail
-        // that another voter may already have acknowledged to the old leader.
         if ballot.is_some() && self.config.mode == SupervisorMode::ShardedCluster {
             let tip = metadata.get("x-reddb-control-tip").and_then(|v| {
                 let (term, index) = v.to_str().ok()?.split_once('/')?;
@@ -1551,17 +1405,7 @@ impl SupervisorNode {
             }
         }
         let watermark = self.current_watermark();
-        // Raft §5.4.1 log up-to-date check: a data voter never grants its vote
-        // to a candidate whose log is behind its own applied/committed frontier.
         let required_lsn = watermark.max(self.local_applied_lsn());
-
-        // Active writer-lease protection (Raft §6 / lease-protected leader):
-        // an actively serving Primary holding an unexpired quorum lease MUST
-        // refuse competing votes (both dry-run pre-votes and real votes) so a
-        // simultaneous election cannot depose a live leased Primary or open a
-        // dual-Primary window. Planned `CoordinatedSwitchover` fences the lease
-        // and demotes the Primary first; a partitioned Primary self-fences once
-        // its lease expires and immediately resumes normal voting.
         if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
             if self.config.mode != SupervisorMode::ShardedCluster
                 && matches!(runtime.replication_role(), ReplicationRole::Primary)
@@ -1580,11 +1424,6 @@ impl SupervisorNode {
                 };
             }
         }
-
-        // Raft §9.6 pre-vote leader-liveness guard: a healthy primary (holding
-        // a valid lease), a follower, OR a witness that recently heard from a
-        // live leader refuses dry-run pre-votes so jittery or newly-booted
-        // peers can never disrupt an actively-heartbeating primary.
         if req.dry_run {
             let leader_alive = match &self.profile {
                 SupervisorProfileInner::Data { runtime, .. } => {
@@ -1657,8 +1496,6 @@ impl SupervisorNode {
             Ok(VoteDecision::Granted) => {
                 if !req.dry_run {
                     let _ = self.adopt_term(req.term);
-                    // Granting a real vote resets our own election timer so we
-                    // don't immediately disrupt the candidate we just backed.
                     let mut tracker = self.tracker.lock();
                     tracker.last_leader_contact = Instant::now();
                     if let Some(mut last) = ballot {
@@ -1717,10 +1554,7 @@ impl SupervisorNode {
         }
     }
 
-    /// Handle inbound `RedDbSupervisor::Heartbeat` from a leader.
     pub fn handle_heartbeat(&self, req: SupervisorHeartbeatRequest) -> SupervisorHeartbeatReply {
-        // A late heartbeat cannot replace the log between the voter's
-        // freshness check and the durable term change.
         let managed =
             self.inventory_id.is_some() && self.config.mode == SupervisorMode::ShardedCluster;
         let ballot = managed.then(|| self.managed_ballot.lock());
@@ -1761,13 +1595,8 @@ impl SupervisorNode {
             if is_full_prefix {
                 (entries.len() as u64) < committed_floor
             } else if req_entries_empty {
-                // Empty delta heartbeat is safe in managed mode only when the
-                // log is empty OR this leader has already proven its full
-                // control-plane prefix in this exact term.
                 committed_floor > 0 && !synced_with_leader
             } else {
-                // Delta suffix (first.index > 1): requires prior full-prefix
-                // sync with this leader in this term AND coverage of committed_floor.
                 !synced_with_leader
                     || entries.last().map(|e| e.index).unwrap_or(0) < committed_floor
             }
@@ -1794,13 +1623,8 @@ impl SupervisorNode {
                 ..Default::default()
             };
         }
-
-        // Adopt newer term durably before updating leader tracking or applying entries.
         let _ = self.adopt_term(req.term);
         let new_watermark = self.advance_watermark(req.commit_watermark);
-
-        // Replicate control-plane log entries durably (idempotent).
-        // Steady-state empty heartbeats with no commit advance perform ZERO disk I/O.
         let (cp_last_index, cp_ok) = if req.control_plane_entries.is_empty()
             && req.control_plane_commit_index <= local_commit_index
         {
@@ -1867,19 +1691,12 @@ impl SupervisorNode {
             }
         };
         drop(ballot);
-
-        // Materialize newly committed cluster catalog updates immediately.
         let peer_range_watermarks = if let Some(coord) = self.cluster_coordinator() {
-            // Replication just refreshed the cached commit index. No second
-            // disk read or JSON decode when the catalog is already current.
             coord.sync_from_supervisor_log();
             coord.local_range_watermarks_proto()
         } else {
             Vec::new()
         };
-
-        // Catalog publication may outlive this term. Never restore the old
-        // leader's lease after a concurrent vote.
         let _ballot = managed.then(|| self.managed_ballot.lock());
         if managed && self.current_term() != req.term {
             return SupervisorHeartbeatReply {
@@ -1888,7 +1705,6 @@ impl SupervisorNode {
                 ..Default::default()
             };
         }
-        // Update leader contact & lease tracking.
         let now = Instant::now();
         {
             let mut tracker = self.tracker.lock();
@@ -1914,12 +1730,6 @@ impl SupervisorNode {
                 let deadline = now + Duration::from_millis(req.lease_duration_ms);
                 tracker.lease_deadline = Some(deadline);
                 if self.config.mode == SupervisorMode::ShardedCluster {
-                    // The leader counts this node's silence from the last answer
-                    // that it got, so the right to write starts when this node
-                    // sent that answer. The leader returns the answer's number,
-                    // and only this node's clock gives it a time. An age from
-                    // the leader would be too young in a heartbeat that the
-                    // network held back until another node owned the ranges.
                     let from = match req.lease_clock_ms {
                         Some(clock_ms) => lease_clock_instant(clock_ms),
                         None => Some(now),
@@ -1929,10 +1739,6 @@ impl SupervisorNode {
                 }
             }
         }
-
-        // On PrimaryReplica data nodes: auto-demote a stale primary OR
-        // auto-repoint a surviving replica without restart. ShardedCluster
-        // members remain active multi-writers for their owned ranges.
         if self.config.mode == SupervisorMode::PrimaryReplica {
             if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
                 if !req.leader_addr.is_empty() && req.leader_id != self.config.node_id {
@@ -1978,7 +1784,6 @@ impl SupervisorNode {
         }
     }
 
-    /// Handle inbound `RedDbSupervisor::ExchangeSignals` (ADR 0073 closed signal vocabulary).
     pub fn handle_exchange_signals(&self, frame: SupervisorSignalFrame) -> SupervisorSignalReply {
         let mut decoded = Vec::with_capacity(frame.messages.len());
         for msg in &frame.messages {
@@ -2014,7 +1819,6 @@ impl SupervisorNode {
         }
     }
 
-    /// Leader-only control-plane log proposal with quorum replication (ADR 0052).
     pub async fn handle_propose_control_plane_entry(
         self: &Arc<Self>,
         req: SupervisorControlPlaneProposal,
@@ -2093,10 +1897,6 @@ impl SupervisorNode {
                 };
             }
         };
-
-        // Replicate immediately via heartbeat round(s) and verify quorum.
-        // Retry up to 3 rounds to absorb transient peer disk-fsync spikes without
-        // failing DDL/membership proposals unnecessarily.
         let needed = quorum_threshold(&self.voting_members());
         let mut acks = 0usize;
         for attempt in 0..3 {
@@ -2125,11 +1925,8 @@ impl SupervisorNode {
             if let Some(coord) = self.cluster_coordinator() {
                 coord.apply_committed_entries(state.commit_index, &state.entries);
             }
-            // Backfills can now reserve unrelated ranges against the committed
-            // catalog while the new index is being announced to followers.
             drop(placement);
             let committed = started.elapsed();
-            // Send one follow-up heartbeat so followers observe the committed index promptly.
             let _ = self.broadcast_heartbeat_once().await;
             tracing::debug!(
                 target: "reddb::replication::supervisor",
@@ -2162,14 +1959,6 @@ impl SupervisorNode {
         }
     }
 
-    /// Planned zero-downtime leadership handover (`CoordinatedSwitchover`).
-    ///
-    /// * Called on the **Primary**: waits up to `timeout_ms` for `target_node_id`
-    ///   to catch up to `primary.current_logical_lsn()`, demotes self in-process
-    ///   to Replica pointing at `target_addr`, and invokes `CoordinatedSwitchover`
-    ///   on the target so it promotes immediately at `term + 1`.
-    /// * Called on the **Target Replica** (when `target_node_id == self.node_id`):
-    ///   runs an immediate election round at `term + 1` and promotes in-process!
     pub async fn handle_coordinated_switchover(
         self: &Arc<Self>,
         req: SupervisorSwitchoverRequest,
@@ -2195,8 +1984,6 @@ impl SupervisorNode {
                 .map(|p| p.addr.clone())
                 .unwrap_or_default()
         };
-
-        // Case A: this node IS the target replica asked to take over immediately.
         if req.target_node_id == self.config.node_id
             && matches!(runtime.replication_role(), ReplicationRole::Replica { .. })
         {
@@ -2222,8 +2009,6 @@ impl SupervisorNode {
                 }
             }
         }
-
-        // Case B: this node is the current Primary handing off to `target_node_id`.
         if !matches!(runtime.replication_role(), ReplicationRole::Primary) {
             return SupervisorSwitchoverReply {
                 ok: false,
@@ -2242,9 +2027,6 @@ impl SupervisorNode {
                 error: format!("unknown switchover target `{}`", req.target_node_id),
             };
         }
-
-        // 1. Freeze new public writes on the current primary before draining
-        //    the final LSN to the target replica so zero writes slip through.
         runtime.fence_supervisor_lease_loss();
         let target_lsn = runtime
             .primary_replication()
@@ -2265,10 +2047,6 @@ impl SupervisorNode {
                 }
             }
         }
-
-        // 2. Demote self cleanly in-process BEFORE asking target to promote,
-        //    and clear local leader tracking so we immediately back the target
-        //    replica's Pre-Vote / Vote during the planned handover.
         let current_term = self.current_term();
         if let Err(err) = runtime.demote_to_replica_in_process(target_addr.clone(), current_term) {
             return SupervisorSwitchoverReply {
@@ -2284,8 +2062,6 @@ impl SupervisorNode {
             tracker.leader_id = None;
             tracker.lease_deadline = None;
         }
-
-        // 3. Instruct target replica to run election and take over immediately.
         let rpc_res = self
             .send_switchover_rpc(
                 &target_addr,
@@ -2364,9 +2140,6 @@ impl SupervisorNode {
         }
     }
 
-    // Reading replication.last_applied_lsn takes the data publication lock.
-    // Keep that read off sharded heartbeats, including the commit watermark
-    // that falls back to the same cursor. Votes and status still read live state.
     fn standalone_heartbeat_lsn(&self) -> Option<u64> {
         match &self.profile {
             SupervisorProfileInner::Data {
@@ -2412,8 +2185,6 @@ impl SupervisorNode {
         members
     }
 
-    /// Spawn the background supervisor loop on a tokio runtime (Data nodes only;
-    /// Witness nodes are purely reactive voters and need no background loop).
     pub fn start_background_loop(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
         if !self.boots_data_plane()
             || !self.is_voter(self.node_id())
@@ -2425,8 +2196,6 @@ impl SupervisorNode {
         if slot.is_some() {
             return;
         }
-        // Grant initial lease window on primary boot so the primary stays
-        // writable during the first heartbeat window before peers respond.
         if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
             if matches!(runtime.replication_role(), ReplicationRole::Primary)
                 && self.config.self_fence_on_quorum_loss
@@ -2444,7 +2213,6 @@ impl SupervisorNode {
         *slot = Some(join);
     }
 
-    /// Stop the background supervisor loop cleanly.
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.wake.notify_waiters();
@@ -2507,8 +2275,6 @@ impl SupervisorNode {
                             tracker.leader_id = Some(self.config.node_id.clone());
                             tracker.leader_addr = Some(self.config.advertise_addr.clone());
                         }
-                        // Check for unreachable data members and trigger automatic
-                        // per-range hot-mirror failover.
                         if let Some(coord) = self.cluster_coordinator() {
                             let threshold =
                                 Duration::from_millis(coord.config().failover_unreachable_ms);
@@ -2547,7 +2313,6 @@ impl SupervisorNode {
                             .saturating_sub(started.saturating_duration_since(contact))
                             .max(retry_after.saturating_duration_since(started));
                         if !remaining.is_zero() {
-                            // Polling only on heartbeat ticks collapses nearby campaign slots.
                             tick = tick.min(remaining);
                         }
                         let prepare = !remaining.is_zero()
@@ -2597,14 +2362,10 @@ impl SupervisorNode {
                                 );
                                 let baseline_seq = self.tracker.lock().heartbeat_seq;
                                 predecessor = previous.map(|id| (id, contact, baseline_seq));
-                                // Process the first quorum and peer reports in the leader path.
                                 continue;
                             }
                             _ => {
                                 current_election_timeout = self.next_election_timeout();
-                                // A failed pre-vote is not evidence that the old leader
-                                // is alive. Back off only our own next campaign so we do
-                                // not falsify `last_leader_contact` for peer pre-votes.
                                 retry_after = Instant::now() + current_election_timeout;
                             }
                         }
@@ -2667,7 +2428,6 @@ impl SupervisorNode {
                                         needed,
                                         "automatic failover election won; promoted to primary in-process"
                                     );
-                                    // Broadcast immediately so surviving replicas re-point right away.
                                     let _ = self.broadcast_heartbeat_once().await;
                                 }
                                 other => {
@@ -2686,8 +2446,6 @@ impl SupervisorNode {
                     ReplicationRole::Standalone => {}
                 }
             }
-
-            // Charge work to the heartbeat period. Do not replay missed ticks.
             let delay = supervisor_loop_sleep_delay(
                 self.inventory_id.is_some(),
                 self.config.mode,
@@ -2702,10 +2460,6 @@ impl SupervisorNode {
         }
     }
 
-    // Only the previous leader was directly observable while following.
-    // Count its silence during the election only after every other member
-    // has reported fresh watermarks. Otherwise keep the full grace period.
-    // Return false while a slow peer's report is still outstanding.
     fn retain_leader_contact(&self, previous: &str, contact: Instant, baseline_seq: u64) -> bool {
         let peers = self.remote_peers();
         let mut tracker = self.tracker.lock();
@@ -2744,8 +2498,6 @@ impl SupervisorNode {
         }
         seed ^= round.wrapping_mul(0x9e3779b97f4a7c15);
         if self.inventory_id.is_some() && self.is_voter(self.node_id()) {
-            // All managed voters share the same set, but not necessarily its order.
-            // Leave most of each slot clear for the preceding pre-vote and vote.
             let voters = &self.config.peers;
             let slot = self.config.election_timeout_jitter_ms / voters.len() as u64;
             if slot > 0 {
@@ -2754,8 +2506,6 @@ impl SupervisorNode {
                     .filter(|p| p.id.as_str() < self.node_id())
                     .count() as u64;
                 let spread = (slot / 4).max(1);
-                // Start near the front of each slot when the configured base
-                // already covers the lease. Keep the same minimum separation.
                 let start = if self.config.mode == SupervisorMode::ShardedCluster
                     && self.config.election_timeout_base_ms >= self.config.lease_window_ms
                     && self.config.election_timeout_base_ms >= self.config.lease_safety_margin_ms
@@ -2802,8 +2552,6 @@ impl SupervisorNode {
         true
     }
 
-    /// Broadcast a `Heartbeat` RPC concurrently to all remote peers and return
-    /// total acknowledgments including self (`1 + accepted_peers`).
     pub async fn broadcast_heartbeat_once(self: &Arc<Self>) -> usize {
         self.broadcast_heartbeat(None, false).await
     }
@@ -2931,8 +2679,6 @@ impl SupervisorNode {
         }) {
             return 0;
         }
-        // A leader without a majority gives nobody the right to write: the other
-        // members may have a new leader, which can't reach these owners.
         let in_cluster = self.config.mode == SupervisorMode::ShardedCluster;
         let lease_duration_ms = if activating || (in_cluster && !self.has_valid_cluster_lease()) {
             0
@@ -2941,11 +2687,6 @@ impl SupervisorNode {
         };
 
         let peers = self.remote_peers();
-        // Raft §5.6: a single dead or slow peer must never stall leader lease
-        // renewal past `quorum_grace`, YET a restarting or cross-AZ peer doing
-        // a cold TCP+HTTP/2 handshake + control-log fsync must be allowed up to
-        // `peer_rpc_timeout` to complete in the background instead of being
-        // aborted at 40ms forever!
         let peer_rpc_timeout =
             Duration::from_millis((self.config.election_timeout_base_ms * 2).clamp(300, 1500));
         let quorum_grace = Duration::from_millis(self.config.heartbeat_interval_ms.clamp(25, 100));
@@ -2988,8 +2729,6 @@ impl SupervisorNode {
                         node.inventory_id.is_some(),
                     );
                     if let Ok(ref reply) = res {
-                        // Always record liveness and range watermarks even if
-                        // `broadcast_heartbeat_once` already returned after quorum_grace!
                         if node.config.mode == SupervisorMode::ShardedCluster {
                             tracker.record_peer_watermarks(&peer.id, requested_at, term, reply);
                         }
@@ -3039,8 +2778,6 @@ impl SupervisorNode {
             };
             let rem = wait_until.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                // Leave slower/restarting peer tasks running detached so they
-                // finish their TCP+HTTP/2 handshake & update `peer_last_seen`.
                 break;
             }
             let received = match tokio::time::timeout(rem, rx.recv()).await {
@@ -3058,9 +2795,6 @@ impl SupervisorNode {
                     && acknowledges(&reply, proposal)
                 {
                     acks += 1;
-                    // Renew the primary/cluster lease the instant majority acks
-                    // arrive — never wait for a dead peer's TCP connect timeout
-                    // to finish before extending the lease.
                     if !lease_renewed_early && acks >= needed {
                         lease_renewed_early = true;
                         post_quorum_deadline = Some(Instant::now() + quorum_grace);
@@ -3125,8 +2859,6 @@ impl SupervisorNode {
         acks
     }
 
-    /// Execute one full Pre-Vote -> Durable Self-Vote -> Vote -> Hot-Promote
-    /// election round driven by [`ElectionCoordinator::run`].
     pub async fn run_election_round(self: &Arc<Self>) -> ElectionOutcome {
         if !self.is_voter(self.node_id()) {
             return ElectionOutcome::NotElectable;
@@ -3170,9 +2902,6 @@ impl SupervisorNode {
         .unwrap_or(ElectionOutcome::NotElectable)
     }
 
-    // A dead owner's TCP handshake must not occupy every forwarding worker
-    // past a range promotion. This bound also applies to tonic reconnects.
-    // Keep the caller's full reply deadline once a request may have run.
     fn peer_connect_timeout(&self, requested: Duration) -> Duration {
         if self.inventory_id.is_none() {
             return requested;
@@ -3382,9 +3111,6 @@ impl SupervisorNode {
         let timeout = reply_budget().ok_or_else(|| {
             ForwardQueryError::Connect("forward admission expired before dispatch".into())
         })?;
-        // A cached channel can reconnect inside forward_query. A unary request
-        // cannot run without its body. Keep the marker alive as long as the
-        // transport could still pull a frame, even after returning an error.
         let emitted = Arc::new(AtomicBool::new(false));
         let channel = channel.map_request(|request: http::Request<Body>| {
             let emitted = Arc::clone(&emitted);
@@ -3524,7 +3250,6 @@ impl SupervisorNode {
         {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(err)) => {
-                // Older peers still serve replication on the same channel.
                 if err.code() != tonic::Code::Unimplemented {
                     self.evict_peer_channel(addr);
                 }
@@ -3710,8 +3435,6 @@ impl SupervisorNode {
         }
     }
 
-    /// Probe only preconfigured endpoints. A legacy peer (no inventory echo)
-    /// or a different process behind a recycled DNS address cannot be admitted.
     pub(crate) async fn matches_inventory(&self, peer: &SupervisorPeer) -> bool {
         let matched = self.inventory_status(peer, false).await.is_some();
         if !matched {
@@ -3783,15 +3506,11 @@ impl Drop for SupervisorNode {
     }
 }
 
-/// Live gRPC [`ElectionTransport`] with parallel peer vote fan-out and atomic
-/// self-vote + term persistence in `bump_term`.
 struct GrpcElectionTransport {
     node: Arc<SupervisorNode>,
     handle: tokio::runtime::Handle,
     started_at: Instant,
     rpc_timeout: Duration,
-    /// Cache of concurrent fan-out results keyed by `(term, dry_run)` so a dead
-    /// primary peer never blocks asking live replicas or the witness.
     prefetched: HashMap<(u64, bool), HashMap<String, VoteDecision>>,
     bump_failed: bool,
 }
@@ -3901,16 +3620,13 @@ impl GrpcElectionTransport {
                 });
             }
             let mut map = HashMap::new();
-            let mut grants = 1usize; // self-vote
+            let mut grants = 1usize;
             while let Some(joined) = set.join_next().await {
                 if let Ok((peer_id, decision)) = joined {
                     if decision.is_granted() {
                         grants += 1;
                     }
                     map.insert(peer_id, decision);
-                    // Early-quorum short-circuit: the instant majority is reached,
-                    // abort remaining slow/dead peer tasks so a crashed primary's
-                    // TCP connect timeout never delays automatic failover.
                     if grants >= needed {
                         set.abort_all();
                         break;
@@ -3971,10 +3687,6 @@ impl ElectionTransport for GrpcElectionTransport {
         else {
             return;
         };
-        // Grant the initial supervisor writer lease BEFORE flipping
-        // `WriteGate::role` to `Primary` inside `promote_to_primary_in_process`,
-        // so the very instant callers observe `ReplicationRole::Primary`, the
-        // write gate already holds an active lease (zero post-election race).
         let deadline =
             Instant::now() + Duration::from_millis(self.node.config.lease_safety_margin_ms);
         if self.node.config.mode == SupervisorMode::ShardedCluster {
@@ -3993,9 +3705,6 @@ impl ElectionTransport for GrpcElectionTransport {
             ) else {
                 return;
             };
-            // A winning voter can have the entire log but have missed the last
-            // commit notification. Commit this term's marker before granting
-            // a lease so that the inherited catalog is materialized first.
             if self.node.inventory_id.is_some()
                 && !self
                     .handle
@@ -4020,8 +3729,6 @@ impl ElectionTransport for GrpcElectionTransport {
             tracker.lease_deadline = Some(deadline);
             tracker.cluster_lease_deadline = Some(deadline);
             tracker.ownership_epoch = tracker.ownership_epoch.saturating_add(1);
-            // Only the leader polls all peers. Time spent as a follower must
-            // not count towards the new leader's unreachable-peer deadline.
             tracker.peer_range_watermarks.clear();
             for peer in self.node.remote_peers() {
                 tracker
@@ -4073,7 +3780,6 @@ impl ElectionTransport for GrpcElectionTransport {
     }
 }
 
-/// Encode a closed-vocabulary [`SignalPlaneMessage`] into its protobuf wire shape.
 pub fn encode_signal_message(msg: &SignalPlaneMessage) -> SupervisorSignalMessage {
     match msg {
         SignalPlaneMessage::LivenessObservation(v) => SupervisorSignalMessage {
@@ -4144,8 +3850,6 @@ fn decode_load_bucket(raw: u32) -> Option<LoadBucket> {
     }
 }
 
-/// Decode a protobuf [`SupervisorSignalMessage`] back into the closed ADR 0073
-/// [`SignalPlaneMessage`] vocabulary. Unknown kinds are rejected cleanly.
 pub fn decode_signal_message(msg: &SupervisorSignalMessage) -> Option<SignalPlaneMessage> {
     match msg.kind {
         1 => {
@@ -4195,8 +3899,6 @@ pub fn decode_signal_message(msg: &SupervisorSignalMessage) -> Option<SignalPlan
     }
 }
 
-// A heartbeat can establish liveness even when the peer could not persist
-// the catalog. Only credit a proposal covered by its durable log in this term.
 fn acknowledges(
     reply: &SupervisorHeartbeatReply,
     proposal: Option<&DurableControlPlaneEntry>,
@@ -4268,7 +3970,6 @@ mod tests {
             RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("node.rdb")))
                 .unwrap();
         let store = runtime.db().store();
-        // A former replica can retain its last global cursor after redeployment.
         store
             .try_set_config_tree("replication", &crate::json!({"last_applied_lsn": 7}))
             .unwrap();
@@ -4351,7 +4052,6 @@ mod tests {
             payload: payload.clone(),
         });
         tokio::pin!(proposal);
-        // Pause polling the proposal as soon as its post-commit RPC yields.
         while leader.control_plane_commit_index() == 0 {
             tokio::select! {
                 biased;
@@ -4368,8 +4068,6 @@ mod tests {
         server.abort();
     }
 
-    /// Two of five members still reach each other. The other three can elect a
-    /// leader and replace an owner that this leader keeps alive.
     #[tokio::test]
     async fn a_leader_without_a_majority_gives_no_right_to_write() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4398,21 +4096,16 @@ mod tests {
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
         });
-        // Not the leases of the start.
         owner.tracker.lock().cluster_lease_deadline = None;
         {
             let mut tracker = leader.tracker.lock();
             tracker.is_control_leader = true;
             tracker.cluster_lease_deadline = None;
         }
-
-        // The first heartbeat brings the answer that a lease starts from.
         for _ in 0..3 {
             assert_eq!(leader.broadcast_heartbeat_once().await, 2);
             assert!(!owner.has_valid_cluster_lease());
         }
-
-        // While its own lease lasts, the leader had a majority just now.
         let lease = Instant::now() + Duration::from_secs(60);
         leader.tracker.lock().cluster_lease_deadline = Some(lease);
         assert_eq!(leader.broadcast_heartbeat_once().await, 2);
@@ -4433,8 +4126,6 @@ mod tests {
         if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
             check_inventory_during_publication().await;
         } else {
-            // The writer cannot release the lock until the RPC finishes. Keep
-            // a deadlock watchdog for this task, independent of host latency.
             PROBE_WATCHDOG
                 .scope(
                     Duration::from_secs(60),
@@ -4512,8 +4203,6 @@ mod tests {
         .with_mode(SupervisorMode::ShardedCluster);
         let node = SupervisorNode::new_data_with_inventory(runtime, cfg, Some("abc".into()));
         let timeout = Duration::from_secs(3);
-
-        // A cached channel can fail its next handshake before sending a unary request.
         let channel = Endpoint::from_shared(addr.clone()).unwrap().connect_lazy();
         node.peer_channels.lock().insert(addr.clone(), channel);
         let reset = async {
@@ -4528,8 +4217,6 @@ mod tests {
         let ((), result) = tokio::join!(reset, forward);
         assert!(matches!(result, Err(ForwardQueryError::Connect(_))));
         assert!(!node.peer_channels.lock().contains_key(&addr));
-
-        // This peer decodes the request before returning a gRPC error (no coordinator).
         let service = crate::grpc::GrpcSupervisorService::new(Arc::clone(&node));
         let server = tokio::spawn(async move {
             tonic::transport::Server::builder()
@@ -4800,7 +4487,6 @@ mod tests {
             .control_log()
             .replicate_entries(&saved.entries, 1)
             .unwrap();
-        // The candidate has the durable entry. Its commit notification was lost.
         let eligible = candidate.vote_request(vote(false)).unwrap();
         assert!(voter.handle_vote_rpc(eligible).granted);
     }
@@ -4937,10 +4623,8 @@ mod tests {
             tracker.peer_last_seen.insert("node-2".into(), same_tick);
             tracker.peer_last_seen.insert("node-3".into(), same_tick);
         }
-        // Surviving peer has not reported yet: keep full grace window.
         assert!(!node.retain_leader_contact("node-3", contact, baseline_seq));
         assert_eq!(node.tracker.lock().peer_last_seen["node-3"], same_tick);
-        // Surviving peer reports even on the same Instant tick: credit predecessor silence.
         {
             let mut tracker = node.tracker.lock();
             tracker.heartbeat_seq = 1;
@@ -4951,7 +4635,6 @@ mod tests {
         assert_eq!(node.tracker.lock().peer_last_seen["node-3"], contact);
     }
 
-    /// The leader counts a node's silence from the last answer that it got.
     #[test]
     fn a_heartbeat_that_arrives_late_gives_no_right_to_write() {
         let cfg = SupervisorConfig::from_failover_profile(
@@ -4962,7 +4645,6 @@ mod tests {
         )
         .with_mode(SupervisorMode::ShardedCluster);
         let node = SupervisorNode::new_data(RedDBRuntime::in_memory().unwrap(), cfg);
-        // Not the lease of the start.
         node.tracker.lock().cluster_lease_deadline = None;
         let may_write_after = |lease_clock_ms| {
             let answer = node.handle_heartbeat(SupervisorHeartbeatRequest {
@@ -4985,8 +4667,6 @@ mod tests {
         assert!(!may_write_after(Some(answered + 60_000)).0);
         assert!(!may_write_after(Some(1)).0, "from before a restart");
         assert!(may_write_after(Some(answered)).0);
-
-        // A leader that doesn't know the clock yet.
         node.tracker.lock().cluster_lease_deadline = None;
         assert!(may_write_after(None).0);
     }
@@ -5088,9 +4768,6 @@ mod tests {
         sup.persist_self_vote_and_term(4)
             .expect("self-vote in term 4 persists");
         assert_eq!(sup.current_term(), 4);
-
-        // A competing candidate asking for a vote in term 4 MUST be refused
-        // with `already_voted` because our durable self-vote is already on disk.
         let reply = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-b".into(),
             term: 4,
@@ -5120,9 +4797,6 @@ mod tests {
             FailoverProfile::AGGRESSIVE,
         );
         let sup = SupervisorNode::new_data(runtime.clone(), cfg);
-
-        // With an active unexpired quorum lease, a competing real RequestVote
-        // MUST be refused so a simultaneous election cannot create dual-Primary.
         runtime.renew_supervisor_lease(Instant::now() + Duration::from_secs(5));
         let refused = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-b".into(),
@@ -5133,9 +4807,6 @@ mod tests {
         });
         assert!(!refused.granted);
         assert_eq!(refused.refusal_reason, "leader_alive");
-
-        // Once the lease expires / self-fences (e.g., partition or switchover),
-        // the node resumes normal voting cleanly.
         runtime.fence_supervisor_lease_loss();
         let granted = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-b".into(),
@@ -5199,8 +4870,6 @@ mod tests {
         let witness = SupervisorNode::new_witness(dir.path(), cfg.clone()).expect("witness");
         assert!(!witness.boots_data_plane());
         assert_eq!(witness.profile(), RuntimeProfile::Witness);
-
-        // Primary heartbeat advances witness commit watermark to 42.
         let hb = witness.handle_heartbeat(SupervisorHeartbeatRequest {
             leader_id: "primary-1".into(),
             leader_addr: "http://127.0.0.1:5001".into(),
@@ -5214,13 +4883,9 @@ mod tests {
         });
         assert!(hb.accepted);
         assert_eq!(hb.peer_watermark, 42);
-
-        // Reopen witness from disk — watermark must survive restart and never regress!
         drop(witness);
         let reopened = SupervisorNode::new_witness(dir.path(), cfg).expect("reopen witness");
         assert_eq!(reopened.current_watermark(), 42);
-
-        // Lagging candidate (LSN 41 < 42) must be refused!
         let refused = reopened.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-lagging".into(),
             term: 2,
@@ -5231,8 +4896,6 @@ mod tests {
         assert!(!refused.granted);
         assert_eq!(refused.refusal_reason, "watermark_not_covered");
         assert_eq!(refused.voter_watermark, 42);
-
-        // Up-to-date candidate (LSN 42 >= 42) wins the vote!
         let granted = reopened.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-caught-up".into(),
             term: 2,
@@ -5242,8 +4905,6 @@ mod tests {
         });
         assert!(granted.granted);
         assert_eq!(granted.voter_term, 2);
-
-        // Ensure ZERO `.rdb` file was ever created in the witness state directory.
         let has_rdb = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
@@ -5318,10 +4979,6 @@ mod tests {
         );
         let sup = SupervisorNode::new_data(runtime.clone(), cfg);
         assert_eq!(runtime.current_replication_term(), 1);
-
-        // Granting a real vote in term 2 persists `last_vote_store.term = 2` AND
-        // must also advance `runtime.current_replication_term()` to 2 (regression
-        // for `adopt_term` comparing against `max(rt_term, vote_term)`).
         let reply = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-b".into(),
             term: 2,
@@ -5341,13 +4998,9 @@ mod tests {
             RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
         )
         .expect("primary runtime");
-        runtime
-            .execute_query("CREATE TABLE pv_guard (id INT)")
-            .expect("ddl");
+        runtime.exec("CREATE TABLE pv_guard (id INT)");
         for i in 1..=5 {
-            runtime
-                .execute_query(&format!("INSERT INTO pv_guard (id) VALUES ({i})"))
-                .expect("insert");
+            runtime.exec(&format!("INSERT INTO pv_guard (id) VALUES ({i})"));
         }
         let head_lsn = runtime.current_durable_logical_lsn();
         assert!(head_lsn >= 5);
@@ -5359,8 +5012,6 @@ mod tests {
             FailoverProfile::AGGRESSIVE,
         );
         let sup = SupervisorNode::new_data(runtime, cfg);
-
-        // Raft §9.6: healthy primary refuses dry-run Pre-Vote even with high LSN.
         let pre_vote = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-jittery".into(),
             term: 2,
@@ -5370,9 +5021,6 @@ mod tests {
         });
         assert!(!pre_vote.granted);
         assert_eq!(pre_vote.refusal_reason, "leader_alive");
-
-        // Raft §5.4.1: real vote from lagging candidate (`last_log_lsn < head_lsn`)
-        // MUST be refused so uncommitted/applied writes are not overwritten.
         let lagging_real_vote = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-lagging".into(),
             term: 2,
@@ -5409,16 +5057,12 @@ mod tests {
         let follower = open("follower");
         let term = leader.current_term();
         let kind = DurableControlPlaneKind::OwnershipTransition;
-
-        // Seed 3 committed entries on leader.
         for i in 1..=3u8 {
             let entry = leader.control_log().append(term, kind, vec![i]).unwrap();
             leader.control_log().commit_entry(&entry).unwrap();
         }
         let leader_reads_after_seed = leader.control_log().disk_read_count();
         let follower_reads_before = follower.control_log().disk_read_count();
-
-        // First heartbeat in `term` sends the full prefix [1, 2, 3].
         let mut full_cache = None;
         let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
         let plan1 = leader.prepare_peer_heartbeat(
@@ -5456,8 +5100,6 @@ mod tests {
 
         let follower_writes_after_sync = follower.control_log().disk_write_count();
         assert_eq!(follower_writes_after_sync, 1);
-
-        // Steady-state heartbeat sends 0 entries and performs 0 disk reads/writes on both nodes!
         for _ in 0..5 {
             let mut cache = None;
             let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
@@ -5495,8 +5137,6 @@ mod tests {
             follower_writes_after_sync,
             "steady-state heartbeats must perform 0 disk rewrites"
         );
-
-        // Append 2 new entries on leader; lagging follower must receive ONLY [4, 5].
         let e4 = leader.control_log().append(term, kind, vec![4]).unwrap();
         let e5 = leader.control_log().append(term, kind, vec![5]).unwrap();
         let mut cache = None;
@@ -5532,8 +5172,6 @@ mod tests {
             leader.control_log().entries().unwrap()
         );
         assert_eq!(follower.control_log().commit_index().unwrap(), 3);
-
-        // Leader commits up to 5 and sends commit-only 0-entry heartbeat.
         leader.control_log().commit_entry(&e4).unwrap();
         leader.control_log().commit_entry(&e5).unwrap();
         let mut cache = None;
@@ -5575,8 +5213,6 @@ mod tests {
         let leader = open("leader");
         let follower = open("follower");
         let kind = DurableControlPlaneKind::OwnershipTransition;
-
-        // Shared committed entry 1 in term 1; follower also has conflicting uncommitted [2(t1), 3(t1)].
         let e1 = leader.control_log().append(1, kind, vec![1]).unwrap();
         leader.control_log().commit_entry(&e1).unwrap();
         follower
@@ -5600,8 +5236,6 @@ mod tests {
                 1,
             )
             .unwrap();
-
-        // Leader advances to term 2 (clearing peer_control_match_index) and appends 2(t2).
         leader.adopt_term(2).unwrap();
         let e2 = leader
             .control_log()
@@ -5631,8 +5265,6 @@ mod tests {
             Some(&reply),
             true,
         );
-
-        // Simulate a gap: leader thinks follower is at 4 while follower is still at 2.
         let e3 = leader
             .control_log()
             .append(2, kind, b"new-3".to_vec())
@@ -5682,8 +5314,6 @@ mod tests {
             Some(&gap_reply),
             true,
         );
-
-        // Next heartbeat automatically falls back to full resync and converges cleanly.
         let mut cache = None;
         let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
         let catchup = leader
@@ -5697,10 +5327,6 @@ mod tests {
             follower.control_log().load_state().unwrap(),
             leader.control_log().load_state().unwrap()
         );
-
-        // Simulate a legacy managed follower that rejects delta/empty heartbeats
-        // even when caught up: after 2 rejections in the same term, leader pins
-        // that peer to full-log compatibility mode without ping-ponging.
         let legacy_reply = |accepted: bool| SupervisorHeartbeatReply {
             accepted,
             peer_term: 2,
@@ -5722,7 +5348,6 @@ mod tests {
                 Some(&legacy_reply(true)),
                 true,
             );
-
             let mut cache = None;
             let delta = leader.prepare_peer_heartbeat("legacy", 2, 0, 0, 5_000, 5, 5, &mut cache);
             assert!(delta.sent_is_delta);
@@ -5737,7 +5362,6 @@ mod tests {
                 true,
             );
         }
-        // Now pinned to full-log mode for term 2 even after accepting a full heartbeat.
         let mut cache = None;
         let pinned1 = leader.prepare_peer_heartbeat("legacy", 2, 0, 0, 5_000, 5, 5, &mut cache);
         assert!(!pinned1.sent_is_delta);
@@ -5760,7 +5384,6 @@ mod tests {
     #[test]
     fn supervisor_loop_sleep_delay_charges_sharded_cluster_ticks() {
         let interval = Duration::from_millis(200);
-        // Non-inventory ShardedCluster leader spent 100ms in quorum_grace: sleep only 100ms.
         assert_eq!(
             supervisor_loop_sleep_delay(
                 false,
@@ -5771,7 +5394,6 @@ mod tests {
             ),
             Duration::from_millis(100)
         );
-        // Follower with 15ms left before election timeout sleeps only 15ms (not 200ms).
         assert_eq!(
             supervisor_loop_sleep_delay(
                 false,
@@ -5782,7 +5404,6 @@ mod tests {
             ),
             Duration::from_millis(15)
         );
-        // PrimaryReplica non-inventory preserves legacy interval spacing.
         assert_eq!(
             supervisor_loop_sleep_delay(
                 false,
@@ -5838,8 +5459,6 @@ mod tests {
             .any(|(peer, _, _)| peer == "node-3"));
         assert!(!tracker.peer_control_match_index.contains_key("node-3"));
         drop(tracker);
-
-        // Removing a static bootstrap peer also excludes it from remote_peers and voting.
         sup.remove_dynamic_peer("node-2");
         assert!(!sup.remote_peers().iter().any(|p| p.id == "node-2"));
         assert!(!sup.is_voter("node-2"));

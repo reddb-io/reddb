@@ -1,15 +1,5 @@
-//! Light-weight feature extractors.
-//!
-//! Production-grade feature engineering lives outside this module
-//! (callers can plug arbitrary vectors into the classifier). The
-//! helpers here exist so the classifier surface tests can exercise
-//! TF-IDF-style vectors end-to-end without dragging tokeniser
-//! dependencies in.
-
 use std::collections::HashMap;
 
-/// Shared vocabulary learnt from a corpus. Incremental — new tokens
-/// allocate a fresh index on `add`.
 #[derive(Debug, Default, Clone)]
 pub struct Vocabulary {
     index: HashMap<String, usize>,
@@ -22,8 +12,6 @@ impl Vocabulary {
         Self::default()
     }
 
-    /// Register a document — increments document frequency for each
-    /// distinct token observed.
     pub fn add_document(&mut self, tokens: &[&str]) {
         let mut seen: HashMap<String, ()> = HashMap::new();
         for t in tokens {
@@ -55,9 +43,6 @@ impl Vocabulary {
     }
 }
 
-/// Build a TF-IDF vector of length `vocab.dimensions()` from a single
-/// document's tokens. Tokens not in the vocabulary are ignored
-/// (caller should have called `vocab.add_document` during training).
 pub fn tf_idf_vectorize(vocab: &Vocabulary, tokens: &[&str]) -> Vec<f32> {
     if vocab.dimensions() == 0 {
         return Vec::new();
@@ -84,9 +69,6 @@ pub fn tf_idf_vectorize(vocab: &Vocabulary, tokens: &[&str]) -> Vec<f32> {
     tf
 }
 
-/// Build a one-hot vector of length `num_classes` with 1.0 at
-/// `class` and 0.0 elsewhere. Returns an empty vector if `class`
-/// is out of range.
 pub fn one_hot(class: u32, num_classes: usize) -> Vec<f32> {
     let c = class as usize;
     if c >= num_classes {
@@ -110,7 +92,6 @@ mod tests {
         assert!(v.index_of("cat").is_some());
         assert!(v.index_of("dog").is_some());
         assert!(v.index_of("bird").is_some());
-        // DF: cat 1, dog 2, bird 1
     }
 
     #[test]

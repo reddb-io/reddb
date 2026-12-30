@@ -1,11 +1,3 @@
-//! Pure automatic regional failover decision engine and seeded multi-region
-//! deterministic fault simulator (ADR 0089 Step 5 Increment 2).
-//!
-//! Free of filesystem, clock, and network I/O so opt-in failover gating,
-//! Supervisor voting quorum checks, intersecting recovery planning, post-loss
-//! strict durability capacity checks, stale epoch fencing, and returning-owner
-//! rejoin policies execute deterministically.
-
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -19,17 +11,10 @@ use super::manual_recovery::{
 };
 use super::strict_durability::{ReplicaDescriptor, StrictQuorumError, StrictQuorumSpec};
 
-/// Minimum surviving `FullDurable` non-witness data regions required to resume
-/// strict cross-region writes after a regional outage.
 pub const MIN_SURVIVING_STRICT_DATA_REGIONS: usize = 2;
 
 const _: () = assert!(MIN_SURVIVING_STRICT_DATA_REGIONS == 2);
 
-/// Opt-in configuration governing automatic regional failover and rejoin.
-///
-/// Defaults are fail-closed per ADR 0089 and `qualification.md`: automatic
-/// regional failover is disabled outside Step 5 topologies, returning former
-/// owners never steal authority back, and post-loss strict capacity is enforced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionalFailoverConfig {
     pub automatic_regional_failover_enabled: bool,
@@ -48,7 +33,6 @@ impl Default for RegionalFailoverConfig {
 }
 
 impl RegionalFailoverConfig {
-    /// Explicit opt-in config for ADR 0089 Step 5 qualification topologies.
     pub fn enabled_for_qualification() -> Self {
         Self {
             automatic_regional_failover_enabled: true,
@@ -57,8 +41,6 @@ impl RegionalFailoverConfig {
     }
 }
 
-/// Builds the `region -> Vec<(node_id, is_witness)>` Supervisor voter map from
-/// [`MemberLayoutView`] entries (reusing [`super::failure_domain`]).
 pub fn supervisor_voters_by_region_from_members(
     members: &[MemberLayoutView],
 ) -> BTreeMap<String, Vec<(String, bool)>> {
@@ -81,29 +63,19 @@ pub fn supervisor_voters_by_region_from_members(
     by_region
 }
 
-/// Outcome of evaluating automatic regional failover for one range.
 pub type RegionalFailoverVerdict = Result<RegionalFailoverDecision, FailoverBlocked>;
 
-/// Actionable decision emitted when automatic regional failover passes gates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RegionalFailoverDecision {
-    /// Owner region failed, recovery quorum proved across surviving `FullDurable`
-    /// replicas, and post-loss strict capacity holds (`>= 2` data regions and
-    /// Supervisor voting quorum). Promote in `old_epoch + 1` and resume strict.
     PromoteAndResumeStrict {
         plan: ManualRecoveryPlan,
         new_spec_regions: BTreeSet<String>,
         fenced_old_epoch: u64,
     },
-    /// Surviving `FullDurable` non-witness data capacity fell below policy (e.g.,
-    /// 2 data regions + 1 witness after losing 1 data region). Never silently
-    /// downgrade to single-region local commits.
     HaltStrictWrites {
         reason: StrictWriteHaltReason,
         sealed_read_only_plan: Option<ManualRecoveryPlan>,
     },
-    /// Current owner region survived and enough `FullDurable` data regions remain
-    /// reachable to keep confirming strict writes without changing ownership.
     RetainOwnerAndContinueStrict {
         owner_id: String,
         owner_region: String,
@@ -111,7 +83,6 @@ pub enum RegionalFailoverDecision {
     },
 }
 
-/// Typed reason explaining why strict cross-region writes must halt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StrictWriteHaltReason {
     InsufficientSurvivingDataRegions {
@@ -137,7 +108,6 @@ impl fmt::Display for StrictWriteHaltReason {
     }
 }
 
-/// Fail-closed reason why automatic regional failover is blocked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailoverBlocked {
     DisabledByConfig,
@@ -204,15 +174,6 @@ impl fmt::Display for FailoverBlocked {
 
 impl std::error::Error for FailoverBlocked {}
 
-/// Evaluates automatic regional failover under all ADR 0089 Step 5 gates:
-/// 1. Opt-in guard (`config.automatic_regional_failover_enabled`).
-/// 2. Supervisor voting quorum over non-removed regions with `>= 1` surviving
-///    non-witness electable leader.
-/// 3. Intersecting strict recovery via [`plan_manual_strict_recovery`] (across
-///    both `current_spec` and `joint_new_spec` during membership changes)
-///    restricted to `permitted_owner_regions`.
-/// 4. Post-loss strict data-region capacity (`>= 1 + remote_write_regions_min`,
-///    at least 2 surviving `FullDurable` non-witness data regions).
 pub fn evaluate_automatic_regional_failover(
     config: &RegionalFailoverConfig,
     range_id: u64,
@@ -342,39 +303,21 @@ fn evaluate_automatic_regional_failover_inner(
     })
 }
 
-/// ADR 0089 §5 automatic-failback guard.
-///
-/// When a range or collection is governed by a regional placement/durability
-/// policy (`policy_is_regional == true`), returning former owners MUST rejoin
-/// as catching-up mirrors and NEVER trigger automatic failback — ownership
-/// moves back only via an explicit operator transfer.
 pub fn should_allow_auto_failback(policy_is_regional: bool) -> bool {
     !policy_is_regional
 }
 
-/// Actionable decision emitted by
-/// [`RegionalFailoverController::evaluate_and_plan_promotion`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FailoverDecision {
-    /// Voting quorum, strict quorum intersection, coverage proof, and
-    /// post-loss cross-region capacity all succeeded.
-    ///
-    /// When `required_sibling_donor` is `Some((donor_id, donor_lsn))`, the
-    /// selected `candidate` trails a reachable surviving sibling and MUST
-    /// complete pre-promotion sibling tail-fetch from `donor_id` through
-    /// `donor_lsn` before activating ownership in `new_epoch`.
     Promote {
         candidate: String,
         required_sibling_donor: Option<(String, u64)>,
         target_lsn: u64,
         new_epoch: u64,
     },
-    /// Strict cross-region durability cannot be maintained (e.g., 2 data
-    /// regions + 1 witness after losing 1 data region). Strict writes MUST
-    /// halt — never promote stale or single-region data.
-    Halt { reason: StrictWriteHaltReason },
-    /// Current owner region survived and sufficient `FullDurable` data
-    /// regions remain reachable to keep confirming strict writes.
+    Halt {
+        reason: StrictWriteHaltReason,
+    },
     RetainOwner {
         owner_id: String,
         owner_region: String,
@@ -382,7 +325,6 @@ pub enum FailoverDecision {
     },
 }
 
-/// Verified promotion or halt plan produced by [`RegionalFailoverController`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionalPromotionPlan {
     pub range_id: u64,
@@ -392,13 +334,6 @@ pub struct RegionalPromotionPlan {
     pub surviving_data_regions: BTreeSet<String>,
 }
 
-/// Live-ready automatic regional failover controller wrapping the pure
-/// Step 5 verification engine (ADR 0089 §5).
-///
-/// Fail-closed defaults:
-/// - `automatic_regional_failover_enabled` defaults to `false` (explicit opt-in).
-/// - `require_surviving_strict_post_loss_capacity` defaults to `true`.
-/// - Returning former owners under regional policies NEVER auto-failback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionalFailoverController {
     pub automatic_regional_failover_enabled: bool,
@@ -417,9 +352,6 @@ impl Default for RegionalFailoverController {
 }
 
 impl RegionalFailoverController {
-    /// Builds a controller from [`RegionalFailoverConfig`], preserving the
-    /// opt-in gate and post-loss strict capacity enforcement while keeping
-    /// automatic failback disabled.
     pub fn from_config(config: RegionalFailoverConfig) -> Self {
         Self {
             automatic_regional_failover_enabled: config.automatic_regional_failover_enabled,
@@ -428,13 +360,10 @@ impl RegionalFailoverController {
         }
     }
 
-    /// Explicit opt-in constructor for ADR 0089 Step 5 qualification topologies.
     pub fn enabled_for_qualification() -> Self {
         Self::from_config(RegionalFailoverConfig::enabled_for_qualification())
     }
 
-    /// Projects controller settings onto [`RegionalFailoverConfig`] with
-    /// automatic failback unconditionally disabled.
     pub fn config(&self) -> RegionalFailoverConfig {
         RegionalFailoverConfig {
             automatic_regional_failover_enabled: self.automatic_regional_failover_enabled,
@@ -444,17 +373,10 @@ impl RegionalFailoverController {
         }
     }
 
-    /// ADR 0089 §5 automatic-failback guard. Always returns `false` when
-    /// `policy_is_regional == true`.
     pub fn should_allow_auto_failback(&self, policy_is_regional: bool) -> bool {
         should_allow_auto_failback(policy_is_regional)
     }
 
-    /// Plans how a dead region returning online rejoins under ADR 0089 §5.
-    ///
-    /// When `policy_is_regional == true`, automatic failback is unconditionally
-    /// blocked and the returning former owner rejoins as a fenced, verified
-    /// catching-up mirror ([`ReturnAuthorityAction::RemainReplica`]).
     pub fn plan_returning_owner_rejoin(
         &self,
         policy_is_regional: bool,
@@ -478,10 +400,6 @@ impl RegionalFailoverController {
         Ok(plan)
     }
 
-    /// Evaluates opt-in gating, Supervisor voting quorum, strict quorum
-    /// intersection, coverage proof, pre-promotion sibling tail-fetch
-    /// requirements, and post-loss strict capacity, returning a verified
-    /// [`RegionalPromotionPlan`].
     pub fn evaluate_and_plan_promotion(
         &self,
         range_id: u64,
@@ -642,8 +560,6 @@ fn resolve_required_sibling_donor(
     None
 }
 
-/// Builds a validated post-failover [`StrictQuorumSpec`] for `promoted_node_id`
-/// preserving `remote_write_regions_min` and recomputing safe recovery quorum.
 pub fn build_post_failover_spec(
     previous_spec: &StrictQuorumSpec,
     promoted_node_id: &str,
@@ -699,8 +615,6 @@ pub fn build_post_failover_spec(
     Ok(spec)
 }
 
-/// Checks owner write admission against `request_epoch`, `local_epoch`, and
-/// the highest known cluster epoch `observed_cluster_epoch`.
 pub fn check_owner_write_epoch_fence(
     request_epoch: u64,
     local_epoch: u64,
@@ -715,7 +629,6 @@ pub fn check_owner_write_epoch_fence(
     Ok(())
 }
 
-/// Disk state presented by a returning former owner when reconnecting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReturningDiskMode {
@@ -723,7 +636,6 @@ pub enum ReturningDiskMode {
     BlankDisk,
 }
 
-/// Local durable state reported by a returning former owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReturningOwnerState {
     pub node_id: String,
@@ -735,7 +647,6 @@ pub struct ReturningOwnerState {
     pub prefix_matches_active_history: bool,
 }
 
-/// Authoritative state of the active successor currently owning the range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveSuccessorState {
     pub node_id: String,
@@ -745,7 +656,6 @@ pub struct ActiveSuccessorState {
     pub tail_hash_blake3: [u8; 32],
 }
 
-/// Reason a returning former owner requires snapshot reseed instead of WAL catch-up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReseedReason {
@@ -754,7 +664,6 @@ pub enum ReseedReason {
     DivergedTailHash,
 }
 
-/// Sync step required before a returning replica may verify parity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReturningReplicaSyncAction {
     VerifyParityOnly {
@@ -774,7 +683,6 @@ pub enum ReturningReplicaSyncAction {
     },
 }
 
-/// Authority disposition for a returning former owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReturnAuthorityAction {
@@ -782,7 +690,6 @@ pub enum ReturnAuthorityAction {
     EligibleForExplicitFailbackAfterVerification,
 }
 
-/// Complete rejoin verdict produced by [`evaluate_returning_owner_rejoin`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReturningOwnerRejoinPlan {
     pub returning_node_id: String,
@@ -796,7 +703,6 @@ pub struct ReturningOwnerRejoinPlan {
     pub authority_action: ReturnAuthorityAction,
 }
 
-/// Validation error returned by [`evaluate_returning_owner_rejoin`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReturningOwnerRejoinError {
     SameNodeIdentity {
@@ -836,12 +742,6 @@ impl fmt::Display for ReturningOwnerRejoinError {
 
 impl std::error::Error for ReturningOwnerRejoinError {}
 
-/// Evaluates how a returning former owner rejoins under ADR 0089 Step 5.
-///
-/// Always fences the stale epoch, chooses `CatchUpWal` or `ReseedSnapshot`,
-/// requires parity verification before counting toward strict data quorum, and
-/// returns [`ReturnAuthorityAction::RemainReplica`] unless
-/// `config.allow_auto_failback_on_return` is explicitly forced `true`.
 pub fn evaluate_returning_owner_rejoin(
     config: &RegionalFailoverConfig,
     returning: &ReturningOwnerState,
@@ -903,8 +803,6 @@ pub fn evaluate_returning_owner_rejoin(
     Ok(plan)
 }
 
-/// Verifies a rejoined replica matches active epoch, LSN, BLAKE3 tail hash,
-/// gap-free WAL invariant, and monotonic op-dedup floor before quorum admission.
 pub fn verify_rejoined_replica_parity(
     rejoined_epoch: u64,
     rejoined_lsn: u64,
@@ -1418,9 +1316,6 @@ mod controller_tests {
         let mut client = StaticProbeClient::new();
         client.insert_ok(make_probe("b1", "region-b", full, 2, 4, 20));
         client.insert_ok(make_probe("w1", "region-w", witness, 2, 4, 20));
-
-        // Losing owner data region A leaves voting quorum (B + witness W), yet
-        // strict cross-region durability is impossible -> MUST HALT.
         let plan_a_lost = controller
             .evaluate_and_plan_promotion(
                 5,
@@ -1447,9 +1342,6 @@ mod controller_tests {
             plan_a_lost.surviving_data_regions,
             region_set(&["region-b"])
         );
-
-        // Losing remote data region B leaves voting quorum (A + witness W), yet
-        // strict cross-region durability is impossible -> MUST HALT.
         let plan_b_lost = controller
             .evaluate_and_plan_promotion(
                 5,
@@ -1484,10 +1376,6 @@ mod controller_tests {
         let (spec, voters, mut client) = three_region_rf3_fixture();
         let all_regions = region_set(&["region-a", "region-b", "region-c"]);
         let removed = region_set(&["region-a"]);
-
-        // 1. Selecting lagging candidate C (LSN 41) requires mandatory
-        //    pre-promotion sibling tail-fetch from B (LSN 42) so committed_lsn=42
-        //    is preserved without loss.
         let plan_c = controller
             .evaluate_and_plan_promotion(
                 10,
@@ -1528,9 +1416,6 @@ mod controller_tests {
                 through_lsn: 42,
             })
         );
-
-        // 2. When permitted_owner_regions restricts ownership to region-c with
-        //    no explicit desired_candidate, controller still flags B -> C tail-fetch.
         let plan_c_policy = controller
             .evaluate_and_plan_promotion(
                 10,
@@ -1553,9 +1438,6 @@ mod controller_tests {
                 new_epoch: 4,
             }
         );
-
-        // 3. Unrestricted auto selection promotes B=42 directly with zero sibling
-        //    tail-fetch needed while preserving committed_lsn=42.
         let plan_b = controller
             .evaluate_and_plan_promotion(
                 10,
@@ -1578,8 +1460,6 @@ mod controller_tests {
                 new_epoch: 4,
             }
         );
-
-        // 4. Negative control: hiding covering sibling B blocks stale C=41.
         client.insert_err("b1", "partitioned");
         let blocked = controller
             .evaluate_and_plan_promotion(
@@ -1607,11 +1487,8 @@ mod controller_tests {
     #[test]
     fn controller_dead_region_returning_online_forbids_auto_failback() {
         let controller = RegionalFailoverController::enabled_for_qualification();
-
-        // Regional policy ALWAYS forbids automatic failback (ADR 0089 §5).
         assert!(!should_allow_auto_failback(true));
         assert!(!controller.should_allow_auto_failback(true));
-        // Single-region non-regional clusters remain unaffected.
         assert!(should_allow_auto_failback(false));
         assert!(controller.should_allow_auto_failback(false));
 

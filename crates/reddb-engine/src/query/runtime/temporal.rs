@@ -1,4 +1,3 @@
-//! Native time-bucket conversion and query-clock helpers.
 use crate::query::unified::UnifiedRecord;
 use reddb_rql::ast::Projection;
 use reddb_types::Value;
@@ -106,7 +105,6 @@ fn extract_epoch(value: &Value) -> Option<Value> {
     )))
 }
 
-/// Fixed elapsed seconds projected into the native millisecond duration.
 pub(super) fn interval_seconds(value: &Value) -> Option<Value> {
     let millis = match value {
         Value::Null => return Some(Value::Null),
@@ -128,7 +126,6 @@ pub fn time_ms_since_midnight(unix_ms: i64) -> u32 {
     unix_ms.rem_euclid(86_400_000) as u32
 }
 
-/// Zero-width buckets preserve the input timestamp, as in the native runtime.
 pub fn bucket_start_ns(bucket_ns: u64, timestamp_ns: u64) -> u64 {
     timestamp_ns
         .checked_div(bucket_ns)
@@ -136,7 +133,6 @@ pub fn bucket_start_ns(bucket_ns: u64, timestamp_ns: u64) -> u64 {
         .unwrap_or(timestamp_ns)
 }
 
-/// Typed calls accept numeric nanoseconds; legacy projection calls require a literal duration.
 pub fn time_bucket_duration(value: &Value) -> Option<u64> {
     match value {
         Value::Text(text) => reddb_types::duration::parse_duration_ns(text),
@@ -155,9 +151,6 @@ pub fn resolve_time_bucket_duration(args: &[Projection], index: usize) -> Option
     reddb_types::duration::parse_duration_ns(literal)
 }
 
-/// Preserve legacy raw-field fallback for an unresolved explicit argument.
-/// A resolved NULL/invalid value stops resolution. Callers admit source records;
-/// timestamp field names do not infer units or apply another input policy.
 pub fn resolve_time_bucket_timestamp(
     args: &[Projection],
     source: &UnifiedRecord,

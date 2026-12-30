@@ -1,11 +1,6 @@
-//! HTTP handlers for replication status and snapshot endpoints.
-
 use super::*;
 
 impl RedDBServer {
-    /// GET /replication/status
-    ///
-    /// Returns the current replication role, WAL position, and replica state.
     pub(crate) fn handle_replication_status(&self) -> HttpResponse {
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
@@ -53,19 +48,11 @@ impl RedDBServer {
             }
             crate::replication::ReplicationRole::Primary => {
                 object.insert("role".to_string(), JsonValue::String("primary".to_string()));
-                // Leader identity (issue #839). A primary is the leader of
-                // its own term, so the leader is this node. Operators read
-                // `leader` alongside `current_term` to confirm who carries
-                // the term without cross-referencing the election log.
                 object.insert("is_leader".to_string(), JsonValue::Bool(true));
                 object.insert(
                     "leader".to_string(),
                     JsonValue::String(self.runtime.node_id()),
                 );
-                // Full-resync / partial-resync counters (issue #839). The
-                // full-resync counter is the primary alert signal; the
-                // partial counter contextualises it (brief disconnects that
-                // recovered incrementally are healthy).
                 object.insert(
                     "full_resync_count".to_string(),
                     JsonValue::Number(self.runtime.replication_full_resync_count() as f64),
@@ -100,13 +87,6 @@ impl RedDBServer {
                         "replica_count".to_string(),
                         JsonValue::Number(primary.replica_count() as f64),
                     );
-                    // Per-replica lag in both LSN-offset and wall-clock
-                    // (issue #839). `lag_lsn` is the record distance from
-                    // the primary's logical head to the replica's last ack;
-                    // `lag_seconds` is the wall-clock age since the primary
-                    // last heard from the replica. The two together tell a
-                    // replica that is behind-but-pulling (high lag_lsn, low
-                    // lag_seconds) apart from one that has gone silent.
                     let head_lsn = primary.current_logical_lsn();
                     let now_ms = crate::utils::now_unix_millis() as u128;
                     let replicas = primary
@@ -227,10 +207,6 @@ impl RedDBServer {
             crate::replication::ReplicationRole::Replica { primary_addr } => {
                 object.insert("role".to_string(), JsonValue::String("replica".to_string()));
                 object.insert("is_leader".to_string(), JsonValue::Bool(false));
-                // Leader identity (issue #839). From a replica's vantage the
-                // leader is the primary it streams from; surfaced under the
-                // same `leader` key the primary uses so dashboards read one
-                // field regardless of which node they scrape.
                 object.insert(
                     "leader".to_string(),
                     JsonValue::String(primary_addr.clone()),
@@ -307,12 +283,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(object))
     }
 
-    /// `POST /admin/replication/rejoin/confirm-rewind`
-    ///
-    /// Records that an external operator/system already performed the physical
-    /// rewind required by the current rejoin plan. This does not rewind data by
-    /// itself; it only lets startup continue when the confirmation exactly
-    /// matches the plan stored on the replica.
     pub(crate) fn handle_admin_replication_confirm_rewind(&self, body: Vec<u8>) -> HttpResponse {
         if !matches!(
             self.runtime.write_gate().role(),
@@ -373,9 +343,6 @@ impl RedDBServer {
         json_response(200, value)
     }
 
-    /// POST /replication/snapshot
-    ///
-    /// Creates a snapshot suitable for bootstrapping a new replica.
     pub(crate) fn handle_replication_snapshot(&self) -> HttpResponse {
         crate::server::transport::run_use_case(
             || self.native_use_cases().create_snapshot(),
@@ -492,7 +459,6 @@ mod tests {
         )
         .expect("runtime");
         let primary = runtime.primary_replication().expect("primary replication");
-        // A primary sends the rules of its vault when it opens.
         let opened = primary.current_logical_lsn();
         primary.register_replica("slow".to_string());
         let spool = primary
@@ -520,9 +486,6 @@ mod tests {
 
     #[test]
     fn replication_status_surfaces_term_leader_watermark_and_resync_counters() {
-        // Issue #839 acceptance: the operator-facing surface carries the
-        // current term, a leader identity, the commit watermark, and the
-        // full-resync alert counter.
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_replication(ReplicationConfig::primary().with_term(7)),
         )
@@ -536,8 +499,6 @@ mod tests {
         assert!(body.contains(r#""role":"primary""#), "{body}");
         assert!(body.contains(r#""current_term":7"#), "{body}");
         assert!(body.contains(r#""is_leader":true"#), "{body}");
-        // A primary is the leader of its own term, so `leader` is this
-        // node's stable id — present and non-empty.
         assert!(body.contains(r#""leader":""#), "{body}");
         assert!(!body.contains(r#""leader":"""#), "{body}");
         assert!(body.contains(r#""commit_watermark":"#), "{body}");
@@ -650,16 +611,12 @@ mod tests {
 
     #[test]
     fn replication_status_surfaces_per_replica_lag_offset_and_wall_clock() {
-        // Issue #839 acceptance: per-replica lag in both LSN-offset and
-        // wall-clock appears in the status payload.
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
         )
         .expect("runtime");
         let primary = runtime.primary_replication().expect("primary replication");
         primary.register_replica("r1".to_string());
-        // Advance the primary head to LSN 5, tell it the replica was sent
-        // through 5 but has only acked through 2 — a 3-record offset lag.
         let spool = primary
             .logical_wal_spool
             .as_ref()
@@ -681,8 +638,6 @@ mod tests {
         assert!(body.contains(r#""id":"r1""#), "{body}");
         assert!(body.contains(r#""last_acked_lsn":2"#), "{body}");
         assert!(body.contains(r#""lag_lsn":3"#), "{body}");
-        // Wall-clock lag is surfaced as `lag_seconds`; the replica was just
-        // acked, so the value is small but the field must be present.
         assert!(body.contains(r#""lag_seconds":"#), "{body}");
     }
 

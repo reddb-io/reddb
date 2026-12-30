@@ -31,7 +31,6 @@ async function flash(image) {
   progress.hidden = true
   try {
     message('Select the Nano ESP32 in download mode.')
-    // Web Serial requires transient user activation. Ask before the first network await.
     const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303a }] })
     message('Downloading and checking RedDB Nano…')
     const [data, { ESPLoader, Transport }] = await Promise.all([download(image), import('./esptool.js')])
@@ -48,8 +47,6 @@ async function flash(image) {
       throw Error('This test image requires a board without secure boot or flash encryption. Nothing was written.')
     }
 
-    // After a chip erase the blank tail already reads as 0xff. Exclude it
-    // from compression and transfer, but verify the entire image below.
     const last = data.findLastIndex(byte => byte !== 0xff)
     if (last < 0) throw Error('Empty firmware. Nothing was written.')
     const program = data.subarray(0, Math.ceil((last + 1) / 4096) * 4096)

@@ -1,5 +1,3 @@
-//! Old versions stored the rows of a multi-row `INSERT` without column names.
-//! After an upgrade they must answer like rows that have their names.
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,7 +18,6 @@ type Caller = Option<(Option<&'static str>, &'static str)>;
 const ROWS: u64 = 40;
 const ROOT: Caller = None;
 const ANA: Caller = Some((Some("acme"), "ana"));
-/// A user without a tenant must see no row of a table with tenancy.
 const APP: Caller = Some((None, "app"));
 
 fn open(path: &Path) -> RedDBRuntime {
@@ -30,7 +27,6 @@ fn open(path: &Path) -> RedDBRuntime {
     RedDBRuntime::with_options(options).expect("runtime opens")
 }
 
-/// The answer as text, without the parts that always differ between tables.
 fn run(runtime: &RedDBRuntime, caller: Caller, sql: &str) -> String {
     struct Reset;
     impl Drop for Reset {
@@ -82,7 +78,6 @@ fn values(id: u64) -> Vec<Value> {
     ]
 }
 
-/// `old_*` holds rows without names, `new_*` the same rows from `INSERT`s.
 fn fixture(path: &Path) {
     let runtime = open(path);
     let exec = |sql: &str| {
@@ -113,13 +108,11 @@ fn fixture(path: &Path) {
                 "INSERT INTO new_{table} (id, n, c, org) VALUES ({id}, 'n{id}', {c}, '{org}')"
             ));
         }
-        // A mixed table: these rows have names in both.
         for age in ["old", "new"] {
             exec(&format!(
                 "INSERT INTO {age}_{table} (id, n, c, org) VALUES (100, 'n100', 3, 'acme')"
             ));
         }
-        // Rows from before a new column hold fewer values than the table names.
         exec(&format!("ALTER TABLE new_{table} ADD COLUMN later INTEGER"));
         exec(&format!("ALTER TABLE old_{table} ADD COLUMN later INTEGER"));
     }
@@ -224,13 +217,11 @@ fn rows_without_names_answer_like_rows_with_names() {
         }
     }
     assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
-    // The control: a user without a tenant sees nothing, a tenant its own rows.
     let count = "SELECT COUNT(*) AS q FROM old_tenant";
     assert!(run(&runtime, APP, count).contains("Integer(0)"));
     assert!(!run(&runtime, ANA, count).contains("Integer(0)"));
 }
 
-/// A masked column and a column the user may not read must stay hidden.
 #[test]
 fn masks_and_denied_columns_hold_for_rows_without_names() {
     let directory = tempfile::tempdir().expect("directory");

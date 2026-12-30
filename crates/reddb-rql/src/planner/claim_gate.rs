@@ -1,27 +1,5 @@
-//! Concurrent-claim ORDER BY index-gate (ADR 0063, #1607).
-//!
-//! ADR 0063 requires a concurrent `CLAIM` to order its candidates through a
-//! compatible index: "Without an explicit order, or with an order the planner
-//! cannot serve through an index, the statement is rejected rather than relying
-//! on physical layout, incidental scan order, or a broad write-path sort." The
-//! parser already enforces that `CLAIM LIMIT n` / `CLAIM EXACT n` carries an
-//! `ORDER BY`; this module supplies the semantic half — verifying that the
-//! ordering maps to an index on the target collection.
-//!
-//! The check is intentionally storage-agnostic: it consumes the ordered column
-//! list of every index already registered on the claim collection (looked up by
-//! the catalog-bound runtime) and reasons purely over column names. That keeps
-//! the crate graph acyclic — no `reddb-io-rql -> reddb-server` back-edge — while
-//! the runtime owns the index catalog and turns a rejection into its planner
-//! error variant.
-
 use crate::ast::{FieldRef, OrderByClause, UpdateQuery};
 
-/// The single indexable column a claim ORDER BY clause references, if any.
-///
-/// Expression sort keys (`ORDER BY <expr>`) have no single indexable column,
-/// and non-column field references (node/edge properties, node ids) are not
-/// table columns, so neither participates in the prefix check.
 fn claim_order_column(clause: &OrderByClause) -> Option<&str> {
     if clause.expr.is_some() {
         return None;
@@ -32,11 +10,6 @@ fn claim_order_column(clause: &OrderByClause) -> Option<&str> {
     }
 }
 
-/// The user-facing ORDER BY columns a claim needs an index to serve.
-///
-/// The implicit `rid` tie-breaker the parser appends is the model's stable
-/// claim identity (ADR 0063) — it is intrinsically ordered and always
-/// available, so it is never index-gated and is filtered out here.
 pub fn claim_order_columns(query: &UpdateQuery) -> Vec<String> {
     query
         .order_by
@@ -47,14 +20,6 @@ pub fn claim_order_columns(query: &UpdateQuery) -> Vec<String> {
         .collect()
 }
 
-/// Whether some index in `available_indexes` (each an ordered column list)
-/// covers `order_columns` as a leading prefix.
-///
-/// A compatible index covers the ORDER BY when the ordered claim columns are a
-/// prefix of the index's columns — a single-column index on `col` covers
-/// `ORDER BY col`, and a compound `(col_a, col_b)` index covers both
-/// `ORDER BY col_a` and `ORDER BY col_a, col_b`. Column matching is
-/// case-insensitive, matching the rest of the planner.
 pub fn claim_order_is_index_backed(
     order_columns: &[String],
     available_indexes: &[Vec<String>],
@@ -71,14 +36,6 @@ pub fn claim_order_is_index_backed(
     })
 }
 
-/// Reject a concurrent `CLAIM ... ORDER BY` whose ordering cannot be served by
-/// any compatible index on the target collection (ADR 0063).
-///
-/// `available_indexes` is the ordered column list of every index registered on
-/// the claim collection. Returns `Ok(())` when the statement carries no claim,
-/// orders only by the intrinsic claim identity, or a compatible index exists;
-/// otherwise returns an error message naming the uncovered ORDER BY column(s)
-/// so the operator knows which index to create.
 pub fn check_claim_order_by_index_gate(
     query: &UpdateQuery,
     available_indexes: &[Vec<String>],
@@ -157,15 +114,12 @@ mod tests {
             "UPDATE tasks SET status = 'claimed' WHERE status = 'ready' \
              CLAIM LIMIT 1 ORDER BY rank ASC",
         );
-        // A compound `(rank, created_at)` index still covers `ORDER BY rank`.
         let indexes = vec![vec!["rank".to_string(), "created_at".to_string()]];
         assert!(check_claim_order_by_index_gate(&query, &indexes).is_ok());
     }
 
     #[test]
     fn implicit_rid_tiebreaker_is_not_index_gated() {
-        // The parser appends `rid` as the stable claim-identity tie-breaker;
-        // ordering only by `rid` needs no secondary index.
         let query = update_query(
             "UPDATE tasks SET status = 'claimed' WHERE status = 'ready' \
              CLAIM LIMIT 1 ORDER BY rid ASC",

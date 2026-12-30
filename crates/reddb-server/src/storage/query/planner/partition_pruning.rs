@@ -1,56 +1,22 @@
-//! Partition pruning — given a table's partition spec, a list of
-//! child partitions with their bounds, and a simplified view of the
-//! WHERE clause, return the subset of partitions that can possibly
-//! contain rows matching the filter.
-//!
-//! This module is deliberately decoupled from the full planner AST:
-//! callers distill the relevant WHERE fragment into a [`PrunePredicate`]
-//! tree before invoking the pruner. That keeps this unit-testable
-//! end-to-end without dragging half the query engine into the test
-//! binary, and lets three different entry points (hypertable router,
-//! classic `PARTITION BY`, projection dispatcher) share the same
-//! pruning rules.
-//!
-//! **Pruning rules**
-//!
-//! * RANGE: keep a child when its `[low, high)` interval overlaps the
-//!   predicate's derived interval on the partition key column.
-//! * LIST: keep a child when its literal values intersect the
-//!   predicate's allowed set.
-//! * HASH: only equality predicates on the key are actionable —
-//!   otherwise every child is kept (nothing to prune safely).
-//!
-//! When the predicate references columns other than the partition
-//! key, the pruner is **conservative**: it keeps every child. That
-//! preserves correctness at the cost of missing some opportunities —
-//! exactly the Timescale / Postgres contract.
-
 use std::ops::Bound;
 
 use reddb_wire::routing::{hash_shard_key_to_slot, HASH_SLOT_COUNT};
 
 use crate::cluster::partitioning::hash_slot_to_bucket;
 
-/// Simplified predicate tree the planner hands to the pruner. Only
-/// the shapes we can actually act on are named; anything else the
-/// planner tags `Opaque`, which keeps every partition.
 #[derive(Debug, Clone)]
 pub enum PrunePredicate {
     And(Vec<PrunePredicate>),
     Or(Vec<PrunePredicate>),
-    /// `column op value`.
     Compare {
         column: String,
         op: PruneOp,
         value: PruneValue,
     },
-    /// `column IN (v1, v2, …)`.
     In {
         column: String,
         values: Vec<PruneValue>,
     },
-    /// Something we can't interpret. Acts as "every row possibly
-    /// matches" for pruning purposes.
     Opaque,
 }
 
@@ -64,10 +30,6 @@ pub enum PruneOp {
     NotEq,
 }
 
-/// Minimal typed value compared with bounds. Keeping it tiny and
-/// comparable in-crate avoids wiring against the massive `Value`
-/// enum from schema layer — callers lower their storage value to
-/// one of these variants before calling the pruner.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PruneValue {
     Int(i64),
@@ -91,8 +53,6 @@ impl PartialOrd for PruneValue {
     }
 }
 
-/// Partitioning strategy (mirrors `storage::query::PartitionKind` but
-/// kept local so this module has no upstream AST dependency).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PruneKind {
     Range,
@@ -100,32 +60,25 @@ pub enum PruneKind {
     Hash,
 }
 
-/// Spec + key column name. Hash prunes need a modulus count that
-/// matches the catalog — the pruner stores it as metadata only.
 #[derive(Debug, Clone)]
 pub struct PrunePartitioning {
     pub kind: PruneKind,
     pub column: String,
 }
 
-/// Bounds of a single RANGE child.
 #[derive(Debug, Clone)]
 pub struct RangeChild {
     pub name: String,
-    /// `None` on either side means "unbounded".
     pub low: Option<PruneValue>,
     pub high_exclusive: Option<PruneValue>,
 }
 
-/// A single LIST child that holds one or more literal values.
 #[derive(Debug, Clone)]
 pub struct ListChild {
     pub name: String,
     pub values: Vec<PruneValue>,
 }
 
-/// A single HASH child — `remainder` is the residue this partition
-/// owns, `modulus` is the global modulus.
 #[derive(Debug, Clone)]
 pub struct HashChild {
     pub name: String,
@@ -133,8 +86,6 @@ pub struct HashChild {
     pub remainder: u32,
 }
 
-/// The pruner's output: the subset of child names that cannot be
-/// proven to miss every matching row. Ordering mirrors the input.
 pub fn prune_range(
     partitioning: &PrunePartitioning,
     children: &[RangeChild],
@@ -185,18 +136,10 @@ pub fn prune_hash(
         .collect()
 }
 
-// -------------------------------------------------------------------------
-// Interval derivation (RANGE pruning)
-// -------------------------------------------------------------------------
-
-/// Closed/open interval on the partition key derived from the
-/// predicate. `low` uses `Bound::Included/Excluded` semantics.
 #[derive(Debug, Clone)]
 struct Interval {
     low: Bound<PruneValue>,
     high: Bound<PruneValue>,
-    /// A `NotEq(val)` hole — pruner ignores for RANGE (holes rarely
-    /// eliminate chunks) but LIST pruning uses the allowed set.
     _holes: Vec<PruneValue>,
 }
 
@@ -274,8 +217,6 @@ fn derive_interval(predicate: &PrunePredicate, column: &str) -> Interval {
             acc
         }
         PrunePredicate::Or(children) => {
-            // Conservative: union of child intervals. If any child is
-            // unbounded or opaque, the union is unbounded.
             let mut min: Option<Bound<PruneValue>> = None;
             let mut max: Option<Bound<PruneValue>> = None;
             for child in children {
@@ -398,8 +339,6 @@ fn tighter_high(a: &Bound<PruneValue>, b: &Bound<PruneValue>) -> Bound<PruneValu
 }
 
 fn child_range_overlaps(child: &RangeChild, interval: &Interval) -> bool {
-    // Child `[low, high_exclusive)` vs interval `[i.low, i.high]`.
-    // Conservatively report overlap whenever either side is unknown.
     let child_low_ok = match &interval.high {
         Bound::Unbounded => true,
         Bound::Included(upper) => match &child.low {
@@ -425,10 +364,6 @@ fn child_range_overlaps(child: &RangeChild, interval: &Interval) -> bool {
     child_low_ok && child_high_ok
 }
 
-// -------------------------------------------------------------------------
-// LIST pruning
-// -------------------------------------------------------------------------
-
 enum AllowedSet {
     Any,
     Only(Vec<PruneValue>),
@@ -445,7 +380,6 @@ fn derive_allowed_set(predicate: &PrunePredicate, column: &str) -> AllowedSet {
             AllowedSet::Only(values.clone())
         }
         PrunePredicate::And(children) => {
-            // AND tightens: start with Any, intersect as we go.
             let mut acc: Option<Vec<PruneValue>> = None;
             for child in children {
                 match derive_allowed_set(child, column) {
@@ -464,7 +398,6 @@ fn derive_allowed_set(predicate: &PrunePredicate, column: &str) -> AllowedSet {
             acc.map(AllowedSet::Only).unwrap_or(AllowedSet::Any)
         }
         PrunePredicate::Or(children) => {
-            // OR widens: union. Any opaque child makes the set Any.
             let mut merged: Vec<PruneValue> = Vec::new();
             for child in children {
                 match derive_allowed_set(child, column) {
@@ -483,10 +416,6 @@ fn derive_allowed_set(predicate: &PrunePredicate, column: &str) -> AllowedSet {
         _ => AllowedSet::Any,
     }
 }
-
-// -------------------------------------------------------------------------
-// HASH pruning
-// -------------------------------------------------------------------------
 
 fn derive_single_eq(predicate: &PrunePredicate, column: &str) -> Option<PruneValue> {
     match predicate {
@@ -507,11 +436,6 @@ fn derive_single_eq(predicate: &PrunePredicate, column: &str) -> Option<PruneVal
     }
 }
 
-/// Canonical shard-key byte encoding matching
-/// `cluster::live_coordinator::value_to_shard_key_bytes`.
-///
-/// Non-finite floats (`NaN`, `±inf`) return `None` so hash pruning falls back
-/// conservatively to keeping every child partition.
 fn prune_value_shard_key_bytes(value: &PruneValue) -> Option<Vec<u8>> {
     match value {
         PruneValue::Int(i) => Some(i.to_string().into_bytes()),
@@ -531,7 +455,6 @@ fn prune_value_shard_key_bytes(value: &PruneValue) -> Option<Vec<u8>> {
     }
 }
 
-/// Map a [`PruneValue`] onto the canonical `0..16_384` BLAKE3 hash-slot ring.
 fn hash_prune_value_slot(value: &PruneValue) -> Option<u16> {
     let bytes = prune_value_shard_key_bytes(value)?;
     let slot = hash_shard_key_to_slot(&bytes);
@@ -685,7 +608,6 @@ mod tests {
             values: vec![pint(50), pint(250)],
         };
         let kept = prune_range(&spec_range(), &children, &pred);
-        // Conservative: covers [50, 250] so touches c0, c1, c2.
         assert_eq!(kept, vec!["c0", "c1", "c2"]);
     }
 
@@ -849,7 +771,6 @@ mod tests {
             },
         ]);
         let kept = prune_range(&spec_range(), &children, &pred);
-        // Conservative OR widens to [50, 250] → touches all 3 chunks.
         assert_eq!(kept, vec!["c0", "c1", "c2"]);
     }
 
@@ -892,8 +813,6 @@ mod tests {
                 );
             }
         }
-
-        // Canonical byte encoding matches decimal/utf8/bool forms and normalizes -0.0 -> 0.0.
         assert_eq!(
             prune_value_shard_key_bytes(&PruneValue::Int(42)),
             Some(b"42".to_vec())
@@ -930,8 +849,6 @@ mod tests {
             prune_value_shard_key_bytes(&PruneValue::Float(f64::INFINITY)),
             None
         );
-
-        // Non-finite float predicates conservatively keep all children.
         let children = vec![
             HashChild {
                 name: "h0".to_owned(),
@@ -952,8 +869,6 @@ mod tests {
             };
             assert_eq!(prune_hash(&spec_hash(), &children, &pred), vec!["h0", "h1"]);
         }
-
-        // Modulus above 16_384 falls back cleanly to `slot % modulus` without panicking.
         let slot_for_42 = hash_shard_key_to_slot(b"42");
         let wide_modulus = u32::from(HASH_SLOT_COUNT) + 100;
         let wide_children = vec![
@@ -1085,8 +1000,6 @@ mod tests {
                 "prune_hash diverged from PartitionCatalog::prune_for_query for {value:?}"
             );
         }
-
-        // -0.0 and 0.0 must select the exact same partition as Int(0).
         let zero_int = prune_hash(
             &spec_hash(),
             &children,

@@ -1,16 +1,8 @@
-//! Tiny hex encoder used wherever a byte slice needs to be rendered
-//! as a hex string. Centralised so the same `bytes.iter().map(|b|
-//! format!("{:02x}", b)).collect()` doesn't get re-typed across the
-//! crate.
-
-/// Encode `bytes` as a lowercase hex string.
 #[inline]
 pub fn to_hex(bytes: &[u8]) -> String {
     reddb_types::encoding::hex::encode(bytes)
 }
 
-/// Encode the first `n` bytes (or fewer) as lowercase hex. Useful
-/// for short identifiers like `bearer:<sha256-prefix>` labels.
 #[inline]
 pub fn to_hex_prefix(bytes: &[u8], n: usize) -> String {
     to_hex(&bytes[..n.min(bytes.len())])

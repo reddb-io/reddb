@@ -1,23 +1,5 @@
-//! Shared-memory file contract.
-//!
-//! The server owns provisioning policy and owner-pid recovery decisions.
-//! This crate owns the path contract in `layout::shm_path`, the binary header,
-//! and the file operations that preserve it.
-//!
-//! ## Binary layout (v1, little-endian, 64-byte fixed header)
-//!
-//! ```text
-//! offset size field             notes
-//!      0    8 magic             ASCII "RDBSHM01"
-//!      8    4 version           u32 = 1
-//!     12    4 owner_pid         u32, host pid of the writer that holds the lease
-//!     16    8 generation        u64, bumped on every owner takeover or heal
-//!     24    8 reader_count      u64, count of attached embedded readers
-//!     32    8 last_heartbeat_ms u64, owner heartbeat in unix-ms
-//!     40   16 reserved          zeroed, room for v2 fields
-//!     56    8 checksum          checksum fold of bytes [0..56)
-//! ```
-
+#[allow(unused_imports)]
+use crate::layout::shm_path;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 

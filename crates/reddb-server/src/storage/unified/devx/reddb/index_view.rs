@@ -1,5 +1,3 @@
-//! The index entries of the catalog, without a walk over any collection.
-
 use super::*;
 
 #[derive(Default)]
@@ -20,9 +18,6 @@ impl IndexView {
     }
 }
 
-/// The view follows from the stored document and the pages that the file header
-/// names with their checksums. So it holds until one of the two changes, and
-/// nobody has to say when it is out of date.
 struct KeptView {
     document: Arc<str>,
     header: Option<PhysicalFileHeader>,
@@ -47,8 +42,6 @@ impl IndexViewCache {
 }
 
 impl RedDB {
-    /// What the planner asks for each statement. It parses the stored document
-    /// only after a change.
     pub(crate) fn index_view(&self) -> Arc<IndexView> {
         if self.options.mode != StorageMode::Persistent || self.path().is_none() {
             return Arc::default();
@@ -64,7 +57,6 @@ impl RedDB {
     }
 
     fn kept_index_view(&self) -> Option<Arc<IndexView>> {
-        // Document and header must be of the same moment.
         let _publication = self.store.vault_publication_lock.lock();
         let document = self.internal_metadata_document().ok()??;
         let header = self.store.physical_file_header();
@@ -80,8 +72,6 @@ impl RedDB {
         Some(view)
     }
 
-    /// `None` if the view also depends on the rows, or on a page that could not
-    /// be read this time.
     fn lasting_index_view(
         &self,
         document: &str,
@@ -106,8 +96,6 @@ impl RedDB {
         })
     }
 
-    /// The model of one collection: the declared one, otherwise the one its
-    /// entities show. `None` if there is no collection of exactly this name.
     pub(crate) fn collection_model(&self, name: &str) -> Option<CollectionModel> {
         let manager = self
             .store
@@ -239,7 +227,6 @@ mod tests {
                 &[&format!("INSERT INTO large (id) VALUES ({id})")],
             );
         }
-        // The first one may still fill the caches of a new database.
         run(&runtime, &["SELECT * FROM small WHERE name LIKE 'b%'"]);
         for sql in [
             "SELECT * FROM small WHERE name LIKE 'a%'",

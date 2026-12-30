@@ -1,42 +1,24 @@
-//! Connection-string parser. Delegates to [`reddb_wire`], the
-//! canonical workspace parser, and maps its errors onto the driver's
-//! public error vocabulary.
-
 use reddb_wire::{parse as wire_parse, ConnectionTarget, ParseErrorKind};
 
 use crate::error::{ClientError, ErrorCode, Result};
 
-/// Parse a connection URI. Pure function, no side effects.
 pub fn parse(uri: &str) -> Result<ConnectionTarget> {
     let target = wire_parse(uri).map_err(|e| match e.kind {
         ParseErrorKind::Empty => ClientError::new(ErrorCode::InvalidUri, e.message),
         ParseErrorKind::InvalidUri => ClientError::new(ErrorCode::InvalidUri, e.message),
         ParseErrorKind::UnsupportedScheme => {
-            // `e.message` is `"unsupported scheme: <scheme>"`; fall
-            // back to the helper for the canonical wording.
             let scheme = e
                 .message
                 .strip_prefix("unsupported scheme: ")
                 .unwrap_or(&e.message);
             ClientError::unsupported_scheme(scheme)
         }
-        ParseErrorKind::LimitExceeded => {
-            // DoS guardrails added in #90 (max URI bytes, max query
-            // params, max cluster hosts). Surface as InvalidUri with
-            // the structured message intact.
-            ClientError::new(ErrorCode::InvalidUri, e.message)
-        }
+        ParseErrorKind::LimitExceeded => ClientError::new(ErrorCode::InvalidUri, e.message),
     })?;
     reject_unusable_redwire_userinfo(uri, &target)?;
     Ok(target)
 }
 
-/// `ConnectionTarget::RedWire` carries no auth, and the transport connects
-/// with [`Auth::Anonymous`]. Credentials in the URI would therefore be
-/// dropped on the floor and the connection would proceed as an anonymous
-/// principal — a silent privilege downgrade. Refuse instead. RedWire SCRAM
-/// auth is sequenced separately in Spec #2112; when it lands, this guard is
-/// what has to be replaced with real credential plumbing.
 fn reject_unusable_redwire_userinfo(uri: &str, target: &ConnectionTarget) -> Result<()> {
     if !matches!(target, ConnectionTarget::RedWire { .. }) {
         return Ok(());
@@ -45,7 +27,6 @@ fn reject_unusable_redwire_userinfo(uri: &str, target: &ConnectionTarget) -> Res
         .map(|spec| !matches!(spec.auth, reddb_wire::ConnectionAuth::Anonymous))
         .unwrap_or(false);
     if carries_userinfo {
-        // The message must not echo the URI — it holds the secret.
         return Err(ClientError::new(
             ErrorCode::InvalidUri,
             "red:// and reds:// do not carry credentials yet; the userinfo in \

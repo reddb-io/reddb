@@ -1,6 +1,3 @@
-//! Optional second pass over a cited factual ASK. No planner observations enter
-//! the evidence set. A review row must be read again as the caller and cited.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -48,8 +45,6 @@ impl Review<'_> {
         urns: &mut Vec<String>,
     ) -> RedDBResult<Option<Value>> {
         let mode = self.runtime.config_string("ai.ask.evidence_review", "off");
-        // Never send rows to another provider for a decision. An existing
-        // out-of-range marker must not become valid when we append sources.
         if !matches!(mode.as_str(), "chat" | "systemone")
             || (mode == "systemone" && draft.provider != AiProvider::OpenRouter)
             || draft.answer.trim().is_empty()
@@ -146,7 +141,6 @@ impl Session<'_, '_> {
                 let result = review
                     .runtime
                     .execute_planner_candidate(review.scope, &sql, &[]);
-                // No raw database errors, query plans or failed results become sources.
                 let records = result.as_ref().ok().map(|r| r.result.records.as_slice());
                 evidence.add_read(
                     span,
@@ -208,8 +202,6 @@ impl Session<'_, '_> {
         };
         Ok(revise(&self.draft.answer, &reply, evidence, original))
     }
-    /// Even a discarded or invalid review counts against the same tenant and
-    /// is included in the reported synthesis cost. Charge before parsing.
     fn ask(&mut self, prompt: String, score: bool) -> RedDBResult<Option<Value>> {
         let r = self.review;
         let now = ask_cost_guard_now();
@@ -232,8 +224,6 @@ impl Session<'_, '_> {
         }
         let provider = &self.draft.provider;
         crate::runtime::ai::provider_gate::enforce(r.runtime, provider)?;
-        // Optional work never displaces the cited answer. System One scores
-        // supplied alternatives and has no generated completion to reserve.
         let model = if score { JEV } else { r.model };
         let output = if score {
             0
@@ -315,8 +305,6 @@ impl Session<'_, '_> {
     }
 }
 
-// The endpoint is reachable only on the already selected, gated OpenRouter
-// connection. No extra provider, fallback credentials or environment key.
 fn systemone(transport: AiTransport, connection: AiConnection, prompt: String) -> Option<String> {
     let url = format!("{}/systemone", connection.api_base.trim_end_matches('/'));
     let mut request = AiHttpRequest::post_json("openrouter", url, prompt).model(JEV);
@@ -415,8 +403,6 @@ fn read_spec<'a>(item: &'a Value, question: &str) -> Option<(&'a str, String)> {
     .then_some((span, candidate.rql))
 }
 
-// RQL permits projections without a source (implicit ANY). A column named
-// FROM, a string literal or a nested SELECT cannot supply the outer source.
 fn has_outer_from(sql: &str) -> bool {
     use reddb_rql::{Lexer, Token};
 
@@ -440,8 +426,6 @@ fn has_outer_from(sql: &str) -> bool {
     false
 }
 
-// The in-house JSON integer accessor accepts fractions by truncating them.
-// Never let the model turn 1.5 into a reference to row 1.
 fn index(value: &Value, len: usize) -> Option<usize> {
     let n = value.as_f64()?;
     (n >= 1.0 && n <= len as f64 && n.fract() == 0.0).then(|| n as usize - 1)
@@ -453,8 +437,6 @@ struct Revision {
     extra: Vec<Value>,
 }
 
-/// Only the server writes citation markers. Assign a stable, dense number on
-/// first use so that unreferenced rows never leave the review.
 fn revise(draft: &str, reply: &Value, evidence: &Evidence, original: usize) -> Option<Revision> {
     let mut lines: Vec<_> = draft.split('\n').map(str::to_owned).collect();
     let line_count = lines.len();
@@ -535,8 +517,6 @@ fn revise(draft: &str, reply: &Value, evidence: &Evidence, original: usize) -> O
     })
 }
 
-// Fixed decision questions only. Jev can prioritize a row or an assertion,
-// never supply SQL, prose or a reference outside the supplied data.
 const SCORE_LIMIT: usize = 16;
 
 fn scoring_request(question: &str, draft: &str, rows: &[Value]) -> Value {

@@ -1,5 +1,3 @@
-//! Native migration execution: CREATE / APPLY / ROLLBACK / EXPLAIN MIGRATION
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,8 +27,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// The statements of a migration body. A `;` inside a text, a quoted name or a
-/// comment ends none (B-649).
 fn split_statements(body: &str) -> Vec<&str> {
     let mut statements = Vec::new();
     let mut start = 0;
@@ -50,7 +46,6 @@ fn split_statements(body: &str) -> Vec<&str> {
                 has_token = false;
             }
             Ok(_) => has_token = true,
-            // Bodies stored before B-649 can have lost the quote in a text.
             Err(_) => {
                 let rest = body[start..].split(';').map(str::trim);
                 statements.extend(rest.filter(|statement| !statement.is_empty()));
@@ -102,34 +97,24 @@ fn migration_author(rt: &RedDBRuntime) -> Author {
     Author { name, email }
 }
 
-/// The field of a migration that names its [`Creator`].
 const CREATED_BY: &str = "created_by";
 
-/// The user who stored a migration. It runs with the rights of that user, not
-/// with those of the administrator who applies it.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct Creator {
     tenant: Option<String>,
     user: String,
-    /// A login, such as an API key, can have a lower role than its user.
     role: Role,
-    /// When the account was made: a later one can have the same name. `None`:
-    /// the login came from another service and has no account here.
     account: Option<u64>,
 }
 
-/// With whose rights a stored migration runs.
 #[derive(Debug)]
 enum Rights {
     Creator(UserId, Role),
-    /// Those of the caller: the login is off, or the caller is the server.
     Caller,
-    /// Nobody knows who stored it. An administrator has to name it.
     CallerIfNamed,
 }
 
 impl Creator {
-    /// The user of the running statement. `None`: a call without a login.
     fn current(rt: &RedDBRuntime) -> Option<Self> {
         let (_, role) = current_auth_identity()?;
         let id = current_auth_principal()?;
@@ -141,13 +126,10 @@ impl Creator {
         })
     }
 
-    /// When the account of `id` was made, if there is one.
     fn account(rt: &RedDBRuntime, id: &UserId) -> Option<u64> {
         let user = rt
             .auth_store()?
             .get_user(id.tenant.as_deref(), &id.username)?;
-        // An account always has a number, so that it is never taken for a login
-        // of another service.
         Some(u64::try_from(user.created_at).unwrap_or(u64::MAX))
     }
 
@@ -155,11 +137,8 @@ impl Creator {
         UserId::from_parts(self.tenant.as_deref(), &self.user)
     }
 
-    /// The role that the creator had and still has.
     fn rights(&self, rt: &RedDBRuntime, name: &str) -> RedDBResult<Rights> {
         let id = self.id();
-        // A server that doesn't save its users makes the account of the caller
-        // again at every start.
         let caller =
             current_auth_identity().filter(|_| current_auth_principal() == Some(id.clone()));
         if let Some((_, role)) = caller {
@@ -184,7 +163,6 @@ impl Creator {
     }
 }
 
-/// With whose rights the migration with these fields runs.
 fn rights_of(rt: &RedDBRuntime, name: &str, fields: &Fields) -> RedDBResult<Rights> {
     if !rt.auth_store().is_some_and(|users| users.is_enabled()) {
         return Ok(Rights::Caller);
@@ -197,13 +175,11 @@ fn rights_of(rt: &RedDBRuntime, name: &str, fields: &Fields) -> RedDBResult<Righ
                 ))
             })?
             .rights(rt, name),
-        // Up to v1.62.26 no migration named its creator.
         _ if current_auth_identity().is_some() => Ok(Rights::CallerIfNamed),
         _ => Ok(Rights::Caller),
     }
 }
 
-/// Everything that makes the statements of a migration run as its creator.
 struct CreatorScope {
     _session: SessionTenantGuard,
     _scope: ScopeOverrideGuard,
@@ -211,8 +187,6 @@ struct CreatorScope {
 }
 
 impl CreatorScope {
-    /// The tenant is the one that the administrator chose, if the creator may
-    /// choose it too, or else the creator's own.
     fn enter(rt: &RedDBRuntime, creator: UserId, role: Role) -> RedDBResult<Self> {
         let chosen = current_tenant();
         let own = creator.tenant.clone();
@@ -220,7 +194,6 @@ impl CreatorScope {
         if chosen.is_some() {
             rt.check_set_tenant_privilege(chosen.as_deref())?;
         }
-        // The name and the role in a `WITHIN` are those of the administrator.
         let scope = ScopeOverride {
             tenant: match &own {
                 Some(tenant) => FieldOverride::Set(tenant.clone()),
@@ -252,9 +225,8 @@ fn insert_meta_row(
                     row_id: 0,
                 },
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(fields)),
-                    schema: None,
+                    ..Default::default()
                 }),
             ),
         )
@@ -271,8 +243,6 @@ fn is_applied(fields: &Fields) -> bool {
     field_text(fields, "status") == Some("applied")
 }
 
-/// Current rows of a migration collection, oldest first. A checkpoint moves
-/// rows to disk, so the ones in memory are not enough.
 fn meta_rows(store: &UnifiedStore, collection: &str) -> RedDBResult<Vec<(UnifiedEntity, Fields)>> {
     let Some(manager) = store.get_collection(collection) else {
         return Ok(Vec::new());
@@ -292,10 +262,6 @@ fn meta_rows(store: &UnifiedStore, collection: &str) -> RedDBResult<Vec<(Unified
     Ok(rows)
 }
 
-/// Find a migration row by name. Returns the entity and its named fields.
-///
-/// v1.61.0 to v1.62.23 didn't see rows on disk, so they could store the same
-/// name twice. The applied one counts: applying it again could change data.
 fn find_migration(
     store: &UnifiedStore,
     name: &str,
@@ -306,7 +272,6 @@ fn find_migration(
         .max_by_key(|(_, fields)| is_applied(fields)))
 }
 
-/// Set fields of an existing migration row (by name).
 fn update_migration<const N: usize>(
     store: &UnifiedStore,
     name: &str,
@@ -321,11 +286,9 @@ fn update_migration<const N: usize>(
         fields.insert(key.to_string(), value);
     }
     entity.data = EntityData::Row(RowData {
-        columns: Vec::new(),
         named: Some(Box::new(fields)),
-        schema: None,
+        ..Default::default()
     });
-    // The log has to know too, or a crash brings back the old row.
     let _publication = store.vault_publication_lock.lock();
     manager
         .update(entity.clone())
@@ -335,13 +298,6 @@ fn update_migration<const N: usize>(
         .map_err(|e| RedDBError::Internal(e.to_string()))
 }
 
-/// Record that a migration was applied or rolled back.
-///
-/// The changes reach the disk before the record, so a crash can't leave a
-/// migration marked as applied without them. The record is on disk before the
-/// answer, so a crash can't make an applied migration run twice. A server with
-/// delayed durability needs both syncs: it answers before its log is on disk,
-/// and rows and migration records can be in different log files.
 fn record_outcome<const N: usize>(
     store: &UnifiedStore,
     name: &str,
@@ -357,7 +313,6 @@ fn record_outcome<const N: usize>(
     sync()
 }
 
-/// Load all dependency edges from red.migration.dependencies.
 fn load_all_edges(store: &UnifiedStore) -> RedDBResult<Vec<(String, String)>> {
     Ok(meta_rows(store, mc::MIGRATION_DEPS)?
         .iter()
@@ -371,7 +326,6 @@ fn load_all_edges(store: &UnifiedStore) -> RedDBResult<Vec<(String, String)>> {
 }
 
 impl RedDBRuntime {
-    /// CREATE MIGRATION — register a migration definition with status=pending.
     pub fn execute_create_migration(
         &self,
         raw_query: &str,
@@ -395,8 +349,6 @@ impl RedDBRuntime {
                 )));
             }
         }
-
-        // Cycle detection: check that adding name → dep edges wouldn't create a cycle.
         let existing_edges = load_all_edges(store)?;
         for dep in &q.depends_on {
             if migration_graph::would_create_cycle(&existing_edges, q.name.as_str(), dep) {
@@ -451,8 +403,6 @@ impl RedDBRuntime {
             dep_fields.insert("inferred".to_string(), Value::Boolean(false));
             insert_meta_row(store, mc::MIGRATION_DEPS, dep_fields)?;
         }
-
-        // Auto-infer additional dependency edges from static analysis of the body.
         let existing_migrations: Vec<(String, String)> = meta_rows(store, mc::MIGRATIONS)?
             .iter()
             .filter_map(|(_, fields)| {
@@ -471,9 +421,8 @@ impl RedDBRuntime {
         );
         for (_, dep) in inferred_edges {
             if explicit_deps.contains(&dep) {
-                continue; // already stored as explicit
+                continue;
             }
-            // Only store if it wouldn't create a cycle (re-check with updated edge set).
             let current_edges = load_all_edges(store)?;
             if !migration_graph::would_create_cycle(&current_edges, q.name.as_str(), &dep) {
                 let mut dep_fields: HashMap<String, Value> = HashMap::new();
@@ -491,17 +440,14 @@ impl RedDBRuntime {
         ))
     }
 
-    /// APPLY MIGRATION name [FOR TENANT id] | APPLY MIGRATION * [FOR TENANT id]
     pub fn execute_apply_migration(
         &self,
         raw_query: &str,
         q: &ApplyMigrationQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        // FOR TENANT * fans out to every known tenant.
         if q.for_tenant.as_deref() == Some("*") {
             return self.apply_migration_all_tenants(raw_query, q);
         }
-        // FOR TENANT <specific_id>: set tenant context for this apply.
         let _tenant = q
             .for_tenant
             .as_deref()
@@ -560,7 +506,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Fan out APPLY MIGRATION * to every known tenant in the auth store.
     fn apply_migration_all_tenants(
         &self,
         raw_query: &str,
@@ -601,7 +546,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Collect distinct tenant IDs from the auth store.
     fn list_known_tenants(&self) -> Vec<String> {
         let auth_store = match self.inner.auth_store.read().clone() {
             Some(s) => s,
@@ -633,19 +577,13 @@ impl RedDBRuntime {
             .filter(|&name| seen.insert(name))
             .map(str::to_string)
             .collect();
-
-        // Sort topologically using the full edge set (includes applied migrations
-        // as anchors — only pending nodes end up in the output).
         let all_edges = load_all_edges(store)?;
-        // Filter edges to only those between pending migrations.
         let pending_set: std::collections::HashSet<&str> =
             pending.iter().map(|s| s.as_str()).collect();
         let relevant_edges: Vec<(String, String)> = all_edges
             .into_iter()
             .filter(|(m, d)| pending_set.contains(m.as_str()) && pending_set.contains(d.as_str()))
             .collect();
-
-        // A cycle shouldn't happen (guarded at CREATE time); fall back.
         Ok(migration_graph::topological_sort(&pending, &relevant_edges).unwrap_or(pending))
     }
 
@@ -669,8 +607,6 @@ impl RedDBRuntime {
                 "apply_migration",
             ));
         }
-
-        // Verify all dependencies are applied.
         let edges = load_all_edges(store)?;
         for (_, dep) in edges.iter().filter(|(migration, _)| migration == name) {
             match find_migration(store, dep)? {
@@ -710,8 +646,6 @@ impl RedDBRuntime {
             Some(Value::UnsignedInteger(n)) => *n,
             _ => 0,
         };
-
-        // A refusal here has run nothing, so the migration stays as it is.
         let scope = match rights_of(self, name, &fields)? {
             Rights::Creator(creator, role) => Some(CreatorScope::enter(self, creator, role)?),
             Rights::Caller | Rights::CallerIfNamed => None,
@@ -721,7 +655,6 @@ impl RedDBRuntime {
         } else {
             self.apply_statements(name, &body)
         };
-        // The commit and the record of the outcome are the server's own work.
         drop(scope);
 
         match apply_result {
@@ -765,8 +698,6 @@ impl RedDBRuntime {
                         )));
                     }
                 };
-
-                // Without this record, the next `APPLY MIGRATION *` runs it again.
                 record_outcome(
                     store,
                     name,
@@ -797,8 +728,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Execute a DDL body, one statement after the other.
-    /// Returns Ok(0) — row count not tracked for DDL.
     fn apply_statements(&self, name: &str, body: &str) -> RedDBResult<u64> {
         for stmt in split_statements(body) {
             self.execute_query(stmt).map_err(|e| {
@@ -808,10 +737,6 @@ impl RedDBRuntime {
         Ok(0)
     }
 
-    /// Execute a data migration body in batches of `batch_size` rows,
-    /// persisting a checkpoint (`rows_processed`) after each batch.
-    /// Appends `LIMIT {batch_size}` to the body on each iteration;
-    /// stops when the engine reports fewer rows affected than the batch size.
     fn apply_batched(
         &self,
         store: &UnifiedStore,
@@ -828,7 +753,6 @@ impl RedDBRuntime {
             })?;
             let affected = result.affected_rows;
             total += affected;
-            // Persist checkpoint so a crash can resume from here.
             let _ = update_migration(
                 store,
                 name,
@@ -841,11 +765,6 @@ impl RedDBRuntime {
         Ok(total)
     }
 
-    /// ROLLBACK MIGRATION name
-    ///
-    /// Always refused. The migration's commit also holds every other change
-    /// made to versioned tables since the commit before it, so reverting it
-    /// removed rows that others wrote (B-347).
     pub fn execute_rollback_migration(
         &self,
         _raw_query: &str,
@@ -859,7 +778,6 @@ impl RedDBRuntime {
         )))
     }
 
-    /// EXPLAIN MIGRATION name
     pub fn execute_explain_migration(
         &self,
         raw_query: &str,
@@ -957,18 +875,10 @@ mod tests {
         assert!(split_statements(" ; -- nothing").is_empty());
     }
 
-    /// Texts with `;` or a quote broke the statement, and `2.0` became `2`
-    /// (B-649).
     #[test]
     fn a_migration_keeps_its_text() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let run = |sql: &str| {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
-                .result
-                .records
-        };
+        let run = |sql: &str| runtime.exec(sql).result.records;
         run("CREATE TABLE notes (id INT, note TEXT, half FLOAT)");
         run(
             "CREATE MIGRATION seed AS INSERT INTO notes (id, note) VALUES (5, 'a;b'), \
@@ -981,7 +891,6 @@ mod tests {
         assert_eq!(rows[1].get("note"), Some(&Value::text("it's")));
     }
 
-    /// The message of a statement, or its error.
     fn message(runtime: &RedDBRuntime, sql: &str) -> String {
         match runtime.execute_query(sql) {
             Ok(done) => done
@@ -1002,17 +911,13 @@ mod tests {
     }
 
     fn status(runtime: &RedDBRuntime, name: &str) -> String {
-        let answer = runtime
-            .execute_query(&format!("EXPLAIN MIGRATION {name}"))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let answer = runtime.exec(&format!("EXPLAIN MIGRATION {name}"));
         let status = answer.result.records[0].get("status");
         status.and_then(val_text).expect("status").to_string()
     }
 
     fn balance(runtime: &RedDBRuntime) -> i64 {
-        let answer = runtime
-            .execute_query("SELECT n FROM accounts WHERE id = 1")
-            .expect("balance");
+        let answer = runtime.exec("SELECT n FROM accounts WHERE id = 1");
         let balance = answer.result.records[0].get("n");
         balance.and_then(Value::as_integer).expect("n")
     }
@@ -1026,14 +931,10 @@ mod tests {
 
     fn prepare(runtime: &RedDBRuntime) {
         for sql in PREPARE {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            runtime.exec(sql);
         }
     }
 
-    /// The commands read migrations from memory only. After a checkpoint they
-    /// didn't find them, so the same migration could be created and run again.
     #[test]
     fn b322_migrations_on_disk_are_found() {
         for restart in [false, true] {
@@ -1075,7 +976,6 @@ mod tests {
                 "registered",
             );
             expect(&runtime, "APPLY MIGRATION third", "not yet applied");
-            // `second` is on disk and `third` in memory.
             expect(
                 &runtime,
                 "APPLY MIGRATION *",
@@ -1091,8 +991,6 @@ mod tests {
         }
     }
 
-    /// Affected versions could store a name again while the applied one was on
-    /// disk. Such a database must not run it a second time.
     #[test]
     fn b322_a_name_stored_twice_counts_as_applied() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -1108,8 +1006,6 @@ mod tests {
         assert_eq!(balance(&runtime), 110);
     }
 
-    /// The child stops with `abort` right after the last answer. Nothing gets
-    /// the chance to write to disk after that, as with a killed server.
     #[test]
     fn b322_migration_status_survives_a_crash() {
         const CHILD: &str = "REDDB_TEST_MIGRATION_CRASH_PATH";
@@ -1127,10 +1023,7 @@ mod tests {
             let mode = std::env::var(MODE).expect("mode");
             let runtime = open_as(std::path::Path::new(&path), &mode);
             prepare(&runtime);
-            runtime
-                .execute_query("CREATE MIGRATION add_thousand AS UPDATE accounts SET n = n + 1000")
-                .expect("add_thousand");
-            // The new status has to replace a pending record that is on disk.
+            runtime.exec("CREATE MIGRATION add_thousand AS UPDATE accounts SET n = n + 1000");
             runtime.checkpoint().expect("checkpoint");
             expect(&runtime, "APPLY MIGRATION add_thousand", "applied");
             println!("answered");
@@ -1165,9 +1058,7 @@ mod tests {
     }
 
     fn rows(runtime: &RedDBRuntime) -> Vec<(i64, i64)> {
-        let answer = runtime
-            .execute_query("SELECT id, n FROM accounts ORDER BY id")
-            .expect("accounts");
+        let answer = runtime.exec("SELECT id, n FROM accounts ORDER BY id");
         let field = |record: &crate::storage::query::unified::UnifiedRecord, name: &str| {
             record.get(name).and_then(Value::as_integer).expect("value")
         };
@@ -1178,8 +1069,6 @@ mod tests {
             .collect()
     }
 
-    /// The rollback reverted the migration's commit, which also holds the rows
-    /// that others wrote between two migrations.
     #[test]
     fn b347_rollback_migration_changes_nothing() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -1193,15 +1082,10 @@ mod tests {
             "CREATE MIGRATION add_one AS UPDATE accounts SET n = n + 1 WHERE id = 1",
             "APPLY MIGRATION add_one",
         ] {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            runtime.exec(sql);
         }
 
-        let error = runtime
-            .execute_query("ROLLBACK MIGRATION add_one")
-            .expect_err("a rollback must be refused")
-            .to_string();
+        let error = runtime.exec_err("ROLLBACK MIGRATION add_one").to_string();
         assert!(error.contains("was not rolled back"), "{error}");
         assert_eq!(rows(&runtime), [(1, 111), (2, 500)]);
         assert_eq!(status(&runtime, "add_one"), "applied");

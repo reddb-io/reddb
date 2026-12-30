@@ -1,4 +1,3 @@
-//! Optional graph admission. Each vertex has exactly one concrete type.
 use super::enforcement::{value_matches_declared_type, ContractError};
 use crate::storage::entity::{EntityData, EntityKind, UnifiedEntity};
 use reddb_types::Value;
@@ -24,7 +23,6 @@ pub struct GraphEdgeContract {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphPropertyContract {
-    /// A RedDB scalar type name (the same names accepted in table contracts).
     pub data_type: String,
     pub required: bool,
 }
@@ -92,9 +90,6 @@ impl GraphContract {
         Ok(())
     }
 
-    /// Validate a projected graph, after applying every change in a statement
-    /// or merge. Additional properties are allowed; declared properties have
-    /// exact native types and required properties cannot be absent or NULL.
     pub fn validate_entities(&self, entities: &[&UnifiedEntity]) -> Result<(), ContractError> {
         self.validate()?;
         let mut vertices: HashMap<String, Vec<&str>> = HashMap::new();

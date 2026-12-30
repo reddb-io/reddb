@@ -1,5 +1,3 @@
-//! The counters behind `SERIAL` and identity columns.
-
 use reddb_types::{ColumnDef, Value};
 
 use super::RedDBRuntime;
@@ -8,25 +6,21 @@ use crate::physical::CollectionContract;
 use crate::storage::unified::StoreError;
 use crate::storage::UnifiedStore;
 
-/// Numbers for the rows of one statement or load, without a gap.
 pub(super) struct SqlIdentityRange {
     pub(super) column: String,
     pub(super) first: i64,
 }
 
-/// Counters that can be behind their rows, and the event since when that is so.
 struct OpenCounters<'a> {
     event: String,
     columns: Vec<(&'a ColumnDef, String)>,
 }
 
-/// The same counters, each with the highest number that its column stores.
 struct HighestNumbers {
     event: String,
     counters: Vec<(String, i64)>,
 }
 
-/// The identity columns of a table: `ALWAYS` or `BY DEFAULT`.
 pub(super) fn identity_columns(
     contract: &CollectionContract,
 ) -> impl Iterator<Item = (&ColumnDef, &str)> {
@@ -37,14 +31,10 @@ pub(super) fn identity_columns(
     })
 }
 
-/// One statement at a time compares a counter with its rows. Others that need a
-/// number wait, instead of reading the same table too.
 static COMPARING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-/// When changes from an archive were added to this database.
 const RESTORED: &str = "sql.identity.restored";
 
-/// Changes from an archive were added to `store`.
 pub(crate) fn note_restore(store: &UnifiedStore) -> Result<(), StoreError> {
     let now = i64::try_from(crate::utils::now_unix_millis()).unwrap_or(i64::MAX);
     store.publish_sql_identity_current(RESTORED, now.max(1))
@@ -70,7 +60,6 @@ fn counter(store: &UnifiedStore, key: &str) -> RedDBResult<Option<i64>> {
     }
 }
 
-/// The last number that fits into `column`.
 fn maximum(column: &ColumnDef) -> i64 {
     match column.metadata.get("ddl_data_type").map(String::as_str) {
         Some("SMALLINT" | "INT2" | "SMALLSERIAL" | "SERIAL2") => i64::from(i16::MAX),
@@ -90,8 +79,6 @@ fn explicit_identity_value(value: &Value) -> Option<i64> {
 }
 
 impl RedDBRuntime {
-    /// The caller has checked the rights, and has rows. Numbers are used up
-    /// even if the rows are not stored in the end.
     pub(super) fn allocate_identity_ranges(
         &self,
         table: &str,
@@ -107,8 +94,6 @@ impl RedDBRuntime {
             RedDBError::Query("identity batch exceeds the sequence capacity".into())
         })?;
         let store = self.db().store();
-        // The look at the counters is in the same turn at the lock as the
-        // numbers, because all writers queue for it.
         let _publication = loop {
             let turn = store.vault_publication_lock.lock();
             if self.open_counters(columns)?.is_none() {
@@ -139,13 +124,6 @@ impl RedDBRuntime {
         Ok(ranges)
     }
 
-    /// The rows of a primary reach its replicas and its archive, the counter
-    /// does not (B-1188). So before the first number after a time as a replica,
-    /// or after a restore from the archive, each counter goes above the highest
-    /// number that is stored in its column. The key `….checked` says for which
-    /// of these events that was done.
-    ///
-    /// The caller doesn't hold the publication lock: this can read all rows.
     fn raise_identity_counters(&self, table: &str, columns: &[&ColumnDef]) -> RedDBResult<()> {
         let _one = COMPARING.lock();
         let Some(HighestNumbers { event, counters }) = self.unchecked_counters(table, columns)?
@@ -163,7 +141,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Those of `columns`.
     fn open_counters<'a>(
         &self,
         columns: &[&'a ColumnDef],
@@ -220,7 +197,6 @@ impl RedDBRuntime {
             if highest < maximum(column) {
                 return (key, highest);
             }
-            // A value that somebody gave. The counter can't go above it.
             tracing::warn!(
                 table,
                 column = %column.name,
@@ -235,7 +211,6 @@ impl RedDBRuntime {
         }))
     }
 
-    /// Without an index that ends with the highest number, only the rows tell.
     fn read_highest_numbers(
         &self,
         table: &str,
@@ -263,8 +238,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// The identity columns of `table`, and the last number of each that is in
-    /// use.
     pub fn identity_values(&self, table: &str) -> RedDBResult<Vec<(String, i64)>> {
         let Some(contract) = self.db().collection_contract_arc(table) else {
             return Ok(Vec::new());
@@ -286,9 +259,6 @@ impl RedDBRuntime {
         Ok(values)
     }
 
-    /// Scan `rows` for the highest positive explicit integer supplied for each
-    /// `SERIAL` / `BIGSERIAL` / identity column of `table`. Returns empty with
-    /// zero storage I/O when `table` has no identity columns.
     pub(crate) fn collect_explicit_identity_maxes(
         &self,
         table: &str,
@@ -325,11 +295,6 @@ impl RedDBRuntime {
             .collect()
     }
 
-    /// Advance each identity counter of `table` to at least the explicit
-    /// maximum value inserted via `bulk_insert`, clamped to the column type's
-    /// maximum and durably published in `red.storage.metadata` so subsequent
-    /// `INSERT` statements allocate strictly higher values both in-memory and
-    /// after checkpoint + reopen.
     pub(crate) fn advance_identity_counters_for_explicit_values(
         &self,
         table: &str,
@@ -419,8 +384,6 @@ mod tests {
                 .expect("invariant: create SERIAL table");
 
             let mut session = EmbeddedRpcSession::new(Arc::clone(&rt));
-
-            // Explicit SERIAL values inserted out of order via bulk_insert.
             let (resp, closed) = session.handle(
                 r#"{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{"collection":"items","payloads":[{"id":500,"name":"mid"},{"id":3175705,"name":"high"},{"id":100,"name":"low"}]}}"#,
             );
@@ -429,14 +392,9 @@ mod tests {
                 resp.contains("\"affected\":3") && !resp.contains("\"error\""),
                 "unexpected bulk_insert response: {resp}"
             );
-
-            // Next normal INSERT without explicit id must allocate 3_175_706.
             rt.execute_query("INSERT INTO items (name) VALUES ('after_bulk')")
                 .expect("invariant: insert after bulk_insert");
             assert_eq!(read_id_for_name(&rt, "items", "after_bulk"), 3_175_706);
-
-            // A subsequent bulk_insert with a smaller explicit id must not move
-            // the sequence counter backwards.
             let (resp_lower, _) = session.handle(
                 r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"items","payloads":[{"id":42,"name":"older"}]}}"#,
             );
@@ -447,8 +405,6 @@ mod tests {
             rt.execute_query("INSERT INTO items (name) VALUES ('after_lower')")
                 .expect("invariant: insert after lower bulk_insert");
             assert_eq!(read_id_for_name(&rt, "items", "after_lower"), 3_175_707);
-
-            // A failed bulk_insert (duplicate PK 100) must not advance the counter.
             let (resp_fail, _) = session.handle(
                 r#"{"jsonrpc":"2.0","id":3,"method":"bulk_insert","params":{"collection":"items","payloads":[{"id":9999999,"name":"rolled_back"},{"id":100,"name":"dup_pk"}]}}"#,
             );
@@ -464,8 +420,6 @@ mod tests {
             rt.checkpoint()
                 .expect("invariant: checkpoint before reopen");
         }
-
-        // Reopen from disk and confirm the advanced SERIAL counter persisted.
         let reopened = RedDBRuntime::with_options(
             RedDBOptions::embedded_single_file(&path)
                 .expect("invariant: reopen embedded single-file options"),
@@ -493,8 +447,6 @@ mod tests {
             .expect("invariant: create BIGSERIAL table");
 
         let mut session = EmbeddedRpcSession::new(Arc::clone(&rt));
-
-        // Non-positive explicit ids must not corrupt the identity metadata.
         let (resp_nonpos, _) = session.handle(
             r#"{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{"collection":"events","payloads":[{"id":0,"name":"zero"},{"id":-7,"name":"neg"}]}}"#,
         );
@@ -505,8 +457,6 @@ mod tests {
         rt.execute_query("INSERT INTO events (name) VALUES ('first_gen')")
             .expect("invariant: first generated BIGSERIAL");
         assert_eq!(read_id_for_name(&rt, "events", "first_gen"), 1);
-
-        // Explicit 64-bit value beyond i32::MAX must advance BIGSERIAL cleanly.
         let (resp_big, _) = session.handle(
             r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"events","payloads":[{"id":5000000000,"name":"big"}]}}"#,
         );

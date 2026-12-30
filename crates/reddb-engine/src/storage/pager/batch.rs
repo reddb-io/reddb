@@ -1,4 +1,3 @@
-//! Exclusive-owner batches prepared in the original double-write zone.
 use super::*;
 
 impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
@@ -12,11 +11,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok(self.batch_active()? || self.file_read()?.max_read_buffer_bytes() < 2 * PAGE_SIZE)
     }
 
-    /// The host must exclude readers and other mutations through completion.
-    /// Prepare at most one native DWB frame; neither old homes nor allocator
-    /// roots are changed while images are staged. This is not SQL isolation.
-    /// Guarded formats require independent frame publication and cannot use
-    /// this legacy preparation path.
     pub fn begin_write_batch(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
@@ -41,9 +35,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok(())
     }
 
-    /// The complete original RDDW frame crosses its barrier before any home
-    /// write. Existing recovery finishes all images after an interrupted commit.
-    /// An error is ambiguous and fences this owner until reopen.
     pub fn commit_write_batch(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
@@ -78,8 +69,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         result
     }
 
-    /// Discard only the live owner. Recovery discards incomplete staging or
-    /// finishes a sealed frame; provisional cache contents are never exposed.
     pub fn fence_write_batch(&self) {
         self.writeback_failed
             .store(true, std::sync::atomic::Ordering::Release);

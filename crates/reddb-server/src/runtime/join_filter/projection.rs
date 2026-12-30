@@ -1,4 +1,3 @@
-//! Native projection adapters retain expression effects and secret output policy.
 use super::*;
 
 pub(in crate::runtime) fn project_runtime_record(
@@ -55,7 +54,6 @@ pub(in crate::runtime) fn project_runtime_record_with_db(
     if !projections.iter().any(whole) || matches!(seen, std::borrow::Cow::Borrowed(_)) {
         return project(&seen, projections);
     }
-    // `*` shows the fields of the row and none that was added here.
     let named: Vec<Projection> = projections
         .iter()
         .filter(|projection| !whole(projection))

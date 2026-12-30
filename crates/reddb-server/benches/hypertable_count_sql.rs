@@ -1,6 +1,3 @@
-//! Measure a filtered SQL COUNT on a persisted hypertable with 50,000 rows.
-//! Run with cargo bench -p reddb-io-server --bench hypertable_count_sql.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use std::time::{Duration, Instant};
@@ -88,8 +85,6 @@ fn main() {
         let mut warm = Vec::with_capacity(SAMPLES);
         let mut reopened = Vec::with_capacity(SAMPLES);
         for _ in 0..SAMPLES {
-            // First COUNT after opening a new runtime. The OS file cache is
-            // deliberately shared. Compare to a second COUNT in the same runtime.
             let rt = RedDBRuntime::with_options(options.clone()).expect("reopen fixture");
             let hits = rt.result_cache_metrics().0;
             reopened.push(measure(&rt, &query, expected));

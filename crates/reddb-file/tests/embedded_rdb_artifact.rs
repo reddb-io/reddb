@@ -8,9 +8,6 @@ use reddb_file::{
     EMBEDDED_RDB_SUPERBLOCK_1_OFFSET,
 };
 
-/// Auto-cleaning temp dir: the returned [`tempfile::TempDir`] guard removes the
-/// directory and all `.rdb` artifacts under it on drop, including on panic. The
-/// caller keeps the binding alive and reads paths via `dir.path()`.
 fn temp_dir(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-embedded-rdb-{label}-"))
@@ -56,8 +53,6 @@ fn nonblocking_format_probes_reject_active_writer_and_reopen_after_release() {
     );
 }
 
-// Count actual bytes read by this thread, independently of disk/page-cache
-// latency. A warm append should read roots, not the whole immutable snapshot.
 #[cfg(target_os = "linux")]
 #[test]
 fn warm_append_reads_bounded_metadata_for_large_snapshot() {
@@ -143,8 +138,6 @@ fn warm_append_crash_preserves_snapshot_and_published_wal() {
             std::env::var_os("REDDB_EMBEDDED_RDB_CRASH_CHILD_PATH").expect("child path"),
         );
         let point = std::env::var_os("REDDB_EMBEDDED_RDB_CRASH_AT").expect("crash point");
-        // Only this isolated child changes its environment. Populate the cache
-        // first so the crash interrupts an append that reuses validation.
         std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", "disarmed");
         let _writer = reddb_file::EmbeddedRdbWriterLock::acquire(&path).expect("writer fence");
         EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"warm".to_vec()])
@@ -218,8 +211,6 @@ fn append_tail_survives_external_writer_checkpoint_and_replacement() {
         EmbeddedRdbArtifact::read_wal_payloads(&open).expect("read"),
         [b"after checkpoint".to_vec()]
     );
-
-    // Replacing the pathname must discard the previous inode's tail.
     let replacement = dir.path().join("replacement.rdb");
     EmbeddedRdbArtifact::create(&replacement).expect("create replacement");
     EmbeddedRdbArtifact::append_wal_payloads(&replacement, &[b"replacement".to_vec()])
@@ -245,8 +236,6 @@ fn append_refuses_an_externally_corrupted_published_tail() {
     let error = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"unreachable".to_vec()])
         .expect_err("never acknowledge a write beyond corrupt published WAL");
     assert!(error.to_string().contains("wal zone"), "{error}");
-    // Repair our injected fault. The failed append must leave no cached tail
-    // or published frame, so a fresh scan can safely extend the original.
     rot_bit(&path, offset);
     let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"after repair".to_vec()])
         .expect("append after repair");
@@ -398,7 +387,6 @@ fn open_falls_back_to_older_superblock_when_newer_copy_is_invalid() {
     assert_eq!(reopened.selected_superblock.generation, 1);
 }
 
-/// Flip one bit at `offset`, leaving every other byte of the file alone.
 fn rot_bit(path: &Path, offset: u64) {
     let mut file = OpenOptions::new()
         .read(true)
@@ -431,10 +419,6 @@ fn manifest_bit_rot_fails_the_open_didactically_instead_of_falling_back() {
         EmbeddedRdbArtifact::open_strict_manifest(&path).expect_err("manifest corruption fails");
     let msg = err.to_string();
     assert!(msg.contains("manifest checksum mismatch"), "{msg}");
-
-    // ADR 0074 §2: manifest corruption fails the open with a didactic error
-    // naming the zone. Silently re-deriving the manifest from the superblock
-    // would resurrect a root the checksum can no longer vouch for.
     let err = EmbeddedRdbArtifact::open(&path).expect_err("open must not paper over bit rot");
     let msg = err.to_string();
     assert!(msg.contains("manifest zone"), "{msg}");
@@ -456,9 +440,6 @@ fn a_checkpoint_publishes_the_manifest_into_the_inactive_slot() {
         checkpointed.selected_superblock.manifest_offset, EMBEDDED_RDB_MANIFEST_1_OFFSET,
         "a checkpoint must not overwrite the manifest the live superblock roots through"
     );
-
-    // Slot 0 still holds the pre-checkpoint manifest, byte for byte: that is
-    // what makes the update atomic from a reader's point of view.
     let mut file = OpenOptions::new()
         .read(true)
         .open(&path)
@@ -482,9 +463,6 @@ fn a_superblock_naming_a_manifest_outside_the_zone_is_refused() {
     let dir = temp_dir("manifest_misdirected");
     let path = dir.path().join("data.rdb");
     EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
-
-    // Point both superblocks' manifest_offset at the WAL region. A pointer
-    // outside the zone is a misdirected or forged write; never chase it.
     for copy_offset in [
         EMBEDDED_RDB_SUPERBLOCK_0_OFFSET,
         EMBEDDED_RDB_SUPERBLOCK_1_OFFSET,
@@ -494,17 +472,12 @@ fn a_superblock_naming_a_manifest_outside_the_zone_is_refused() {
             .write(true)
             .open(&path)
             .expect("operation should succeed");
-        // manifest_offset sits at magic(8) + version(4) + copy_index(1) +
-        // generation(8) + format_version(4) = 25 bytes into the slot.
         file.seek(SeekFrom::Start(copy_offset + 25))
             .expect("operation should succeed");
         file.write_all(&EMBEDDED_RDB_MANIFEST_ZONE_END.to_le_bytes())
             .expect("operation should succeed");
         file.sync_all().expect("sync_all() should succeed");
     }
-
-    // The superblock CRC now fails too, so this lands as a rootless store —
-    // either way the pointer is never followed.
     let err = EmbeddedRdbArtifact::open(&path).expect_err("a forged pointer must not be chased");
     let msg = err.to_string();
     assert!(msg.contains("zone of"), "{msg}");
@@ -531,7 +504,6 @@ fn embedded_wal_frames_are_versioned_ordered_and_chained() {
 
     let first_frame_len =
         EmbeddedRdbArtifact::wal_payloads_encoded_len(&[b"first".to_vec()]).unwrap();
-    // V3 header layout: magic(8) + version(2) + header_len(2) + base_gen(8) + seq(8) + len(4) + payload_crc(4) = 36
     let second_previous_crc_offset = artifact.manifest.wal_region_offset + first_frame_len + 36;
     let mut file = OpenOptions::new()
         .read(true)
@@ -918,19 +890,6 @@ fn embedded_wal_growth_crash_preserves_acknowledged_prefix() {
     }
 }
 
-/// Issues #2265 / #2266 — the writer path must use one handle, not several.
-///
-/// `fs2` maps onto `LockFileEx` on Windows, whose byte-range locks are
-/// mandatory and scoped to the handle that took them. The writer used to lock
-/// the `.rdb` and then open two more handles to it, so every subsequent open
-/// was denied with `ERROR_LOCK_VIOLATION` and *all* embedded writes failed —
-/// reported, misleadingly, as `superblock zone ... failed validation` on a
-/// perfectly intact file.
-///
-/// The fix threads the locked handle through the read and write helpers
-/// instead of adding a lock sidecar, which would have broken the single-file
-/// store the embedded format exists to provide. This test pins the property
-/// portably: a write must succeed and leave exactly one file behind.
 #[test]
 fn embedded_writes_use_a_single_handle_and_leave_one_file() {
     let dir = temp_dir("writer_single_handle");
@@ -960,21 +919,11 @@ fn embedded_writes_use_a_single_handle_and_leave_one_file() {
     );
 }
 
-/// Issues #2265 / #2266 — an unreadable superblock is an I/O error, not a
-/// corruption verdict.
-///
-/// `read_superblock_copy` discarded read failures with `.ok()?`, so a byte
-/// range the process simply could not read looked identical to a zone that had
-/// failed validation. Operators were told their intact database was damaged
-/// and pointed at `red salvage`. Truncating the file so the superblock cannot
-/// be read reproduces the "cannot read" half portably.
 #[test]
 fn unreadable_superblock_bytes_report_io_not_corruption() {
     let dir = temp_dir("superblock_unreadable");
     let path = dir.path().join("data.rdb");
     EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
-
-    // Truncate mid-superblock: the bytes are not *invalid*, they are absent.
     let file = OpenOptions::new().write(true).open(&path).expect("open");
     file.set_len(16).expect("truncate");
     drop(file);
@@ -991,16 +940,11 @@ fn unreadable_superblock_bytes_report_io_not_corruption() {
     );
 }
 
-/// The recovery guidance must name commands that exist. `red scrub` was never
-/// a subcommand, so the message sent operators looking for a tool the binary
-/// does not ship (issue #2265, observation 4).
 #[test]
 fn zone_failure_guidance_names_real_commands() {
     let dir = temp_dir("zone_guidance");
     let path = dir.path().join("data.rdb");
     EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
-
-    // Corrupt both superblock copies so the zone genuinely fails validation.
     let mut file = OpenOptions::new().write(true).open(&path).expect("open");
     for offset in [
         EMBEDDED_RDB_SUPERBLOCK_0_OFFSET,
@@ -1026,17 +970,6 @@ fn zone_failure_guidance_names_real_commands() {
     );
 }
 
-/// Issues #2265 / #2266 — the writer path must hold exactly one handle to the
-/// data file while its exclusive lock is held.
-///
-/// The behaviour this guards is Windows-only and cannot be reproduced here:
-/// `fs2` maps onto `LockFileEx`, whose byte-range locks are mandatory and
-/// scoped to the handle that took them, so a second `File::open` of a locked
-/// path is denied with `ERROR_LOCK_VIOLATION`. POSIX `flock` is advisory, so
-/// on Linux the buggy code passes every runtime test — which is exactly why
-/// this shipped. The invariant is therefore asserted structurally, in the
-/// style of the layout-authority tests: inside a locked region the module
-/// opens the data path once and threads that handle through.
 #[test]
 fn writer_paths_open_the_data_file_exactly_once_under_the_lock() {
     let source = std::fs::read_to_string(
@@ -1052,7 +985,6 @@ fn writer_paths_open_the_data_file_exactly_once_under_the_lock() {
         let start = source
             .find(function)
             .unwrap_or_else(|| panic!("{function} must exist"));
-        // Up to the next `pub fn` at the same indentation.
         let body = &source[start..];
         let end = body[1..]
             .find("\n    pub fn ")
@@ -1091,10 +1023,6 @@ fn rdst_image(fill: u8, len: usize) -> Vec<u8> {
     image
 }
 
-/// Every checkpoint used to place its image past the end of the file and never
-/// reuse the space, so a store grew by a full image on every open/close cycle
-/// (a 34 MB dataset reached 7.4 GB). Space no superblock copy names must be
-/// reused, while the image the fallback copy names must survive.
 #[test]
 fn repeated_checkpoints_reuse_space_instead_of_growing_the_file() {
     let dir = temp_dir("checkpoint_reuse");
@@ -1141,9 +1069,6 @@ fn a_reused_checkpoint_slot_keeps_the_fallback_image_intact() {
     EmbeddedRdbArtifact::write_snapshot(&path, &rdst_image(2, IMAGE)).expect("checkpoint 2");
     let latest =
         EmbeddedRdbArtifact::write_snapshot(&path, &rdst_image(3, IMAGE)).expect("checkpoint 3");
-
-    // Tear the newest superblock: open must fall back to image 2, which the
-    // third checkpoint was not allowed to overwrite.
     let newer_copy_offset = if latest.selected_superblock.copy_index == 0 {
         EMBEDDED_RDB_SUPERBLOCK_0_OFFSET
     } else {
@@ -1181,9 +1106,6 @@ fn a_second_writer_lock_on_the_same_store_is_refused_until_released() {
     let _second = reddb_file::EmbeddedRdbWriterLock::acquire(&path).expect("reacquire");
 }
 
-/// Closing a store checkpointed the same unchanged image two or three times,
-/// each a full write plus fsyncs. An identical image over an empty WAL is
-/// already durable and must not be republished; any real change still is.
 #[test]
 fn checkpointing_an_unchanged_image_over_an_empty_wal_writes_nothing() {
     let dir = temp_dir("checkpoint_unchanged");
@@ -1199,8 +1121,6 @@ fn checkpointing_an_unchanged_image_over_an_empty_wal_writes_nothing() {
         published.selected_superblock.generation
     );
     assert_eq!(fs::read(&path).expect("read artifact"), bytes_before);
-
-    // Same length and a different byte: must publish.
     let mut changed = image.clone();
     changed[1024] ^= 0xFF;
     let republished = EmbeddedRdbArtifact::write_snapshot(&path, &changed).expect("changed");
@@ -1211,8 +1131,6 @@ fn checkpointing_an_unchanged_image_over_an_empty_wal_writes_nothing() {
             .unwrap(),
         changed
     );
-
-    // Live WAL frames must be folded even when the image bytes are unchanged.
     EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"pending".to_vec()]).expect("append");
     let folded = EmbeddedRdbArtifact::write_snapshot(&path, &changed).expect("fold wal");
     assert_eq!(folded.manifest.wal_live_bytes, 0);
@@ -1264,9 +1182,6 @@ fn windows_writer_validates_under_an_uninterrupted_share_reservation() {
     let append = || EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"commit".to_vec()]);
     let write = || OpenOptions::new().write(true).open(&alias);
     let offset = initial.manifest.snapshot_offset + 5;
-
-    // A pre-existing raw writer prevents the reservation. Each append must
-    // check the bytes, even if the size and selected superblock are unchanged.
     let external = write().expect("external write handle");
     let first = append().expect("full validation");
     rot_bit(&alias, offset);
@@ -1291,9 +1206,6 @@ fn windows_writer_validates_under_an_uninterrupted_share_reservation() {
             .len(),
         2
     );
-
-    // A capacity rejection happens before any write, so the same handle
-    // must still exclude other writers and the published root must be intact.
     let too_large = vec![0; warm.manifest.wal_region_bytes as usize + 1];
     EmbeddedRdbArtifact::append_wal_payloads(&path, &[too_large]).expect_err("WAL full");
     assert_eq!(
@@ -1370,7 +1282,6 @@ fn writable_mapped_view_prevents_snapshot_reuse_after_its_handles_close() {
         .write(true)
         .open(&path)
         .expect("map source");
-    // SAFETY: source is an open read/write file. Zero size maps its current length.
     let mapping = unsafe {
         CreateFileMappingW(
             source.as_raw_handle(),
@@ -1382,18 +1293,14 @@ fn writable_mapped_view_prevents_snapshot_reuse_after_its_handles_close() {
         )
     };
     assert!(!mapping.is_null());
-    // SAFETY: the mapping is writable and stays live while constructing the view.
     let view = unsafe { MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0) };
     assert!(!view.Value.is_null());
-    // SAFETY: the view holds a section reference independently of these handles.
     unsafe {
         CloseHandle(mapping);
     }
     drop(source);
     let first =
         EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"first".to_vec()]).expect("cold append");
-    // SAFETY: the snapshot has ten bytes, the whole file is mapped and no
-    // append runs during this single-threaded corruption injection.
     unsafe {
         *view
             .Value
@@ -1401,7 +1308,6 @@ fn writable_mapped_view_prevents_snapshot_reuse_after_its_handles_close() {
             .add(open.manifest.snapshot_offset as usize + 5) ^= 1;
     }
     let result = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"bad".to_vec()]);
-    // SAFETY: this is the same still-live view; it is never accessed again.
     unsafe {
         UnmapViewOfFile(view);
     }

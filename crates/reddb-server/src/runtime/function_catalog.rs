@@ -1,4 +1,3 @@
-//! Persisted function catalog. Parse once at definition/load; clone an Arc per CALL.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -47,7 +46,6 @@ impl FunctionCatalog {
         let Some(manager) = store.get_collection("red.config") else {
             return Ok(Self::default());
         };
-        // A malformed newest record must not silently revive an older definition.
         let mut latest: Option<UnifiedEntity> = None;
         {
             let _publication = store.vault_publication_lock.lock();
@@ -222,8 +220,6 @@ impl FunctionCatalog {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
-                schema: None,
                 named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(REGISTRY_KEY)),
@@ -232,6 +228,7 @@ impl FunctionCatalog {
                     .into_iter()
                     .collect(),
                 )),
+                ..Default::default()
             }),
         );
         store.insert_auto("red.config", entity).map_err(error)?;

@@ -1,24 +1,3 @@
-//! Context Index — dedicated cross-structure inverted index for context search.
-//!
-//! Replaces the `_mm_index.*` / `_mm_field_index.*` metadata hack with a proper
-//! inverted index structure that maps tokens and field:value pairs to posting lists.
-//!
-//! # Architecture
-//!
-//! ```text
-//! ┌──────────────────────────────────────────────────────────────────────┐
-//! │                          ContextIndex                                │
-//! ├──────────────────────────────────────────────────────────────────────┤
-//! │  ┌──────────────────────────────┐  ┌──────────────────────────────┐  │
-//! │  │  Token Index                 │  │  Field-Value Index           │  │
-//! │  │  BTreeMap<token, postings>   │  │  BTreeMap<(f,v), postings>  │  │
-//! │  │                              │  │                              │  │
-//! │  │  "00000000000" → [e42, e99]  │  │  ("cpf","081...") → [e42]   │  │
-//! │  │  "alice" → [e42, e55]       │  │  ("name","alice") → [e55]   │  │
-//! │  └──────────────────────────────┘  └──────────────────────────────┘  │
-//! └──────────────────────────────────────────────────────────────────────┘
-//! ```
-
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,11 +14,6 @@ const BM25_B: f32 = 0.75;
 
 type CollectionId = u32;
 
-// ============================================================================
-// Types
-// ============================================================================
-
-/// A posting entry pointing to a specific entity in a collection.
 #[derive(Debug, Clone)]
 pub struct ContextPosting {
     pub entity_id: EntityId,
@@ -47,10 +21,6 @@ pub struct ContextPosting {
     pub field: String,
 }
 
-/// Compact, deduplicated posting stored per `(token, collection)` bucket.
-///
-/// Storing `doc_len` (clamped to `>= 1`) and `tf` inline eliminates per-posting
-/// `reverse` hash lookups and heap string allocations during BM25 scoring.
 #[derive(Debug, Clone, Copy)]
 struct CompactTokenPosting {
     entity_id: EntityId,
@@ -60,7 +30,6 @@ struct CompactTokenPosting {
 
 const _: () = assert!(std::mem::size_of::<CompactTokenPosting>() == 16);
 
-/// A search hit from the context index.
 #[derive(Debug, Clone)]
 pub struct ContextSearchHit {
     pub entity_id: EntityId,
@@ -70,7 +39,6 @@ pub struct ContextSearchHit {
     pub total_tokens: usize,
 }
 
-/// Statistics about the context index.
 #[derive(Debug, Clone, Default)]
 pub struct ContextIndexStats {
     pub indexed_entities: usize,
@@ -79,7 +47,6 @@ pub struct ContextIndexStats {
     pub total_postings: usize,
 }
 
-/// Keys tracked per entity for O(k) removal.
 #[derive(Debug, Clone)]
 struct EntityKeys {
     collection_id: CollectionId,
@@ -93,23 +60,16 @@ impl EntityKeys {
         let len = self.token_keys.len().max(1);
         u32::try_from(len).expect("invariant: entity token count fits in u32")
     }
-
     #[inline]
     fn doc_len_u64(&self) -> u64 {
         u64::from(self.doc_len_u32())
     }
 }
 
-/// Reverse index with incremental BM25 corpus length accounting.
 #[derive(Debug, Default)]
 struct ReverseIndex {
     entries: HashMap<u64, EntityKeys>,
-    /// Incremental sum of `keys.doc_len_u64()` across `entries` so BM25
-    /// computes `avg_doc_len` in O(1) instead of scanning all indexed docs.
     total_doc_tokens: u64,
-    /// Distinct entity count admitted per collection since creation or
-    /// disablement (never decremented on delete because MVCC tombstones remain
-    /// counted in `SegmentManager::count()` until vacuum).
     collection_seen_counts: HashMap<CollectionId, usize>,
 }
 
@@ -199,12 +159,10 @@ impl CollectionRegistry {
         self.name_to_id.insert(owned, id);
         id
     }
-
     #[inline]
     fn id_of(&self, collection: &str) -> Option<CollectionId> {
         self.name_to_id.get(collection).copied()
     }
-
     #[inline]
     fn name_of(&self, id: CollectionId) -> &str {
         self.id_to_name
@@ -246,8 +204,6 @@ impl CollectionRegistry {
     }
 }
 
-/// Top-K heap entry ordered so the *worst* candidate (lowest score, or highest
-/// entity ID on tie) sits at the root of a max-`BinaryHeap`.
 #[derive(Debug, Clone, Copy)]
 struct RankedCandidate {
     entity_id: EntityId,
@@ -287,40 +243,18 @@ struct PreparedEntity {
     doc_len: u32,
 }
 
-// ============================================================================
-// ContextIndex
-// ============================================================================
-
-/// Dedicated cross-structure inverted index for context search.
-///
-/// Uses a reverse index (`entity_id → keys`) so that removal is O(k) where k
-/// is the number of tokens for that entity, instead of O(total_tokens).
-///
-/// Canonical lock order (readers never acquire `write_lock` or `hydration_lock`):
-/// `hydration_lock` → `write_lock` → `tokens` → `field_values` → `reverse` → `collections`.
 pub struct ContextIndex {
-    /// Token → per-collection deduplicated posting lists.
     tokens: RwLock<BTreeMap<String, TokenPostingBuckets>>,
-    /// (field, value_token) → per-collection deduplicated entity IDs.
     field_values: RwLock<BTreeMap<(String, String), FieldPostingBuckets>>,
-    /// Reverse index + incremental corpus token totals.
     reverse: RwLock<ReverseIndex>,
-    /// Collection opt-in, hydration markers, and collection-name interning.
     collections: RwLock<CollectionRegistry>,
-    /// Serializes structural index mutations so `tokens`, `field_values`, and
-    /// `reverse` never interleave into orphan postings or drifted counters.
     write_lock: Mutex<()>,
-    /// Serializes one-time lazy hydration scans on reopened collections.
     hydration_lock: Mutex<()>,
-    /// Lock-free fast gate: false until at least one collection opts in.
     has_enabled: AtomicBool,
-    /// Lock-free fast gate: false while `reverse` is empty so `remove_entity`
-    /// skips acquiring locks on every OLTP delete/update.
     has_indexed: AtomicBool,
 }
 
 impl ContextIndex {
-    /// Create a new empty context index.
     pub fn new() -> Self {
         Self {
             tokens: RwLock::new(BTreeMap::new()),
@@ -334,8 +268,6 @@ impl ContextIndex {
         }
     }
 
-    /// Opt a collection in or out of context indexing. Driven by
-    /// `CREATE TABLE ... WITH context_index = true` at DDL time.
     pub fn set_collection_enabled(&self, collection: &str, enabled: bool) {
         let reset_id = {
             let mut registry = self.collections.write();
@@ -359,8 +291,6 @@ impl ContextIndex {
                 .remove(&collection_id);
         }
     }
-
-    /// Whether writes to this collection should land in the index.
     #[inline]
     pub fn is_collection_enabled(&self, collection: &str) -> bool {
         if !self.has_enabled.load(Ordering::Acquire) {
@@ -368,9 +298,6 @@ impl ContextIndex {
         }
         self.collections.read().enabled.contains(collection)
     }
-
-    /// Whether persisted rows for `collection` have been confirmed hydrated in
-    /// this in-memory `ContextIndex` instance.
     #[inline]
     pub fn is_collection_hydrated(&self, collection: &str) -> bool {
         if !self.has_enabled.load(Ordering::Acquire) {
@@ -379,7 +306,6 @@ impl ContextIndex {
         self.collections.read().hydrated.contains(collection)
     }
 
-    /// Record that `collection` has been fully hydrated in this index instance.
     pub fn mark_collection_hydrated(&self, collection: &str) {
         let mut registry = self.collections.write();
         if registry.enabled.contains(collection) {
@@ -387,8 +313,6 @@ impl ContextIndex {
         }
     }
 
-    /// Count of distinct entities admitted to this index for `collection` since
-    /// creation (or since the collection was last disabled).
     pub fn collection_seen_count(&self, collection: &str) -> usize {
         let Some(collection_id) = self.collections.read().id_of(collection) else {
             return 0;
@@ -401,19 +325,14 @@ impl ContextIndex {
             .unwrap_or(0)
     }
 
-    /// Serialize one-time lazy hydration scans across concurrent readers.
     pub fn lock_hydration(&self) -> MutexGuard<'_, ()> {
         self.hydration_lock.lock()
     }
 
-    /// Current incremental sum of indexed document token lengths across all
-    /// indexed entities.
     pub fn total_doc_tokens(&self) -> u64 {
         self.reverse.read().total_doc_tokens
     }
 
-    /// Remove all indexed postings and reverse-index entries while keeping the
-    /// set of opted-in collections intact.
     pub fn clear(&self) {
         let _write_guard = self.write_lock.lock();
         let mut tokens = self.tokens.write();
@@ -427,7 +346,6 @@ impl ContextIndex {
         self.has_indexed.store(false, Ordering::Release);
     }
 
-    /// Index an entity — extracts tokens and field:value pairs into posting lists.
     pub fn index_entity(&self, collection: &str, entity: &UnifiedEntity) {
         if !self.is_collection_enabled(collection) {
             return;
@@ -435,8 +353,6 @@ impl ContextIndex {
         self.index_entities(collection, std::iter::once(entity));
     }
 
-    /// Batch variant of `index_entity` that amortizes lock traffic across
-    /// multiple rewrites.
     pub fn index_entities<'a, I>(&self, collection: &str, entities: I)
     where
         I: IntoIterator<Item = &'a UnifiedEntity>,
@@ -452,10 +368,6 @@ impl ContextIndex {
         self.apply_prepared_entities(collection_id, prepared, false);
     }
 
-    /// Batch-index only entities not yet present in `reverse`.
-    ///
-    /// Used by lazy post-reopen hydration so persisted cold rows are indexed
-    /// without overwriting newer in-session writes.
     pub fn index_entities_if_absent<'a, I>(&self, collection: &str, entities: I)
     where
         I: IntoIterator<Item = &'a UnifiedEntity>,
@@ -548,13 +460,10 @@ impl ContextIndex {
         }
     }
 
-    /// Remove all postings for an entity. O(k) where k = entity's token count.
     pub fn remove_entity(&self, entity_id: EntityId) {
         if !self.has_indexed.load(Ordering::Acquire) {
             return;
         }
-        // Fast read-only probe so deletes on non-indexed collections never
-        // take write locks on `tokens` / `field_values`.
         if !self.reverse.read().entries.contains_key(&entity_id.raw()) {
             return;
         }
@@ -577,7 +486,6 @@ impl ContextIndex {
         }
     }
 
-    /// Search by tokens — tokenizes the query, looks up posting lists, and scores by overlap.
     pub fn search(
         &self,
         query: &str,
@@ -654,12 +562,6 @@ impl ContextIndex {
             .collect()
     }
 
-    /// Search by tokens using BM25-style sparse ranking.
-    ///
-    /// Corpus average document length is maintained incrementally in O(1),
-    /// and postings are deduplicated per `(token, collection)` so `df` is
-    /// computed directly from posting counts without per-query `HashSet`
-    /// allocations.
     pub fn search_bm25(
         &self,
         query: &str,
@@ -687,10 +589,6 @@ impl ContextIndex {
         }
         let doc_count = doc_count_usize as f32;
         let avg_doc_len = (total_doc_tokens as f32 / doc_count).max(1.0);
-
-        // Single-token fast path: postings across matching collection buckets
-        // are disjoint by entity_id, so we score directly into a bounded top-K
-        // heap without building a HashMap.
         if query_tokens.len() == 1 {
             let Some(buckets) = token_index.get(&query_tokens[0]) else {
                 return Vec::new();
@@ -786,7 +684,6 @@ impl ContextIndex {
             .collect()
     }
 
-    /// Search by field:value — direct lookup in the field-value index.
     pub fn search_field(
         &self,
         field: &str,
@@ -873,7 +770,6 @@ impl ContextIndex {
             .collect()
     }
 
-    /// Return index statistics.
     pub fn stats(&self) -> ContextIndexStats {
         let (token_count, total_postings) = {
             let token_index = self.tokens.read();
@@ -1006,9 +902,6 @@ where
             }
         })
         .collect();
-
-    // Preserve the uniqueness invariant (at most one posting per entity per
-    // token) even if the caller passes duplicate entity IDs in one batch.
     if prepared.len() > 1 {
         let mut last_index_by_id: HashMap<u64, usize> = HashMap::with_capacity(prepared.len());
         let mut has_duplicates = false;
@@ -1111,33 +1004,24 @@ fn insert_field_posting(
     index.insert(key.clone(), vec![(collection_id, vec![entity_id])]);
 }
 
-// ============================================================================
-// Tokenization — extracts tokens from entities for indexing
-// ============================================================================
-
-/// Tokenize a query string into normalized tokens for searching.
 pub fn tokenize_query(query: &str) -> Vec<String> {
     let mut tokens = BTreeSet::new();
     push_text_tokens(&mut tokens, query, true);
     tokens.into_iter().take(MAX_INDEX_TOKENS).collect()
 }
 
-/// Tokenize a value exactly (no word splitting).
 pub fn tokenize_exact(value: &str) -> Vec<String> {
     let mut tokens = BTreeSet::new();
     push_text_tokens(&mut tokens, value, false);
     tokens.into_iter().take(MAX_INDEX_TOKENS).collect()
 }
 
-/// Tokenize a field name (no word splitting).
 pub fn tokenize_field_name(field: &str) -> Vec<String> {
     let mut tokens = BTreeSet::new();
     push_text_tokens(&mut tokens, field, false);
     tokens.into_iter().take(MAX_INDEX_TOKENS).collect()
 }
 
-/// Generate sorted tokens for search comparison (used in global scan fallback).
-/// Sorted for O(log n) binary_search lookups.
 pub fn entity_tokens_for_search(entity: &UnifiedEntity) -> Vec<String> {
     let mut tokens = extract_entity_tokens(entity);
     tokens.sort_unstable();
@@ -1160,20 +1044,15 @@ fn flush_entity_tokens(
     }
 }
 
-/// Extract all unique indexable tokens from an entity (capped at `MAX_INDEX_TOKENS`).
 fn extract_entity_tokens(entity: &UnifiedEntity) -> Vec<String> {
     let mut ordered: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut scratch: BTreeSet<String> = BTreeSet::new();
-
-    // Entity identifiers
     push_text_tokens(&mut scratch, &entity.id.raw().to_string(), false);
     push_text_tokens(&mut scratch, &entity.id.to_string(), false);
     push_text_tokens(&mut scratch, entity.kind.collection(), false);
     push_text_tokens(&mut scratch, entity.kind.storage_type(), false);
     flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
-
-    // Kind-specific tokens
     match &entity.kind {
         EntityKind::TableRow { row_id, .. } => {
             push_text_tokens(&mut scratch, &row_id.to_string(), false);
@@ -1197,8 +1076,6 @@ fn extract_entity_tokens(entity: &UnifiedEntity) -> Vec<String> {
         }
         EntityKind::TimeSeriesPoint(_) | EntityKind::QueueMessage { .. } => {}
     }
-
-    // Data field tokens
     match &entity.data {
         EntityData::Row(row) => {
             if let Some(named) = row.named.as_ref() {
@@ -1250,8 +1127,6 @@ fn extract_entity_tokens(entity: &UnifiedEntity) -> Vec<String> {
         }
         EntityData::TimeSeries(_) | EntityData::QueueMessage(_) => {}
     }
-
-    // Cross-reference tokens
     for xref in entity.cross_refs() {
         if ordered.len() >= MAX_INDEX_TOKENS {
             break;
@@ -1266,7 +1141,6 @@ fn extract_entity_tokens(entity: &UnifiedEntity) -> Vec<String> {
     ordered
 }
 
-/// Extract field:value pairs for the field-value index.
 fn extract_field_lookup_pairs(entity: &UnifiedEntity) -> Vec<(String, String)> {
     let mut pairs = BTreeSet::new();
 
@@ -1292,7 +1166,6 @@ fn extract_field_lookup_pairs(entity: &UnifiedEntity) -> Vec<(String, String)> {
             }
         }
     }
-
     match &entity.data {
         EntityData::Row(row) => {
             if let Some(named) = row.named.as_ref() {
@@ -1356,9 +1229,8 @@ mod tests {
                 row_id: id,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(named)),
-                schema: None,
+                ..Default::default()
             }),
         )
     }
@@ -1517,15 +1389,11 @@ mod tests {
         index.index_entity("docs", &long);
         assert_eq!(index.total_doc_tokens(), short_len + long_len);
         assert_eq!(index.collection_seen_count("docs"), 2);
-
-        // In-place replacement updates total_doc_tokens without inflating seen count.
         let replacement = make_row_entity(2, "docs", vec![("body", Value::text("reddb concise"))]);
         let replacement_len = extract_entity_tokens(&replacement).len().max(1) as u64;
         index.index_entity("docs", &replacement);
         assert_eq!(index.total_doc_tokens(), short_len + replacement_len);
         assert_eq!(index.collection_seen_count("docs"), 2);
-
-        // Duplicate entity IDs within one batch keep only the latest entry.
         let dup_old = make_row_entity(3, "docs", vec![("body", Value::text("stale token"))]);
         let dup_new = make_row_entity(3, "docs", vec![("body", Value::text("fresh token"))]);
         let dup_new_len = extract_entity_tokens(&dup_new).len().max(1) as u64;
@@ -1554,8 +1422,6 @@ mod tests {
 
         let entities: Vec<UnifiedEntity> = (1..=30u64)
             .map(|id| {
-                // Shorter docs should get higher BM25 scores; equal-length docs
-                // break ties by ascending EntityId.
                 let padding = " extra".repeat((id % 5) as usize);
                 make_row_entity(
                     id,
@@ -1575,7 +1441,6 @@ mod tests {
             assert_eq!(got.entity_id, expected.entity_id);
             assert!((got.score - expected.score).abs() < 1e-6);
         }
-        // Shortest docs are ids 5, 10, 15, 20, 25 (id % 5 == 0), sorted ascending by id.
         let top5_ids: Vec<u64> = top5.iter().map(|h| h.entity_id.raw()).collect();
         assert_eq!(top5_ids, vec![5, 10, 15, 20, 25]);
     }

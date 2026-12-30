@@ -1,8 +1,3 @@
-//! Fallible, ordered reads over a published collection and a frozen write overlay.
-//!
-//! Hosts own publication: a base tree must remain immutable while a view uses it.
-//! No reader hydrates the complete collection or treats failed I/O as a missing row.
-
 use super::btree::{BTree, BTreeCursor, BTreeError, BorrowedLeafValue, BorrowedLeafVisitStats};
 use super::entity::{EntityId, UnifiedEntity};
 use super::error::{StorageIntegrityError, StoreError};
@@ -18,8 +13,6 @@ pub struct EncodedRecord {
 }
 
 impl EncodedRecord {
-    /// The allowance covers encoded input plus retained decoded allocations.
-    /// A host must reserve the same allowance in its global scratch pool.
     pub fn decode_with_budget(
         &self,
         version: u32,
@@ -28,11 +21,6 @@ impl EncodedRecord {
         self.decode_with_sealed_cache(version, limit_bytes, None)
     }
 
-    /// Decode only `needed_columns` for SQL `TableRow` records, skipping
-    /// unneeded columns (including Zstd-compressed Text/Blob values) without
-    /// decompressing or allocating them. Falls back cleanly to full
-    /// `decode_with_budget` for empty `needed_columns`, non-table entities,
-    /// `RDOC` documents, sealed blocks, or ambiguous layouts.
     pub fn decode_projected_with_budget(
         &self,
         version: u32,
@@ -84,8 +72,6 @@ impl EncodedRecord {
         self.validate_identity(record)
     }
 
-    /// Typed decoding is separate from byte admission; hosts must also reserve
-    /// space for decoded values in their shared query memory account.
     pub fn decode(&self, version: u32) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
         let record =
             deserialize_entity_record(&self.bytes, version).map_err(StoreError::Serialization)?;
@@ -159,9 +145,6 @@ fn decode_borrowed_payload_projected(
             (frame.entity, frame.metadata, frame.reference_names)
         }
     };
-
-    // Under a tight read budget on a metadata-bearing record, defer to the full
-    // decoder so exact metadata budget admission runs unchanged.
     if !metadata_bytes.is_empty() && limit_bytes != usize::MAX {
         return Ok(None);
     }
@@ -189,7 +172,6 @@ fn decode_borrowed_payload_projected(
     Ok(Some((entity, metadata)))
 }
 
-/// Borrowed encoded record payload yielded by [`CollectionCursor::visit_next_record_payload`].
 pub enum BorrowedRecordPayload<'a> {
     Framed(&'a [u8]),
     SharedVocab {
@@ -199,8 +181,6 @@ pub enum BorrowedRecordPayload<'a> {
 }
 
 impl BorrowedRecordPayload<'_> {
-    /// Materialize an [`EncodedRecord`] when a row requires the full fallback
-    /// decoder (e.g. compressed text group key, branch provenance, or sealed block).
     pub fn to_owned_record(&self, id: EntityId) -> EncodedRecord {
         match self {
             Self::Framed(bytes) => EncodedRecord {
@@ -231,9 +211,6 @@ impl BorrowedRecordPayload<'_> {
         }
     }
 
-    /// Decode only columns in `plan` straight from a leaf-borrowed record
-    /// payload (skipping unneeded Zstd columns and avoiding per-row `Vec<u8>`
-    /// copies on `SharedVocab` leaves), falling back cleanly to full decoding.
     pub(super) fn decode_projected_with_plan(
         &self,
         id: EntityId,
@@ -258,8 +235,6 @@ pub trait CollectionCursor {
     fn peek_id(&mut self) -> Result<Option<EntityId>, StoreError>;
     fn next_record(&mut self, limit_bytes: usize) -> Result<Option<EncodedRecord>, StoreError>;
     fn skip_record(&mut self) -> Result<bool, StoreError>;
-    /// Visit the next record without copying its payload out of the leaf page
-    /// when backed by a native paged B-tree cursor (`B-35c`).
     fn visit_next_record_payload(
         &mut self,
         limit_bytes: usize,
@@ -271,9 +246,6 @@ pub trait CollectionCursor {
         visit(record.id, BorrowedRecordPayload::Framed(&record.bytes))?;
         Ok(true)
     }
-    /// Trusted leaf boundary `(leaf_page_id, leaf_cell_count, slot_index)` for
-    /// an immutable published cursor positioned at the next record. Returns
-    /// `Ok(None)` at EOF or for cursors without immutable leaf boundaries.
     fn immutable_leaf_position(&mut self) -> Result<Option<(u32, usize, usize)>, StoreError> {
         Ok(None)
     }
@@ -283,13 +255,10 @@ pub type SortedRecordProbe<'a> =
     Box<dyn FnMut(EntityId, usize) -> Result<Option<EncodedRecord>, StoreError> + 'a>;
 
 pub trait CollectionRead {
-    /// Exact sealed primary generation, when the source can prove one.
     fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
         None
     }
 
-    /// Native page-backed sources can be compared by their actual tree handles.
-    /// Borrowed overlays and other read implementations have no such identity.
     fn as_paged_source(&self) -> Option<&dyn std::any::Any> {
         None
     }
@@ -298,21 +267,13 @@ pub trait CollectionRead {
         id: EntityId,
         limit_bytes: usize,
     ) -> Result<Option<EncodedRecord>, StoreError>;
-    /// Optional point probe for ascending physical IDs on an immutable source.
     fn sorted_record_probe(&self) -> Option<SortedRecordProbe<'_>> {
         None
     }
-    /// Highest physical entity ID stored in this immutable base, or
-    /// `Some(EntityId::new(0))` when the base is proven empty (`B-35a`).
-    /// Returns `None` when the source cannot prove an upper bound.
     fn max_entity_id(&self) -> Option<EntityId> {
         None
     }
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError>;
-    /// Optional leaf-batched zero-copy scan visiting all base records in
-    /// leaf-chain order without cloning 16 KiB pages or per-row payloads
-    /// (`B-35c`). Returns `Ok(true)` if handled or `Ok(false)` if the caller
-    /// should fall back to cursor iteration.
     fn try_visit_all_borrowed_records(
         &self,
         _limit_bytes: usize,
@@ -320,13 +281,9 @@ pub trait CollectionRead {
     ) -> Result<bool, StoreError> {
         Ok(false)
     }
-    /// Collect ordered leaf page IDs for an immutable paged base so callers
-    /// can partition leaf-batched zero-copy scans across morsel workers (`B-42`).
     fn collect_borrowed_leaf_page_ids(&self) -> Result<Option<Vec<u32>>, StoreError> {
         Ok(None)
     }
-    /// Visit `all_leaf_ids[range]` via `with_read_page` without cloning 16 KiB
-    /// pages (`B-42`). Returns `Ok(None)` when unsupported by this source.
     fn try_visit_borrowed_leaf_range(
         &self,
         _all_leaf_ids: &[u32],
@@ -336,14 +293,10 @@ pub trait CollectionRead {
     ) -> Result<Option<(bool, BorrowedLeafVisitStats)>, StoreError> {
         Ok(None)
     }
-    /// Seek an immutable primary by physical ID without walking its prefix.
     fn cursor_from_id(&self, _id: u64) -> Option<Box<dyn CollectionCursor + '_>> {
         None
     }
-    /// The cursor retains its page-retirement fence independently of this handle.
     fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError>;
-    /// Candidate index for this exact immutable base, or None for an unindexed
-    /// legacy/fixture source. Callers still verify each decoded logical key.
     fn key_cursor(&self, _key: &str) -> Result<Option<Box<dyn CollectionCursor + '_>>, StoreError> {
         Ok(None)
     }
@@ -355,7 +308,6 @@ pub trait CollectionRead {
     }
 }
 
-/// A published generation; the host retains its existing page-retirement fence.
 pub struct PagedCollection<P: PageStore> {
     tree: Arc<BTree<P>>,
     keys: Option<Arc<BTree<P>>>,
@@ -394,7 +346,6 @@ impl<P: PageStore> PagedCollection<P> {
             })
     }
 
-    /// Hosts publish both roots atomically and retain their retirement fences.
     pub fn with_key_index(tree: Arc<BTree<P>>, keys: Arc<BTree<P>>) -> Self {
         Self {
             tree,
@@ -602,7 +553,6 @@ pub struct PagedCursor<P: PageStore> {
 }
 
 impl<P: PageStore> PagedCursor<P> {
-    /// Fork this cursor over the same pinned immutable generation.
     pub fn fork(&self) -> Self {
         Self {
             cursor: self.cursor.fork_immutable(),
@@ -679,8 +629,6 @@ impl<P: PageStore> CollectionCursor for PagedCursor<P> {
     }
 }
 
-/// `None` is a physical removal. MVCC delete stamps remain encoded records.
-/// A host freezes this map by ownership transfer, not by cloning its payloads.
 pub type FrozenOverlay = BTreeMap<EntityId, Option<Arc<[u8]>>>;
 
 pub struct MergedCollection<'a> {

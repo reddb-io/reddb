@@ -48,7 +48,6 @@ fn entity(row: RowData) -> UnifiedEntity {
     entity
 }
 
-/// `beside` are fields of the row next to the document.
 fn document(fields: &[(&str, Value)], beside: &[(&str, Value)]) -> UnifiedEntity {
     let fields: Vec<_> = fields.iter().map(|(name, value)| (*name, value)).collect();
     let mut body = Vec::new();
@@ -216,7 +215,6 @@ fn a_built_record_has_the_last_value_of_every_name() {
         &["c", "b", "a"],
         &["a"],
     ];
-    // Every shape follows every other one, and itself.
     for first in shapes {
         for second in shapes {
             for shape in [first, second, second, first] {
@@ -237,7 +235,6 @@ fn a_built_record_has_the_last_value_of_every_name() {
     }
 }
 
-/// Every reader of whole rows.
 fn whole_rows(entity: &UnifiedEntity) -> [UnifiedRecord; 4] {
     [
         runtime_table_record_from_entity(entity.clone()),
@@ -263,7 +260,6 @@ fn whole_rows_share_their_names() {
             &[("note", Value::Null), ("a", Value::Integer(9))],
         )
     };
-    // A document that was read back from the disk holds its fields as columns.
     let stored = |a| {
         let mut entity = document(a);
         let row = entity.data.as_row().expect("row");
@@ -278,7 +274,6 @@ fn whole_rows_share_their_names() {
         entity.data = EntityData::Row(row);
         entity
     };
-    // The rows of a table share the list of its columns.
     let first_row = row(1);
     let mut second_row = first_row.clone();
     if let EntityData::Row(row) = &mut second_row.data {
@@ -309,7 +304,6 @@ fn whole_rows_share_their_names() {
         .into_iter()
         .chain(whole_rows(&stored(1)))
     {
-        // The fields, `note` and `body`, and the server's own without `kind`.
         assert_eq!(fields(&record).len(), 2 + 2 + 6 + 4);
         assert_eq!(record.get("kind"), Some(&Value::Integer(4)));
         assert_eq!(record.get("rkind"), Some(&Value::text("document")));
@@ -320,8 +314,6 @@ fn whole_rows_share_their_names() {
 fn points_and_nodes_share_their_names() {
     use crate::storage::entity::{TimeSeriesData, TimeSeriesPointKind};
     use std::collections::HashMap;
-
-    // The names come out of a map in another order each time.
     let more = |value: i64| -> HashMap<String, Value> {
         let names = ["created_at", "red_kind", "x", "y", "z"];
         names
@@ -369,7 +361,6 @@ fn points_and_nodes_share_their_names() {
             assert_eq!(fields(&first).len(), fields(&second).len());
             assert_eq!(first.get("value"), Some(&Value::Float(1.0)));
             assert_eq!(second.get("value"), Some(&Value::Float(2.0)));
-            // A field counts more than the time of the entry.
             assert_eq!(second.get("created_at"), Some(&Value::Integer(3)));
             assert_eq!(second.get("red_entity_type"), Some(&Value::text(kind)));
         }

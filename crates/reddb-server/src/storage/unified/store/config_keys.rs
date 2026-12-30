@@ -5,16 +5,8 @@ thread_local! {
     static ALLOW_LEGACY_CONFIG_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Where versions before v1.48.5 kept the rows of `red.config`.
 const OLD_CONFIG: &str = "red_config";
 
-/// Settings that describe the old server and not a wish of its user. The new
-/// start writes its own.
-///
-/// "Bootstrap is complete" goes along only if the file holds a vault. Without
-/// one that version lost its users at every stop, and the marker would refuse
-/// the first start that requires a login. With one, the marker keeps a start
-/// that can't read the vault from offering to create a first administrator.
 fn describes_old_server(key: &str, has_vault: bool) -> bool {
     match key {
         "system.arch"
@@ -32,7 +24,6 @@ fn describes_old_server(key: &str, has_vault: bool) -> bool {
     }
 }
 
-/// Settings that decide who sees which rows of a table.
 fn is_access_rule(key: &str) -> bool {
     key.starts_with("tenant_tables.") || key.starts_with("rls.")
 }
@@ -101,8 +92,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// The settings are still where a version before v1.48.5 left them. With a
-    /// vault, such a store also holds an empty `red.config`.
     pub(crate) fn old_config_to_move(&self) -> bool {
         let has_rows = |name| {
             self.get_collection(name)
@@ -116,7 +105,6 @@ impl UnifiedStore {
             .is_some_and(|pager| crate::auth::vault::Vault::has_saved_state(pager))
     }
 
-    /// The newest row of every setting in one collection, under its canonical name.
     fn newest_settings(
         &self,
         collection: &str,
@@ -142,9 +130,6 @@ impl UnifiedStore {
         Ok(found)
     }
 
-    /// Names of tenancy and row security settings that `red.config` lacks
-    /// although it holds other rows. One that it holds stays as it is, also if
-    /// it says "off": an administrator may have decided that on a newer version.
     pub(crate) fn access_rules_to_move(&self) -> Result<Vec<String>, StoreError> {
         let mut names: Vec<String> = self
             .newest_settings(OLD_CONFIG)?
@@ -158,8 +143,6 @@ impl UnifiedStore {
         Ok(names)
     }
 
-    /// Names of settings in `red_config` that `red.config` lacks or holds with
-    /// another value, tenancy and row security first.
     pub(crate) fn unread_old_settings(&self) -> Result<Vec<String>, StoreError> {
         let old = self.newest_settings(OLD_CONFIG)?;
         if old.is_empty() {
@@ -176,15 +159,6 @@ impl UnifiedStore {
         Ok(names)
     }
 
-    /// Move legacy `red.*` histories to their canonical names before runtime config is read.
-    /// Settings that are still in `red_config` move to `red.config` in the same batch. If
-    /// `red.config` holds rows too, only the tenancy and row security settings it lacks move, in
-    /// a second batch: a stop between the two leaves them for the next start.
-    ///
-    /// This is a boot-only migration. Any canonical history wins over every legacy spelling.
-    /// When legacy spellings collide, the spelling with the newest physical row wins and its
-    /// complete history is cloned. Every insert and legacy-row deletion is published in one store
-    /// batch so a failed WAL publication restores the pre-migration state.
     pub(crate) fn normalize_red_config_keys(&self) -> Result<usize, StoreError> {
         let (mut renamed, mut rules) = (0, None);
         if !self.old_config_to_move() {
@@ -195,8 +169,6 @@ impl UnifiedStore {
             }
             rules = Some(names);
         }
-        // The rows are already stored. One with a secret that is not encrypted
-        // must not keep `red repair-secrets` from opening the database.
         let moved = super::secret_guard::with_plaintext_allowed(|| {
             self.rename_config_keys(OLD_CONFIG, rules.as_deref())
         })
@@ -218,7 +190,6 @@ impl UnifiedStore {
         Ok(renamed + moved)
     }
 
-    /// With `only`, every row of another name stays where it is.
     fn rename_config_keys(
         &self,
         collection: &str,
@@ -483,7 +454,6 @@ pub(crate) mod tests {
                 row_id: store.get_or_create_collection("red.config").next_row_id(),
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key)),
@@ -492,7 +462,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         entity.ensure_table_logical_id();
@@ -512,7 +482,6 @@ pub(crate) mod tests {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key)),
@@ -521,7 +490,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         )
     }
@@ -555,7 +524,6 @@ pub(crate) mod tests {
                 row_id: manager.next_row_id(),
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key)),
@@ -567,7 +535,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         entity.created_at = 100 + version as u64;
@@ -862,7 +830,6 @@ pub(crate) mod tests {
                     row_id: 0,
                 },
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(
                         [
                             ("key".to_string(), Value::text("red.auth.enabled")),
@@ -871,7 +838,7 @@ pub(crate) mod tests {
                         .into_iter()
                         .collect(),
                     )),
-                    schema: None,
+                    ..Default::default()
                 }),
             )
         };
@@ -969,8 +936,6 @@ pub(crate) mod tests {
         assert_eq!(stored_config_keys(&store), vec!["auth.enabled".to_string()]);
     }
 
-    /// The settings of a store from before v1.48.5: names with and without
-    /// `red.`, one name in both spellings, an older value, and tenancy markers.
     fn insert_old_config(store: &UnifiedStore) {
         for (key, value) in [
             ("my.setting", Value::text("first")),
@@ -1000,9 +965,6 @@ pub(crate) mod tests {
         });
     }
 
-    /// Rows in `red.config` beside those of `insert_old_config`. A user of the
-    /// old version can store one there by accident, and a newer version that
-    /// opened the store once left its own.
     fn insert_newer_config(store: &UnifiedStore) {
         for (key, value) in [
             ("my.setting", Value::text("second")),
@@ -1013,7 +975,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Only the tenancy that `red.config` did not know has moved.
     fn assert_access_rules_moved_once(store: &UnifiedStore) {
         assert_eq!(
             stored_config_keys(store),
@@ -1126,9 +1087,6 @@ pub(crate) mod tests {
         assert!(!auth.needs_bootstrap());
     }
 
-    /// The data file as it was before and after the open, each with the log cut
-    /// at about 150 points: cut off, and followed by the zeros that the log keeps
-    /// in reserve.
     #[test]
     fn old_config_survives_a_kill_at_any_point_of_the_move() {
         kill_at_every_point_of_the_move(false);
@@ -1170,7 +1128,6 @@ pub(crate) mod tests {
             assert_moved_once(&store);
             let new_data = std::fs::read(&path).expect("data");
             let new_log = std::fs::read(&wal).expect("log");
-            // A record can end with zeros, so look for the first new byte.
             let changed = |(at, byte): (usize, &u8)| old_log.get(at).unwrap_or(&0) != byte;
             let first_new = new_log
                 .iter()
@@ -1178,7 +1135,6 @@ pub(crate) mod tests {
                 .position(changed)
                 .expect("written");
             let (old_end, end) = (used(&old_log), (used(&new_log) + 16).min(new_log.len()));
-            // Appended to the old log, or written to a new one behind its header?
             let appended = first_new >= old_end;
             let start = if appended { first_new.max(8) } else { 8 };
             println!(
@@ -1191,8 +1147,6 @@ pub(crate) mod tests {
                     .any(|part| part == b"red.config"),
                 "the move is in the log"
             );
-            // Only a checkpoint or an untouched old log lets the old data file
-            // stand beside the new log.
             assert!(checkpoint || appended, "settings only in the replaced log");
             let mut cuts: Vec<usize> = (start..end).step_by(((end - start) / 150).max(1)).collect();
             cuts.push(end);
@@ -1212,8 +1166,6 @@ pub(crate) mod tests {
                         log.resize(cut + reserve, 0);
                         std::fs::write(&killed_wal, &log).expect("log");
                         let place = format!("checkpoint {checkpoint}, byte {cut}, {reserve} zeros");
-                        // A read-only open may refuse a torn log. If it reads
-                        // one, it must see all of the old rows or all new ones.
                         let config = UnifiedStoreConfig::default();
                         if let Ok(seen) = UnifiedStore::open_read_only_with_config(&killed, config)
                         {
@@ -1277,7 +1229,6 @@ pub(crate) mod tests {
             store.access_rules_to_move().unwrap(),
             ["tenant_tables.made.column", "tenant_tables.ten.column"]
         );
-        // `red.backup.enabled` gets its name without `red.` too.
         assert_eq!(store.normalize_red_config_keys().unwrap(), 3);
         assert_access_rules_moved_once(&store);
         let unread = store.unread_old_settings().unwrap();
@@ -1327,7 +1278,6 @@ pub(crate) mod tests {
             for newer in [None, Some(""), Some("red."), Some("red.config.")] {
                 let store = UnifiedStore::new();
                 insert_old_setting(&store, &format!("{old}{name}"), Value::text("tenant_id"));
-                // This row has no name left without its prefix. It stays.
                 insert_old_setting(&store, "red.", Value::Boolean(true));
                 insert_raw_config(&store, "other", Value::text("x"));
                 if let Some(prefix) = newer {
@@ -1364,7 +1314,6 @@ pub(crate) mod tests {
             let error = crate::RedDBRuntime::with_options(options).err();
             error.map_or(String::new(), |error| error.to_string())
         };
-        // The first writable start gives `backup.enabled` its name, too.
         {
             let store = UnifiedStore::open(&path).expect("first start");
             assert_access_rules_moved_once(&store);

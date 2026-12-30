@@ -89,7 +89,6 @@ impl QueryAuditConfig {
 #[derive(Debug, Clone)]
 pub struct QueryAuditEvent {
     pub actor: Option<String>,
-    /// The account of `actor`. `tenant` is the one the statement worked for.
     pub login: Option<String>,
     pub tenant: Option<String>,
     pub statement_kind: &'static str,
@@ -112,9 +111,6 @@ impl PaddedAtomicBool {
 pub struct QueryAuditStream {
     store: parking_lot::RwLock<Option<Arc<UnifiedStore>>>,
     config: parking_lot::RwLock<QueryAuditConfig>,
-    /// Lock-free cache-line-isolated mirrors of `config.enabled` and
-    /// `config.enabled && !config.rules.is_empty()` (`B-105`), eliminating
-    /// global `RwLock::read()` contention on every point-read fast path.
     enabled: PaddedAtomicBool,
     has_active_rules: PaddedAtomicBool,
 }
@@ -134,12 +130,10 @@ impl QueryAuditStream {
         }
     }
 
-    /// Release the pinned store reference before a Windows database-file swap.
     pub fn detach_store(&self) {
         *self.store.write() = None;
     }
 
-    /// Rebind to a freshly swapped [`UnifiedStore`] after online rebootstrap.
     pub fn rebind_store(&self, store: Arc<UnifiedStore>) {
         if self.enabled.0.load(Ordering::Acquire) {
             let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
@@ -252,9 +246,8 @@ impl QueryAuditStream {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(named)),
-                schema: None,
+                ..Default::default()
             }),
         );
         let _ = store.insert_auto(QUERY_AUDIT_COLLECTION, entity);
@@ -275,13 +268,9 @@ mod tests {
         ));
         assert!(!stream.is_enabled());
         assert!(!stream.has_rules());
-
-        // Enabling infrastructure without rules flips `is_enabled` but keeps `has_rules == false`.
         stream.enable_infrastructure();
         assert!(stream.is_enabled());
         assert!(!stream.has_rules());
-
-        // 8 concurrent readers observe `has_rules() == false` until `add_rule` flips it atomically.
         let saw_rule = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let mut readers = Vec::with_capacity(8);
@@ -313,8 +302,6 @@ mod tests {
         for r in readers {
             r.join().expect("reader thread");
         }
-
-        // Pre-configured rules start with both lock-free flags set.
         let pre = QueryAuditStream::new(
             store,
             QueryAuditConfig::enabled_with_rules(vec![QueryAuditRule::new().action("select")]),

@@ -1,11 +1,3 @@
-//! Compatible mergeable explicit-bucket histograms and fleet telemetry aggregation (ADR 0089).
-//!
-//! Matches Prometheus classic `le` and OpenTelemetry explicit-bucket semantics:
-//! - Finite upper bounds `le_0 < le_1 < ... < le_{k-1}` with an implicit `+Inf` overflow bucket.
-//! - Non-cumulative per-bucket counts for exact associative, commutative merging.
-//! - Fail-closed schema verification on merge and bounded `RHB1` binary encoding/decoding.
-//! - Explicit missing-region tracking in [`RegionalAggregateMerge`] so disconnected regions are
-//!   never synthesized as zero counts or zero means.
 #![deny(
     clippy::unwrap_used,
     clippy::too_many_lines,
@@ -15,13 +7,10 @@
 use std::error::Error;
 use std::fmt;
 
-/// Magic header identifying deterministic RedDB explicit-bucket histogram blobs.
 pub const HISTOGRAM_BINARY_MAGIC: &[u8; 4] = b"RHB1";
 
-/// Wire version for `RHB1` histogram payloads.
 pub const HISTOGRAM_BINARY_VERSION: u8 = 1;
 
-/// Maximum number of explicit finite upper bounds permitted per histogram (`STYLE.md` §7).
 pub const HISTOGRAM_BUCKETS_MAX: usize = 512;
 
 const HISTOGRAM_BINARY_HEADER_BYTES: usize = 42;
@@ -29,7 +18,6 @@ const FLAG_HAS_MIN_MAX: u8 = 0x01;
 
 const _: () = assert!(HISTOGRAM_BUCKETS_MAX > 0 && HISTOGRAM_BUCKETS_MAX <= 65_535);
 
-/// Typed error surface for explicit-bucket histogram construction, merging, querying, and decoding.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HistogramError {
     EmptyBounds,
@@ -130,7 +118,6 @@ impl fmt::Display for HistogramError {
 
 impl Error for HistogramError {}
 
-/// Explicit-bucket mergeable histogram with Prometheus `le` inclusive upper-bound semantics.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExplicitBucketHistogram {
     bounds: Vec<f64>,
@@ -142,7 +129,6 @@ pub struct ExplicitBucketHistogram {
 }
 
 impl ExplicitBucketHistogram {
-    /// Construct an empty histogram with validated, strictly ascending finite upper bounds.
     pub fn new(bounds: Vec<f64>) -> Result<Self, HistogramError> {
         let normalized = validate_and_normalize_bounds(bounds)?;
         let bucket_counts = vec![0u64; normalized.len() + 1];
@@ -186,7 +172,6 @@ impl ExplicitBucketHistogram {
         self.max
     }
 
-    /// Record a finite observation into the first bucket where `value <= bound`, or `+Inf`.
     pub fn observe(&mut self, value: f64) -> Result<(), HistogramError> {
         if !value.is_finite() {
             return Err(HistogramError::NonFiniteObservation);
@@ -226,7 +211,6 @@ impl ExplicitBucketHistogram {
         Ok(())
     }
 
-    /// Fail-closed associative merge of another histogram with identical bucket boundaries.
     pub fn merge(&mut self, other: &Self) -> Result<(), HistogramError> {
         check_bounds_compatible(&self.bounds, &other.bounds)?;
         assert_eq!(
@@ -280,7 +264,6 @@ impl ExplicitBucketHistogram {
         Ok(())
     }
 
-    /// Exact sample mean (`None` when empty so missing or empty windows never synthesize `0.0`).
     pub fn mean(&self) -> Option<f64> {
         if self.total_count == 0 {
             return None;
@@ -288,7 +271,6 @@ impl ExplicitBucketHistogram {
         Some(normalize_zero(self.sum / (self.total_count as f64)))
     }
 
-    /// Estimate quantile `q` in `0.0..=1.0` via Prometheus `histogram_quantile` interpolation.
     pub fn quantile(&self, q: f64) -> Result<Option<f64>, HistogramError> {
         if !q.is_finite() || !(0.0..=1.0).contains(&q) {
             return Err(HistogramError::InvalidQuantile { quantile: q });
@@ -329,7 +311,6 @@ impl ExplicitBucketHistogram {
         )))
     }
 
-    /// Cumulative `(le, count)` view including `(f64::INFINITY, total_count)`.
     pub fn cumulative_buckets(&self) -> Vec<(f64, u64)> {
         let mut out = Vec::with_capacity(self.bucket_counts.len());
         let mut running = 0u64;
@@ -347,7 +328,6 @@ impl ExplicitBucketHistogram {
         out
     }
 
-    /// Deterministically encode histogram state into the little-endian `RHB1` binary format.
     pub fn encode_binary(&self) -> Vec<u8> {
         self.assert_invariants();
         let bounds_count_u32 = u32::try_from(self.bounds.len())
@@ -386,7 +366,6 @@ impl ExplicitBucketHistogram {
         out
     }
 
-    /// Decode and validate a deterministic `RHB1` binary histogram payload.
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, HistogramError> {
         let (bounds_count, has_min_max) = decode_binary_header(bytes)?;
         let bucket_counts_len = bounds_count + 1;
@@ -517,31 +496,24 @@ impl ExplicitBucketHistogram {
     }
 }
 
-/// Per-region telemetry contribution status for fleet aggregation (ADR 0089).
 #[derive(Debug, Clone, PartialEq)]
 pub enum RegionalTelemetryStatus {
     Present(ExplicitBucketHistogram),
     Missing { reason: String },
 }
 
-/// Recorded per-region telemetry entry preserving explicit present vs. missing status.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegionalTelemetryEntry {
     pub region_id: String,
     pub status: RegionalTelemetryStatus,
 }
 
-/// Explicit report of a missing region excluded from fleet telemetry totals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingRegion {
     pub region_id: String,
     pub reason: String,
 }
 
-/// Fleet telemetry merger that aggregates only present regions and reports missing regions.
-///
-/// Missing regions are never synthesized as zero counts or zero means. When zero regions are
-/// present, fleet count, mean, and quantiles all return `None`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RegionalAggregateMerge {
     expected_bounds: Option<Vec<f64>>,
@@ -552,12 +524,10 @@ pub struct RegionalAggregateMerge {
 }
 
 impl RegionalAggregateMerge {
-    /// Create an empty regional fleet merge whose schema is set by the first present region.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Create an empty regional fleet merge pinned to an explicit histogram bucket schema.
     pub fn with_bounds(bounds: Vec<f64>) -> Result<Self, HistogramError> {
         let normalized = validate_and_normalize_bounds(bounds)?;
         Ok(Self {
@@ -566,8 +536,6 @@ impl RegionalAggregateMerge {
         })
     }
 
-    /// Record a region's status (`Present` or `Missing`), failing closed on duplicate region or
-    /// incompatible bucket schema.
     pub fn add_region(
         &mut self,
         region_id: impl Into<String>,
@@ -612,7 +580,6 @@ impl RegionalAggregateMerge {
         Ok(())
     }
 
-    /// Record a present region histogram.
     pub fn add_present(
         &mut self,
         region_id: impl Into<String>,
@@ -621,7 +588,6 @@ impl RegionalAggregateMerge {
         self.add_region(region_id, RegionalTelemetryStatus::Present(histogram))
     }
 
-    /// Record a missing region with an explicit reason without synthesizing zero data.
     pub fn add_missing(
         &mut self,
         region_id: impl Into<String>,
@@ -647,29 +613,24 @@ impl RegionalAggregateMerge {
         &self.missing_regions
     }
 
-    /// True only when at least one region reported and zero regions are missing.
     pub fn is_complete(&self) -> bool {
         !self.present_regions.is_empty() && self.missing_regions.is_empty()
     }
 
-    /// Merged histogram across present regions (`None` if zero regions reported).
     pub fn merged_histogram(&self) -> Option<&ExplicitBucketHistogram> {
         self.merged.as_ref()
     }
 
-    /// Total sample count across present regions (`None` if zero regions reported).
     pub fn fleet_total_count(&self) -> Option<u64> {
         self.merged
             .as_ref()
             .map(ExplicitBucketHistogram::total_count)
     }
 
-    /// Fleet mean across present regions (`None` when no regions reported or all are empty).
     pub fn fleet_mean(&self) -> Option<f64> {
         self.merged.as_ref().and_then(ExplicitBucketHistogram::mean)
     }
 
-    /// Fleet quantile across present regions (`Ok(None)` if zero regions reported or empty).
     pub fn fleet_quantile(&self, q: f64) -> Result<Option<f64>, HistogramError> {
         if !q.is_finite() || !(0.0..=1.0).contains(&q) {
             return Err(HistogramError::InvalidQuantile { quantile: q });
@@ -954,9 +915,6 @@ mod tests {
             hist.observe(value)
                 .expect("invariant: finite observation succeeds");
         }
-
-        // Buckets: (<=0.0): [-5.0, 0.0] = 2, (<=10.0): [10.0] = 1,
-        //          (<=50.0): [10.5, 50.0] = 2, (+Inf): [50.1, 250.0] = 2.
         assert_eq!(hist.bucket_counts(), &[2, 1, 2, 2]);
         assert_eq!(hist.total_count(), 7);
         assert_eq!(hist.min(), Some(-5.0));
@@ -993,15 +951,11 @@ mod tests {
             c.observe(v).expect("invariant: finite sample");
             reference.observe(v).expect("invariant: finite sample");
         }
-
-        // Commutativity: merge(a, b) == merge(b, a)
         let mut ab = a.clone();
         ab.merge(&b).expect("invariant: compatible schemas");
         let mut ba = b.clone();
         ba.merge(&a).expect("invariant: compatible schemas");
         assert_eq!(ab, ba);
-
-        // Associativity: merge(merge(a, b), c) == merge(a, merge(b, c)) == reference
         let mut ab_c = ab.clone();
         ab_c.merge(&c).expect("invariant: compatible schemas");
 
@@ -1019,8 +973,6 @@ mod tests {
                 reference.quantile(q).expect("invariant: valid quantile")
             );
         }
-
-        // Merging with an empty histogram preserves min/max and counts in either direction.
         let empty =
             ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
         let mut empty_plus_a = empty.clone();
@@ -1091,7 +1043,6 @@ mod tests {
 
         let mut hist =
             ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
-        // 25 samples in each of the 4 finite buckets -> 100 total samples.
         for _ in 0..25 {
             hist.observe(5.0).expect("invariant: finite sample");
             hist.observe(30.0).expect("invariant: finite sample");
@@ -1115,8 +1066,6 @@ mod tests {
         assert!((p50 - 50.0).abs() < 1e-12, "expected p50=50.0, got {p50}");
         assert!((p95 - 420.0).abs() < 1e-12, "expected p95=420.0, got {p95}");
         assert!((p99 - 484.0).abs() < 1e-12, "expected p99=484.0, got {p99}");
-
-        // Overflow-only histogram returns the highest finite bound (Prometheus parity).
         let mut overflow_only =
             ExplicitBucketHistogram::new(vec![10.0, 50.0]).expect("invariant: valid bounds");
         overflow_only
@@ -1282,14 +1231,10 @@ mod tests {
         );
         assert_eq!(fleet.entries().len(), 3);
         assert_eq!(fleet.fleet_total_count(), Some(10));
-
-        // Weighted mean: (100.0 + 9 * 10.0) / 10 = 19.0 (missing region is NOT counted as 0).
         let mean = fleet
             .fleet_mean()
             .expect("invariant: present non-empty regions yield fleet mean");
         assert!((mean - 19.0).abs() < 1e-12, "expected 19.0, got {mean}");
-
-        // 9 of 10 samples in <=10.0 bucket -> p50 = 10.0 * (5/9).
         let expected_p50 = 50.0 / 9.0;
         let p50 = fleet
             .fleet_quantile(0.5)

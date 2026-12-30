@@ -1,5 +1,5 @@
-//! Issue #820 — replication stream/ack capabilities and ack identity binding.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{bind_port, wait_for_port};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,26 +15,6 @@ use reddb::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions};
 use tonic::metadata::MetadataValue;
 use tonic::transport::Endpoint;
 use tonic::Code;
-
-fn bind_port() -> (std::net::TcpListener, u16) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let port = listener.local_addr().expect("gRPC address").port();
-    (listener, port)
-}
-
-async fn wait_for_port(port: u16, max_ms: u64) {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(max_ms);
-    while tokio::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("gRPC server never came up on port {port}");
-}
 
 async fn connect_client(port: u16) -> RedDbClient<tonic::transport::Channel> {
     let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
@@ -155,8 +135,6 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         &["cluster:replication:stream", "cluster:replication:ack"],
         "cluster:replication",
     );
-
-    // A user of one tenant, with a policy that allows everything.
     store
         .create_user_in_tenant(Some("acme"), "wide", "p", Role::Admin)
         .unwrap();
@@ -343,8 +321,6 @@ async fn explicit_no_auth_mode_supports_the_replica_protocol() {
     handle.abort();
 }
 
-/// The pieces of the first copy need the same rights as the whole one, also
-/// when the server accepts requests without a login.
 #[tokio::test]
 async fn pieces_of_the_first_copy_need_the_replication_right() {
     let directory = tempfile::tempdir().expect("test directory");
@@ -444,8 +420,6 @@ async fn pieces_of_the_first_copy_need_the_replication_right() {
     }
 }
 
-/// Exercise the engine's own bootstrap and background follower, rather than
-/// hand-built requests that accidentally supply headers the follower omits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
     let directory = tempfile::tempdir().expect("test directory");
@@ -454,23 +428,14 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
             .with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
-    primary
-        .execute_query("CREATE TABLE replication_probe (id TEXT, value INTEGER)")
-        .expect("schema");
-    primary
-        .execute_query("INSERT INTO replication_probe (id, value) VALUES ('before', 1)")
-        .expect("seed");
-    // Hex encoding pushes this snapshot beyond tonic's 4 MiB client default.
-    primary
-        .execute_query("CREATE TABLE snapshot_payload (id TEXT, body TEXT)")
-        .expect("payload schema");
+    primary.exec("CREATE TABLE replication_probe (id TEXT, value INTEGER)");
+    primary.exec("INSERT INTO replication_probe (id, value) VALUES ('before', 1)");
+    primary.exec("CREATE TABLE snapshot_payload (id TEXT, body TEXT)");
     for index in 0..5 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO snapshot_payload (id, body) VALUES ('large-{index}', '{}')",
-                "x".repeat(450_000)
-            ))
-            .expect("payload seed");
+        primary.exec(&format!(
+            "INSERT INTO snapshot_payload (id, body) VALUES ('large-{index}', '{}')",
+            "x".repeat(450_000)
+        ));
     }
 
     let store = Arc::new(AuthStore::new(AuthConfig {
@@ -536,8 +501,6 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
         std::env::remove_var("REDDB_REPLICATION_USERNAME_FILE");
         std::env::remove_var("REDDB_REPLICATION_API_KEY_FILE");
     }
-
-    // A rejected bootstrap must not silently create an empty local database.
     unsafe {
         std::env::set_var("REDDB_REPLICATION_API_KEY", "rejected-test-key");
     }
@@ -573,8 +536,7 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
     .expect("bootstrap task");
     assert_eq!(
         replica
-            .execute_query("SELECT id FROM replication_probe")
-            .expect("snapshot rows")
+            .exec("SELECT id FROM replication_probe")
             .result
             .records
             .len(),
@@ -582,8 +544,7 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
     );
     assert_eq!(
         replica
-            .execute_query("SELECT id FROM snapshot_payload")
-            .expect("large snapshot imported")
+            .exec("SELECT id FROM snapshot_payload")
             .result
             .records
             .len(),
@@ -593,26 +554,18 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
         .execute_query("INSERT INTO replication_probe (id, value) VALUES ('forbidden', 9)")
         .is_err());
 
-    primary
-        .execute_query("INSERT INTO replication_probe (id, value) VALUES ('after', 2)")
-        .expect("insert");
-    primary
-        .execute_query("UPDATE replication_probe SET value = 3 WHERE id = 'after'")
-        .expect("update");
-    primary
-        .execute_query("DELETE FROM replication_probe WHERE id = 'before'")
-        .expect("delete");
+    primary.exec("INSERT INTO replication_probe (id, value) VALUES ('after', 2)");
+    primary.exec("UPDATE replication_probe SET value = 3 WHERE id = 'after'");
+    primary.exec("DELETE FROM replication_probe WHERE id = 'before'");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
         let found = replica
-            .execute_query("SELECT id FROM replication_probe WHERE id = 'after' AND value = 3")
-            .expect("replica query")
+            .exec("SELECT id FROM replication_probe WHERE id = 'after' AND value = 3")
             .result
             .records
             .len();
         let total = replica
-            .execute_query("SELECT id FROM replication_probe")
-            .expect("replica total")
+            .exec("SELECT id FROM replication_probe")
             .result
             .records
             .len();

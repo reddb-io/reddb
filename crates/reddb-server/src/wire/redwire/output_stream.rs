@@ -1,28 +1,3 @@
-//! RedWire output-stream dispatch (issue #762, PRD #759 S3).
-//!
-//! Carries the wire-side lifecycle envelopes for an output stream:
-//!   - `OpenStream`  (client→server)  — request to start streaming
-//!     a `SELECT`'s rows back over a multiplexed `stream_id`.
-//!   - `OpenAck`     (server→client)  — server accepted; carries
-//!     the lease handle + the snapshot LSN the stream pinned.
-//!   - `StreamChunk` (server→client)  — one or more rows as JSON.
-//!     Multiple chunks per stream; `terminal: true` may be set on
-//!     the last one when the producer wishes to coalesce with
-//!     `StreamEnd`. The standalone `StreamEnd` envelope is the
-//!     canonical close-of-stream marker.
-//!   - `StreamError` (server→client)  — protocol violation or
-//!     execution error for a specific `stream_id`. Non-fatal at
-//!     the connection level (AC #6: server must not crash).
-//!   - `StreamEnd`   (server→client)  — close-of-stream marker
-//!     carrying summary stats (row_count, lease_id, snapshot_lsn).
-//!   - `StreamCancel`(client→server)  — client asks to terminate
-//!     a specific stream; other streams on the connection are
-//!     unaffected (AC #3).
-//!
-//! Reuses [`crate::server::output_stream`] for the lease + config
-//! primitives (S1 / issue #760) so HTTP and RedWire agree on TTL
-//! and chunk semantics.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -64,10 +39,6 @@ pub fn build_open_ack_frame(
     )
 }
 
-/// Per-connection registry of in-flight output streams. Keyed by
-/// `stream_id` — the wire-spec multiplex tag — so a `StreamCancel`
-/// can target one stream without disturbing the rest of the
-/// connection (AC #3).
 #[derive(Default)]
 pub struct StreamRegistry {
     inner: Mutex<HashMap<u16, oneshot::Sender<()>>>,
@@ -78,9 +49,6 @@ impl StreamRegistry {
         Self::default()
     }
 
-    /// Register a new stream. Returns the receiver half the worker
-    /// task selects on for cancellation, or `Err(InUse)` if the
-    /// `stream_id` is already active on this connection.
     pub async fn register(&self, stream_id: u16) -> Result<oneshot::Receiver<()>, RegisterError> {
         if stream_id == 0 {
             return Err(RegisterError::ReservedStreamId);
@@ -94,9 +62,6 @@ impl StreamRegistry {
         Ok(rx)
     }
 
-    /// Signal the named stream to cancel. Returns `false` if the
-    /// `stream_id` is unknown — caller should emit `StreamError`
-    /// with `unknown_stream`.
     pub async fn cancel(&self, stream_id: u16) -> bool {
         let mut guard = self.inner.lock().await;
         match guard.remove(&stream_id) {
@@ -108,8 +73,6 @@ impl StreamRegistry {
         }
     }
 
-    /// Remove the stream from the registry once the worker task
-    /// has finished (normally or via cancel). Idempotent.
     pub async fn unregister(&self, stream_id: u16) {
         let mut guard = self.inner.lock().await;
         guard.remove(&stream_id);
@@ -143,9 +106,6 @@ impl RegisterError {
     }
 }
 
-/// Build a stand-alone `StreamError` frame addressed to a given
-/// `stream_id`. The correlation id echoes the request frame so a
-/// client can pair the error with the offending request.
 pub fn build_stream_error_frame(
     correlation_id: u64,
     stream_id: u16,
@@ -162,15 +122,6 @@ pub fn build_stream_error_frame(
     .map_err(|e| std::io::Error::other(format!("build StreamError: {e}")))
 }
 
-/// Run an output stream end-to-end. Emits OpenAck → StreamChunk*
-/// → StreamEnd via the supplied `send` closure, observing the
-/// `cancel_rx` between rows to honour `StreamCancel` (AC #3).
-///
-/// The function materialises an admitted request result first
-/// (matching the S1 HTTP behaviour — pull-based scan executors
-/// are PRD #759 phase 3) and then dribbles rows out as
-/// `StreamChunk` envelopes via the same byte/row/latency
-/// page-aligned producer the HTTP path uses.
 pub async fn run_output_stream(
     runtime: Arc<RedDBRuntime>,
     correlation_id: u64,
@@ -218,8 +169,6 @@ pub async fn run_output_stream(
             return;
         }
     };
-
-    // OpenAck — always first.
     let ack = match reddb_wire::redwire::stream::build_open_ack_frame(
         correlation_id,
         stream_id,
@@ -233,11 +182,6 @@ pub async fn run_output_stream(
     if send.send_frame(ack).await.is_err() {
         return;
     }
-
-    // The query itself shares the runtime-wide execution budget with every
-    // server transport and runs off Tokio's I/O workers. The completed
-    // result retains its separate memory admission while a slow peer drains;
-    // the scarce execution slot is released as soon as the engine returns.
     let task_runtime = Arc::clone(&runtime);
     let result = match super::session::redwire_spawn_blocking(runtime.as_ref(), move || {
         super::session::execute_with_redwire_context(&operation_context, role, || {
@@ -260,8 +204,6 @@ pub async fn run_output_stream(
             return;
         }
     };
-
-    // Stream rows out as StreamChunk envelopes.
     let mut seq: u64 = 0;
     let mut row_count: u64 = 0;
     let mut cancelled = false;
@@ -269,15 +211,7 @@ pub async fn run_output_stream(
 
     match result {
         Ok(qr) => {
-            // One `StreamChunk` envelope per row. The page-aligned
-            // batcher used by the HTTP NDJSON path (S1) is byte-
-            // oriented; on the wire path each row already ships as
-            // its own framed envelope, so TCP / framing already
-            // handles the batching for us. Keeping one row per
-            // envelope keeps `StreamCancel` latency bounded to
-            // "between two adjacent rows".
             for record in &qr.result.records {
-                // Check cancel between rows (AC #3).
                 if let Ok(()) = cancel_rx.try_recv() {
                     cancelled = true;
                     break;
@@ -289,8 +223,6 @@ pub async fn run_output_stream(
                     ));
                     break;
                 }
-                // Render only the next row. Retaining a second complete JSON
-                // result beside the admitted records doubles stream residency.
                 let row_bytes = crate::presentation::query_result_json::unified_record_json(
                     record,
                     &qr.result.columns,
@@ -320,9 +252,6 @@ pub async fn run_output_stream(
                 seq += 1;
                 row_count += 1;
             }
-            // `config` is kept observed even when the batcher is
-            // bypassed so the frozen-config invariant from S1 still
-            // applies (no mid-stream KV-driven behaviour change).
             let _ = config;
         }
         Err(err) => {
@@ -341,10 +270,6 @@ pub async fn run_output_stream(
             let _ = send.send_frame(frame).await;
         }
     }
-
-    // StreamEnd is always emitted — including after error or
-    // cancel — so the client can drop bookkeeping on `StreamEnd`
-    // rather than on connection EOF.
     if let Ok(frame) = reddb_wire::redwire::stream::build_stream_end_frame(
         correlation_id,
         stream_id,
@@ -357,11 +282,6 @@ pub async fn run_output_stream(
     }
 }
 
-/// Encoded-frame transmit handle handed to stream workers. The
-/// session loop owns the matching receiver and drains it into the
-/// socket's write half — so multiple concurrent workers can
-/// interleave their output without contending on a writer mutex
-/// (AC #2 — interleaved chunks for two streams on one connection).
 #[derive(Clone)]
 pub struct FrameTx {
     tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
@@ -390,9 +310,6 @@ impl FrameTx {
         let failure = self.failure.clone();
         tokio::spawn(async move {
             let mut failed = failure.subscribe();
-            // Do not retain a frame sender here: clean Bye/half-close must
-            // drain to EOF. Failure cancels even a blocked socket write and
-            // drops both its current buffer and all queued buffers.
             tokio::select! {
                 biased;
                 _ = failed.wait_for(|value| *value) => {},
@@ -427,9 +344,6 @@ impl FrameTx {
         let _ = self.failure.subscribe().wait_for(|value| *value).await;
     }
 
-    /// Reserve both the payload and the encoded allocation before copying.
-    /// Exhaustion fails this connection; never deliver a truncated success or
-    /// let a stream worker silently discard a frame and continue with StreamEnd.
     pub async fn send_frame(&self, frame: Frame) -> std::io::Result<()> {
         let result = self.send_frame_inner(frame).await;
         if result.is_err() {
@@ -438,9 +352,6 @@ impl FrameTx {
         result
     }
 
-    /// Keep the original result reservation while admitting the RedWire copy.
-    /// Existing direct-scan/error buffers are explicitly charged as scratch;
-    /// already admitted materialized replies must not be charged twice.
     pub(crate) async fn send_legacy_response(
         &self,
         response: crate::wire::listener::LegacyQueryResponse,
@@ -489,10 +400,6 @@ impl FrameTx {
         if *self.failure.borrow() {
             return Err(std::io::Error::other("redwire: write channel failed"));
         }
-        // Session builders emit uncompressed replies. A producer requesting
-        // compression gets the protocol's existing plaintext fallback until
-        // the compression workspace has its own admission. Preserve all other
-        // flags and avoid allocating an unaccounted compressor workspace.
         frame.flags = Flags::from_bits(frame.flags.bits() & !Flags::COMPRESSED.bits());
         let capacity = frame
             .payload
@@ -660,14 +567,11 @@ mod tests {
 
     #[tokio::test]
     async fn registry_cancel_signals_named_stream_only() {
-        // AC #3 — cancelling stream X must not disturb stream Y.
         let r = StreamRegistry::new();
         let rx1 = r.register(1).await.unwrap();
         let mut rx2 = r.register(2).await.unwrap();
         assert!(r.cancel(1).await);
-        // Stream 1's rx fires.
         assert!(rx1.await.is_ok());
-        // Stream 2's rx remains pending (try_recv would yield Empty).
         match rx2.try_recv() {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
             other => panic!("stream 2 should not be cancelled: {other:?}"),

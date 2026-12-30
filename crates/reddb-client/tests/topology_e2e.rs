@@ -1,55 +1,3 @@
-//! End-to-end integration test for topology discovery (issue #172,
-//! PRD #164).
-//!
-//! Spins up three in-process tonic gRPC mocks (one primary, two
-//! replicas) on distinct localhost ports. The primary mock returns
-//! the canonical `Topology` payload (encoded by `reddb-wire`) listing
-//! all three endpoints; the replicas are dumb counters.
-//!
-//! The client connects with a primary-only URI, calls
-//! `refresh_topology()` once, then dispatches 300 explicitly local SELECT reads. The
-//! test asserts:
-//!
-//! 1. **Load shifted off the primary.** With discovery on, the
-//!    primary sees 0 reads — `HealthAwareRouter` (issue #171)
-//!    excludes it from the read pool whenever ≥1 replica is healthy.
-//!    The primary's exact share is what the issue spec calls out
-//!    as "≈1/3" — that framing assumes a naive round-robin
-//!    including the primary. The router shipping with #171 is more
-//!    aggressive (replicas-only) and we lock that contract in
-//!    here. The `force_primary=true` baseline test below reproduces
-//!    the legacy "all reads on primary" behaviour for the
-//!    benchmark report.
-//! 2. **Inter-replica spread.** Both replicas serve at least one
-//!    read — locking the contract that discovery actually opens
-//!    channels to every advertised peer. Cold-start inverse-RTT
-//!    weighting amplifies tiny first-sample-RTT differences
-//!    (replicas in identical-latency mocks land in a 90/10-style
-//!    split rather than 50/50; that's by design, not a regression).
-//!    The benchmark-grade balance check sits in
-//!    `crate::router::tests::cold_start_distributes_across_replicas`,
-//!    which exercises `pick_read_index` without observation noise.
-//! 3. **Writes pinned to primary.** A handful of `insert` calls land
-//!    only on the primary mock; the replica mock counters stay at
-//!    0.
-//! 4. **Deregistration.** When the advertised topology is mutated
-//!    to drop one replica, the next refresh removes that endpoint
-//!    from the rotation. The 30-second refresh interval is
-//!    exercised against `RefreshScheduler` with a fake clock — no
-//!    real sleeps.
-//!
-//! ## Why mocks instead of a real cluster?
-//!
-//! A multi-node `red`-binary harness (primary + two real replicas
-//! with WAL pulling, auth, gRPC, advertise loop) does not exist in
-//! this worktree. Standing one up was estimated >2h. The unit-level
-//! E2E here exercises the *exact* wire path that ships in production
-//! (encode → advertise → consume → route): the only piece swapped
-//! out is the storage engine on the replicas, which the routing
-//! layer never observes. See
-//! `docs/perf/topology-discovery-2026-05-06.md` for the criteria
-//! that would trigger a full-cluster benchmark.
-
 #![cfg(feature = "grpc")]
 
 use std::net::SocketAddr;
@@ -67,22 +15,14 @@ use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{transport::Server, Request, Response, Status};
 
-/// Per-endpoint role used by the mock to count writes vs reads vs
-/// topology fetches separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Primary,
     Replica,
 }
 
-/// Topology bytes the primary serves on `topology()` calls.
 type TopologyBytes = Arc<Mutex<Vec<u8>>>;
 
-/// Counters every mock keeps. `query` is the read counter, `insert`
-/// the write counter, `topology` is incremented once per discovery
-/// fetch (only the primary serves topology, but it's wired
-/// uniformly so test-time misconfiguration shows up as a non-zero
-/// counter on a replica).
 #[derive(Debug, Default)]
 struct Counters {
     query: AtomicU64,
@@ -97,8 +37,6 @@ struct MockServer {
     topology_bytes: TopologyBytes,
 }
 
-/// Trivial `bulk_create_rows` reply. The client's `insert` path uses
-/// `create_row_entity`; we wire both for completeness.
 fn ok_entity_reply(id: u64) -> EntityReply {
     EntityReply {
         ok: true,
@@ -107,9 +45,6 @@ fn ok_entity_reply(id: u64) -> EntityReply {
     }
 }
 
-/// Stub the long tail of unused RPCs. Same trick the
-/// `grpc_pool_concurrency` test uses; only the methods the test
-/// actually calls have real bodies.
 macro_rules! stub_rpc {
     ($name:ident, $req:ty, $resp:ty) => {
         fn $name<'life0, 'async_trait>(
@@ -234,9 +169,6 @@ impl RedDb for MockServer {
     ) -> Result<Response<TopologyReply>, Status> {
         self.counters.topology.fetch_add(1, Ordering::Relaxed);
         if self.role != Role::Primary {
-            // Replicas advertise primary-only by spec — but the test
-            // never points the client at a replica for discovery, so
-            // hitting this is a misconfiguration we want to surface.
             return Err(Status::failed_precondition(
                 "replica mock should never serve a topology RPC in this test",
             ));
@@ -256,8 +188,6 @@ impl RedDb for MockServer {
     }
 
     stub_rpc!(create_row_typed, TypedCreateRowRequest, EntityReply);
-
-    // ----- everything else: default-returning stubs -----
     stub_rpc!(bulk_create_rows, JsonBulkCreateRequest, BulkEntityReply);
     stub_rpc!(health, Empty, HealthReply);
     stub_rpc!(submit_ask_side_effects, JsonPayloadRequest, PayloadReply);
@@ -415,8 +345,6 @@ impl RedDb for MockServer {
     stub_rpc!(auth_who_am_i, Empty, PayloadReply);
 }
 
-/// Spawn one mock and return its bound socket address, the counter
-/// handle, and a shutdown trigger.
 async fn spawn_mock(
     role: Role,
     topology_bytes: TopologyBytes,
@@ -472,12 +400,10 @@ async fn spawn_mock_with_tls(
             .await
             .ok();
     });
-    // Tonic spins up lazily; give the listener a tick to start.
     tokio::time::sleep(Duration::from_millis(20)).await;
     (addr, counters, tx)
 }
 
-/// Encode a `Topology` payload that the primary mock will serve.
 fn make_topology_bytes(primary: &SocketAddr, replicas: &[SocketAddr]) -> Vec<u8> {
     let topo = Topology {
         epoch: 1,
@@ -612,8 +538,6 @@ async fn high_level_grpc_and_enabled_grpcs_discover_without_manual_refresh() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn topology_e2e_distributes_reads_across_discovered_replicas() {
-    // 1) Spin up the three mocks. The topology bytes are
-    //    initialised below once we know the addresses.
     let topology_bytes: TopologyBytes = Arc::new(Mutex::new(Vec::new()));
     let (primary_addr, primary_counters, primary_shutdown) =
         spawn_mock(Role::Primary, topology_bytes.clone()).await;
@@ -624,31 +548,18 @@ async fn topology_e2e_distributes_reads_across_discovered_replicas() {
 
     *topology_bytes.lock().unwrap() =
         make_topology_bytes(&primary_addr, &[replica_a_addr, replica_b_addr]);
-
-    // 2) Connect with a primary-only URI. Cluster constructor would
-    //    seed force_primary=false; the single-host one defaults to
-    //    force_primary=true (it has nothing to route across), so we
-    //    use connect_cluster with an empty replica list.
     let primary_url = format!("http://{primary_addr}");
     let client = GrpcClient::connect_cluster(primary_url.clone(), Vec::new(), false)
         .await
         .expect("connect primary-only");
-
-    // 3) One topology refresh — the canonical "advertised replicas
-    //    join the rotation" event.
     client.refresh_topology().await.expect("refresh_topology");
-
-    // The discovery RPC counted on the primary.
     assert_eq!(
         primary_counters.topology.load(Ordering::Relaxed),
         1,
         "topology RPC must hit the primary exactly once"
     );
-    // After refresh, the client's replica pool should carry both.
     let reps = client.replica_endpoints();
     assert_eq!(reps.len(), 2, "client must dial both advertised replicas");
-
-    // 4) 300 reads. Distribution should be ~1/3 per endpoint.
     for _ in 0..N_READS {
         client
             .query_with_options("select 1", QueryOptions::local())
@@ -667,38 +578,18 @@ async fn topology_e2e_distributes_reads_across_discovered_replicas() {
         N_READS as u64,
         "every read must land on exactly one mock"
     );
-    // Primary must be excluded from the read pool once discovery
-    // hands the router two healthy replicas — this is the
-    // load-shift the PRD ships.
     assert_eq!(
         p, 0,
         "primary must receive zero reads with discovery on; got {p}"
     );
-    // All reads landed on the replica fleet (a + b == N_READS).
-    // The fleet's total share is the load-shift assertion; the
-    // per-replica split is governed by inverse-RTT weighting and is
-    // pinned against a deterministic counter in
-    // `router::tests::cold_start_distributes_across_replicas`.
-    // In a live mock, microscopic first-sample latency differences
-    // can drive the entire 300-call window onto whichever replica
-    // posted the faster initial RTT — that's the inverse-RTT bias
-    // working as designed (issue #171). We assert load is *off* the
-    // primary; the inter-replica balance is a #171 concern, not a
-    // #172 concern.
     assert_eq!(a + b, N_READS as u64);
     eprintln!("inter-replica spread (informational): a={a} b={b}");
-
-    // 5) Writes must still land on primary only.
     let pre_writes_primary = primary_counters.insert.load(Ordering::Relaxed);
     let pre_writes_a = replica_a_counters.insert.load(Ordering::Relaxed);
     let pre_writes_b = replica_b_counters.insert.load(Ordering::Relaxed);
     assert_eq!(pre_writes_primary, 0);
     assert_eq!(pre_writes_a, 0);
     assert_eq!(pre_writes_b, 0);
-
-    // The wire `insert` path sends `create_row_entity` (handled by
-    // `create_row` on the trait). 10 writes is plenty to assert
-    // pinning.
     for i in 0..10u64 {
         let v =
             reddb_client::JsonValue::object(vec![("v", reddb_client::JsonValue::number(i as f64))]);
@@ -719,18 +610,11 @@ async fn topology_e2e_distributes_reads_across_discovered_replicas() {
         0,
         "writes must never reach replica_b"
     );
-
-    // ----- shutdown phase 1 mocks -----
     let _ = primary_shutdown.send(());
     let _ = replica_a_shutdown.send(());
     let _ = replica_b_shutdown.send(());
 }
 
-/// Deregister scenario: the advertised topology drops one replica.
-/// Within one refresh interval (default 30s) the client must stop
-/// routing reads to the dropped replica. We exercise the 30s timer
-/// against the consumer's `RefreshScheduler` with a fake clock so
-/// the test runs in milliseconds, not half a minute.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn topology_e2e_deregister_reflected_within_refresh_interval() {
     let topology_bytes: TopologyBytes = Arc::new(Mutex::new(Vec::new()));
@@ -743,19 +627,11 @@ async fn topology_e2e_deregister_reflected_within_refresh_interval() {
 
     *topology_bytes.lock().unwrap() =
         make_topology_bytes(&primary_addr, &[replica_a_addr, replica_b_addr]);
-
     let primary_url = format!("http://{primary_addr}");
     let client = GrpcClient::connect_cluster(primary_url, Vec::new(), false)
         .await
         .expect("connect");
     client.refresh_topology().await.expect("refresh");
-
-    // ----- fake-clock RefreshScheduler -----
-    //
-    // The `RefreshScheduler` lives in `reddb_client::topology` and
-    // owns the "should I refresh now?" decision. We drive its fake
-    // clock through the documented `Clock` trait so the 30s default
-    // interval can be crossed without sleeping.
     #[derive(Debug)]
     struct FakeClock {
         ms: Mutex<u64>,
@@ -785,30 +661,16 @@ async fn topology_e2e_deregister_reflected_within_refresh_interval() {
         Duration::from_secs(30),
         Box::new(FakeClockHandle(clock.clone())),
     );
-
-    // First call refreshes immediately (we already did that above);
-    // mark it so the next decision waits the full interval.
     assert!(scheduler.should_refresh_now());
     scheduler.mark_refreshed();
-
-    // Operator deregisters replica_b. The advertised topology now
-    // lists only replica_a.
     *topology_bytes.lock().unwrap() = make_topology_bytes(&primary_addr, &[replica_a_addr]);
-
-    // Just before the interval elapses: scheduler must NOT refresh.
     clock.advance_ms(29_999);
     assert!(
         !scheduler.should_refresh_now(),
         "must not refresh before 30s elapses"
     );
-    // Reset replica counters so the post-refresh assertion only
-    // counts traffic that flows after the scheduler tick.
     let _ = replica_a_counters.query.swap(0, Ordering::Relaxed);
     let _ = replica_b_counters.query.swap(0, Ordering::Relaxed);
-
-    // Crossing the 30s boundary: the scheduler fires; the test
-    // performs the refresh on its behalf (production code wires
-    // the RPC into the same branch).
     clock.advance_ms(2);
     assert!(
         scheduler.should_refresh_now(),
@@ -816,18 +678,12 @@ async fn topology_e2e_deregister_reflected_within_refresh_interval() {
     );
     client.refresh_topology().await.expect("refresh");
     scheduler.mark_refreshed();
-
-    // After the refresh the client should have only one replica
-    // (replica_a). Any subsequent reads must land on primary or
-    // replica_a — replica_b is dropped from rotation.
     let reps = client.replica_endpoints();
     assert_eq!(reps.len(), 1, "deregistered replica must drop from pool");
     assert!(
         reps[0].contains(&format!("{}", replica_a_addr)),
         "surviving replica should be replica_a, got {reps:?}"
     );
-
-    // Issue 200 reads; replica_b's counter should stay at 0.
     for _ in 0..200 {
         client
             .query_with_options("select 1", QueryOptions::local())
@@ -839,18 +695,11 @@ async fn topology_e2e_deregister_reflected_within_refresh_interval() {
         post_b, 0,
         "deregistered replica_b must receive zero reads after the refresh"
     );
-
-    // ----- teardown -----
     let _ = primary_shutdown.send(());
     let _ = replica_a_shutdown.send(());
     let _ = replica_b_shutdown.send(());
 }
 
-/// `force_primary=true` synthesises the legacy "URI-only routing"
-/// behaviour so the benchmark report can cite a pre-PRD baseline
-/// against the same mock server. This test pins the contract that
-/// when the client opts out, every read lands on the primary even
-/// after a successful topology discovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn topology_e2e_force_primary_preserves_pre_prd_baseline() {
     let topology_bytes: TopologyBytes = Arc::new(Mutex::new(Vec::new()));
@@ -862,10 +711,7 @@ async fn topology_e2e_force_primary_preserves_pre_prd_baseline() {
         spawn_mock(Role::Replica, topology_bytes.clone()).await;
     *topology_bytes.lock().unwrap() =
         make_topology_bytes(&primary_addr, &[replica_a_addr, replica_b_addr]);
-
     let primary_url = format!("http://{primary_addr}");
-    // force_primary = true mimics the pre-PRD "URI-only routing"
-    // behaviour the benchmark report compares against.
     let client = GrpcClient::connect_cluster(primary_url, Vec::new(), true)
         .await
         .expect("connect force_primary");

@@ -1,21 +1,6 @@
-//! Filter + field extraction helpers used by the table query path.
-//!
-//! Pure functions split out of `query_exec.rs` to reduce the main
-//! executor file size. Covers:
-//!
-//! - filter pre-processing (`extract_equality_prefilter`,
-//!   `extract_index_candidate`)
-//! - projection column name extraction
-//! - entity field resolution including document path walking
-//!
-//! Every function is visible to the parent `query_exec` module as
-//! `pub(crate)` so submodules can cross-reference if needed.
-
 use super::json_writers::timeseries_tags_json_value;
 use super::*;
 
-/// A sealed SQL bound describes the physical row column. A runtime field
-/// that resolves to a system field or path can differ.
 pub(super) fn sealed_time_filter<'a>(
     spec: &'a crate::storage::timeseries::HypertableSpec,
     query: &TableQuery,
@@ -35,31 +20,6 @@ pub(super) fn sealed_time_filter<'a>(
     crate::storage::query::planner::hypertable_pruning::sealed_time_filter(spec, alias, filter)
 }
 
-/// Extract the first equality condition from an AND filter for fast pre-filtering.
-/// For `WHERE city = 'NYC' AND age > 30`, returns Some(("city", Value::text("NYC"))).
-/// This lets us do a direct HashMap lookup before the full filter evaluation.
-pub(crate) fn extract_equality_prefilter(filter: &Filter) -> Option<(String, Value)> {
-    use reddb_rql::ast::{CompareOp, FieldRef};
-    match filter {
-        Filter::Compare { field, op, value } if *op == CompareOp::Eq => {
-            let col = match field {
-                FieldRef::TableColumn { column, .. } => column.clone(),
-                _ => return None,
-            };
-            // Skip system fields (they're not in named HashMap)
-            if col.starts_with('_') {
-                return None;
-            }
-            Some((col, value.clone()))
-        }
-        Filter::And(left, right) => {
-            extract_equality_prefilter(left).or_else(|| extract_equality_prefilter(right))
-        }
-        _ => None,
-    }
-}
-
-/// Extract entity_id from `WHERE rid = N` for O(1) direct lookup.
 pub(crate) fn extract_entity_id_from_filter(
     filter: &Option<reddb_rql::ast::Filter>,
 ) -> Option<u64> {
@@ -77,17 +37,10 @@ pub(crate) fn extract_entity_id_from_filter(
             match value {
                 Value::Integer(n) => Some(*n as u64),
                 Value::UnsignedInteger(n) => Some(*n),
-                // The document/client API passes the rid as a string literal
-                // (`WHERE rid = '1024'`, since `Documents::get` takes `rid:
-                // &str`); coerce a numeric-text rid to the entity-id so the
-                // O(1) lookup fires and `get(collection, rid)` resolves
-                // (#1364 / #1369 — rid is the canonical entity-id).
                 Value::Text(s) => s.parse::<u64>().ok(),
                 _ => None,
             }
         }
-        // A point shortcut returns the row directly. Expression predicates
-        // such as cron_overlaps still need the canonical residual evaluator.
         Filter::And(_, _) if super::table::runtime_filter_contains_compare_expr(filter) => None,
         Filter::And(left, right) => extract_entity_id_from_filter(&Some(*left.clone()))
             .or_else(|| extract_entity_id_from_filter(&Some(*right.clone()))),
@@ -95,8 +48,6 @@ pub(crate) fn extract_entity_id_from_filter(
     }
 }
 
-/// Extract candidate `EntityId`s from `WHERE rid IN (...)` (or `entity_id IN (...)`)
-/// for O(k) direct lookup instead of a full collection scan.
 pub(crate) fn extract_entity_ids_in_from_filter(
     filter: &Option<reddb_rql::ast::Filter>,
 ) -> Option<Vec<EntityId>> {
@@ -121,7 +72,6 @@ pub(crate) fn extract_entity_ids_in_from_filter(
                             }
                         }
                         Value::Null => {}
-                        // Non-numeric literal cannot match an entity_id.
                         _ => {}
                     }
                 }
@@ -136,9 +86,6 @@ pub(crate) fn extract_entity_ids_in_from_filter(
     collect_in_ids(filter.as_ref()?)
 }
 
-/// Bind literals to the declared column type before selecting an index. Integer
-/// and BigInt compare numerically but need not have the same physical hash key.
-/// Text next to a date or a decimal is read as one here, once per statement.
 pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &mut Filter) {
     use crate::runtime::text_comparison::ColumnTypes;
     use reddb_types::DataType;
@@ -148,7 +95,6 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
             *value = bound;
         }
     }
-    // An expression keeps its lists: `NOT IN (SELECT ...)` after its subquery ran.
     fn visit_lists(expr: &mut Expr, columns: &ColumnTypes<'_>) {
         match expr {
             Expr::InList { target, values, .. } => {
@@ -204,7 +150,6 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
                     }
                 }
             }
-            // The literal may come first: `'2025-06-01' < created`.
             Filter::CompareExpr { lhs, rhs, .. } => match (lhs, rhs) {
                 (Expr::Column { field, .. }, Expr::Literal { value, .. })
                 | (Expr::Literal { value, .. }, Expr::Column { field, .. }) => {
@@ -226,10 +171,6 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
     visit(filter, &columns);
 }
 
-/// Whether `field` is a field inside an object: `deep.org` arrives as the
-/// column `org` of a table `deep`. A name before the dot that stands for the
-/// row itself is none, so `body.org` of a document is its field `org`. The
-/// internal number of the row is never one of those fields.
 pub(crate) fn names_nested_field(db: &RedDB, table: &str, alias: &str, field: &FieldRef) -> bool {
     use crate::catalog::CollectionModel;
     let FieldRef::TableColumn {
@@ -250,19 +191,12 @@ pub(crate) fn names_nested_field(db: &RedDB, table: &str, alias: &str, field: &F
         Some(CollectionModel::Document) => "body",
         Some(CollectionModel::TimeSeries(_)) => "tags",
         Some(CollectionModel::Graph(_)) => "properties",
-        // `FROM any` reads every collection and has no index.
         None if is_universal_query_source(table) => return false,
         _ => return true,
     };
     before_dot != whole_row || matches!(column.as_str(), "rid" | "entity_id")
 }
 
-/// Keep every shortcut away from the conditions on a field inside an object.
-///
-/// An index, the bounds of a segment and the lookup by `rid` go by the name
-/// after the dot. They would take a top-level `org` for `deep.org`, and rows
-/// would be missing. No shortcut looks inside a `NOT`, and two of them leave a
-/// condition as it is. The other conditions of an `AND` keep their index.
 pub(crate) fn hide_nested_fields(db: &RedDB, table: &str, alias: &str, filter: &mut Filter) {
     let nested = |field: &FieldRef| names_nested_field(db, table, alias, field);
     let nested_place = |expr: &Expr| {
@@ -282,7 +216,6 @@ pub(crate) fn hide_nested_fields(db: &RedDB, table: &str, alias: &str, filter: &
         | Filter::EndsWith { field, .. }
         | Filter::Contains { field, .. } => nested(field),
         Filter::CompareFields { left, right, .. } => nested(left) || nested(right),
-        // `GEO_DISTANCE(deep.place, ...)` has an index of its own kind.
         Filter::CompareExpr { lhs, rhs, .. } => nested_place(lhs) || nested_place(rhs),
         Filter::And(..) | Filter::Or(..) | Filter::Not(_) => false,
     };
@@ -303,21 +236,12 @@ pub(crate) fn bound_table_filter(db: &RedDB, query: &TableQuery) -> Option<Filte
     Some(filter)
 }
 
-/// Hard cap on flattened `AND` conjuncts visited during index extraction so
-/// adversarially deep filter trees stay bounded (`STYLE.md` §7).
 const MAX_AND_CONJUNCTS: usize = 128;
 
-/// First-stage index-only posting cap for ranking competing hash candidates
-/// without fetching primary table rows.
 pub(crate) const HASH_SELECTIVITY_PROBE_CAP: usize = 256;
 
-/// Adaptive second-stage index-only posting cap when multiple hash candidates
-/// exceed `HASH_SELECTIVITY_PROBE_CAP` and `ANALYZE` stats are absent.
 const HASH_SELECTIVITY_PROBE_ADAPTIVE_CAP: usize = 2_048;
 
-/// A single hash-indexable conjunct extracted from an `AND` tree: either
-/// `column = literal` (including a 1-element non-NULL `IN (literal)`) or
-/// `column IN (v1, v2, ...)`.
 pub(crate) enum HashConjunct<'a> {
     Eq {
         column: &'a str,
@@ -352,15 +276,12 @@ impl<'a> HashConjunct<'a> {
     }
 }
 
-/// A hash-indexed conjunct paired with its selectivity signals for ranking.
 pub(crate) struct RankedHashCandidate<'a> {
     pub(crate) conjunct: HashConjunct<'a>,
     pub(crate) index: super::super::index_store::RegisteredIndex,
     pub(crate) is_paged: bool,
     pub(crate) is_unique_eq: bool,
     pub(crate) exact_count: Option<usize>,
-    /// Lower bound on posting count established when a bounded probe hit its
-    /// cap (`cap + 1`); `0` when not capped.
     pub(crate) probe_lower_bound: usize,
     pub(crate) estimated_rows: Option<f64>,
     pub(crate) ast_order: usize,
@@ -404,9 +325,6 @@ impl RankedHashCandidate<'_> {
     }
 }
 
-/// Extract ALL hash-indexable `Eq` and `In` conjuncts across an entire `AND`
-/// tree (including nested `Filter::And`), in left-to-right AST order.
-/// Stops at `Or` / `Not` and caps traversal at [`MAX_AND_CONJUNCTS`].
 pub(crate) fn extract_all_hash_conjuncts<'a>(
     filter: &'a reddb_rql::ast::Filter,
     out: &mut Vec<HashConjunct<'a>>,
@@ -464,7 +382,6 @@ pub(crate) fn extract_all_hash_conjuncts<'a>(
     }
 }
 
-/// Extract a (column_name, value_bytes) from a simple equality filter for index lookup.
 pub(crate) fn extract_index_candidate(
     filter: &reddb_rql::ast::Filter,
 ) -> Option<(String, Vec<u8>)> {
@@ -512,15 +429,6 @@ fn find_single_col_hash_in_list(
         .cloned()
 }
 
-/// Select the most selective equality (or 1-element `IN`) conjunct from
-/// `filter` that has a hash index, inspecting the ENTIRE `AND` tree rather
-/// than stopping at the first AST leaf.
-///
-/// Ranking order:
-/// 1. `UNIQUE` / `PRIMARY KEY` index (cardinality <= 1).
-/// 2. O(1) resident or pre-checkpoint overlay posting count.
-/// 3. Bounded paged B-tree index-only posting count (when backed by B-tree).
-/// 4. Higher resident `distinct_keys`, then original AST order.
 fn select_best_equality_conjunct<'a>(
     filter: &'a reddb_rql::ast::Filter,
     table: &str,
@@ -576,8 +484,6 @@ fn select_best_equality_conjunct<'a>(
         let (_, column, key, value, index) = resolved.swap_remove(pos);
         return Some((column, key, value, index));
     }
-
-    // Rank multiple non-unique indexed equalities by cheap posting count / NDV.
     let mut best_idx = 0usize;
     let mut best_score = (u8::MAX, usize::MAX, 0usize, usize::MAX);
     for (pos, (ast_order, column, key, value, index)) in resolved.iter().enumerate() {
@@ -615,8 +521,6 @@ fn select_best_equality_conjunct<'a>(
     Some((column, key, value, index))
 }
 
-/// The most selective equality (or 1-element `IN`) of `filter` that a hash
-/// index answers: its key and that index.
 pub(crate) fn find_equality_index(
     filter: &reddb_rql::ast::Filter,
     table: &str,
@@ -626,9 +530,6 @@ pub(crate) fn find_equality_index(
     Some((key, index))
 }
 
-/// Find a single-column `UNIQUE` hash-only index (such as a `PRIMARY KEY`
-/// `__pk_idx_*` or `CREATE UNIQUE INDEX ... USING HASH`, not backed by a paged
-/// B-tree) matched by an equality or 1-element non-NULL `IN` anywhere in `filter`.
 pub(crate) fn find_unique_hash_only_equality_index<'a>(
     filter: &'a reddb_rql::ast::Filter,
     table: &str,
@@ -663,9 +564,6 @@ pub(crate) fn find_unique_hash_only_equality_index<'a>(
     None
 }
 
-/// Compute the 32-byte key stored in a single-column paged `HASH` secondary
-/// B-tree: key-ordered prefix (when the column is a declared typed table column)
-/// or pure SHA-256 fallback. Used strictly as a read-only cardinality hint.
 fn paged_hash_hint_digests(
     db: &RedDB,
     table: &str,
@@ -735,9 +633,6 @@ fn paged_hash_hint_digests(
     }
 }
 
-/// Bounded index-only posting count for one key on a pure paged `HASH` index
-/// (zero primary table row reads). Returns `Some((count, capped))` or `None`
-/// when the posting count cannot be cheaply bounded (e.g. uncheckpointed overlay).
 fn probe_paged_hash_key_count(
     db: &RedDB,
     table: &str,
@@ -749,11 +644,9 @@ fn probe_paged_hash_key_count(
 ) -> Option<(usize, bool)> {
     let lookup_name = index.hash_lookup_name();
     let handle = idx_store.hash.index_handle(table, lookup_name.as_ref())?;
-    // Pre-checkpoint overlay holds every row: O(1) exact count in RAM.
     if let Some(count) = handle.lookup_resident_with(raw_key, |ids| ids.len()) {
         return Some((count.min(cap), count > cap));
     }
-    // Check published secondary B-tree index-only (zero primary row fetches).
     let store = db.store();
     let published_id = store.published_secondary_identity(table, &index.name)?;
     let secondary = store.secondary_index_unfenced(table, &index.name, &published_id)?;
@@ -779,7 +672,6 @@ fn probe_paged_hash_key_count(
         }
     }
     if counted == 0 && handle.try_contains_key(raw_key) == Some(true) {
-        // Key exists in live overlay rather than published disk base.
         return None;
     }
     Some((counted.min(cap), counted > cap))
@@ -927,8 +819,6 @@ fn estimate_hash_conjunct_rows(
     }
 }
 
-/// Selectivity-rank pre-extracted hash conjuncts (`Eq` and `In`) for `table`
-/// across both resident and paged hash indexes.
 pub(crate) fn rank_hash_conjuncts<'a>(
     db: &RedDB,
     table: &str,
@@ -960,7 +850,6 @@ pub(crate) fn rank_hash_conjuncts<'a>(
                 continue;
             }
         }
-        // Deduplicate identical `(column, key)` equalities in the same AND tree.
         if let HashConjunct::Eq { column, key, .. } = &conjunct {
             if candidates.iter().any(|existing| {
                 matches!(
@@ -1061,8 +950,6 @@ pub(crate) fn rank_hash_conjuncts<'a>(
     candidates
 }
 
-/// Extract and selectivity-rank ALL hash-indexed `Eq` and `In` conjuncts across
-/// `filter` (both resident and paged indexes).
 pub(crate) fn rank_hash_candidates<'a>(
     db: &RedDB,
     table: &str,
@@ -1076,9 +963,6 @@ pub(crate) fn rank_hash_candidates<'a>(
     rank_hash_conjuncts(db, table, idx_store, raw, keys_max_paged, keys_max_resident)
 }
 
-/// Find a hash-indexed `IN (...)` conjunct at top level or inside `Filter::And`.
-/// Returns `None` immediately without probing the index registry when `filter`
-/// is neither `Filter::In` nor `Filter::And`.
 pub(crate) fn find_hash_in_conjunct<'a>(
     filter: &'a reddb_rql::ast::Filter,
     table: &str,
@@ -1121,10 +1005,6 @@ pub(crate) fn find_hash_in_conjunct<'a>(
     }
 }
 
-/// True when `filter` is an `AND` containing at least one pure `HASH` index
-/// conjunct that is strictly more selective than the best paged B-tree choice
-/// for `filter` (preventing a broad paged B-tree from preempting a selective
-/// non-unique HASH index in mixed BTREE+HASH schemas).
 pub(crate) fn hash_only_conjunct_beats_paged_btree(
     db: &RedDB,
     table: &str,
@@ -1187,8 +1067,6 @@ pub(crate) fn hash_only_conjunct_beats_paged_btree(
     }
 }
 
-/// True when `filter` contains at least one multi-value `IN` conjunct backed
-/// by a hash index.
 pub(crate) fn has_hash_in_conjunct(
     filter: &reddb_rql::ast::Filter,
     table: &str,
@@ -1212,8 +1090,6 @@ pub(crate) fn has_hash_in_conjunct(
     })
 }
 
-/// Authoritative lookup for one [`HashConjunct`] on either a resident or paged
-/// hash index, respecting shared memory budget admission.
 pub(crate) fn lookup_hash_conjunct(
     table: &str,
     index: &super::super::index_store::RegisteredIndex,
@@ -1252,7 +1128,6 @@ pub(crate) fn lookup_hash_conjunct(
     }
 }
 
-/// The literal [`extract_index_candidate`] picks, with its column.
 fn index_candidate_literal(filter: &reddb_rql::ast::Filter) -> Option<(&str, &Value)> {
     use reddb_rql::ast::{CompareOp, FieldRef, Filter};
     match filter {
@@ -1274,8 +1149,6 @@ fn index_candidate_literal(filter: &reddb_rql::ast::Filter) -> Option<(&str, &Va
     }
 }
 
-/// Whether `literal` has the declared column type of `(table, column)`, so an
-/// empty HASH lookup authoritatively rules out all matching rows.
 pub(crate) fn hash_column_literal_matches_declared_type(
     db: &RedDB,
     table: &str,
@@ -1307,7 +1180,6 @@ pub(crate) fn hash_column_literal_matches_declared_type(
     )
 }
 
-/// Whether every value in `values` has the declared column type of `(table, column)`.
 pub(crate) fn hash_column_in_values_match_declared_type(
     db: &RedDB,
     table: &str,
@@ -1354,11 +1226,6 @@ pub(crate) fn hash_conjunct_miss_answers_filter(
     }
 }
 
-/// Whether "no candidates" from the HASH index answers the filter.
-///
-/// Only when the literal has the column's declared type. A declared column
-/// stores normalised values, so no row can equal the literal through a
-/// coercion the index key does not see. An undeclared column keeps the scan.
 pub(crate) fn hash_miss_answers_filter(
     db: &RedDB,
     table: &str,
@@ -1377,9 +1244,6 @@ pub(crate) fn hash_miss_answers_filter(
     hash_column_literal_matches_declared_type(db, table, column, literal)
 }
 
-/// Whether "no candidates" from a HASH `IN (...)` lookup answers the filter.
-/// True only when the filter is a top-level `IN` on a declared column and every
-/// literal matches that column's declared type.
 pub(crate) fn hash_in_miss_answers_filter(
     db: &RedDB,
     table: &str,
@@ -1396,8 +1260,6 @@ pub(crate) fn hash_in_miss_answers_filter(
     hash_column_in_values_match_declared_type(db, table, column, values)
 }
 
-/// Extract ALL hash-indexable `Eq` and `In` conjuncts across an `AND` tree
-/// for multi-index hash intersection and ranking. Stops at `OR` / `NOT`.
 pub(crate) fn extract_all_eq_candidates<'a>(
     filter: &'a reddb_rql::ast::Filter,
     out: &mut Vec<HashConjunct<'a>>,
@@ -1405,15 +1267,6 @@ pub(crate) fn extract_all_eq_candidates<'a>(
     extract_all_hash_conjuncts(filter, out);
 }
 
-/// Extract range/equality predicates for zone-map segment pruning.
-///
-/// Walks a filter tree and collects `(column, ZoneColPred)` pairs for
-/// simple comparisons on named user columns (not system fields).  The
-/// caller passes the returned slice to `SegmentManager::for_each_entity_zoned`.
-///
-/// Returns owned `(String, Value)` pairs because the caller needs them to
-/// outlive the filter borrow; `ZoneColPred` is reconstructed from refs at
-/// the call site.
 pub(crate) fn extract_zone_predicates(
     filter: &reddb_rql::ast::Filter,
     out: &mut Vec<(
@@ -1430,7 +1283,6 @@ pub(crate) fn extract_zone_predicates(
                 FieldRef::TableColumn { column, .. } => column.as_str(),
                 _ => return,
             };
-            // Skip system fields — they live outside named HashMap
             if col.starts_with('_') || col == "rid" || col == "entity_id" {
                 return;
             }
@@ -1459,15 +1311,10 @@ pub(crate) fn extract_zone_predicates(
             extract_zone_predicates(left, out);
             extract_zone_predicates(right, out);
         }
-        // OR / NOT: can't prune — skip
         _ => {}
     }
 }
 
-/// Extract source column names from SELECT projections for projection pushdown.
-/// Dotted JSON/document paths need their root column materialized so the
-/// projection phase can resolve the remaining path.
-/// Returns empty Vec for SELECT * or when projections contain expressions/functions.
 pub(crate) fn extract_select_column_names(projections: &[Projection]) -> Vec<String> {
     if projections.is_empty() || projections.iter().any(|p| matches!(p, Projection::All)) {
         return Vec::new();
@@ -1498,18 +1345,6 @@ fn projection_source_column(column: &str) -> String {
         .unwrap_or_else(|| column.to_string())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Entity-level filter evaluation
-// ─────────────────────────────────────────────────────────────────────────────
-// These functions evaluate SQL WHERE clauses directly against raw UnifiedEntity
-// data, avoiding the expensive intermediate step of creating a UnifiedRecord
-// (which allocates a HashMap and copies ~10 system fields + all user fields).
-//
-// For a 5000-row table with a filter matching ~100 rows, this avoids creating
-// ~4900 throwaway UnifiedRecords.
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Keep both predicate evaluators aligned with the native fields projected by SELECT.
 pub(super) fn native_filter_value(data: &EntityData, column: &str) -> Option<Value> {
     match data {
         EntityData::Vector(vector) => match column {
@@ -1528,8 +1363,6 @@ pub(super) fn native_filter_value(data: &EntityData, column: &str) -> Option<Val
     }
 }
 
-/// Resolve a field reference directly from an entity, without creating a UnifiedRecord.
-/// Returns a borrowed Value when possible, or an owned Value for computed fields.
 pub(crate) fn resolve_entity_field<'a>(
     entity: &'a crate::storage::unified::entity::UnifiedEntity,
     field: &FieldRef,
@@ -1540,7 +1373,6 @@ pub(crate) fn resolve_entity_field<'a>(
 
     let (column, document_path) = match field {
         FieldRef::TableColumn { table, column } => {
-            // If table qualifier is present, verify it matches
             if !table.is_empty()
                 && !runtime_table_context_matches(
                     table.as_str(),
@@ -1556,8 +1388,6 @@ pub(crate) fn resolve_entity_field<'a>(
         }
         _ => return None,
     };
-
-    // System fields — accessed directly from entity struct fields
     match column {
         "rid" | "entity_id" => {
             return Some(Cow::Owned(Value::UnsignedInteger(
@@ -1617,8 +1447,6 @@ pub(crate) fn resolve_entity_field<'a>(
         }
         _ => {}
     }
-
-    // User fields — row data (named HashMap or columnar schema)
     if let Some(row) = entity.data.as_row() {
         if let Some(Value::Json(bytes)) = row.get_field("body") {
             if let Some(value) = crate::document_body::read_body_field(bytes, column) {
@@ -1629,15 +1457,11 @@ pub(crate) fn resolve_entity_field<'a>(
             return Some(Cow::Borrowed(value));
         }
     }
-
-    // Node properties
     if let EntityData::Node(ref node) = entity.data {
         if let Some(value) = node.properties.get(column) {
             return Some(Cow::Borrowed(value));
         }
     }
-
-    // Edge properties
     if let EntityData::Edge(ref edge) = entity.data {
         if column == "weight" {
             return Some(Cow::Owned(Value::Float(edge.weight as f64)));
@@ -1646,12 +1470,6 @@ pub(crate) fn resolve_entity_field<'a>(
             return Some(Cow::Borrowed(value));
         }
     }
-
-    // Time-series points expose native metric/timestamp/value/tags plus any
-    // extra user fields stored in `ts.fields` (`B-88b`). Business fields (such
-    // as `id`, `region`, `units`) always resolve from `ts.fields`; never fall
-    // through to the physical `logical_id` alias for `"id"` because SELECT
-    // surfaces physical identity strictly via `rid` and leaves absent `id` NULL.
     if let EntityData::TimeSeries(ref ts) = entity.data {
         match column {
             "metric" => return Some(Cow::Owned(Value::text(ts.metric.as_str()))),
@@ -1683,8 +1501,6 @@ pub(crate) fn resolve_entity_field<'a>(
             return Some(Cow::Owned(value));
         }
     }
-
-    // EntityKind fields (label, node_type, from_node, to_node)
     match &entity.kind {
         EntityKind::GraphNode(ref gn) => match column {
             "label" => return Some(Cow::Owned(Value::text(gn.label.to_string()))),
@@ -1709,12 +1525,6 @@ pub(crate) fn resolve_entity_field<'a>(
         },
         _ => {}
     }
-
-    // `id` aliases the entity's logical id, but only as a last resort:
-    // documents, KV, and named tables carry no user-defined `id` column,
-    // so `WHERE id = <v>` should match by logical id. Schema tables with a
-    // DDL `id` column — and documents whose body promotes an `id` field —
-    // resolve above via `row.get_field`, so the real value always wins.
     if column == "id" {
         return Some(Cow::Owned(Value::UnsignedInteger(
             entity.logical_id().raw(),
@@ -1732,8 +1542,6 @@ pub(crate) fn resolve_entity_document_path(
     let (root, tail) = segments.split_first()?;
 
     if let Some(row) = entity.data.as_row() {
-        // A document keeps its fields in `body`. Read them in the order SELECT
-        // does: a name that contains the dots, then the path below its root.
         if let Some(Value::Json(bytes)) = row.get_field("body").filter(|_| root != "body") {
             if let Some(value) = crate::document_body::read_body_field(bytes, path) {
                 return Some(value);
@@ -1756,8 +1564,6 @@ pub(crate) fn resolve_entity_document_path(
         _ => None,
     };
     if let Some(properties) = graph_properties {
-        // Graph records expose their property bag under `properties` as well
-        // as direct fields. Keep static comparisons consistent with expressions.
         let (root, tail) = if root == "properties" {
             tail.split_first()?
         } else {
@@ -1770,7 +1576,6 @@ pub(crate) fn resolve_entity_document_path(
             return resolve_runtime_document_path_from_value(value, tail);
         }
     }
-
     if let EntityData::TimeSeries(ref ts) = entity.data {
         let root_value = match root.as_str() {
             "tags" => Some(timeseries_tags_json_value(&ts.tags)),
@@ -1795,8 +1600,6 @@ pub(crate) fn resolve_entity_document_path(
     None
 }
 
-// Integer keys stay inline and text borrows the parsed value; preparing an IN
-// iterator must not allocate an unbudgeted vector of keys.
 pub(crate) enum HashLookupKey<'a> {
     Borrowed(&'a [u8]),
     Inline([u8; 8]),
@@ -1823,8 +1626,6 @@ pub(crate) fn hash_lookup_key(value: &Value) -> Option<HashLookupKey<'_>> {
     }
 }
 
-/// Resolve an equality via HASH. Absence permits a scan; read/admission failures
-/// are authoritative and must reach SELECT/UPDATE/DELETE unchanged.
 pub(crate) fn try_hash_eq_lookup(
     filter: &reddb_rql::ast::Filter,
     table: &str,
@@ -1904,8 +1705,6 @@ fn hash_eq_lookup(
     Ok(None)
 }
 
-/// The rows of `IN (...)` from a HASH index on disk, one lookup per distinct key,
-/// respecting shared memory budget admission. Every value must have a [`hash_lookup_key`].
 pub(crate) fn hash_in_lookup_by_key(
     table: &str,
     index_name: &str,
@@ -1955,7 +1754,6 @@ pub(crate) fn hash_in_lookup_by_key(
     Ok(combined)
 }
 
-/// Resident intersections retain candidate owners and propagate admission errors.
 pub(crate) fn try_resident_hash_eq_lookup(
     filter: &reddb_rql::ast::Filter,
     table: &str,
@@ -1964,8 +1762,6 @@ pub(crate) fn try_resident_hash_eq_lookup(
     hash_eq_lookup(filter, table, idx_store, true)
 }
 
-/// Evaluate a SQL Filter directly against a UnifiedEntity without creating a
-/// UnifiedRecord. This is the main performance optimization for filtered scans.
 #[cfg(test)]
 pub(crate) fn evaluate_entity_filter(
     entity: &crate::storage::unified::entity::UnifiedEntity,
@@ -2002,9 +1798,7 @@ fn try_resolve_entity_filter_field<'a>(
     }
 }
 
-/// Whether `filter` reads the column `name` of `table` or a field inside it.
 fn reads_field(filter: &Filter, table: &str, name: &str) -> bool {
-    // A rule can hold a keyword such as `metadata` in capitals.
     let first = |column: &str| {
         let first = column.split('.').next();
         first.is_some_and(|first| first.eq_ignore_ascii_case(name))
@@ -2041,9 +1835,6 @@ fn reads_field(filter: &Filter, table: &str, name: &str) -> bool {
     }
 }
 
-/// Whether `filter` reads the metadata of the vector `entity`, which is kept
-/// beside it. Only [`evaluate_entity_filter_result_with_db`] looks it up; for
-/// any other test the metadata is missing, and `NOT (...)` is then true.
 pub(super) fn needs_vector_metadata(
     entity: &crate::storage::unified::entity::UnifiedEntity,
     filter: &Filter,
@@ -2052,13 +1843,10 @@ pub(super) fn needs_vector_metadata(
     matches!(entity.data, EntityData::Vector(_)) && reads_field(filter, table, "metadata")
 }
 
-/// Whether `filter` reads the metadata of vectors, if `table` holds any.
 pub(super) fn filters_metadata(filter: &Filter, table: &str) -> bool {
     reads_field(filter, table, "metadata")
 }
 
-/// `record` of `table` with its metadata when it is a vector. `None` when
-/// nobody can tell which vector it is.
 pub(super) fn with_vector_metadata<'a>(
     db: &RedDB,
     record: &'a UnifiedRecord,
@@ -2074,7 +1862,6 @@ pub(super) fn with_vector_metadata<'a>(
     let id = crate::storage::EntityId::new(*rid);
     let store = db.store();
     let metadata = store.try_get_metadata(table_name, id, usize::MAX)?;
-    // A newer version keeps its metadata under another number.
     if metadata.is_none() && store.get(table_name, id).is_none() {
         return Ok(None);
     }
@@ -2084,9 +1871,6 @@ pub(super) fn with_vector_metadata<'a>(
     Ok(Some(Cow::Owned(record)))
 }
 
-/// `entity` as a condition sees it. A stored point keeps the number of its
-/// series instead of its tags. `None` when that series is not known: without
-/// the tags nobody can tell whether the row matches.
 fn with_series_tags<'a>(
     db: &RedDB,
     entity: &'a crate::storage::unified::entity::UnifiedEntity,
@@ -2110,7 +1894,6 @@ fn with_series_tags<'a>(
     Some(Cow::Owned(entity))
 }
 
-/// The text in `column` of a stored row, also when it is kept beside the row.
 pub(crate) fn stored_text(
     db: &RedDB,
     entity: &crate::storage::unified::entity::UnifiedEntity,
@@ -2135,7 +1918,6 @@ pub(crate) fn stored_text(
     };
     match value? {
         Value::Text(text) => Some(text),
-        // A field inside a JSON value.
         Value::Json(bytes) => match crate::json::from_slice(&bytes).ok()? {
             crate::json::Value::String(text) => Some(text.into()),
             _ => None,
@@ -2144,7 +1926,6 @@ pub(crate) fn stored_text(
     }
 }
 
-/// `filter` on a vector and its `metadata`, which is kept beside the vector.
 pub(crate) fn evaluate_vector_filter(
     db: Option<&RedDB>,
     entity: &crate::storage::unified::entity::UnifiedEntity,
@@ -2169,10 +1950,6 @@ pub(crate) fn evaluate_vector_filter(
     )
 }
 
-/// Tests a row as it is stored. Row policies come here from many places, so a
-/// document kept as JSON text gets its fields here: a field that nobody finds
-/// would satisfy `IS NULL` and `NOT`. A document that can't be read satisfies
-/// no condition. Only tests have no `db`.
 pub(crate) fn evaluate_entity_filter_result_with_db(
     db: Option<&RedDB>,
     entity: &crate::storage::unified::entity::UnifiedEntity,
@@ -2189,7 +1966,6 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
     evaluate_readable_entity(db, entity, filter, table_name, table_alias)
 }
 
-/// [`evaluate_entity_filter_result_with_db`] for a row whose fields can be found.
 fn evaluate_readable_entity(
     db: Option<&RedDB>,
     entity: &crate::storage::unified::entity::UnifiedEntity,
@@ -2199,7 +1975,6 @@ fn evaluate_readable_entity(
 ) -> RedDBResult<bool> {
     let hydrated = match (&entity.data, db) {
         (_, Some(db)) if needs_vector_metadata(entity, filter, table_name) => {
-            // A vector that is not stored yet has none to look up.
             if entity.id.raw() == 0 {
                 return Ok(false);
             }
@@ -2242,9 +2017,6 @@ fn evaluate_readable_entity(
                 _ => false,
             }
         }
-        // An expression can be unknown, and NOT needs to know that: a write would
-        // change every row otherwise. Without a database there is no expression
-        // evaluator to ask.
         Filter::Not(inner)
             if db.is_none() || !super::table::runtime_filter_contains_compare_expr(inner) =>
         {
@@ -2257,20 +2029,6 @@ fn evaluate_readable_entity(
             if let Some(admitted) = exact {
                 return Ok(admitted);
             }
-            // Entity-level evaluator can only resolve FieldRef-based
-            // operands. For expression-shaped predicates we return
-            // `true` so the row is NOT pre-filtered — downstream
-            // per-record evaluation (which has full `UnifiedRecord`
-            // context and the Expr walker) applies the real predicate.
-            // Correctness is preserved; selectivity at the scan layer
-            // is lost. The planner's `filter_compiled` layer also
-            // routes this variant through its `Fallback` opcode.
-            //
-            // Phase 2.5.5 RLS universal: non-TableRow entities (graph
-            // nodes, vectors, queue messages, timeseries points) need
-            // the `any` record builder so policy predicates can reach
-            // their native fields (node.properties, edge props,
-            // message.payload, vector.metadata, timeseries.tags).
             let Some(db) = db else { return Ok(true) };
             let table_record = runtime_table_record_from_entity(entity.clone());
             let record = match table_record {

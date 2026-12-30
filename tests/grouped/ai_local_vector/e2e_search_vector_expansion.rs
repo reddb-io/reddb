@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{SearchContextInput, VcsUseCases};
 use reddb::auth::Role;
 use reddb::runtime::mvcc::{
@@ -17,9 +18,7 @@ impl Drop for ReadScope {
 }
 
 fn execute(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn search(runtime: &RedDBRuntime) -> ContextSearchResult {

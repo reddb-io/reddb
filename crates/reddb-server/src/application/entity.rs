@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::application::ports::RuntimeEntityPort;
-use crate::json::{parse_json, to_vec as json_to_vec, Map, Value as JsonValue};
+use crate::json::{to_vec as json_to_vec, Map, Value as JsonValue};
 use crate::storage::unified::devx::refs::{NodeRef, TableRef, VectorRef};
 use crate::storage::unified::{Metadata, MetadataValue, RefTarget, SparseVector, VectorData};
 use crate::storage::{EntityId, UnifiedEntity};
@@ -17,8 +17,6 @@ pub(crate) struct AutocommitUpdate {
 }
 
 impl AutocommitUpdate {
-    /// An autocommit update of the row version `closes` of `collection` and of
-    /// nothing else.
     pub(crate) fn new(
         manager: Arc<crate::storage::transaction::snapshot::SnapshotManager>,
         collection: &str,
@@ -72,51 +70,23 @@ pub struct AppliedEntityMutation {
     pub modified_columns: Vec<String>,
     pub persist_metadata: bool,
     pub context_index_dirty: bool,
-    /// Prior physical version retained for MVCC history. Present when an
-    /// UPDATE creates a new physical entity for the same logical row.
     pub replaced_entity: Option<UnifiedEntity>,
-    /// xmax carried by `replaced_entity` before this mutation stamped it.
     pub replaced_entity_previous_xmax: u64,
-    /// Snapshot of the row's named fields BEFORE the mutation was
-    /// applied. Carried so the post-write secondary-index hook can
-    /// `delete(old) + insert(new)` for changed indexed columns.
-    /// Empty when the entity isn't a row or the row carried neither a
-    /// `named` map nor a `schema` Arc.
     pub pre_mutation_fields: Vec<(String, Value)>,
 }
 
-/// Damage-vector for a row update: the minimal diff between the
-/// pre-mutation and post-mutation field state. Downstream consumers
-/// (secondary-index maintainer, CDC emitter, eventually the pager's
-/// in-place update path) work off this struct so they only touch
-/// columns that actually changed.
-///
-/// Future work (Fase 5): the pager can decide whether `changed` fits
-/// in the existing cell's slotted footprint and patch bytes in place
-/// instead of rewriting the whole row.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RowDamageVector {
-    /// Columns present in both `old` and `new` whose value differs.
-    /// `(column, old_value, new_value)`.
     pub changed: Vec<(String, Value, Value)>,
-    /// Columns present in `new` but not in `old`.
     pub added: Vec<(String, Value)>,
-    /// Columns present in `old` but not in `new`.
     pub removed: Vec<(String, Value)>,
 }
 
 impl RowDamageVector {
-    /// True when no columns changed, were added, or were removed.
-    /// Callers can short-circuit index/CDC/in-place work when this
-    /// holds.
     pub fn is_empty(&self) -> bool {
         self.changed.is_empty() && self.added.is_empty() && self.removed.is_empty()
     }
 
-    /// Names of every column the update touched. Equivalent to the
-    /// current `modified_columns` list carried on `AppliedEntityMutation`
-    /// but computed from the ground truth of old/new rather than
-    /// from what the SQL executor thinks it wrote.
     pub fn touched_columns(&self) -> Vec<&str> {
         let mut out: Vec<&str> =
             Vec::with_capacity(self.changed.len() + self.added.len() + self.removed.len());
@@ -127,19 +97,10 @@ impl RowDamageVector {
     }
 }
 
-/// Compute the damage-vector between an old and new row snapshot.
-/// Both inputs are field lists (as carried by `CreateRowInput` and
-/// `AppliedEntityMutation.pre_mutation_fields`); the order of fields
-/// is not significant. Columns present in both sides with identical
-/// values don't appear in any bucket.
 pub fn row_damage_vector(
     old_fields: &[(String, Value)],
     new_fields: &[(String, Value)],
 ) -> RowDamageVector {
-    // HashMap<&str, &Value> keyed by column name for O(1) membership
-    // checks. Both inputs are expected to be small (tens of columns),
-    // so the allocation overhead is negligible vs the O(N*M) pairwise
-    // comparison we'd otherwise need.
     let old_map: HashMap<&str, &Value> = old_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
     let new_map: HashMap<&str, &Value> = new_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
 
@@ -173,7 +134,7 @@ pub fn row_damage_vector(
 
 pub use reddb_engine::catalog::enforcement::{RowUpdateColumnRule, RowUpdateContractPlan};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateRowInput {
     pub collection: String,
     pub fields: Vec<(String, Value)>,
@@ -186,7 +147,6 @@ pub struct CreateRowInput {
 pub struct CreateRowsBatchInput {
     pub collection: String,
     pub rows: Vec<CreateRowInput>,
-    /// When true, no event subscriptions fire for this batch (SUPPRESS EVENTS).
     pub suppress_events: bool,
 }
 
@@ -210,7 +170,7 @@ pub struct CreateNodeGraphLinkInput {
     pub weight: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateNodeInput {
     pub collection: String,
     pub label: String,
@@ -233,7 +193,7 @@ pub struct CreateEdgeInput {
     pub metadata: Vec<(String, MetadataValue)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateVectorInput {
     pub collection: String,
     pub dense: Vec<f32>,
@@ -250,6 +210,18 @@ pub struct CreateDocumentInput {
     pub metadata: Vec<(String, MetadataValue)>,
     pub node_links: Vec<NodeRef>,
     pub vector_links: Vec<VectorRef>,
+}
+
+impl Default for CreateDocumentInput {
+    fn default() -> Self {
+        Self {
+            collection: String::new(),
+            body: JsonValue::Null,
+            metadata: Vec::new(),
+            node_links: Vec::new(),
+            vector_links: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -359,10 +331,6 @@ impl<'a, P: RuntimeEntityPort + ?Sized> EntityUseCases<'a, P> {
         self.runtime.create_timeseries_point(input)
     }
 
-    /// KV read for the user-facing surfaces (REST `kvs`, MCP). `red.config`
-    /// is refused here: it is read through the config API, which redacts
-    /// sensitive values for non-admins. Engine internals that resolve
-    /// config read it through the runtime port directly.
     pub fn get_kv(&self, collection: &str, key: &str) -> RedDBResult<Option<(Value, EntityId)>> {
         crate::runtime::impl_kv::reject_red_config_kv(collection)?;
         self.runtime.get_kv(collection, key)
@@ -436,9 +404,6 @@ pub(crate) fn apply_patch_operations_to_storage_map(
     if operations.is_empty() {
         return Ok(());
     }
-
-    // Only the fields that an operation names become JSON. JSON can't give
-    // every value back, so the others must not go through it.
     let named: std::collections::HashSet<&String> =
         operations.iter().filter_map(|op| op.path.first()).collect();
     let mut patch_target = JsonValue::Object(
@@ -465,10 +430,6 @@ pub(crate) fn apply_patch_operations_to_storage_map(
     Ok(())
 }
 
-/// `pub` re-export of [`apply_patch_operations_to_json`] for the HTTP layer.
-/// The KV patch handler (issue #751) parses a JSON value, applies operations
-/// against the live JSON tree, and writes back — without reaching the
-/// entity-row patch core that this module otherwise owns.
 pub fn apply_patch_operations_to_json_public(
     value: &mut JsonValue,
     operations: &[PatchEntityOperation],
@@ -1099,8 +1060,6 @@ mod damage_vector_tests {
 
     #[test]
     fn field_order_does_not_affect_diff() {
-        // `(name, age)` and `(age, name)` with identical values should
-        // diff as empty — column order is a presentation concern.
         let old = vec![
             (s("name"), Value::text(s("bob"))),
             (s("age"), Value::Integer(42)),
@@ -1120,9 +1079,9 @@ mod damage_vector_tests {
             (s("gone"), Value::text(s("x"))),
         ];
         let new = vec![
-            (s("a"), Value::Integer(10)),     // changed
-            (s("b"), Value::Integer(2)),      // unchanged
-            (s("new"), Value::Boolean(true)), // added
+            (s("a"), Value::Integer(10)),
+            (s("b"), Value::Integer(2)),
+            (s("new"), Value::Boolean(true)),
         ];
         let dv = row_damage_vector(&old, &new);
         assert_eq!(dv.changed.len(), 1);

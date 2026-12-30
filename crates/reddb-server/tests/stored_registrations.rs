@@ -1,5 +1,3 @@
-//! Aggregates of `CA_REGISTER` and models of `MODEL_REGISTER` after a restart.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -19,7 +17,6 @@ fn names(runtime: &RedDBRuntime, call: &str) -> Vec<String> {
     names
 }
 
-/// A model that gives `class` when the first feature is the larger one.
 fn model(class: usize) -> String {
     let rows = ["[5.0,-5.0]", "[-5.0,5.0]"];
     format!(
@@ -67,15 +64,12 @@ fn registrations_are_there_after_a_restart() {
         assert_eq!(scalar(&runtime, &model(1)), Value::Integer(2));
         assert_eq!(scalar(&runtime, class), Value::Integer(1));
         stop(runtime);
-
-        // Twice, because the second start reads what the first one kept.
         for start in 1..=2 {
             let runtime = open();
             let case = format!("checkpoint {checkpoint}, start {start}");
             assert_eq!(names(&runtime, "CA_LIST()"), ["changed", "one"], "{case}");
             assert_eq!(names(&runtime, "LIST_MODELS()"), ["side"], "{case}");
             assert_eq!(scalar(&runtime, class), Value::Integer(1), "{case}");
-            // The results are not stored, so a refresh has to come first.
             for (name, value) in [("one", 15.0), ("changed", 20.0)] {
                 let query = format!("CA_QUERY('{name}', 0, 'v')");
                 assert_eq!(scalar(&runtime, &query), Value::Null, "{case}");
@@ -105,7 +99,7 @@ fn registrations_are_there_after_a_restart() {
 fn ca_lookback_never_publishes_a_rolled_back_sample() {
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     set_current_connection_id(41);
     for sql in [
         "CREATE TABLE readings (id INT PRIMARY KEY, ts BIGINT, val FLOAT)",
@@ -149,7 +143,7 @@ fn ca_lookback_never_publishes_a_rolled_back_sample() {
 
 #[test]
 fn ca_lookback_requires_room_for_one_complete_bucket() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE readings (ts BIGINT, val FLOAT)",
         "INSERT INTO readings (ts, val) VALUES (1000000000, 7.0)",
@@ -260,11 +254,9 @@ fn ca_refresh_lookback_rebuilds_recent_buckets_after_reopen() {
     assert_eq!(query(START + MINUTE), Value::Float(16.0));
 }
 
-/// The list holds what the user passed to the functions, so it is not a setting
-/// that `SHOW CONFIG` prints.
 #[test]
 fn registrations_are_no_settings() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     scalar(&runtime, &model(0));
     let settings = runtime.execute_query("SHOW CONFIG").expect("settings");
     let settings = format!("{:?}", settings.result.records);

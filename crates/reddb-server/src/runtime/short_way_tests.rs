@@ -1,7 +1,3 @@
-//! Which ways into the server reach the short ways for one row: an `UPDATE`, an
-//! `INSERT` and a read by the key. Counted where the short way ends, not read
-//! from the code.
-
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -26,9 +22,7 @@ use crate::rpc_stdio::EmbeddedRpcSession;
 
 const TIMES: i64 = 3;
 
-/// One client, with the way it sends a statement.
 enum Client {
-    /// `execute_query` and `execute_query_with_params`: Rust, C and Python.
     Embedded(Arc<RedDBRuntime>),
     Http(crate::server::RedDBServer),
     Grpc(RedDbClient<tonic::transport::Channel>),
@@ -42,10 +36,8 @@ enum Client {
 }
 
 impl Client {
-    /// Whether it sends statements without `$1`, and with it.
     fn forms(&self) -> [bool; 2] {
         match self {
-            // The values in the text become the parameters of these three.
             Self::GrpcPrepared(_) | Self::RedWirePrepared(_) | Self::StdioPrepared(_) => {
                 [false, true]
             }
@@ -186,7 +178,6 @@ async fn connect_redwire(address: SocketAddr) -> TcpStream {
     stream
 }
 
-/// A string as PostgreSQL's protocol sends it.
 fn text(value: &str) -> Vec<u8> {
     [value.as_bytes(), &[0]].concat()
 }
@@ -197,7 +188,6 @@ async fn pg_send(stream: &mut TcpStream, tag: u8, body: &[u8]) {
     stream.write_all(&message).await.unwrap();
 }
 
-/// Read up to `ReadyForQuery`, without an error in between.
 async fn pg_ready(stream: &mut TcpStream, sql: &str) {
     loop {
         let tag = stream.read_u8().await.unwrap();
@@ -227,7 +217,6 @@ async fn connect_pg(address: SocketAddr) -> TcpStream {
     stream
 }
 
-/// Every client of one server. The servers stop with the test's Tokio runtime.
 async fn clients(runtime: &Arc<RedDBRuntime>) -> Vec<(&'static str, Client)> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let grpc = listener.local_addr().unwrap();
@@ -293,21 +282,15 @@ fn counted(runtime: &RedDBRuntime) -> [u64; 3] {
 }
 
 fn number(runtime: &RedDBRuntime, sql: &str) -> Option<Value> {
-    let answer = runtime.execute_query(sql).unwrap();
+    let answer = runtime.exec(sql);
     let record = answer.result.records.first()?;
     record.get("n").cloned()
 }
 
-/// Every client runs each statement [`TIMES`] times. Returns the statements that
-/// missed the short way, and prints the table.
 async fn missed(server: &str, runtime: Arc<RedDBRuntime>) -> Vec<String> {
-    runtime
-        .execute_query("CREATE TABLE short (id INTEGER PRIMARY KEY, n INTEGER)")
-        .unwrap();
+    runtime.exec("CREATE TABLE short (id INTEGER PRIMARY KEY, n INTEGER)");
     for id in 1..=20 {
-        runtime
-            .execute_query(&format!("INSERT INTO short (id, n) VALUES ({id}, 0)"))
-            .unwrap();
+        runtime.exec(&format!("INSERT INTO short (id, n) VALUES ({id}, 0)"));
     }
     let mut missed = Vec::new();
     let mut new_row = 1_000;
@@ -318,7 +301,6 @@ async fn missed(server: &str, runtime: Arc<RedDBRuntime>) -> Vec<String> {
             .filter(|(_, sends)| *sends)
         {
             let form = if with_values { "$1" } else { "text" };
-            // The name, the statement, its values, and which counter it raises.
             for (what, counter) in [
                 ("SET n = 5", 0),
                 ("SET n = n + 2", 0),
@@ -367,7 +349,6 @@ async fn missed(server: &str, runtime: Arc<RedDBRuntime>) -> Vec<String> {
                     ));
                 }
             }
-            // The short way writes the same as the long one.
             let sql = format!("SELECT n FROM short WHERE id = {row}");
             assert_eq!(number(&runtime, &sql), Some(Value::Integer(5 + 2 * TIMES)));
         }
@@ -382,29 +363,25 @@ async fn missed(server: &str, runtime: Arc<RedDBRuntime>) -> Vec<String> {
     missed
 }
 
-/// RedWire answers a prepared read of one table before it comes here
-/// (`wire::query_direct`).
 fn left_out(missed: &str) -> bool {
     missed.contains(", RedWire, prepared, $1, SELECT: 0 of")
 }
 
-/// The values in the text of an `UPDATE` share one plan, and the short way
-/// writes what the long one does. What it can't read, it leaves alone.
 #[test]
 fn an_update_with_its_values_in_the_text_takes_the_short_way() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let runtime = RedDBRuntime::in_memory().unwrap();
     for table in ["short", "long"] {
         for sql in [
             format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)"),
             format!("INSERT INTO {table} (id, n, note) VALUES (1, 0, 'a'), (2, 0, 'b')"),
         ] {
-            runtime.execute_query(&sql).unwrap();
+            runtime.exec(&sql);
         }
     }
     let plans = || runtime.inner.fast_param_update_cache.read().len();
     let rows = |table: &str| {
         let sql = format!("SELECT id, n, note FROM {table} ORDER BY id");
-        let answer = runtime.execute_query(&sql).unwrap();
+        let answer = runtime.exec(&sql);
         let values =
             answer.result.records.iter().map(|record| {
                 ["id", "n", "note"].map(|column| format!("{:?}", record.get(column)))
@@ -429,7 +406,6 @@ fn an_update_with_its_values_in_the_text_takes_the_short_way() {
         let before = counted(&runtime)[0];
         let changed = runtime.execute_query(&format!("UPDATE short SET {set} WHERE id = 1"));
         assert_eq!(counted(&runtime)[0] - before, u64::from(short), "{set}");
-        // This condition keeps the long way.
         let sql = format!("UPDATE long SET {set} WHERE id IN (1)");
         let before = counted(&runtime)[0];
         let expected = runtime.execute_query(&sql);
@@ -442,7 +418,7 @@ fn an_update_with_its_values_in_the_text_takes_the_short_way() {
         let note = format!("note {n}");
         for table in ["short", "long"] {
             let sql = format!("UPDATE {table} SET n = {n}, note = '{note}' WHERE id = 2");
-            runtime.execute_query(&sql).unwrap();
+            runtime.exec(&sql);
         }
     }
     assert!(plans() <= before + 2, "a plan for every value");
@@ -479,34 +455,29 @@ async fn every_client_reaches_the_short_ways_of_a_primary() {
     assert!(missed.is_empty(), "{missed:#?}");
 }
 
-/// The short way for a read skips the checks of a login, and none of them knows
-/// row policies. Such a statement must not take them, prepared or not. A write
-/// asks for the rights of its caller itself.
 #[tokio::test]
 async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     for table in ["open", "guarded"] {
         for sql in [
             format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"),
             format!("INSERT INTO {table} (id, n) VALUES (1, 0), (2, 0)"),
         ] {
-            runtime.execute_query(&sql).unwrap();
+            runtime.exec(&sql);
         }
     }
     for sql in [
         "CREATE POLICY one_row ON guarded USING (id <> 2)",
         "ALTER TABLE guarded ENABLE ROW LEVEL SECURITY",
     ] {
-        runtime.execute_query(sql).unwrap();
+        runtime.exec(sql);
     }
     let session = || EmbeddedRpcSession::new(Arc::clone(&runtime));
     let mut new_row = 100;
-    // Both clients work on this thread, where the login is.
     for (name, mut client) in [
         ("embedded", Client::Embedded(Arc::clone(&runtime))),
         ("prepared", Client::StdioPrepared(session())),
     ] {
-        // How many updates, inserts and reads take the short way.
         for (table, login, short) in [
             ("open", false, [2, 1, 2]),
             ("open", true, [2, 1, 0]),
@@ -534,7 +505,6 @@ async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
                 let sql = format!("SELECT n FROM {table} WHERE id = $1");
                 client.run(&sql, &[id]).await;
             }
-            // The policy hides this row from the UPDATE too.
             let sql = format!("UPDATE {table} SET n = $1 WHERE id = $2");
             client.run(&sql, &[7, 2]).await;
             super::impl_core::clear_current_auth_identity();
@@ -543,9 +513,7 @@ async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
             assert_eq!(took, short, "{name}, {table}, login: {login}");
         }
     }
-    runtime
-        .execute_query("ALTER TABLE guarded DISABLE ROW LEVEL SECURITY")
-        .unwrap();
+    runtime.exec("ALTER TABLE guarded DISABLE ROW LEVEL SECURITY");
     let hidden = number(&runtime, "SELECT n FROM guarded WHERE id = 2");
     assert_eq!(hidden, Some(Value::Integer(0)));
 }

@@ -33,11 +33,9 @@ streams = {}
 blocked = set()
 relay_lock = threading.Lock()
 
-
 class ForwardGrpc(socketserver.BaseRequestHandler):
     def handle(self):
         peer = self.client_address[0]
-        # Register atomically with the check so no connection escapes a cut.
         with relay_lock:
             if peer in blocked:
                 return
@@ -57,10 +55,7 @@ class ForwardGrpc(socketserver.BaseRequestHandler):
             with relay_lock:
                 del streams[self.request]
 
-
 def grpc_reachable(ip):
-    # The relay still accepts TCP during a split. Require the real server's
-    # initial HTTP/2 SETTINGS frame in response to the client preface.
     try:
         with socket.create_connection((ip, 55055), timeout=1) as sock, sock.makefile("rb") as reader:
             sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\x00\x00\x00\x04\x00\x00\x00\x00\x00")
@@ -72,7 +67,6 @@ def grpc_reachable(ip):
     except OSError:
         return False
 
-
 def launch(cluster):
     global server, epoch
     role = "cluster-member" if cluster else "standalone"
@@ -80,8 +74,6 @@ def launch(cluster):
     if cluster:
         path.parent.mkdir(exist_ok=True)
     else:
-        # Reopen a copy. Leave every byte of the killed cluster intact for the
-        # simultaneous reboot, even if standalone recovery publishes a checkpoint.
         audit = Path(case) / "audit"
         shutil.copytree(path.parent, audit)
         path = audit / path.name
@@ -113,7 +105,6 @@ def launch(cluster):
         server = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
     return dict(epoch=epoch, pid=server.pid)
 
-
 def command(action, params):
     global case, epoch
     candidate = params["case"]
@@ -121,7 +112,6 @@ def command(action, params):
         assert re.fullmatch(r"native|partition|(?:early|standard)-[0-9]+", candidate)
         assert not server or server.poll() is not None
         if case:
-            # The host has already retrieved the previous case's evidence.
             shutil.rmtree(Path("/work") / case)
         if shutil.disk_usage("/work").free < 2**31:
             raise RuntimeError("less than 2 GiB free")
@@ -174,7 +164,6 @@ def command(action, params):
         return result
     raise ValueError("unknown operation")
 
-
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -196,6 +185,5 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
-
 
 HTTPServer((config["nodes"][node - 1], 8080), Handler).serve_forever()

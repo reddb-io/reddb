@@ -1,6 +1,4 @@
-//! Legacy journal policy applies only to explicit legacy file operations.
-//! Runtime metadata stays inside the database even when the old toggle is set.
-
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -13,7 +11,6 @@ use reddb::{
 use std::path::Path;
 use std::sync::Mutex;
 
-// Process-globals — serialise tests.
 static POLICY_GUARD: Mutex<()> = Mutex::new(());
 
 fn persistent_path(prefix: &str) -> support::TempDbFile {
@@ -35,11 +32,9 @@ fn sidecar_options(path: &Path) -> RedDBOptions {
 
 fn run_a_few_saves(path: &Path, table: &str, n: usize) -> PhysicalMetadataFile {
     let rt = RedDBRuntime::with_options(sidecar_options(path)).expect("persistent runtime opens");
-    rt.execute_query(&format!("CREATE TABLE {table} (name TEXT)"))
-        .expect("ddl");
+    rt.exec(&format!("CREATE TABLE {table} (name TEXT)"));
     for i in 0..n {
-        rt.execute_query(&format!("INSERT INTO {table} (name) VALUES ('row-{i}')"))
-            .expect("insert");
+        rt.exec(&format!("INSERT INTO {table} (name) VALUES ('row-{i}')"));
         rt.checkpoint().expect("flush");
     }
     rt.db().physical_metadata().expect("internal metadata")
@@ -95,9 +90,6 @@ fn recovery_handles_present_absent_and_corrupt_binary() {
     reset_policy();
     set_seqn_journal_enabled(true);
     set_seqn_journal_retention(4);
-
-    // === Case 1: PRESENT — binary intact, journals present, loader uses binary.
-    // === Case 2: CORRUPT — overwrite the binary with garbage; loader heals from journal.
     {
         let path = persistent_path("seqn_present");
         let metadata = run_a_few_saves(&path, "present", 3);
@@ -121,8 +113,6 @@ fn recovery_handles_present_absent_and_corrupt_binary() {
             "corrupt binary must heal from seq-N journal entry",
         );
     }
-
-    // === Case 3: ABSENT — no binary, no journal, no JSON sidecar. Loader returns Err.
     let path = persistent_path("seqn_absent");
     let result = PhysicalMetadataFile::load_for_data_path_with_source(&path);
     assert!(

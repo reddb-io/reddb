@@ -1,47 +1,16 @@
-//! Central index catalog — glues [`super::IndexBase`] implementations to
-//! the cost-based planner's [`crate::storage::query::planner::StatsProvider`]
-//! surface.
-//!
-//! Before this module, fase 1 defined the generic [`super::IndexBase`] trait
-//! and fase 3.1 added a `StatsProvider` that the planner consults for real
-//! statistics. But nothing *published* index stats into the provider — every
-//! storage component kept its indexes private. The registry is the missing
-//! glue: storages register any [`IndexBase`] trait object keyed by scope,
-//! and the registry exposes those stats through the `StatsProvider` surface.
-//!
-//! # Scopes
-//!
-//! Indexes live in three scopes so the registry can match planner queries
-//! without leaking storage-specific paths:
-//!
-//! - `Table { name, column }` — secondary indexes on table columns
-//! - `Graph { collection }`   — adjacency / property indexes on graph nodes
-//! - `Timeseries { series }`  — indexes for a named timeseries
-//!
-//! # Thread safety
-//!
-//! The registry is `Send + Sync` via `RwLock`. Reads are the hot path
-//! (planner consults per query), writes are rare (startup, schema
-//! migrations). Callers share an `Arc<IndexRegistry>`.
-
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use super::{IndexBase, IndexStats};
 
-/// Where an index lives in the logical namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum IndexScope {
-    /// Secondary index on a table column.
     Table { table: String, column: String },
-    /// Index attached to a graph collection (adjacency, label, type).
     Graph { collection: String },
-    /// Temporal / property index on a named timeseries.
     Timeseries { series: String },
 }
 
 impl IndexScope {
-    /// Build a table-scoped key.
     pub fn table(table: impl Into<String>, column: impl Into<String>) -> Self {
         Self::Table {
             table: table.into(),
@@ -49,14 +18,12 @@ impl IndexScope {
         }
     }
 
-    /// Build a graph-scoped key.
     pub fn graph(collection: impl Into<String>) -> Self {
         Self::Graph {
             collection: collection.into(),
         }
     }
 
-    /// Build a timeseries-scoped key.
     pub fn timeseries(series: impl Into<String>) -> Self {
         Self::Timeseries {
             series: series.into(),
@@ -64,25 +31,19 @@ impl IndexScope {
     }
 }
 
-/// A trait-object-friendly snapshot of an index. Stored in the registry so
-/// readers get `Arc<dyn IndexBase>` without worrying about concrete types.
 pub type SharedIndex = Arc<dyn IndexBase>;
 
-/// Central index catalog.
 pub struct IndexRegistry {
     entries: RwLock<HashMap<IndexScope, SharedIndex>>,
 }
 
 impl IndexRegistry {
-    /// Create an empty registry.
     pub fn new() -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Register (or replace) an index in the given scope. Returns the
-    /// previous entry if one existed, so callers can drop it deterministically.
     pub fn register(&self, scope: IndexScope, index: SharedIndex) -> Option<SharedIndex> {
         self.entries
             .write()
@@ -90,7 +51,6 @@ impl IndexRegistry {
             .and_then(|mut map| map.insert(scope, index))
     }
 
-    /// Remove an index from the registry. Returns it if it existed.
     pub fn unregister(&self, scope: &IndexScope) -> Option<SharedIndex> {
         self.entries
             .write()
@@ -98,7 +58,6 @@ impl IndexRegistry {
             .and_then(|mut map| map.remove(scope))
     }
 
-    /// Look up an index by scope.
     pub fn get(&self, scope: &IndexScope) -> Option<SharedIndex> {
         self.entries
             .read()
@@ -106,36 +65,29 @@ impl IndexRegistry {
             .and_then(|map| map.get(scope).cloned())
     }
 
-    /// Convenience: fetch stats for a `(table, column)` index.
     pub fn table_index_stats(&self, table: &str, column: &str) -> Option<IndexStats> {
         self.get(&IndexScope::table(table, column))
             .map(|idx| idx.stats())
     }
 
-    /// Convenience: fetch stats for a graph collection index.
     pub fn graph_index_stats(&self, collection: &str) -> Option<IndexStats> {
         self.get(&IndexScope::graph(collection))
             .map(|idx| idx.stats())
     }
 
-    /// Convenience: fetch stats for a named timeseries index.
     pub fn timeseries_index_stats(&self, series: &str) -> Option<IndexStats> {
         self.get(&IndexScope::timeseries(series))
             .map(|idx| idx.stats())
     }
 
-    /// Total number of registered indexes across every scope.
     pub fn len(&self) -> usize {
         self.entries.read().map(|m| m.len()).unwrap_or(0)
     }
 
-    /// Is the registry empty?
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Iterate over every `(scope, stats)` pair currently registered.
-    /// Clones stats so callers don't hold the read lock.
     pub fn snapshot(&self) -> Vec<(IndexScope, IndexStats)> {
         self.entries
             .read()
@@ -147,7 +99,6 @@ impl IndexRegistry {
             .unwrap_or_default()
     }
 
-    /// Drop every registered index.
     pub fn clear(&self) {
         if let Ok(mut map) = self.entries.write() {
             map.clear();

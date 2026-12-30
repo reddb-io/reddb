@@ -1,27 +1,12 @@
 use super::*;
 
 impl GrpcRuntime {
-    /// Resolve the auth result for an incoming request.
-    ///
-    /// Checks (in order):
-    /// 1. OAuth/OIDC JWT validation (when the bearer is JWT-shaped and an
-    ///    `OAuthValidator` is configured). Hard-rejects malformed-or-bad-JWTs
-    ///    when both OAuth + AuthStore.require_auth are on so attackers
-    ///    can't downgrade to AuthStore.
-    /// 2. Session/API-key tokens via the `AuthStore`.
-    /// 3. Anonymous (when auth is not required).
-    /// 4. Denied.
     pub(crate) fn resolve_auth(&self, metadata: &MetadataMap) -> AuthResult {
         self.resolve_auth_with_identity(metadata).result
     }
 
     pub(crate) fn resolve_auth_with_identity(&self, metadata: &MetadataMap) -> ResolvedGrpcAuth {
         let token = grpc_token(metadata);
-
-        // 1. OAuth/OIDC: only attempt when (a) a validator is wired up,
-        //    (b) a token is present, and (c) the token has 3-part JWT
-        //    shape. Non-JWT-shaped bearers fall straight through to the
-        //    AuthStore session/api-key path.
         if let Some(token_str) = token {
             let log_prefix = bearer_token_fingerprint_prefix(token_str);
             if is_jwt_shape(token_str) {
@@ -29,11 +14,6 @@ impl GrpcRuntime {
                     match crate::wire::redwire::auth::validate_oauth_jwt_full(&validator, token_str)
                     {
                         Ok((tenant, username, role)) => {
-                            // F-04: `username` is JWT-claim controlled
-                            // (federated case), `role` is a stable enum
-                            // string. Strip CR/LF/control bytes from
-                            // username so a forged claim cannot smuggle
-                            // a second log line. See ADR 0010.
                             tracing::info!(
                                 target: "reddb::security",
                                 transport = "grpc",
@@ -42,8 +22,6 @@ impl GrpcRuntime {
                                 role = %role.as_str(),
                                 "gRPC OAuth JWT accepted"
                             );
-                            // Use AuthSource::Oauth so audit/who-am-i emits the
-                            // right tag (service_impl.rs:2886).
                             let identity = crate::auth::OAuthIdentity {
                                 username: username.clone(),
                                 tenant: tenant.clone(),
@@ -61,14 +39,6 @@ impl GrpcRuntime {
                             };
                         }
                         Err(reason) => {
-                            // JWT-shaped + validator configured + failed
-                            // validation = hard reject. Falling back to
-                            // AuthStore would let an attacker forge a JWT
-                            // and ride a session-id collision.
-                            // F-04: `reason` may quote the token-shape
-                            // it rejected; route through the LogField
-                            // escaper so a hostile token cannot ride
-                            // CR/LF into the log shipper.
                             tracing::warn!(
                                 target: "reddb::security",
                                 transport = "grpc",
@@ -83,14 +53,8 @@ impl GrpcRuntime {
                         }
                     }
                 }
-                // No validator configured but token IS JWT-shaped — fall
-                // through to AuthStore. A deployment may carry both
-                // session tokens that happen to be 3-segment AND no JWT
-                // validator; we don't ban that combination.
             }
         }
-
-        // 2. Try AuthStore (session tokens / API keys) when auth is enabled.
         if self.auth_store.is_enabled() {
             if let Some(token) = token {
                 if let Some((id, role)) = self.auth_store.validate_token_full(token) {
@@ -99,10 +63,6 @@ impl GrpcRuntime {
                         identity: Some((id, role)),
                     };
                 }
-                // A presented-but-invalid credential is always a hard
-                // reject: degrading a revoked or forged token to
-                // `Anonymous` (which may read *and* write when
-                // `require_auth` is off) would let it keep working.
                 return ResolvedGrpcAuth {
                     result: AuthResult::Denied("invalid or expired token".into()),
                     identity: None,
@@ -125,30 +85,16 @@ impl GrpcRuntime {
                 identity: None,
             };
         }
-
-        // 3. No token or auth not enabled -> anonymous.
         ResolvedGrpcAuth {
             result: AuthResult::Anonymous,
             identity: None,
         }
     }
 
-    /// Return the lazily-constructed gRPC OAuth validator, when one is
-    /// configured on the embedded `AuthStore`. The validator is built
-    /// once per `GrpcRuntime` (cloned across requests) and re-used.
     pub(crate) fn oauth_validator(&self) -> Option<std::sync::Arc<crate::auth::OAuthValidator>> {
         self.oauth_validator.clone()
     }
 
-    /// PLAN.md Phase 11.4 — call after a successful gRPC write to
-    /// enforce the configured commit policy. When policy is `Local`
-    /// (default) this returns immediately. When policy is
-    /// `AckN(n)` and `RED_COMMIT_FAIL_ON_TIMEOUT=true`, a missed
-    /// ack window is mapped to `Status::deadline_exceeded` so
-    /// clients map it to a retry.
-    ///
-    /// Each create_* / update / delete RPC runs its write in here, so that
-    /// post_lsn is the LSN of that write and not of another connection's.
     pub(crate) async fn replicated_write<T: Send + 'static>(
         &self,
         write: impl FnOnce() -> Result<T, Status> + Send + 'static,
@@ -245,9 +191,6 @@ pub(crate) fn to_status(err: crate::api::RedDBError) -> Status {
     }
 }
 
-/// `Status::internal` for a runtime error, showing the peer only what
-/// [`crate::api::client_facing_message`] allows: statement-level messages
-/// verbatim (clients act on them), `Io` / `Internal` detail to the log.
 pub(crate) fn redacted_internal(err: crate::api::RedDBError) -> Status {
     let shown = crate::api::client_facing_message_with_log(&err, |err| {
         tracing::error!(target: "reddb::grpc", detail = %err, "internal error");
@@ -255,17 +198,11 @@ pub(crate) fn redacted_internal(err: crate::api::RedDBError) -> Status {
     Status::internal(shown)
 }
 
-/// Map an unexpected failure to `Status::internal` without handing the
-/// caller the internal message: those carry filesystem paths, storage
-/// invariants and `Debug` dumps. The detail goes to the server log, the
-/// peer gets a stable generic text.
 pub(crate) fn internal_status(detail: impl std::fmt::Display) -> Status {
     tracing::error!(target: "reddb::grpc", detail = %detail, "internal error");
     Status::internal("internal error; see the server log")
 }
 
-/// The status of a refused account call. HTTP and gRPC share the rules, and
-/// these name an HTTP status.
 pub(crate) fn account_refusal_status(
     (status, message): crate::server::handlers_auth::AccountRefusal,
 ) -> Status {
@@ -281,8 +218,6 @@ pub(crate) fn account_refusal_status(
     Status::new(code, message)
 }
 
-/// The tenant that an account call names. These calls once ignored the field, so
-/// an empty name is refused here instead of being taken for a tenant.
 pub(crate) fn grpc_account_tenant(payload: &JsonValue) -> Result<Option<String>, Status> {
     let tenant =
         crate::server::handlers_auth::account_tenant(payload).map_err(account_refusal_status)?;
@@ -295,7 +230,6 @@ pub(crate) fn grpc_account_tenant(payload: &JsonValue) -> Result<Option<String>,
 pub(crate) fn grpc_token(metadata: &MetadataMap) -> Option<&str> {
     if let Some(value) = metadata.get("authorization") {
         let value = value.to_str().ok()?;
-        // Case-insensitive "Bearer " prefix per RFC 6750 §2.1.
         let prefix = "Bearer ";
         if value.len() > prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix) {
             return Some(value[prefix.len()..].trim());
@@ -305,17 +239,12 @@ pub(crate) fn grpc_token(metadata: &MetadataMap) -> Option<&str> {
     metadata.get("x-reddb-token")?.to_str().ok()
 }
 
-/// Return true when `token` looks like a compact-serialized JWT
-/// (header.payload.signature). The gRPC interceptor uses this as a
-/// cheap classifier so non-JWT bearers (RedDB session tokens like
-/// `rs_<hex32>`, API keys like `rk_<hex32>`) skip the JWT path.
 pub(crate) fn is_jwt_shape(token: &str) -> bool {
     let mut segments = 0usize;
     for seg in token.split('.') {
         if seg.is_empty() {
             return false;
         }
-        // base64url alphabet: a-z A-Z 0-9 - _ ; padding '=' optional.
         if !seg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'=')
@@ -330,15 +259,11 @@ pub(crate) fn is_jwt_shape(token: &str) -> bool {
     segments == 3
 }
 
-/// Compute the first 8 hex chars of `sha256(token)` so audit logs
-/// can correlate failed/successful auth events without leaking the
-/// token itself.
 pub(crate) fn bearer_token_fingerprint_prefix(token: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(token.as_bytes());
     let digest = h.finalize();
-    // 4 bytes = 8 hex chars; cheap to eyeball, useless for replay.
     format!(
         "{:02x}{:02x}{:02x}{:02x}",
         digest[0], digest[1], digest[2], digest[3]

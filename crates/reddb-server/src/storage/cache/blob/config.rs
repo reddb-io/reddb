@@ -16,12 +16,8 @@ pub const METRIC_CACHE_BLOB_SYNOPSIS_METADATA_READS_TOTAL: &str =
     "cache_blob_synopsis_metadata_reads_total";
 pub const METRIC_CACHE_BLOB_SYNOPSIS_BYTES: &str = "cache_blob_synopsis_bytes";
 
-/// Default per-namespace Bloom synopsis sizing target. The filter is sized
-/// for ~10K entries at ~1% false-positive rate by the canonical split-block
-/// Bloom primitive.
 pub const DEFAULT_BLOB_SYNOPSIS_CAPACITY: usize = 10_000;
 
-/// L2-to-L1 promotion topology.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum L2PromotionPolicy {
     Immediate,
@@ -29,13 +25,6 @@ pub enum L2PromotionPolicy {
     OnSecondHit,
 }
 
-/// Switch for L2 zstd compression (issue #192, lane 2/5).
-///
-/// `On` (default) routes every L2 spill through [`L2BlobCompressor`]; payloads
-/// that fail the shrinkage gate or hit a precompressed-media content type are
-/// still stored raw, but the L2 entry header carries the v2 framing. `Off`
-/// skips the compress call entirely (CPU-saving), still emitting v2 framing
-/// with `tag=0` so the on-disk format stays uniform across modes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum L2Compression {
     Off,
@@ -75,10 +64,6 @@ impl Default for BlobCacheConfig {
 }
 
 impl BlobCacheConfig {
-    /// Returns a fresh builder primed with the cache defaults.
-    ///
-    /// Prefer this over field literals — fields are private so future
-    /// additions (PRD stories #8–#10) do not break callers.
     pub fn builder() -> BlobCacheConfigBuilder {
         BlobCacheConfigBuilder::new()
     }
@@ -170,10 +155,6 @@ impl BlobCacheConfig {
     }
 }
 
-/// Builder for [`BlobCacheConfig`].
-///
-/// Created via [`BlobCacheConfig::builder`]. Each setter validates its
-/// argument; invalid configurations are rejected at [`build`](Self::build).
 #[derive(Debug, Clone)]
 pub struct BlobCacheConfigBuilder {
     inner: BlobCacheConfig,
@@ -181,11 +162,8 @@ pub struct BlobCacheConfigBuilder {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlobCacheConfigError {
-    /// `shard_count` must be at least 1.
     ZeroShardCount,
-    /// `max_namespaces` must be at least 1.
     ZeroMaxNamespaces,
-    /// `namespace_bytes_max` must be at least 1.
     ZeroNamespaceBytesMax,
 }
 
@@ -259,8 +237,6 @@ impl BlobCacheConfigBuilder {
         Ok(self.inner)
     }
 
-    /// Convenience wrapper around [`try_build`](Self::try_build) that
-    /// panics on invalid input. Tests and bootstrap code should prefer this.
     pub fn build(self) -> BlobCacheConfig {
         self.try_build().expect("blob cache config")
     }

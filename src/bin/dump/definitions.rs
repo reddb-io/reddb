@@ -1,6 +1,3 @@
-//! The definitions in a dump: how `red dump` writes them and how
-//! `red restore` makes the tables before the first row.
-
 use std::collections::{BTreeSet, HashMap};
 
 use reddb::catalog::CollectionModel;
@@ -10,10 +7,7 @@ use reddb_engine::storage::system_collection_names::canonical_or_self;
 use reddb_rql::ast::{AlterOperation, CreateColumnDef, QueryExpr};
 use reddb_rql::renderer::render_identifier;
 
-/// The line with the definitions, the first one of a dump.
 pub(crate) const KIND: &str = "reddb.definitions.v1";
-/// v1.62.24 and v1.62.25 restore the rows, say `unknown model` and this text,
-/// and end with exit code 1. Earlier versions only count an error.
 const FOR_OLDER_VERSIONS: &str = "table definitions, which need red v1.62.26 or later";
 
 const OPTION: &str = "--without-definitions";
@@ -22,7 +16,6 @@ const OPTION: &str = "--without-definitions";
 struct Definition {
     collection: String,
     statements: Vec<String>,
-    /// The last number that each identity column gave out.
     identity: Vec<(String, i64)>,
 }
 
@@ -32,7 +25,6 @@ pub(crate) struct Definitions {
     pub(crate) not_included: Vec<String>,
 }
 
-/// Collections of the server itself. They have no definition in a dump.
 fn is_system(name: &str) -> bool {
     let name = canonical_or_self(name);
     name == "red"
@@ -56,7 +48,6 @@ impl Definitions {
             let read = |error| format!("read the definition of '{collection}': {error}");
             let name = render_identifier(collection);
             let Some(definition) = rt.dump_definition(collection).map_err(read)? else {
-                // `red dump` refuses these when they have rows.
                 definitions
                     .not_included
                     .push(format!("{name}: it is empty and of a kind without rows"));
@@ -135,7 +126,6 @@ impl Definitions {
     }
 }
 
-/// Put a table after the tables that its foreign keys name.
 pub(super) fn parents_first(rt: &RedDBRuntime, targets: Vec<String>) -> Vec<String> {
     fn place(rt: &RedDBRuntime, name: &str, waiting: &mut BTreeSet<String>, out: &mut Vec<String>) {
         if !waiting.remove(name) {
@@ -161,12 +151,9 @@ pub(super) fn parents_first(rt: &RedDBRuntime, targets: Vec<String>) -> Vec<Stri
     out
 }
 
-/// What `red restore` learns from a dump before it writes anything.
 #[derive(Default)]
 pub(crate) struct Contents {
     definitions: Option<Result<Definitions, String>>,
-    /// Collections with rows. `true`: the rows name a model, so they don't
-    /// need a table to be made first.
     collections: HashMap<String, bool>,
 }
 
@@ -186,13 +173,10 @@ impl Contents {
         }
     }
 
-    /// `false`: the dump comes from a version before v1.62.26.
     pub(crate) fn has_definitions(&self) -> bool {
         self.definitions.is_some()
     }
 
-    /// Make the collections that are missing in `rt`. Returns what the user has
-    /// to know. After an error, no row may be written.
     pub(crate) fn prepare(
         self,
         rt: &RedDBRuntime,
@@ -233,7 +217,6 @@ impl Contents {
         }
         let tables = missing(false);
         if !tables.is_empty() && !has_definitions {
-            // A dump from an earlier version: import it as that version does.
             notes.push(format!(
                 "this dump has no table definitions. These tables were imported without column \
                  types, keys, indexes, masks, tenancy and row policies: {}. Add them before you \
@@ -248,8 +231,6 @@ impl Contents {
                 join(&tables)
             ));
         }
-
-        // Check everything before the first change.
         let mut parsed = Vec::new();
         for definition in &definitions.collections {
             let statements = definition
@@ -326,7 +307,6 @@ fn join(names: &BTreeSet<&str>) -> String {
     names.iter().copied().collect::<Vec<_>>().join(", ")
 }
 
-/// A dump comes from a file, and must not be able to run anything else.
 fn allowed(collection: &str, sql: &str) -> Result<QueryExpr, String> {
     let refused =
         || format!("this dump has a statement that isn't a definition of '{collection}': {sql}");
@@ -427,7 +407,6 @@ fn missing_protections(
 }
 
 fn differs(name: &str, own: &[String], dumped: &[String]) -> bool {
-    // The server adds this index by itself when a row has an `id`.
     let automatic = format!(
         "CREATE INDEX idx_id ON {} (id) USING HASH",
         render_identifier(name)
@@ -443,7 +422,6 @@ fn differs(name: &str, own: &[String], dumped: &[String]) -> bool {
 }
 
 impl Definitions {
-    /// `--collection NAME`: all rows go into one collection with that name.
     fn rename(&mut self, new_name: &str) -> Result<(), String> {
         let definition = match self.collections.as_mut_slice() {
             [] => return Ok(()),
@@ -461,8 +439,6 @@ impl Definitions {
         let old_name = std::mem::replace(&mut definition.collection, new_name.to_string());
         let (old, new) = (render_identifier(&old_name), render_identifier(new_name));
         for sql in &mut definition.statements {
-            // `red dump` wrote all of these but the policies, so the name has
-            // one place, and one spelling.
             let start = match allowed(&old_name, sql)? {
                 QueryExpr::CreateTable(create)
                     if create

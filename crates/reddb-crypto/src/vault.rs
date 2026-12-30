@@ -1,9 +1,5 @@
-//! Portable Vault passphrase KDF. These parameters are the native v3 contract.
-
 use zeroize::Zeroizing;
 
-/// Derive the native Vault opening key (RFC 9106 Argon2id v1.3).
-/// The caller owns the zeroizing key; passwords must never enter durable storage.
 pub fn passphrase_key(passphrase: &str, salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>, String> {
     if passphrase.is_empty() || passphrase.len() > 4096 {
         return Err("passphrase must contain 1 to 4096 bytes".into());

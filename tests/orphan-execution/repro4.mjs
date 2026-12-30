@@ -1,7 +1,3 @@
-// Repro 4: transação órfã — sessão faz BEGIN, PUT e morre SEM COMMIT.
-// Depois: outras sessões tentam escrever no MESMO key e medimos a latência.
-// Se a teardown do disconnect não rolar back a transação órfã, os writes
-// seguintes no mesmo key bloqueiam para sempre (wedge).
 import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
 
 const host = process.argv[2] ?? '127.0.0.1'
@@ -11,7 +7,6 @@ const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 async function q(client, sql) { return await client.call('query', { sql }) }
 
-// 1. Sessão A: BEGIN + PUT + morte abrupta (sem COMMIT)
 console.log('--- fase 1: criar transação órfã ---')
 const a = await connectRedwire({ host, port, clientName: 'orphanA' })
 console.log('BEGIN:', JSON.stringify(await q(a, 'BEGIN')).slice(0, 80))
@@ -20,7 +15,6 @@ a.socket.destroy()  // morre com transação aberta
 console.log('sessão A destruída com transação aberta')
 await sleep(1000)
 
-// 2. Sessão B: escreve no MESMO key, com timeout de 10s por tentativa
 console.log('--- fase 2: writes de outra sessão no mesmo key ---')
 const b = await connectRedwire({ host, port, clientName: 'victimB' })
 for (let i = 0; i < 5; i++) {
@@ -38,7 +32,6 @@ for (let i = 0; i < 5; i++) {
   }
 }
 
-// 3. Session C: BEGIN + PUT em outra coleção + sessão B escreve no key da C
 console.log('--- fase 3: transação viva A/B ---')
 const c = await connectRedwire({ host, port, clientName: 'txC' })
 await q(c, 'BEGIN').catch(e => console.log('BEGIN C err:', e.message?.slice(0, 60)))

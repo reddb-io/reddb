@@ -5,8 +5,6 @@ import { join, resolve } from 'node:path'
 import { createServer } from 'node:net'
 import { connect } from './index'
 
-// Exercise this package's TCP client against a real server. An absent binary
-// is a test failure: silently skipping hid the unbound-query regression.
 const binary = process.env.REDDB_BINARY_PATH || resolve(import.meta.dir, '../../target/debug/red')
 const reservation = createServer()
 await new Promise<void>((resolve, reject) => {
@@ -43,7 +41,6 @@ try {
   assert.deepEqual((await db.queryParsed('SELECT id,name FROM wire_rows', [])).result.records.map((record: any) => record.values), bound.result.records.map((record: any) => record.values))
   assert.deepEqual((await db.queryParsed('SELECT id FROM wire_rows WHERE id=2')).result.records, [])
   await assert.rejects(db.query('SELECT * FROM absent_wire_table'))
-  // B-1178: a program got `{"$int":"9007199254740993"}`.
   const numbers = JSON.parse(readFileSync(resolve(import.meta.dir, '../../testdata/conformance/results/numbers.json'), 'utf8'))
   for (const statement of numbers.setup) await db.query(statement)
   const rows = (await db.queryParsed(numbers.select)).result.records.map((record: any) => record.values)

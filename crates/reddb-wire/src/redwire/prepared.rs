@@ -1,5 +1,3 @@
-//! RedWire legacy prepared-statement payload codec.
-
 use crate::legacy::{encode_value, try_decode_value, WireValue};
 use std::fmt;
 

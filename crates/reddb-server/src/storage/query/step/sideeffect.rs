@@ -1,15 +1,3 @@
-//! Side Effect Steps
-//!
-//! Steps that perform side effects while passing through traversers.
-//!
-//! # Steps
-//!
-//! - `store()`: Store values in side-effect
-//! - `aggregate()`: Aggregate values globally
-//! - `property()`: Set property on element
-//! - `sack()`: Manipulate traverser sack
-//! - `profile()`: Gather profiling metrics
-
 use super::{
     BasicTraversal, Step, StepResult, Traversal, Traverser, TraverserRequirement, TraverserValue,
 };
@@ -28,20 +16,15 @@ fn sideeffect_write<'a, T>(lock: &'a RwLock<T>) -> RwLockWriteGuard<'a, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Trait for side effect steps
 pub trait SideEffectStep: Step {
-    /// Execute side effect
     fn side_effect(&self, traverser: &Traverser);
 }
 
-/// Store step - stores values in side-effect key
 #[derive(Debug)]
 pub struct StoreStep {
     id: String,
     labels: Vec<String>,
-    /// Side-effect key
     key: String,
-    /// Stored values
     values: Arc<RwLock<Vec<Value>>>,
 }
 
@@ -57,7 +40,6 @@ impl Clone for StoreStep {
 }
 
 impl StoreStep {
-    /// Create store() step
     pub fn new(key: String) -> Self {
         Self {
             id: format!("store_{}", key),
@@ -67,29 +49,16 @@ impl StoreStep {
         }
     }
 
-    /// Get stored values
     pub fn values(&self) -> Vec<Value> {
         sideeffect_read(&self.values).clone()
     }
 }
 
 impl Step for StoreStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         "StoreStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
     }
 
     fn requirements(&self) -> &[TraverserRequirement] {
@@ -105,18 +74,6 @@ impl Step for StoreStep {
     fn reset(&mut self) {
         sideeffect_write(&self.values).clear();
     }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl SideEffectStep for StoreStep {
@@ -126,16 +83,12 @@ impl SideEffectStep for StoreStep {
     }
 }
 
-/// Aggregate step - aggregates values globally (barrier-like)
 #[derive(Debug)]
 pub struct AggregateStep {
     id: String,
     labels: Vec<String>,
-    /// Side-effect key
     key: String,
-    /// Scope: local (per-traverser) or global
     global: bool,
-    /// Aggregated values
     values: Arc<RwLock<Vec<Value>>>,
 }
 
@@ -152,7 +105,6 @@ impl Clone for AggregateStep {
 }
 
 impl AggregateStep {
-    /// Create aggregate() step (global)
     pub fn global(key: String) -> Self {
         Self {
             id: format!("aggregate_global_{}", key),
@@ -163,7 +115,6 @@ impl AggregateStep {
         }
     }
 
-    /// Create aggregate() step (local)
     pub fn local(key: String) -> Self {
         Self {
             id: format!("aggregate_local_{}", key),
@@ -174,32 +125,19 @@ impl AggregateStep {
         }
     }
 
-    /// Get aggregated values
     pub fn values(&self) -> Vec<Value> {
         sideeffect_read(&self.values).clone()
     }
 }
 
 impl Step for AggregateStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         if self.global {
             "AggregateGlobalStep"
         } else {
             "AggregateLocalStep"
-        }
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
         }
     }
 
@@ -222,18 +160,6 @@ impl Step for AggregateStep {
     fn reset(&mut self) {
         sideeffect_write(&self.values).clear();
     }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl SideEffectStep for AggregateStep {
@@ -243,34 +169,24 @@ impl SideEffectStep for AggregateStep {
     }
 }
 
-/// Property step - sets property on element
 #[derive(Debug, Clone)]
 pub struct PropertyStep {
     id: String,
     labels: Vec<String>,
-    /// Property key
     key: String,
-    /// Property value (or child traversal for value)
     value: Option<Value>,
-    /// Value traversal
     value_traversal: Option<BasicTraversal>,
-    /// Cardinality (single, list, set)
     cardinality: PropertyCardinality,
 }
 
-/// Property cardinality
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropertyCardinality {
-    /// Single value (replaces)
     Single,
-    /// List (appends)
     List,
-    /// Set (unique)
     Set,
 }
 
 impl PropertyStep {
-    /// Create property() step with value
     pub fn with_value(key: String, value: Value) -> Self {
         Self {
             id: format!("property_{}_{}", key, value),
@@ -282,7 +198,6 @@ impl PropertyStep {
         }
     }
 
-    /// Create property() step with traversal
     pub fn with_traversal(key: String, traversal: BasicTraversal) -> Self {
         Self {
             id: format!("property_{}_traversal", key),
@@ -294,35 +209,21 @@ impl PropertyStep {
         }
     }
 
-    /// Set cardinality
     pub fn cardinality(mut self, cardinality: PropertyCardinality) -> Self {
         self.cardinality = cardinality;
         self
     }
 
-    /// Get property key
     pub fn key(&self) -> &str {
         &self.key
     }
 }
 
 impl Step for PropertyStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         "PropertyStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
     }
 
     fn requirements(&self) -> &[TraverserRequirement] {
@@ -331,8 +232,6 @@ impl Step for PropertyStep {
     }
 
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
-        // In real impl, would modify the element in the graph
-        // For now, just pass through
         self.side_effect(&traverser);
         StepResult::emit_one(traverser)
     }
@@ -342,50 +241,28 @@ impl Step for PropertyStep {
             t.reset();
         }
     }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl SideEffectStep for PropertyStep {
-    fn side_effect(&self, _traverser: &Traverser) {
-        // Would mutate the graph element
-    }
+    fn side_effect(&self, _traverser: &Traverser) {}
 }
 
-/// Sack step - manipulates traverser sack
 #[derive(Debug, Clone)]
 pub struct SackStep {
     id: String,
     labels: Vec<String>,
-    /// Sack operation
     operation: SackOperation,
 }
 
-/// Sack operation types
 #[derive(Debug, Clone)]
 pub enum SackOperation {
-    /// Set sack value
     Set(Value),
-    /// Sum into sack
     Sum,
-    /// Multiply into sack
     Mult,
-    /// Merge map/list
     Merge,
 }
 
 impl SackStep {
-    /// Create sack() step to set value
     pub fn set(value: Value) -> Self {
         Self {
             id: "sack_set_0".to_string(),
@@ -394,7 +271,6 @@ impl SackStep {
         }
     }
 
-    /// Create sack() step for sum
     pub fn sum() -> Self {
         Self {
             id: "sack_sum_0".to_string(),
@@ -403,7 +279,6 @@ impl SackStep {
         }
     }
 
-    /// Create sack() step for multiply
     pub fn mult() -> Self {
         Self {
             id: "sack_mult_0".to_string(),
@@ -412,7 +287,6 @@ impl SackStep {
         }
     }
 
-    /// Create sack() step for merge
     pub fn merge() -> Self {
         Self {
             id: "sack_merge_0".to_string(),
@@ -423,22 +297,10 @@ impl SackStep {
 }
 
 impl Step for SackStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         "SackStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
     }
 
     fn requirements(&self) -> &[TraverserRequirement] {
@@ -469,53 +331,30 @@ impl Step for SackStep {
                     }
                 }
             }
-            SackOperation::Merge => {
-                // Would merge maps/lists
-            }
+            SackOperation::Merge => {}
         }
         StepResult::emit_one(traverser)
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl SideEffectStep for SackStep {
-    fn side_effect(&self, _traverser: &Traverser) {
-        // Side effect is handled in process_traverser
-    }
+    fn side_effect(&self, _traverser: &Traverser) {}
 }
 
-/// Profile step - gathers execution metrics
 #[derive(Debug)]
 pub struct ProfileStep {
     id: String,
     labels: Vec<String>,
-    /// Profile key
     key: Option<String>,
-    /// Metrics storage
     metrics: Arc<RwLock<ProfileMetrics>>,
 }
 
-/// Profile metrics
 #[derive(Debug, Clone, Default)]
 pub struct ProfileMetrics {
-    /// Step timings (step_id -> duration_ns)
     pub step_times: HashMap<String, u64>,
-    /// Traverser counts
     pub traverser_count: u64,
-    /// Total execution time
     pub total_time: u64,
 }
 
@@ -531,7 +370,6 @@ impl Clone for ProfileStep {
 }
 
 impl ProfileStep {
-    /// Create profile() step
     pub fn new() -> Self {
         Self {
             id: "profile_0".to_string(),
@@ -541,7 +379,6 @@ impl ProfileStep {
         }
     }
 
-    /// Create profile() step with key
     pub fn with_key(key: String) -> Self {
         Self {
             id: format!("profile_{}", key),
@@ -551,7 +388,6 @@ impl ProfileStep {
         }
     }
 
-    /// Get metrics
     pub fn metrics(&self) -> ProfileMetrics {
         sideeffect_read(&self.metrics).clone()
     }
@@ -564,22 +400,10 @@ impl Default for ProfileStep {
 }
 
 impl Step for ProfileStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         "ProfileStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
     }
 
     fn requirements(&self) -> &[TraverserRequirement] {
@@ -593,18 +417,6 @@ impl Step for ProfileStep {
 
     fn reset(&mut self) {
         *sideeffect_write(&self.metrics) = ProfileMetrics::default();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

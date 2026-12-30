@@ -1,16 +1,7 @@
-/// Help text generation for the RedDB CLI.
-///
-/// Consolidates all help formatting into a single module with functions
-/// that accept structured data and produce consistent, well-aligned help
-/// output strings.
 use super::commands::{Flag, Route};
 
-/// Minimum column width for the flag/verb label column.
 const LABEL_WIDTH: usize = 20;
 
-/// Global help: list all domains with descriptions.
-///
-/// `domains` is a slice of `(name, description, aliases)`.
 pub fn format_global_help(domains: &[(String, String, Vec<String>)]) -> String {
     let mut out = String::with_capacity(1024);
 
@@ -49,9 +40,6 @@ pub fn format_global_help(domains: &[(String, String, Vec<String>)]) -> String {
     out
 }
 
-/// Domain help: list resources and their verbs for a domain.
-///
-/// `resources` is a slice of `(name, description, routes)`.
 pub fn format_domain_help(domain: &str, resources: &[(String, String, Vec<Route>)]) -> String {
     let mut out = String::with_capacity(512);
 
@@ -66,7 +54,6 @@ pub fn format_domain_help(domain: &str, resources: &[(String, String, Vec<Route>
         }
     }
     out.push('\n');
-
     out.push_str(&format!(
         "Run 'red {} <resource> help' for more information\n",
         domain
@@ -74,7 +61,6 @@ pub fn format_domain_help(domain: &str, resources: &[(String, String, Vec<Route>
     out
 }
 
-/// Resource/command help: list verbs with flags for a specific resource.
 pub fn format_command_help(
     domain: &str,
     resource: &str,
@@ -119,7 +105,6 @@ pub fn format_command_help(
     out
 }
 
-/// Route help: detailed help for a single verb.
 pub fn format_route_help(domain: &str, resource: &str, route: &Route, flags: &[Flag]) -> String {
     let mut out = String::with_capacity(512);
 
@@ -128,8 +113,6 @@ pub fn format_route_help(domain: &str, resource: &str, route: &Route, flags: &[F
         domain, resource, route.verb, route.summary
     ));
     out.push('\n');
-
-    // Usage line
     out.push_str(&format!(
         "Usage: red {} {} {} <target>",
         domain, resource, route.verb
@@ -146,8 +129,6 @@ pub fn format_route_help(domain: &str, resource: &str, route: &Route, flags: &[F
     }
     out.push('\n');
     out.push('\n');
-
-    // Command-specific flags
     if !flags.is_empty() {
         out.push_str("Flags:\n");
         for flag in flags {
@@ -156,8 +137,6 @@ pub fn format_route_help(domain: &str, resource: &str, route: &Route, flags: &[F
         }
         out.push('\n');
     }
-
-    // Global flags section
     out.push_str("Global flags:\n");
     for flag in &global_flag_list() {
         out.push_str(&format_flag(flag));
@@ -168,7 +147,6 @@ pub fn format_route_help(domain: &str, resource: &str, route: &Route, flags: &[F
     out
 }
 
-/// Format a single flag line for help display.
 fn format_flag(flag: &Flag) -> String {
     let short_part = match flag.short {
         Some(ch) => format!("-{}, ", ch),
@@ -181,8 +159,6 @@ fn format_flag(flag: &Flag) -> String {
     };
 
     let label = format!("{}--{}{}", short_part, flag.long, arg_part);
-
-    // Pad label to LABEL_WIDTH; if it exceeds, use the actual length + 2 spaces
     let padding = if label.len() < LABEL_WIDTH {
         LABEL_WIDTH - label.len()
     } else {
@@ -203,7 +179,6 @@ fn format_flag(flag: &Flag) -> String {
     )
 }
 
-/// Produce a minimal domain label from the domain name.
 fn domain_label(domain: &str) -> &str {
     match domain {
         "server" => "Start the database server/router",
@@ -222,7 +197,6 @@ fn domain_label(domain: &str) -> &str {
     }
 }
 
-/// Merge command-specific flags with global flags, avoiding duplicates.
 fn merge_with_global_flags(command_flags: &[Flag]) -> Vec<Flag> {
     let mut result: Vec<Flag> = command_flags.to_vec();
     let existing_longs: Vec<&str> = command_flags.iter().map(|f| f.long.as_str()).collect();
@@ -236,7 +210,6 @@ fn merge_with_global_flags(command_flags: &[Flag]) -> Vec<Flag> {
     result
 }
 
-/// Canonical global flags expressed as Flag instances.
 fn global_flag_list() -> Vec<Flag> {
     vec![
         Flag::new("help", "Show help").with_short('h'),
@@ -353,7 +326,6 @@ mod tests {
             .with_short('t')
             .with_arg("TYPE");
         let formatted = format_flag(&flag);
-
         assert!(formatted.contains("-t, --type TYPE"));
         assert!(formatted.contains("Record type"));
     }
@@ -365,7 +337,6 @@ mod tests {
 
         assert!(formatted.starts_with("      --verbose"));
         assert!(formatted.contains("Enable verbose output"));
-        // No arg name after the flag
         assert!(!formatted.contains("VERBOSE"));
     }
 
@@ -376,7 +347,6 @@ mod tests {
             .with_arg("FORMAT")
             .with_default("text");
         let formatted = format_flag(&flag);
-
         assert!(formatted.contains("-f, --format FORMAT"));
         assert!(formatted.contains("Output format"));
         assert!(formatted.contains("(default: text)"));
@@ -386,8 +356,6 @@ mod tests {
     fn test_format_flag_long_only_no_arg() {
         let flag = Flag::new("no-color", "Disable colors");
         let formatted = format_flag(&flag);
-
-        // Long-only: 4-space indent where short flag would be
         assert!(formatted.contains("    --no-color"));
         assert!(formatted.contains("Disable colors"));
     }
@@ -411,7 +379,6 @@ mod tests {
 
         assert!(help.contains("Verbs:"));
         assert!(help.contains("start"));
-        // Global flags are always merged in
         assert!(help.contains("Flags:"));
         assert!(help.contains("--help"));
     }

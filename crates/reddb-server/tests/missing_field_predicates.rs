@@ -1,6 +1,6 @@
-//! Missing nullable fields must behave like SQL NULL in every read path, and
-//! fields added by UPDATE must immediately become visible to predicates.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 
 use reddb_server::{RedDBOptions, RedDBRuntime};
@@ -12,10 +12,9 @@ fn open(path: &Path) -> RedDBRuntime {
 
 fn matching_ids(runtime: &RedDBRuntime, predicate: &str) -> Vec<String> {
     runtime
-        .execute_query(&format!(
+        .exec(&format!(
             "SELECT id FROM probes WHERE {predicate} ORDER BY id"
         ))
-        .expect("predicate executes")
         .result
         .records
         .iter()
@@ -26,9 +25,7 @@ fn matching_ids(runtime: &RedDBRuntime, predicate: &str) -> Vec<String> {
 fn assert_updated_row_is_queryable(runtime: &RedDBRuntime) {
     assert_eq!(matching_ids(runtime, "marker = 'set-later'"), ["omitted"]);
 
-    let count = runtime
-        .execute_query("SELECT COUNT(*) AS n FROM probes WHERE marker = 'set-later'")
-        .expect("aggregate predicate executes");
+    let count = runtime.exec("SELECT COUNT(*) AS n FROM probes WHERE marker = 'set-later'");
     assert_eq!(
         count.result.records[0].get("n").expect("count").to_string(),
         "1"
@@ -42,22 +39,12 @@ fn omitted_nullable_field_and_later_update_survive_index_and_reopen() {
 
     {
         let runtime = open(&path);
-        runtime
-            .execute_query("CREATE TABLE probes (id TEXT, marker TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX probes_marker ON probes (marker) USING HASH")
-            .expect("marker index");
-        runtime
-            .execute_query("INSERT INTO probes (id) VALUES ('omitted')")
-            .expect("omitted marker row");
-        runtime
-            .execute_query("INSERT INTO probes (id, marker) VALUES ('explicit-null', NULL)")
-            .expect("explicit null row");
+        runtime.exec("CREATE TABLE probes (id TEXT, marker TEXT)");
+        runtime.exec("CREATE INDEX probes_marker ON probes (marker) USING HASH");
+        runtime.exec("INSERT INTO probes (id) VALUES ('omitted')");
+        runtime.exec("INSERT INTO probes (id, marker) VALUES ('explicit-null', NULL)");
 
-        let projected = runtime
-            .execute_query("SELECT id, marker FROM probes ORDER BY id")
-            .expect("projection");
+        let projected = runtime.exec("SELECT id, marker FROM probes ORDER BY id");
         assert_eq!(projected.result.records.len(), 2);
         assert!(projected
             .result
@@ -69,9 +56,7 @@ fn omitted_nullable_field_and_later_update_survive_index_and_reopen() {
             ["explicit-null", "omitted"]
         );
 
-        let updated = runtime
-            .execute_query("UPDATE probes SET marker = 'set-later' WHERE id = 'omitted'")
-            .expect("materialize omitted field");
+        let updated = runtime.exec("UPDATE probes SET marker = 'set-later' WHERE id = 'omitted'");
         assert_eq!(updated.affected_rows, 1);
         assert_updated_row_is_queryable(&runtime);
         runtime.checkpoint().expect("checkpoint updated row");

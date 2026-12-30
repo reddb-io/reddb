@@ -1,4 +1,3 @@
-//! Identical owned-store restart fixture for native memory I/O and actual OPFS.
 use reddb_engine::storage::{
     entity::UnifiedEntity,
     error::StoreError,
@@ -95,9 +94,6 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<u32, StoreError> {
             result?;
         }
         2 => {
-            // The host flushed the V3 frame before reporting the error.
-            // Both drops must have replayed. Restore the fixtures for the
-            // subsequent delete/reinsert and checkpoint round trip.
             verify(&store, 2)?;
             let restore: Vec<_> = entities()
                 .iter()

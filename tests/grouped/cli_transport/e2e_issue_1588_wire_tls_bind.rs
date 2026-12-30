@@ -1,18 +1,4 @@
-//! Regression coverage for issue #1588.
-//!
-//! `red server --wire-tls-bind <addr>` with no explicit plaintext
-//! `--wire-bind` (and no gRPC/HTTP bind) must bring the RedWire-over-TLS
-//! listener online. Before the fix the default router still claimed
-//! port 5050 / the wire-TLS-only config had no runner at all, so the
-//! TLS listener never bound — the process either collided with the
-//! router (`Address already in use`) or aborted with
-//! "at least one server bind address must be configured".
-//!
-//! These spawn the real `red` binary via `CARGO_BIN_EXE_red` so the
-//! whole `build_server_config` → `service_cli::server_bootstrap` boot
-//! path is exercised end-to-end, and assert against process liveness (not a
-//! bare port probe) so a stray listener cannot mask a failed boot.
-
+use crate::runtime_ext::red_binary;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -22,10 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
-
 #[path = "../../support/free_port.rs"]
 mod free_port;
 use free_port::free_port;
@@ -34,8 +16,6 @@ fn port_is_free(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
-/// A spawned `red server` that is killed + reaped on drop, with its
-/// stderr captured to a file for post-mortem assertions.
 struct ServerChild {
     child: Child,
     stderr_path: PathBuf,
@@ -58,10 +38,6 @@ fn spawn_server(args: &[&str], stderr_path: &Path) -> ServerChild {
     spawn_server_with_dev_flag(args, stderr_path, true)
 }
 
-/// Spawn `red server`, choosing whether to opt into self-signed wire-TLS
-/// auto-generation (`RED_WIRE_TLS_DEV`, mirroring `RED_HTTP_TLS_DEV`). With
-/// `dev_flag = false` the flag is explicitly cleared so a `--wire-tls-bind`
-/// without cert/key exercises the prod-refusal (fail-closed) path.
 fn spawn_server_with_dev_flag(args: &[&str], stderr_path: &Path, dev_flag: bool) -> ServerChild {
     let stderr_file = File::create(stderr_path).expect("create stderr file");
     let mut cmd = Command::new(red_binary());
@@ -90,15 +66,11 @@ fn spawn_server_with_dev_flag(args: &[&str], stderr_path: &Path, dev_flag: bool)
     }
 }
 
-/// Wait until the spawned server is serving: it is still alive AND a TCP
-/// connection to its listener succeeds. Returns `false` if the process
-/// exits first (boot failed) — process liveness guards against a stray
-/// listener masking a failed boot.
 fn wait_until_serving(server: &mut ServerChild, addr: &str, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
         if let Ok(Some(_status)) = server.child.try_wait() {
-            return false; // exited before serving — boot failed
+            return false;
         }
         if TcpStream::connect(addr).is_ok() {
             return true;
@@ -108,12 +80,6 @@ fn wait_until_serving(server: &mut ServerChild, addr: &str, timeout: Duration) -
     false
 }
 
-/// `--wire-tls-bind` with no explicit `--wire-bind` brings the
-/// RedWire-over-TLS listener online — no router collision, no
-/// "at least one server bind address must be configured" abort.
-/// The TLS cert/key are auto-generated next to the data dir (the
-/// listener opts into self-signed dev certs via `RED_WIRE_TLS_DEV=1`,
-/// set by `spawn_server`).
 #[test]
 fn wire_tls_only_serves_without_router_collision() {
     let dir = support::temp_data_dir("issue-1588-wire-tls-only");
@@ -266,8 +232,6 @@ fn wire_unix_uses_bootstrapped_authentication() {
 
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     runtime.block_on(async {
-        // The RedWire client currently exposes TCP only. Forward raw bytes to
-        // the Unix socket so the actual client and actual server handshake.
         let bridge = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bridge");
@@ -369,8 +333,6 @@ fn wire_unix_explicit_no_auth_remains_available() {
     });
 }
 
-/// Wait until the spawned server process exits. Returns `true` if it
-/// exited within the timeout, `false` if it was still running.
 fn wait_for_exit(server: &mut ServerChild, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -382,10 +344,6 @@ fn wait_for_exit(server: &mut ServerChild, timeout: Duration) -> bool {
     false
 }
 
-/// In the combined multi-listener path (here: `--grpc-bind` +
-/// `--wire-tls-bind`), an explicit `--wire-tls-bind` with the dev opt-in
-/// brings the RedWire-over-TLS listener online alongside the other
-/// transport — the TLS listener is tracked, not fire-and-forget.
 #[test]
 fn wire_tls_bind_serves_alongside_grpc_with_dev_flag() {
     let dir = support::temp_data_dir("issue-1588-wire-tls-grpc-up");
@@ -411,8 +369,6 @@ fn wire_tls_bind_serves_alongside_grpc_with_dev_flag() {
 
     let deadline = Instant::now() + Duration::from_secs(30);
     let serving = wait_until_serving(&mut server, &tls_addr, Duration::from_secs(30));
-    // The OS accepts a connection as soon as the socket is bound, before
-    // the listener thread necessarily writes its startup message.
     let mut stderr = server.stderr();
     while serving && !stderr.contains("redwire+tls") && Instant::now() < deadline {
         if server.child.try_wait().expect("server status").is_some() {
@@ -431,11 +387,6 @@ fn wire_tls_bind_serves_alongside_grpc_with_dev_flag() {
     );
 }
 
-/// The fail-closed guarantee: in the combined multi-listener path an
-/// explicit `--wire-tls-bind` with no cert/key and NO dev opt-in must be
-/// fatal to boot — never a silent degrade to serving the other transport
-/// only. Before the fix the TLS branch swallowed the config error and the
-/// server kept serving gRPC.
 #[test]
 fn wire_tls_bind_fails_closed_alongside_grpc_without_dev_flag() {
     let dir = support::temp_data_dir("issue-1588-wire-tls-grpc-failclosed");
@@ -477,10 +428,6 @@ fn wire_tls_bind_fails_closed_alongside_grpc_without_dev_flag() {
     );
 }
 
-/// Default-router behaviour with NO `--wire-tls-bind` is unchanged: a
-/// flagless `red server` still claims the default router port (5050).
-/// Skipped when 5050 is already occupied on the host so environmental
-/// contention can never produce a false failure.
 #[test]
 fn default_router_unchanged_without_wire_tls() {
     if !port_is_free(5050) {

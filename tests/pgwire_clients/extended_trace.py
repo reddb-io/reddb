@@ -7,19 +7,15 @@ import json
 import socket
 import struct
 
-
 def cstring(value):
     return value.encode("utf-8") + bytes(1)
-
 
 def frame(tag, payload=b""):
     return tag + struct.pack("!I", len(payload) + 4) + payload
 
-
 def parse(name="", sql="SELECT $1", oids=(23,)):
     return frame(b"P", cstring(name) + cstring(sql) + struct.pack("!H", len(oids))
                  + b"".join(struct.pack("!I", oid) for oid in oids))
-
 
 def bind(statement="", data=(b"42",), *, portal="", binary=False):
     formats = struct.pack("!HH", 1, 1) if binary else bytes(2)
@@ -30,21 +26,17 @@ def bind(statement="", data=(b"42",), *, portal="", binary=False):
     return frame(b"B", cstring(portal) + cstring(statement) + formats
                  + struct.pack("!H", len(data)) + values + formats)
 
-
 def execute(limit=0, portal=""):
     return frame(b"E", cstring(portal) + struct.pack("!I", limit))
 
-
 def target(tag, kind, name=""):
     return frame(tag, kind + cstring(name))
-
 
 def read_exact(stream, size):
     data = stream.read(size)
     if len(data) != size:
         raise EOFError("server disconnected before completing the reply")
     return data
-
 
 def receive_batch(stream):
     responses = []
@@ -54,7 +46,6 @@ def receive_batch(stream):
             raise ValueError(f"unexpected reply length {length}")
         payload = read_exact(stream, length - 4)
         if tag == b"E":
-            # Error source locations differ between implementations and releases.
             fields = {}
             for field in payload.split(bytes(1)):
                 if field[:1] in (b"S", b"C", b"M"):
@@ -64,7 +55,6 @@ def receive_batch(stream):
             responses.append([tag.decode(), payload.hex()])
         if tag == b"Z":
             return responses
-
 
 def scenarios():
     return {
@@ -90,7 +80,6 @@ def scenarios():
         + execute(portal="p1"),
     }
 
-
 def main():
     result = {}
     with socket.create_connection(("127.0.0.1", 15432), timeout=5) as sock:
@@ -106,7 +95,6 @@ def main():
                 result[name] = receive_batch(stream)
             sock.sendall(frame(b"X"))
     print(json.dumps(result))
-
 
 if __name__ == "__main__":
     main()

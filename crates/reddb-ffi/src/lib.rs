@@ -1,18 +1,3 @@
-//! Stable C ABI for embedding the RedDB engine in language drivers.
-//!
-//! ABI version 1 exposes the canonical JSON-RPC session used by the native
-//! language drivers and `red rpc --stdio` (`reddb_open`, `reddb_call`,
-//! `reddb_invoke`, `reddb_close`, `reddb_string_free`) plus additive direct
-//! binary prepared-statement entry points (`reddb_exec`, `reddb_prepare`,
-//! `reddb_stmt_*`) for high-throughput, zero-JSON embedded access.
-//!
-//! Stateless autocommit operations on a shared `reddb_handle` execute
-//! concurrently across caller threads without a single-worker bottleneck,
-//! scaling linearly across cores for point reads and feeding RedDB's concurrent
-//! WAL group-commit leader election for writes. Foreign callers with tiny
-//! stacks (such as 256 KiB goroutines) transparently dispatch onto a lazy
-//! per-handle pool of 8 MiB worker threads.
-
 mod json_rpc;
 mod kv;
 mod prepared;
@@ -86,8 +71,6 @@ pub(crate) struct OpenEngine {
     pub(crate) runtime: Arc<RedDBRuntime>,
     pub(crate) prepared: Arc<PreparedRegistry>,
     rpc_prepared: RwLock<HashMap<u64, RpcPreparedMeta>>,
-    /// Most stack that one of `rpc_prepared` may need. An execution only sends
-    /// the number of its statement.
     #[cfg(not(target_family = "wasm"))]
     rpc_prepared_stack_bytes: AtomicUsize,
     primary_session: Mutex<EmbeddedRpcSession>,
@@ -128,13 +111,10 @@ impl OpenEngine {
             _ => false,
         };
         let runtime = match path {
-            Some("tmp://") => RedDBRuntime::with_options(RedDBOptions::temporary())
-                .map_err(|error| error.to_string())?,
+            Some("tmp://") => RedDBRuntime::in_memory().map_err(|error| error.to_string())?,
             Some(path) => {
                 let options = RedDBOptions::embedded_single_file(path)
                     .map_err(|error| format!("open {path}: {error}"))?;
-                // A browser worker is the sole writer. Strict uses the same WAL
-                // and syncs it inline without spawning a group-commit thread.
                 #[cfg(target_os = "wasi")]
                 let options =
                     options.with_durability_mode(reddb_server::api::DurabilityMode::Strict);
@@ -198,8 +178,6 @@ impl OpenEngine {
         }
     }
 
-    /// Whether the caller's thread has enough stack left to run `text`. A view
-    /// can hide any number of joins behind its name.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn fits_callers_stack(&self, text: &str) -> bool {
         stack::has_sufficient_stack(stack::MAX_STATEMENT_STACK_BYTES)
@@ -207,9 +185,6 @@ impl OpenEngine {
                 && stack::has_sufficient_stack(stack::statement_stack_bytes(text)))
     }
 
-    /// Execute a closure serialized on this handle's unified primary-session /
-    /// SQL transaction connection ID, refreshing `sql_tx_active` from
-    /// `runtime.connection_in_transaction(self.sql_tx_conn_id)`.
     pub(crate) fn with_sql_tx_connection<R>(
         &self,
         operation: impl FnOnce() -> Result<R, (ReddbStatus, String)>,
@@ -342,14 +317,11 @@ pub(crate) fn write_error(out_error: *mut *mut c_char, message: impl AsRef<str>)
     }
     let sanitized = message.as_ref().replace('\0', "");
     let value = CString::new(sanitized).expect("NUL bytes were replaced");
-    // SAFETY: the caller supplied a non-null output slot. Ownership of the
-    // allocation is transferred and documented in `reddb.h`.
     unsafe { ptr::write(out_error, value.into_raw()) };
 }
 
 pub(crate) fn clear_output<T>(output: *mut *mut T) {
     if !output.is_null() {
-        // SAFETY: the caller supplied a non-null output slot.
         unsafe { ptr::write(output, ptr::null_mut()) };
     }
 }
@@ -382,14 +354,9 @@ fn write_string_output(
             "engine returned a string containing a NUL byte".to_string(),
         )
     })?;
-    // SAFETY: callers validate output slots before reaching this helper.
     unsafe { ptr::write(output, value.into_raw()) };
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Concurrent JSON-RPC Dispatch (`reddb_call` / `reddb_invoke`)
-// ---------------------------------------------------------------------------
 
 fn dispatch_rpc_call(handle: &ReddbHandle, request: &str) -> Result<String, (ReddbStatus, String)> {
     let engine = handle.get_engine()?;
@@ -429,7 +396,6 @@ fn dispatch_rpc_on_engine(
     let parsed = match json::from_str::<JsonValue>(request) {
         Ok(value) => value,
         Err(_) => {
-            // Preserve exact canonical PARSE_ERROR envelope from `rpc_stdio`.
             return run_on_primary_session(engine, request, true);
         }
     };
@@ -510,11 +476,6 @@ fn dispatch_rpc_query(
         return run_on_primary_session(engine, request, may_mutate);
     }
     if session_scoped || engine.sql_tx_active() {
-        // Execute SQL directly on the handle's unified primary-session / SQL
-        // transaction connection ID when `query` carries no special
-        // `result_format` or ASK routing so `reddb_call("BEGIN")` interoperates
-        // with `reddb_exec`, `reddb_stmt_step`, and primary-session RPC methods
-        // (such as `sync.row.v1`, `query.open`, and `tx.*`).
         let parsed_req = json::from_str::<JsonValue>(request).ok();
         let id = parsed_req
             .as_ref()
@@ -732,24 +693,11 @@ fn run_on_primary_session(
     Ok((response, closed))
 }
 
-// ---------------------------------------------------------------------------
-// ABI v1 + Additive Direct-Exec C Exports
-// ---------------------------------------------------------------------------
-
-/// Return the version of the C ABI implemented by this library.
 #[no_mangle]
 pub extern "C" fn reddb_abi_version() -> u32 {
     ABI_VERSION
 }
 
-/// Open a RAM-backed engine (`path == NULL` or empty), a temporary engine
-/// (`path == "tmp://"`), or one persistent `.rdb` file.
-///
-/// # Safety
-///
-/// `path`, when non-null, must point to a NUL-terminated byte string.
-/// `out_handle` must point to writable storage for one pointer. `out_error`,
-/// when non-null, must point to writable storage for one pointer.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_open(
     path: *const c_char,
@@ -767,7 +715,6 @@ pub unsafe extern "C" fn reddb_open(
         let path = if path.is_null() {
             None
         } else {
-            // SAFETY: guaranteed by this function's C contract.
             let value = unsafe { CStr::from_ptr(path) }.to_str().map_err(|_| {
                 (
                     ReddbStatus::InvalidArgument,
@@ -789,19 +736,11 @@ pub unsafe extern "C" fn reddb_open(
         let handle = Box::new(ReddbHandle {
             engine: RwLock::new(Some(Arc::new(engine))),
         });
-        // SAFETY: `out_handle` was checked above. Ownership transfers to the
-        // caller until exactly one `reddb_close`.
         unsafe { ptr::write(out_handle, Box::into_raw(handle)) };
         Ok(())
     }) as c_int
 }
 
-/// Execute one JSON-RPC request against an embedded session.
-///
-/// # Safety
-///
-/// `handle` must be a live pointer returned by `reddb_open`; `request` must be
-/// a NUL-terminated UTF-8 string; `out_response` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_call(
     handle: *mut ReddbHandle,
@@ -817,9 +756,7 @@ pub unsafe extern "C" fn reddb_call(
                 "handle, request, and out_response must not be NULL".to_string(),
             ));
         }
-        // SAFETY: guaranteed by this function's C contract.
         let handle = unsafe { &*handle };
-        // SAFETY: guaranteed by this function's C contract.
         let request = unsafe { CStr::from_ptr(request) }.to_str().map_err(|_| {
             (
                 ReddbStatus::InvalidArgument,
@@ -831,13 +768,6 @@ pub unsafe extern "C" fn reddb_call(
     }) as c_int
 }
 
-/// Invoke one method and return the unwrapped JSON-RPC result value.
-///
-/// # Safety
-///
-/// `handle` must be live; `method` and `params_json` must be NUL-terminated
-/// UTF-8 strings; `out_result` must be writable. `out_error`, when non-null,
-/// must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_invoke(
     handle: *mut ReddbHandle,
@@ -854,9 +784,7 @@ pub unsafe extern "C" fn reddb_invoke(
                 "handle, method, params_json, and out_result must not be NULL".to_string(),
             ));
         }
-        // SAFETY: guaranteed by this function's C contract.
         let handle = unsafe { &*handle };
-        // SAFETY: guaranteed by this function's C contract.
         let method = unsafe { CStr::from_ptr(method) }.to_str().map_err(|_| {
             (
                 ReddbStatus::InvalidArgument,
@@ -869,7 +797,6 @@ pub unsafe extern "C" fn reddb_invoke(
                 "method must not be empty".to_string(),
             ));
         }
-        // SAFETY: guaranteed by this function's C contract.
         let params_json = unsafe { CStr::from_ptr(params_json) }
             .to_str()
             .map_err(|_| {
@@ -912,13 +839,6 @@ pub unsafe extern "C" fn reddb_invoke(
     }) as c_int
 }
 
-/// Execute one SQL statement directly without JSON-RPC framing or result
-/// serialization.
-///
-/// # Safety
-///
-/// `handle` must be live; `sql` must be NUL-terminated UTF-8;
-/// `out_affected_rows` and `out_error` may be NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_exec(
     handle: *mut ReddbHandle,
@@ -927,7 +847,6 @@ pub unsafe extern "C" fn reddb_exec(
     out_error: *mut *mut c_char,
 ) -> c_int {
     if !out_affected_rows.is_null() {
-        // SAFETY: caller supplied writable `out_affected_rows`.
         unsafe { ptr::write(out_affected_rows, 0) };
     }
     ffi_status(out_error, || {
@@ -937,9 +856,7 @@ pub unsafe extern "C" fn reddb_exec(
                 "handle and sql must not be NULL".to_string(),
             ));
         }
-        // SAFETY: guaranteed by this function's C contract.
         let handle = unsafe { &*handle };
-        // SAFETY: guaranteed by this function's C contract.
         let sql = unsafe { CStr::from_ptr(sql) }.to_str().map_err(|_| {
             (
                 ReddbStatus::InvalidArgument,
@@ -981,19 +898,12 @@ pub unsafe extern "C" fn reddb_exec(
         let affected = exec_core(&engine, sql)?;
 
         if !out_affected_rows.is_null() {
-            // SAFETY: caller supplied writable `out_affected_rows`.
             unsafe { ptr::write(out_affected_rows, affected) };
         }
         Ok(())
     }) as c_int
 }
 
-/// Checkpoint (when dirty), close, and free a handle.
-///
-/// # Safety
-///
-/// `handle` must be a live pointer returned by `reddb_open`, must not be in use
-/// by another thread, and must be passed to this function exactly once.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_close(
     handle: *mut ReddbHandle,
@@ -1006,8 +916,6 @@ pub unsafe extern "C" fn reddb_close(
                 "handle must not be NULL".to_string(),
             ));
         }
-        // SAFETY: guaranteed by this function's ownership contract. Rebuild
-        // the Box immediately so it is freed on every return path.
         let handle = unsafe { Box::from_raw(handle) };
         handle
             .shutdown()
@@ -1015,16 +923,9 @@ pub unsafe extern "C" fn reddb_close(
     }) as c_int
 }
 
-/// Release a response or error string allocated by this library.
-///
-/// # Safety
-///
-/// `value` must be NULL or a pointer returned through an output of this ABI,
-/// and it must be passed to this function at most once.
 #[no_mangle]
 pub unsafe extern "C" fn reddb_string_free(value: *mut c_char) {
     if !value.is_null() {
-        // SAFETY: guaranteed by this function's ownership contract.
         drop(unsafe { CString::from_raw(value) });
     }
 }
@@ -1038,7 +939,6 @@ mod tests {
         let request = CString::new(request).expect("request has no NUL byte");
         let mut response = ptr::null_mut();
         let mut error = ptr::null_mut();
-        // SAFETY: test owns a live handle and valid output slots.
         let status = unsafe { reddb_call(handle, request.as_ptr(), &mut response, &mut error) };
         assert_eq!(status, ReddbStatus::Ok as c_int, "{}", take(error));
         take(response)
@@ -1049,7 +949,6 @@ mod tests {
         let params = CString::new(params).expect("params have no NUL byte");
         let mut result = ptr::null_mut();
         let mut error = ptr::null_mut();
-        // SAFETY: test owns a live handle and valid input/output pointers.
         let status = unsafe {
             reddb_invoke(
                 handle,
@@ -1067,7 +966,6 @@ mod tests {
         let sql = CString::new(sql).expect("sql has no NUL byte");
         let mut affected = 0u64;
         let mut error = ptr::null_mut();
-        // SAFETY: test owns a live handle and valid pointers.
         let status = unsafe { reddb_exec(handle, sql.as_ptr(), &mut affected, &mut error) };
         assert_eq!(status, ReddbStatus::Ok as c_int, "{}", take(error));
         affected
@@ -1077,7 +975,6 @@ mod tests {
         let sql = CString::new(sql).expect("sql has no NUL byte");
         let mut stmt = ptr::null_mut();
         let mut error = ptr::null_mut();
-        // SAFETY: test owns a live handle and valid pointers.
         let status = unsafe { reddb_prepare(handle, sql.as_ptr(), &mut stmt, &mut error) };
         assert_eq!(status, ReddbStatus::Ok as c_int, "{}", take(error));
         assert!(!stmt.is_null());
@@ -1088,11 +985,9 @@ mod tests {
         if value.is_null() {
             return String::new();
         }
-        // SAFETY: tests only pass strings allocated by this ABI.
         let result = unsafe { CStr::from_ptr(value) }
             .to_string_lossy()
             .into_owned();
-        // SAFETY: ownership is released exactly once here.
         unsafe { reddb_string_free(value) };
         result
     }
@@ -1101,7 +996,6 @@ mod tests {
         let path = path.map(|value| CString::new(value).expect("path has no NUL byte"));
         let mut handle = ptr::null_mut();
         let mut error = ptr::null_mut();
-        // SAFETY: all pointers remain valid for the duration of the call.
         let status = unsafe {
             reddb_open(
                 path.as_ref().map_or(ptr::null(), |value| value.as_ptr()),
@@ -1115,14 +1009,12 @@ mod tests {
 
     unsafe fn close(handle: *mut ReddbHandle) {
         let mut error = ptr::null_mut();
-        // SAFETY: test transfers its live handle exactly once.
         let status = unsafe { reddb_close(handle, &mut error) };
         assert_eq!(status, ReddbStatus::Ok as c_int, "{}", take(error));
     }
 
     #[test]
     fn memory_session_uses_the_canonical_rpc_dispatcher() {
-        // SAFETY: this test observes every ownership rule of the C ABI.
         unsafe {
             let handle = open(None);
             let created = call(
@@ -1149,14 +1041,11 @@ mod tests {
         let caller = thread::Builder::new()
             .name("foreign-runtime".to_string())
             .stack_size(256 * 1024)
-            .spawn(|| {
-                // SAFETY: this caller observes every ownership rule of the C ABI.
-                unsafe {
-                    let handle = open(None);
-                    let result = invoke(handle, "query", r#"{"sql":"SELECT 1 AS one"}"#);
-                    assert!(result.contains(r#""one":1"#), "{result}");
-                    close(handle);
-                }
+            .spawn(|| unsafe {
+                let handle = open(None);
+                let result = invoke(handle, "query", r#"{"sql":"SELECT 1 AS one"}"#);
+                assert!(result.contains(r#""one":1"#), "{result}");
+                close(handle);
             })
             .expect("spawn small-stack caller");
         caller.join().expect("small-stack caller completes");
@@ -1168,8 +1057,6 @@ mod tests {
             .expect("lifecycle thread")
             .expect("engine");
         let engine = Arc::new(engine);
-        // Linux may give a new thread the larger stack of one that has ended,
-        // so use the stack up until less than 4 MiB are left.
         fn fits_below_4_mib(engine: &OpenEngine, text: &str) -> bool {
             if !stack::has_sufficient_stack(4 * 1024 * 1024) {
                 return engine.fits_callers_stack(text);
@@ -1209,7 +1096,6 @@ mod tests {
 
     #[test]
     fn invoke_returns_the_unwrapped_result_and_structured_error() {
-        // SAFETY: this test observes every ownership rule of the C ABI.
         unsafe {
             let handle = open(None);
             let result = invoke(handle, "query", r#"{"sql":"SELECT 1 AS one"}"#);
@@ -1241,8 +1127,6 @@ mod tests {
         let path = directory.path().join("paged.rdb");
         let options = RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
         drop(RedDBRuntime::with_options(options).expect("create paged store"));
-
-        // SAFETY: the handle is closed once and never used after close.
         unsafe {
             let handle = open(Some(path.to_str().expect("UTF-8 path")));
             close(handle);
@@ -1254,8 +1138,6 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("ffi-contract.rdb");
         let path_text = path.to_string_lossy().into_owned();
-
-        // SAFETY: this test observes every ownership rule of the C ABI.
         unsafe {
             let first = open(Some(&path_text));
             call(
@@ -1286,7 +1168,6 @@ mod tests {
 
     #[test]
     fn binary_prepared_statement_round_trips_all_types_and_transactions() {
-        // SAFETY: test respects every C ABI lifetime and ownership rule.
         unsafe {
             let handle = open(None);
             exec_sql(
@@ -1299,8 +1180,6 @@ mod tests {
                 "INSERT INTO typed_rows (id, ok, score, label, raw) VALUES ($1, $2, $3, $4, $5)",
             );
             assert_eq!(reddb_stmt_param_count(st_ins), 5);
-
-            // Execute inside an explicit SQL transaction via reddb_exec + reddb_stmt_step.
             exec_sql(handle, "BEGIN");
             let label = "hello-binary";
             let blob = [0xDEu8, 0xAD, 0xBE, 0xEF];
@@ -1329,8 +1208,6 @@ mod tests {
                 take(err)
             );
             assert_eq!(reddb_stmt_affected_rows(st_ins), 1);
-
-            // Second row with NULL blob + NUL-terminated text (`SIZE_MAX`).
             assert_eq!(reddb_stmt_reset(st_ins), ReddbStatus::Ok as c_int);
             assert_eq!(reddb_stmt_clear_bindings(st_ins), ReddbStatus::Ok as c_int);
             let label2 = CString::new("second-row").expect("cstring");
@@ -1356,8 +1233,6 @@ mod tests {
             );
             exec_sql(handle, "COMMIT");
             reddb_stmt_finalize(st_ins);
-
-            // Query back via binary prepared SELECT.
             let st_sel = prepare_sql(
                 handle,
                 "SELECT id, ok, score, label, raw FROM typed_rows WHERE id = $1",
@@ -1398,8 +1273,6 @@ mod tests {
                 "{}",
                 take(err)
             );
-
-            // Re-execute after reset on row 99 (NULL blob).
             assert_eq!(reddb_stmt_reset(st_sel), ReddbStatus::Ok as c_int);
             assert_eq!(
                 reddb_stmt_bind_int64(st_sel, 1, 99),
@@ -1430,16 +1303,12 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("concurrent.rdb");
         let path_text = path.to_string_lossy().into_owned();
-
-        // SAFETY: handle stays alive until all worker threads have joined.
         unsafe {
             let handle = open(Some(&path_text));
             exec_sql(
                 handle,
                 "CREATE TABLE conc_bench (id INTEGER PRIMARY KEY, val INTEGER, payload TEXT)",
             );
-
-            // 8 concurrent writers using distinct ReddbStmt handles on ONE shared ReddbHandle!
             let handle_addr = handle as usize;
             let writers: Vec<_> = (0..8usize)
                 .map(|tid| {
@@ -1472,8 +1341,6 @@ mod tests {
             for w in writers {
                 w.join().expect("writer thread");
             }
-
-            // Prepare one RPC statement on main thread and read concurrently from 4 RPC + 4 binary threads!
             let prep_resp = call(
                 handle,
                 r#"{"jsonrpc":"2.0","id":1,"method":"prepare","params":{"sql":"SELECT id, val, payload FROM conc_bench WHERE id = $1"}}"#,
@@ -1535,8 +1402,6 @@ mod tests {
             for r in readers {
                 r.join().expect("reader thread");
             }
-
-            // Verify total count via binary prepared SELECT COUNT(*).
             let st_cnt = prepare_sql(handle, "SELECT COUNT(*) AS n FROM conc_bench");
             let mut err = ptr::null_mut();
             assert_eq!(
@@ -1557,8 +1422,6 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("clean-reopen.rdb");
         let path_text = path.to_string_lossy().into_owned();
-
-        // SAFETY: test respects every C ABI ownership contract.
         unsafe {
             let h1 = open(Some(&path_text));
             exec_sql(
@@ -1569,8 +1432,6 @@ mod tests {
             close(h1);
 
             let bytes_after_write = std::fs::read(&path).expect("read .rdb");
-
-            // Pure read-only open + query + close must NOT rewrite or dirty the .rdb file!
             let h2 = open(Some(&path_text));
             let st = prepare_sql(h2, "SELECT COUNT(*) AS n FROM ro_check");
             let mut err = ptr::null_mut();
@@ -1589,7 +1450,6 @@ mod tests {
 
     #[test]
     fn concurrent_small_stack_callers_execute_in_parallel_without_overflow() {
-        // SAFETY: handle outlives all spawned 256 KiB worker threads.
         unsafe {
             let handle = open(None);
             exec_sql(
@@ -1647,15 +1507,12 @@ mod tests {
 
     #[test]
     fn rpc_transactions_cursors_close_and_ddl_reprepare_stay_intact() {
-        // SAFETY: test owns every handle and statement pointer cleanly.
         unsafe {
             let handle = open(None);
             exec_sql(
                 handle,
                 "CREATE TABLE tx_cur (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER)",
             );
-
-            // RPC tx.begin + insert + tx.rollback leaves table empty.
             let _ = invoke(handle, "tx.begin", "{}");
             let _ = invoke(
                 handle,
@@ -1663,8 +1520,6 @@ mod tests {
                 r#"{"collection":"tx_cur","payload":{"id":1,"grp":1,"v":10}}"#,
             );
             let _ = invoke(handle, "tx.rollback", "{}");
-
-            // RPC tx.begin + insert + tx.commit persists rows.
             let _ = invoke(handle, "tx.begin", "{}");
             let _ = invoke(
                 handle,
@@ -1682,8 +1537,6 @@ mod tests {
                 r#"{"collection":"tx_cur","payload":{"id":3,"grp":2,"v":30}}"#,
             );
             let _ = invoke(handle, "tx.commit", "{}");
-
-            // Streaming cursor open/next/close works cleanly.
             let opened = invoke(
                 handle,
                 "query.open",
@@ -1699,8 +1552,6 @@ mod tests {
             );
             assert!(page1.contains(r#""done":false"#), "{page1}");
             let _ = invoke(handle, "query.close", &format!(r#"{{"cursor_id":{cid}}}"#));
-
-            // Binary prepared multi-row GROUP BY + transparent DDL epoch re-prepare.
             let st_grp = prepare_sql(
                 handle,
                 "SELECT grp, COUNT(*) AS n, SUM(v) AS total FROM tx_cur GROUP BY grp ORDER BY grp",
@@ -1730,8 +1581,6 @@ mod tests {
                 "{}",
                 take(err)
             );
-
-            // Advance DDL epoch and re-step without error (transparent re-prepare).
             exec_sql(handle, "CREATE TABLE other_tbl (x INTEGER)");
             assert_eq!(reddb_stmt_reset(st_grp), ReddbStatus::Ok as c_int);
             assert_eq!(
@@ -1741,8 +1590,6 @@ mod tests {
                 take(err)
             );
             assert_eq!(reddb_stmt_column_int64(st_grp, 0), 1);
-
-            // Auto-parameterized literal prepared query.
             let st_auto = prepare_sql(handle, "SELECT v FROM tx_cur WHERE id = 1");
             assert_eq!(reddb_stmt_param_count(st_auto), 1);
             assert_eq!(
@@ -1756,8 +1603,6 @@ mod tests {
                 take(err)
             );
             assert_eq!(reddb_stmt_column_int64(st_auto, 0), 30);
-
-            // RPC "close" cleanly closes engine; stepping statement afterwards returns CallError (no UB).
             let closed = call(
                 handle,
                 r#"{"jsonrpc":"2.0","id":9,"method":"close","params":{}}"#,
@@ -1786,16 +1631,11 @@ mod tests {
             );
 
             let sync_req = r#"{"jsonrpc":"2.0","id":20,"method":"sync.row.v1","params":{"drafts":"note_drafts","id":"one","draft":null,"server":{"id":"one","revision":"v1","body":"original"}}}"#;
-
-            // 1. In autocommit mode, sync.row.v1 applies the initial row cleanly.
             let ok_sync = call(handle, sync_req);
             assert!(
                 ok_sync.contains("\"synced\""),
                 "autocommit sync.row.v1 should succeed: {ok_sync}"
             );
-
-            // 2. Opening a SQL transaction via JSON-RPC `query` (`BEGIN`) MUST be visible
-            //    to `sync.row.v1` on the unified primary session and reject with `autocommit`.
             let begin_resp = call(
                 handle,
                 r#"{"jsonrpc":"2.0","id":21,"method":"query","params":{"sql":"BEGIN"}}"#,
@@ -1809,9 +1649,6 @@ mod tests {
                 rejected.contains("\"error\"") && rejected.contains("autocommit"),
                 "sync.row.v1 inside SQL BEGIN must reject with autocommit error: {rejected}"
             );
-
-            // Writes inside the active SQL transaction are visible to subsequent RPC `query`,
-            // and rolled back cleanly on RPC `ROLLBACK`.
             exec_sql(
                 handle,
                 "UPDATE note_drafts SET body = 'uncommitted' WHERE id = 'one'",
@@ -1840,8 +1677,6 @@ mod tests {
                 after_rb.contains("original"),
                 "ROLLBACK must restore original row: {after_rb}"
             );
-
-            // 3. Direct C-ABI `reddb_exec("BEGIN")` MUST also block `sync.row.v1` with `autocommit`.
             exec_sql(handle, "BEGIN");
             let rejected_exec = call(handle, sync_req);
             assert!(
@@ -1849,8 +1684,6 @@ mod tests {
                 "sync.row.v1 inside reddb_exec(BEGIN) must reject with autocommit error: {rejected_exec}"
             );
             exec_sql(handle, "ROLLBACK");
-
-            // 4. After ROLLBACK returns to autocommit, sync.row.v1 is accepted again.
             let after_sync = call(
                 handle,
                 r#"{"jsonrpc":"2.0","id":25,"method":"sync.row.v1","params":{"drafts":"note_drafts","id":"one","draft":{"id":"one","base_rev":"v1","revision":"v1","body":"original"},"server":{"id":"one","revision":"v1","body":"original"}}}"#,
@@ -1869,8 +1702,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b72a-ffi-txn.rdb");
         let path_text = path.to_string_lossy().into_owned();
-
-        // SAFETY: test upholds every C ABI ownership & lifetime contract.
         unsafe {
             let h1 = open(Some(&path_text));
             exec_sql(
@@ -1883,8 +1714,6 @@ mod tests {
                 "INSERT INTO bench_tx (id, tag, val, n) VALUES ($1, $2, $3, $4)",
             );
             assert_eq!(reddb_stmt_param_count(stmt), 4);
-
-            // 1. BEGIN + 100x prepared INSERT ($1..$4) + read-your-writes + COMMIT.
             exec_sql(h1, "BEGIN");
             for i in 1..=100i64 {
                 let k = format!("key-{i:03}");
@@ -1917,8 +1746,6 @@ mod tests {
                 (100, 100),
                 "all 100 prepared INSERT steps inside BEGIN..COMMIT must hit typed fast path"
             );
-
-            // Read-your-writes inside open transaction BEFORE COMMIT.
             let ryw = prepare_sql(h1, "SELECT tag, n FROM bench_tx WHERE id = $1");
             assert_eq!(reddb_stmt_bind_int64(ryw, 1, 73), ReddbStatus::Ok as c_int);
             let mut err = ptr::null_mut();
@@ -1934,8 +1761,6 @@ mod tests {
             exec_sql(h1, "COMMIT");
             reddb_stmt_finalize(stmt);
             close(h1);
-
-            // 2. Reopen persisted .rdb and verify all 100 committed rows + post-reopen txn fast path.
             let h2 = open(Some(&path_text));
             let cnt = prepare_sql(h2, "SELECT COUNT(*) AS c, SUM(n) AS s FROM bench_tx");
             assert_eq!(reddb_stmt_step(cnt, &mut err), REDDB_ROW, "{}", take(err));
@@ -1983,7 +1808,6 @@ mod tests {
 
     #[test]
     fn b72a_ffi_txn_conflict_rollback_schema_invalidation_and_readonly() {
-        // SAFETY: test owns every handle and statement pointer cleanly.
         unsafe {
             let handle = open(None);
             exec_sql(
@@ -1991,9 +1815,6 @@ mod tests {
                 "CREATE TABLE guard_tx (id INTEGER PRIMARY KEY, label TEXT NOT NULL)",
             );
             let stmt = prepare_sql(handle, "INSERT INTO guard_tx (id, label) VALUES ($1, $2)");
-
-            // 1. Mid-txn PK violation fails at exact row 50 without corrupting rows 1..=49;
-            //    ROLLBACK leaves 0 rows cleanly.
             exec_sql(handle, "BEGIN");
             let mut err = ptr::null_mut();
             for i in 1..=49i64 {
@@ -2006,7 +1827,6 @@ mod tests {
                 );
                 assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_DONE, "{}", take(err));
             }
-            // Row 50 duplicates uncommitted row 10.
             let dup = "dup-10";
             assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
             assert_eq!(reddb_stmt_bind_int64(stmt, 1, 10), ReddbStatus::Ok as c_int);
@@ -2026,8 +1846,6 @@ mod tests {
                 "unexpected conflict error: {err_msg}"
             );
             assert_eq!((&*stmt).fast_insert_hit_counts(), (49, 49));
-
-            // Rows 1..=49 remain intact before ROLLBACK.
             let mid = prepare_sql(handle, "SELECT COUNT(*) AS n FROM guard_tx");
             assert_eq!(reddb_stmt_step(mid, &mut err), REDDB_ROW, "{}", take(err));
             assert_eq!(reddb_stmt_column_int64(mid, 0), 49);
@@ -2043,8 +1861,6 @@ mod tests {
             );
             assert_eq!(reddb_stmt_column_int64(after_rb, 0), 0);
             reddb_stmt_finalize(after_rb);
-
-            // 2. BEGIN READ ONLY rejection negative control.
             exec_sql(handle, "BEGIN READ ONLY");
             assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
             assert_eq!(reddb_stmt_bind_int64(stmt, 1, 1), ReddbStatus::Ok as c_int);
@@ -2062,8 +1878,6 @@ mod tests {
                 "expected read-only rejection, got: {ro_msg}"
             );
             exec_sql(handle, "ROLLBACK");
-
-            // 3. Schema drift (ALTER TABLE + DROP/recreate) invalidates cached fast-insert token.
             exec_sql(
                 handle,
                 "ALTER TABLE guard_tx ADD COLUMN extra INTEGER DEFAULT 77",
@@ -2082,8 +1896,6 @@ mod tests {
                 ReddbStatus::Ok as c_int
             );
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_DONE, "{}", take(err));
-            // The token from before ALTER TABLE knows two columns. The new one also
-            // stores the default of the third, which is read again below.
             assert_eq!((&*stmt).fast_insert_hit_counts(), (50, 50));
             exec_sql(handle, "COMMIT");
             let check_extra = prepare_sql(handle, "SELECT extra FROM guard_tx WHERE id = $1");
@@ -2099,8 +1911,6 @@ mod tests {
             );
             assert_eq!(reddb_stmt_column_int64(check_extra, 0), 77);
             reddb_stmt_finalize(check_extra);
-
-            // DROP + recreate with INTEGER second column must invalidate cached token & enforce type.
             exec_sql(handle, "DROP TABLE guard_tx");
             exec_sql(
                 handle,
@@ -2123,7 +1933,6 @@ mod tests {
                 ReddbStatus::CallError as c_int
             );
             let _ = take(err);
-            // Valid integer succeeds via newly recompiled fast-insert token!
             assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
             assert_eq!(reddb_stmt_bind_int64(stmt, 1, 5), ReddbStatus::Ok as c_int);
             assert_eq!(reddb_stmt_bind_int64(stmt, 2, 99), ReddbStatus::Ok as c_int);
@@ -2165,8 +1974,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b80a-doc-fast-select.rdb");
         let path_text = path.to_string_lossy().into_owned();
-
-        // SAFETY: test upholds every C ABI ownership & lifetime contract.
         unsafe {
             let h1 = open(Some(&path_text));
             exec_sql(h1, "CREATE DOCUMENT docs");
@@ -2174,8 +1981,6 @@ mod tests {
                 h1,
                 "CREATE INDEX idx_docs_doc_id ON docs (doc_id) USING HASH",
             );
-
-            // Prepare BEFORE first insert to verify Unresolved -> Compiled transition.
             let pre_stmt = prepare_sql(
                 h1,
                 "SELECT doc_id, region, score, amount, meta.tier, note FROM docs WHERE doc_id = $1",
@@ -2203,9 +2008,6 @@ mod tests {
                 exec_sql(h1, &sql);
             }
             exec_sql(h1, "COMMIT");
-
-            // 1. Existing rows via prepared DOCUMENT fast path (including present & missing fields,
-            //    nested `meta.tier`, and exact column names/types/values).
             let mut err = ptr::null_mut();
             for i in [1i64, 2, 42, 99, 200] {
                 let key = format!("doc-{i:04}");
@@ -2251,10 +2053,7 @@ mod tests {
                         ReddbValueType::Null as c_int
                     );
                 }
-                // Exhaust cursor -> REDDB_DONE.
                 assert_eq!(reddb_stmt_step(pre_stmt, &mut err), REDDB_DONE);
-
-                // Cross-check parity against full SQL executor (compound predicate forces full SQL).
                 let full_stmt = prepare_sql(
                     h1,
                     "SELECT doc_id, region, score, amount, meta.tier, note FROM docs WHERE doc_id = $1 AND score >= 0",
@@ -2295,10 +2094,6 @@ mod tests {
                 );
                 reddb_stmt_finalize(full_stmt);
             }
-
-            // 2. Miss & wrong-key negative controls (also served by fast path -> 0 rows),
-            //    followed by an explicit hit -> miss -> different hit -> original hit
-            //    rebind + reset + value consumption + row exhaustion cycle.
             for missing in ["doc-9999", "doc-0000", ""] {
                 assert_eq!(reddb_stmt_reset(pre_stmt), ReddbStatus::Ok as c_int);
                 assert_eq!(
@@ -2363,8 +2158,6 @@ mod tests {
                 (12, 12),
                 "all hits, misses, and rebind cycle steps must execute on compiled DOCUMENT fast select token"
             );
-
-            // 3. Aliased DOCUMENT projections & TABLE compiled fast select token parity.
             let alias_stmt = prepare_sql(
                 h1,
                 "SELECT doc_id AS doc_key, meta.tier AS tier_label, score AS pts FROM docs WHERE doc_id = $1",
@@ -2388,8 +2181,6 @@ mod tests {
             assert_eq!(reddb_stmt_column_int64(alias_stmt, 2), 42 * 3);
             assert_eq!((&*alias_stmt).fast_select_hit_counts(), (1, 1));
             reddb_stmt_finalize(alias_stmt);
-
-            // Paired debug latency proof: compiled DOCUMENT fast path vs full SQL vs JSON-RPC.
             let bench_full = prepare_sql(
                 h1,
                 "SELECT doc_id, region, score, amount, meta.tier, note FROM docs WHERE doc_id = $1 AND score >= 0",
@@ -2485,9 +2276,6 @@ mod tests {
 
             reddb_stmt_finalize(pre_stmt);
             close(h1);
-
-            // 4. Cold reopen parity: hit -> miss -> different hit -> original hit cycle
-            //    with reset, rebind, typed column consumption, and row exhaustion.
             let h2 = open(Some(&path_text));
             let reopen_stmt = prepare_sql(
                 h2,
@@ -2547,7 +2335,6 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn b80a_embedded_doc_prepared_select_mvcc_txn_rollback_and_ddl_invalidation() {
-        // SAFETY: test owns every handle and statement pointer cleanly.
         unsafe {
             let handle = open(None);
             exec_sql(handle, "CREATE DOCUMENT tx_docs");
@@ -2569,8 +2356,6 @@ mod tests {
                 "SELECT doc_id, region, score FROM tx_docs WHERE doc_id = $1",
             );
             let mut err = ptr::null_mut();
-
-            // 1. Baseline autocommit hits compiled DOCUMENT fast path.
             let d1 = "d_1";
             assert_eq!(
                 reddb_stmt_bind_text(stmt, 1, d1.as_ptr().cast::<c_char>(), d1.len()),
@@ -2579,9 +2364,6 @@ mod tests {
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
             assert_eq!(reddb_stmt_column_int64(stmt, 2), 10);
             assert_eq!((&*stmt).fast_select_hit_counts(), (1, 1));
-
-            // 2. Inside BEGIN: INSERT + UPDATE + DELETE -> read-your-writes declines fast path
-            //    to MVCC transactional SQL; ROLLBACK restores exact baseline & resumes fast path.
             exec_sql(handle, "BEGIN");
             exec_sql(
                 handle,
@@ -2618,13 +2400,8 @@ mod tests {
                 ReddbStatus::Ok as c_int
             );
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_DONE);
-
-            // Must NOT have used autocommit fast path while transaction was open.
             assert_eq!((&*stmt).fast_select_hit_counts(), (1, 1));
-
             exec_sql(handle, "ROLLBACK");
-
-            // Post-ROLLBACK autocommit lookups see original state and hit fast path again.
             assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
             assert_eq!(
                 reddb_stmt_bind_text(stmt, 1, d3.as_ptr().cast::<c_char>(), d3.len()),
@@ -2648,8 +2425,6 @@ mod tests {
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
             assert_eq!(reddb_stmt_column_int64(stmt, 2), 20);
             assert_eq!((&*stmt).fast_select_hit_counts(), (4, 4));
-
-            // 3. Committed transaction writes are immediately visible on the fast path.
             exec_sql(handle, "BEGIN");
             exec_sql(
                 handle,
@@ -2665,9 +2440,6 @@ mod tests {
             assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
             assert_eq!(reddb_stmt_column_int64(stmt, 2), 40);
             assert_eq!((&*stmt).fast_select_hit_counts(), (5, 5));
-
-            // 4. DROP INDEX invalidates cached token -> declines cleanly to full SQL scan;
-            //    CREATE INDEX re-enables fast path automatically on next step.
             exec_sql(handle, "DROP INDEX idx_tx_docs_id ON tx_docs");
             assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
             assert_eq!(
@@ -2681,7 +2453,6 @@ mod tests {
                 (5, 5),
                 "DROP INDEX must invalidate compiled fast-select token"
             );
-
             exec_sql(
                 handle,
                 "CREATE INDEX idx_tx_docs_id ON tx_docs (doc_id) USING HASH",
@@ -2698,9 +2469,6 @@ mod tests {
                 (6, 6),
                 "CREATE INDEX must transparently re-enable compiled fast-select token"
             );
-
-            // 5. Negative controls: SELECT * on DOCUMENT, dynamic PII masking, and RLS
-            //    must NEVER bypass security/policy rules.
             let star_stmt = prepare_sql(handle, "SELECT * FROM tx_docs WHERE doc_id = $1");
             assert_eq!(
                 reddb_stmt_bind_text(star_stmt, 1, d1.as_ptr().cast::<c_char>(), d1.len()),
@@ -2740,8 +2508,6 @@ mod tests {
                 "table with MASKED WITH column must decline compiled fast-select token"
             );
             assert_eq!(stmt_col_text(mask_stmt, 1), "alice@example.com");
-
-            // Dropping the masking rule bumps ddl_epoch and allows transparent recompilation.
             exec_sql(
                 handle,
                 "ALTER TABLE masked_users ALTER COLUMN email DROP MASKED",
@@ -2862,8 +2628,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b80b-typed-kv.rdb");
         let path_text = path.to_string_lossy().into_owned();
-
-        // SAFETY: test upholds every C ABI ownership & lifetime contract.
         unsafe {
             let h1 = open(Some(&path_text));
             exec_sql(h1, "CREATE KV bench_kv");
@@ -2884,8 +2648,6 @@ mod tests {
                     .save_collection_contract(vault_contract)
                     .expect("save vault contract");
             }
-
-            // 1. Strict VAULT / system / non-KV model rejection (error != miss!).
             assert_kv_open_rejected(h1, "sec_vault", "vault");
             assert_kv_open_rejected(h1, "red.vault", "reserved");
             assert_kv_open_rejected(h1, "red.config", "red.config");
@@ -2894,15 +2656,11 @@ mod tests {
 
             let slot = open_kv_slot(h1, "bench_kv");
             let mut err = ptr::null_mut();
-
-            // Empty key must return explicit error, not miss.
             assert_eq!(
                 reddb_kv_get(slot, ptr::null(), 0, &mut err),
                 ReddbStatus::CallError as c_int
             );
             assert!(!take(err).is_empty());
-
-            // 2. Typed values round-trip + crisp hit-with-NULL vs miss distinction.
             kv_put_str(slot, "k_text", "hello-typed-kv", 0);
             let raw_blob: &[u8] = b"\x00\xffreddb\x01binary\x7f";
             assert_eq!(
@@ -2988,8 +2746,6 @@ mod tests {
             );
             assert_eq!(reddb_kv_value_type(slot), ReddbValueType::Null as c_int);
             assert_eq!(kv_get_opt_str(slot, "k_absent"), None);
-
-            // Delete existing -> 1, delete again -> 0.
             kv_put_str(slot, "k_temp", "bye", 0);
             let mut deleted = -1i32;
             assert_eq!(
@@ -3015,9 +2771,6 @@ mod tests {
                 ReddbStatus::Ok as c_int
             );
             assert_eq!(deleted, 0);
-
-            // 3. Exact-ms TTL expiry (short expires cleanly; long survives reopen).
-            // The short key must outlive a slow write and read on a busy machine.
             kv_put_str(slot, "ttl_long", "durable_ttl", 60_000);
             kv_put_str(slot, "ttl_short", "ephemeral", 2_000);
             assert_eq!(
@@ -3034,8 +2787,6 @@ mod tests {
                 kv_get_opt_str(slot, "ttl_long").as_deref(),
                 Some("durable_ttl")
             );
-
-            // 4. DDL drift guard: live KV slot rejects after DROP + becoming VAULT.
             let drift_slot = open_kv_slot(h1, "drift_kv");
             kv_put_str(drift_slot, "x", "1", 0);
             exec_sql(h1, "DROP COLLECTION drift_kv");
@@ -3065,8 +2816,6 @@ mod tests {
 
             reddb_kv_close(slot);
             close(h1);
-
-            // 5. Reopen parity across typed KV, KV GET, KV LIST, and SELECT.
             let h2 = open(Some(&path_text));
             let slot2 = open_kv_slot(h2, "bench_kv");
             assert_eq!(
@@ -3108,16 +2857,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b80b-typed-kv-acid.rdb");
         let path_text = path.to_string_lossy().into_owned();
-
-        // SAFETY: test upholds every C ABI ownership & lifetime contract.
         unsafe {
             let h1 = open(Some(&path_text));
             exec_sql(h1, "CREATE KV acid_kv");
             let slot = open_kv_slot(h1, "acid_kv");
             kv_put_str(slot, "k_a", "orig_a", 60_000);
             kv_put_str(slot, "k_del", "keep_me", 0);
-
-            // 1. BEGIN + overwrite + delete + insert -> read-your-writes -> ROLLBACK restores exact prior state.
             exec_sql(h1, "BEGIN");
             kv_put_str(slot, "k_a", "overwritten_a", 0);
             kv_put_str(slot, "k_new", "uncommitted_new", 0);
@@ -3146,14 +2891,11 @@ mod tests {
                 Some("uncommitted_new")
             );
             assert_eq!(kv_get_opt_str(slot, "k_del"), None);
-
             exec_sql(h1, "ROLLBACK");
 
             assert_eq!(kv_get_opt_str(slot, "k_a").as_deref(), Some("orig_a"));
             assert_eq!(kv_get_opt_str(slot, "k_del").as_deref(), Some("keep_me"));
             assert_eq!(kv_get_opt_str(slot, "k_new"), None);
-
-            // 2. SAVEPOINT chain: A -> B -> C -> ROLLBACK TO SAVEPOINT sp_b -> COMMIT.
             exec_sql(h1, "BEGIN");
             kv_put_str(slot, "k_sp", "val_a", 0);
             exec_sql(h1, "SAVEPOINT sp_b");
@@ -3165,8 +2907,6 @@ mod tests {
             assert_eq!(kv_get_opt_str(slot, "k_sp").as_deref(), Some("val_a"));
             kv_put_str(slot, "k_keep", "committed_ok", 0);
             exec_sql(h1, "COMMIT");
-
-            // 3. BEGIN READ ONLY rejects typed KV writes while allowing typed KV reads.
             exec_sql(h1, "BEGIN READ ONLY");
             assert_eq!(kv_get_opt_str(slot, "k_a").as_deref(), Some("orig_a"));
             assert_eq!(
@@ -3186,8 +2926,6 @@ mod tests {
 
             reddb_kv_close(slot);
             close(h1);
-
-            // 4. Reopen verifies B-83 ACID parity across typed KV, KV GET, KV LIST, and SELECT.
             let h2 = open(Some(&path_text));
             let slot2 = open_kv_slot(h2, "acid_kv");
             assert_eq!(kv_get_opt_str(slot2, "k_a").as_deref(), Some("orig_a"));
@@ -3233,8 +2971,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b80b-typed-kv-8t.rdb");
         let path_text = path.to_string_lossy().into_owned();
-
-        // SAFETY: test upholds every C ABI ownership & lifetime contract.
         unsafe {
             let handle = open(Some(&path_text));
             exec_sql(handle, "CREATE KV conc_kv");
@@ -3245,8 +2981,6 @@ mod tests {
                 let v = format!("v_{i:04}_{pad}");
                 kv_put_str(seed_slot, &k, &v, 0);
             }
-
-            // 1. Paired debug latency sanity: typed reddb_kv_get vs JSON-RPC KV GET.
             let n_iters = 200usize;
             let t_typed = std::time::Instant::now();
             for iter in 0..n_iters {
@@ -3271,9 +3005,6 @@ mod tests {
                 rpc_us / typed_us.max(0.001)
             );
             reddb_kv_close(seed_slot);
-
-            // 2. 8 concurrent threads (6 readers + 2 writers) sharing one ReddbHandle,
-            //    each owning its own ReddbKvSlot.
             let handle_addr = handle as usize;
             let mut threads = Vec::with_capacity(8);
             for tid in 0..8usize {
@@ -3305,8 +3036,6 @@ mod tests {
                 t.join().expect("worker thread joined cleanly");
             }
             close(handle);
-
-            // 3. Reopen verifies concurrent writer persistence.
             let h2 = open(Some(&path_text));
             let verify_slot = open_kv_slot(h2, "conc_kv");
             for tid in 6..8usize {
@@ -3329,19 +3058,14 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("b88d-ffi-fresh.rdb");
         let path_text = path.to_string_lossy().into_owned();
-
-        // SAFETY: this test observes every ownership rule of the C ABI.
         unsafe {
             let handle = open(Some(&path_text));
-            // 1. Direct reddb_exec immediately after reddb_open (before any checkpoint/close).
             let _ = exec_sql(handle, "CREATE TIMESERIES ticks");
             let affected = exec_sql(
                 handle,
                 "INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('cpu', 1.0, 1700000000000000000, 'a', 40)",
             );
             assert_eq!(affected, 1);
-
-            // 2. JSON-RPC reddb_call insert + select before any close.
             let inserted = call(
                 handle,
                 r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('cpu', 2.0, 1700000000000000001, 'b', 80)"}}"#,
@@ -3359,8 +3083,6 @@ mod tests {
             assert!(selected.contains(r#""units":80"#), "{selected}");
 
             close(handle);
-
-            // 3. Reopen retains all timeseries fields cleanly.
             let reopened = open(Some(&path_text));
             let after = call(
                 reopened,

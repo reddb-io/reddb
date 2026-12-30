@@ -1,4 +1,3 @@
-//! Runtime field and document-path resolution.
 use super::is_universal_entity_source;
 use crate::query::unified::UnifiedRecord;
 use reddb_rql::ast::FieldRef;
@@ -143,11 +142,6 @@ pub fn runtime_table_context_matches(
 }
 
 pub fn resolve_runtime_document_path(record: &UnifiedRecord, path: &str) -> Option<Value> {
-    // Phase 2 dotted tenancy: relax the document-capability gate so
-    // dotted paths resolve against JSON stored in `TEXT` columns too.
-    // The inner resolver returns None on non-JSON scalars, so the
-    // behaviour for non-document rows is unchanged — there's just no
-    // early exit based on the capability flag.
     let segments = parse_runtime_document_path(path);
     let (root, tail) = segments.split_first()?;
     if let Some(root_value) = record.get(root.as_str()) {
@@ -217,17 +211,10 @@ pub fn resolve_document_value_path(
 
     match value {
         Value::Json(bytes) | Value::Blob(bytes) => {
-            // A document body may be the native binary container (PRD-1398);
-            // decode it to JSON so dotted `body.field` paths resolve.
             let json = reddb_types::document_body_codec::decode_container_to_json(bytes)
                 .or_else(|| crate::json::from_slice::<JsonValue>(bytes).ok())?;
             resolve_document_json_path(&json, path)
         }
-        // Phase 2 dotted tenancy: users commonly declare JSON columns
-        // as `TEXT` and stash JSON strings — the FieldRef resolver
-        // tries to parse in that case so dotted paths (RLS policies,
-        // tenancy filters, JSONPath on text columns) work without
-        // forcing a column-type change.
         Value::Text(raw) => {
             let trimmed = raw.trim_start();
             if trimmed.starts_with('{') || trimmed.starts_with('[') {

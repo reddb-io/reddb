@@ -1,54 +1,30 @@
-//! Map Steps
-//!
-//! Steps that transform traversers 1:1 (one input produces one output).
-//!
-//! # Steps
-//!
-//! - `map()`: Apply transformation function
-//! - `select()`: Select labeled values
-//! - `project()`: Project specific properties
-//! - `path()`: Get traversal path
-//! - `valueMap()`: Get property map
-//! - `id()`: Get element ID
-
 use super::{Path, Step, StepResult, Traverser, TraverserRequirement, TraverserValue};
 use crate::json;
 use crate::serde_json::Value;
 use std::any::Any;
 use std::collections::HashMap;
 
-/// Trait for map steps (1:1 transformation)
 pub trait MapStep: Step {
-    /// Map a traverser to a new value
     fn map(&self, traverser: &Traverser) -> TraverserValue;
 }
 
-/// Select step - selects labeled values from path
 #[derive(Debug, Clone)]
 pub struct SelectStep {
     id: String,
     labels: Vec<String>,
-    /// Labels to select
     select_labels: Vec<String>,
-    /// Pop behavior (first, last, all, mixed)
     pop: Pop,
 }
 
-/// Pop behavior for select
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pop {
-    /// First occurrence
     First,
-    /// Last occurrence
     Last,
-    /// All occurrences
     All,
-    /// Mixed (per-label)
     Mixed,
 }
 
 impl SelectStep {
-    /// Create select() step with labels
     pub fn new(select_labels: Vec<String>) -> Self {
         Self {
             id: format!("select_{}", select_labels.join("_")),
@@ -58,7 +34,6 @@ impl SelectStep {
         }
     }
 
-    /// Create select with pop behavior
     pub fn with_pop(select_labels: Vec<String>, pop: Pop) -> Self {
         Self {
             id: format!("select_{:?}_{}", pop, select_labels.join("_")),
@@ -68,30 +43,13 @@ impl SelectStep {
         }
     }
 
-    /// Get selected labels
     pub fn select_labels(&self) -> &[String] {
         &self.select_labels
     }
 }
 
 impl Step for SelectStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "SelectStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("SelectStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] =
@@ -109,25 +67,12 @@ impl Step for SelectStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl MapStep for SelectStep {
     fn map(&self, traverser: &Traverser) -> TraverserValue {
         if let Some(path) = traverser.path() {
             if self.select_labels.len() == 1 {
-                // Single label - return value directly
                 let label = &self.select_labels[0];
                 match self.pop {
                     Pop::Last => path.get(label).cloned().unwrap_or(TraverserValue::Null),
@@ -149,7 +94,6 @@ impl MapStep for SelectStep {
                     Pop::Mixed => path.get(label).cloned().unwrap_or(TraverserValue::Null),
                 }
             } else {
-                // Multiple labels - return map
                 let mut map = HashMap::new();
                 for label in &self.select_labels {
                     if let Some(value) = path.get(label) {
@@ -164,18 +108,14 @@ impl MapStep for SelectStep {
     }
 }
 
-/// Project step - projects specific properties
 #[derive(Debug, Clone)]
 pub struct ProjectStep {
     id: String,
     labels: Vec<String>,
-    /// Keys to project
     keys: Vec<String>,
-    // In real impl, would have by-modulator traversals
 }
 
 impl ProjectStep {
-    /// Create project() step
     pub fn new(keys: Vec<String>) -> Self {
         Self {
             id: format!("project_{}", keys.join("_")),
@@ -184,30 +124,13 @@ impl ProjectStep {
         }
     }
 
-    /// Get projection keys
     pub fn keys(&self) -> &[String] {
         &self.keys
     }
 }
 
 impl Step for ProjectStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "ProjectStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("ProjectStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -219,26 +142,11 @@ impl Step for ProjectStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl MapStep for ProjectStep {
     fn map(&self, traverser: &Traverser) -> TraverserValue {
         let mut result = HashMap::new();
-
-        // For each key, apply the corresponding by-modulator
-        // In real impl, each key would have a child traversal
         if let TraverserValue::Map(current) = traverser.value() {
             for key in &self.keys {
                 if let Some(value) = current.get(key) {
@@ -253,7 +161,6 @@ impl MapStep for ProjectStep {
     }
 }
 
-/// Path step - returns the traversal path
 #[derive(Debug, Clone)]
 pub struct PathStep {
     id: String,
@@ -261,7 +168,6 @@ pub struct PathStep {
 }
 
 impl PathStep {
-    /// Create path() step
     pub fn new() -> Self {
         Self {
             id: "path_0".to_string(),
@@ -277,23 +183,7 @@ impl Default for PathStep {
 }
 
 impl Step for PathStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "PathStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("PathStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Path];
@@ -306,18 +196,6 @@ impl Step for PathStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl MapStep for PathStep {
@@ -330,19 +208,15 @@ impl MapStep for PathStep {
     }
 }
 
-/// ValueMap step - returns property map
 #[derive(Debug, Clone)]
 pub struct ValueMapStep {
     id: String,
     labels: Vec<String>,
-    /// Property keys to include (empty = all)
     keys: Vec<String>,
-    /// Include element type and id
     with_tokens: bool,
 }
 
 impl ValueMapStep {
-    /// Create valueMap() step
     pub fn new() -> Self {
         Self {
             id: "valueMap_0".to_string(),
@@ -352,7 +226,6 @@ impl ValueMapStep {
         }
     }
 
-    /// Create valueMap(keys) step
     pub fn with_keys(keys: Vec<String>) -> Self {
         Self {
             id: format!("valueMap_{}", keys.join("_")),
@@ -362,7 +235,6 @@ impl ValueMapStep {
         }
     }
 
-    /// Include T.id and T.label
     pub fn with_tokens(mut self) -> Self {
         self.with_tokens = true;
         self
@@ -376,23 +248,7 @@ impl Default for ValueMapStep {
 }
 
 impl Step for ValueMapStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "ValueMapStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("ValueMapStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -404,18 +260,6 @@ impl Step for ValueMapStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl MapStep for ValueMapStep {
@@ -453,7 +297,6 @@ impl MapStep for ValueMapStep {
     }
 }
 
-/// Id step - returns element ID
 #[derive(Debug, Clone)]
 pub struct IdStep {
     id: String,
@@ -461,7 +304,6 @@ pub struct IdStep {
 }
 
 impl IdStep {
-    /// Create id() step
     pub fn new() -> Self {
         Self {
             id: "id_0".to_string(),
@@ -477,23 +319,7 @@ impl Default for IdStep {
 }
 
 impl Step for IdStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "IdStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("IdStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -505,18 +331,6 @@ impl Step for IdStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl MapStep for IdStep {
@@ -529,7 +343,6 @@ impl MapStep for IdStep {
     }
 }
 
-/// Label step - returns element label
 #[derive(Debug, Clone)]
 pub struct LabelStep {
     id: String,
@@ -537,7 +350,6 @@ pub struct LabelStep {
 }
 
 impl LabelStep {
-    /// Create label() step
     pub fn new() -> Self {
         Self {
             id: "label_0".to_string(),
@@ -553,23 +365,7 @@ impl Default for LabelStep {
 }
 
 impl Step for LabelStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "LabelStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("LabelStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -581,31 +377,17 @@ impl Step for LabelStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl MapStep for LabelStep {
     fn map(&self, traverser: &Traverser) -> TraverserValue {
         match traverser.value() {
             TraverserValue::Edge { label, .. } => TraverserValue::String(label.clone()),
-            // Vertices would need type lookup
             _ => TraverserValue::Null,
         }
     }
 }
 
-/// Count step - counts traversers (reduce)
 #[derive(Debug, Clone)]
 pub struct CountStep {
     id: String,
@@ -613,7 +395,6 @@ pub struct CountStep {
 }
 
 impl CountStep {
-    /// Create count() step
     pub fn new() -> Self {
         Self {
             id: "count_0".to_string(),
@@ -629,23 +410,7 @@ impl Default for CountStep {
 }
 
 impl Step for CountStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "CountStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("CountStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] =
@@ -654,25 +419,11 @@ impl Step for CountStep {
     }
 
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
-        // Count is a barrier - would accumulate and then emit single count
-        // For single traverser, count its bulk
         let count = traverser.bulk();
         StepResult::emit_one(traverser.clone_with_value(TraverserValue::Integer(count as i64)))
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl MapStep for CountStep {

@@ -1,10 +1,3 @@
-//! Governance / IAM / control-plane `red.*` snapshot builders.
-//!
-//! Extracted from the `red_schema` dispatcher (issue #1638). Serves
-//! `red.registry`, `red.registry_history`, `red.managed_policies`,
-//! `red.control_events`, `red.users`, `red.api_keys`,
-//! `red.control_capabilities`, `red.policy.actions`, and `red.policies`.
-
 use super::helpers::*;
 use super::*;
 
@@ -161,11 +154,6 @@ pub(super) fn control_capabilities_snapshot() -> Vec<UnifiedRecord> {
             .map(|name| Arc::<str>::from(*name))
             .collect::<Vec<_>>(),
     );
-    // The historical snapshot was a hand-curated subset of the
-    // allowlist — pure DML/DDL verbs (`select`, `insert`, …) and the
-    // bare `*` wildcard were not advertised. Reproduce that subset by
-    // filtering the catalog: only emit policy/admin/config/vault/other
-    // entries plus their namespaced wildcards, never the catch-all `*`.
     ACTIONS
         .iter()
         .filter(|entry| {

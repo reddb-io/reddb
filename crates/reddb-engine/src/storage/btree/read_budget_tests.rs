@@ -15,8 +15,6 @@ struct PublishingPages {
 
 impl PageStore for PublishingPages {
     fn read_page(&self, id: u32) -> Result<Page, PagerError> {
-        // One initial descent, then 32 right-link reads. Publish the current
-        // root at the final hop so the retry must descend through that root.
         if self.reads.fetch_add(1, AtomicOrdering::Relaxed) == 32 {
             if let Some((tree, root)) = self.publication.lock().expect("publication").take() {
                 tree.upgrade()
@@ -390,9 +388,6 @@ fn deleting_rows_in_key_order_does_not_rewrite_a_neighbour_for_each_row() {
         for key in &swept {
             assert!(tree.delete(&key.to_be_bytes()).expect("delete"));
         }
-        // One write is the row leaving its leaf. A sweep of the oldest rows
-        // used to top its leaf up from the next one a row at a time, and
-        // rewrote both leaves and their parent for three rows in four.
         let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
         assert!(
             writes < 3000,
@@ -424,8 +419,6 @@ fn deletes_in_any_order_leave_exactly_the_other_rows() {
         tree.insert(&key.to_be_bytes(), &row).expect("seed");
         model.insert(key, row);
     }
-    // Runs of neighbours and scattered rows: leaves borrow from either side
-    // and merge, and interior pages follow.
     for _ in 0..4 {
         let keys: Vec<u64> = model.keys().copied().collect();
         let start = next() as usize % keys.len();
@@ -465,8 +458,6 @@ fn entries(tree: &BTree<PublishingPages>) -> Vec<(Vec<u8>, Vec<u8>)> {
     all
 }
 
-/// The sorted probe, the sorted insert and the batch upsert are shortcuts
-/// for a run of single-key calls: same answers, same tree contents.
 #[test]
 fn sorted_batches_leave_what_single_key_operations_leave() {
     let pages = Arc::new(PublishingPages::default());
@@ -498,7 +489,6 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
                 "round {round}"
             );
         }
-        // Keys out of order are answered too, from the root.
         for key in asked.iter().rev().step_by(7) {
             assert_eq!(
                 probe.contains(key).expect("contains"),
@@ -517,8 +507,6 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
         let fresh: Vec<_> = fresh.into_iter().collect();
         tree.change_sorted(&[], &fresh).expect("sorted insert");
         model.extend(fresh);
-
-        // Existing keys keep their length; new ones join the batch.
         let mut mixed = std::collections::BTreeMap::new();
         for _ in 0..700 {
             mixed.insert(key(next()), vec![(next() % 251) as u8; 150]);
@@ -532,9 +520,6 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
     }
 }
 
-/// A sorted batch reaches each leaf once. A checkpoint used to ask, insert
-/// and upsert one key at a time: a descent for each, and a leaf write for
-/// each one changed.
 #[test]
 fn a_sorted_batch_reaches_each_leaf_once() {
     let pages = Arc::new(PublishingPages::default());
@@ -567,7 +552,6 @@ fn a_sorted_batch_reaches_each_leaf_once() {
     let before = pages.writes.load(AtomicOrdering::Relaxed);
     tree.change_sorted(&[], &odd).expect("sorted insert");
     let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
-    // Every leaf fills and splits once on the way to twice the rows.
     assert!(
         writes < 12 * leaves,
         "{writes} page writes for 4000 inserts"
@@ -591,15 +575,10 @@ fn a_sorted_batch_reaches_each_leaf_once() {
     assert_eq!(keys, (0..12_000).collect::<Vec<u64>>());
 }
 
-/// A checkpoint of scattered updates changes one key in each of many leaves.
-/// Those leaves are rarely in memory, so every page beyond the way to the
-/// leaf counts: a new key used to read the leaf twice and its neighbour, and
-/// a removed one the leaf three times.
 #[test]
 fn a_change_to_a_leaf_reads_only_the_way_to_it() {
     let pages = Arc::new(PublishingPages::default());
     let tree = BTree::new(Arc::clone(&pages));
-    // From the last key to the first every split leaves two leaves half full.
     for key in (0..20_000_u64).rev() {
         tree.insert(&(key * 2).to_be_bytes(), &[]).expect("seed");
     }
@@ -613,7 +592,6 @@ fn a_change_to_a_leaf_reads_only_the_way_to_it() {
     pages.reads.store(1_000, AtomicOrdering::Relaxed);
     tree.change_sorted(&[], &added).expect("add");
     let reads = pages.reads.load(AtomicOrdering::Relaxed) - 1_000;
-    // Root and leaf, and the root again for the separator above the leaf.
     assert!(
         reads <= 3 * added.len(),
         "{reads} page reads to add 20 keys"
@@ -634,9 +612,6 @@ fn a_change_to_a_leaf_reads_only_the_way_to_it() {
     assert_eq!(ordered_keys(&tree), left);
 }
 
-/// Values that grow stay in their leaf while it has room, and the leaf is
-/// written once. Each one used to be a delete and an insert: two descents
-/// and two writes of the same leaf.
 #[test]
 fn grown_values_write_their_leaf_once() {
     let pages = Arc::new(PublishingPages::default());
@@ -664,8 +639,6 @@ fn grown_values_write_their_leaf_once() {
     }
 }
 
-/// An updated row's index entry leaves its leaf and comes back next to where
-/// it was. That used to be two ways to the leaf and two writes of it.
 #[test]
 fn an_entry_that_moves_within_its_leaf_costs_one_write() {
     let pages = Arc::new(PublishingPages::default());
@@ -693,9 +666,6 @@ fn an_entry_that_moves_within_its_leaf_costs_one_write() {
     assert_eq!(ordered_keys(&tree), expected);
 }
 
-/// Mixed changes in one pass leave what single-key calls leave, also in leaves
-/// that empty, borrow, merge or split on the way, and with values outside
-/// their leaf. Every page is still reachable or free.
 #[test]
 fn sorted_changes_leave_what_single_key_operations_leave() {
     for seed in 1..=6_u64 {
@@ -704,7 +674,6 @@ fn sorted_changes_leave_what_single_key_operations_leave() {
         let mut rng = Rng(seed * 0x9e37_79b9);
         let mut model = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
         for round in 0..60 {
-            // Grow, stay level, shrink to nothing, and start again.
             let (fewer, more) = [(5, 60), (30, 30), (80, 5)][round / 5 % 3];
             let removed: Vec<Vec<u8>> = model
                 .keys()
@@ -743,7 +712,6 @@ fn sorted_changes_leave_what_single_key_operations_leave() {
             }
             assert_interior_pages_fit(&pages);
         }
-        // Nothing left in the tree means no page left, chains included.
         let all: Vec<Vec<u8>> = model.keys().cloned().collect();
         let gone: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
         assert!(tree.change_sorted(&gone, &[]).expect("drain"));
@@ -753,17 +721,12 @@ fn sorted_changes_leave_what_single_key_operations_leave() {
     }
 }
 
-/// Changing an indexed value removes one entry and adds another. The removed
-/// ones left dead bytes that only a split collected, so an index grew with
-/// the number of changes and not with its entries.
 #[test]
 fn replaced_entries_do_not_make_a_tree_grow() {
     let pages = Arc::new(PublishingPages::default());
     let tree = BTree::new(Arc::clone(&pages));
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut keys = BTreeSet::new();
-    // In random order: ascending keys fill every leaf to the brim, and a full
-    // leaf splits at its first extra entry, dead bytes or not.
     while keys.len() < 20_000 {
         let key = rng.next();
         tree.insert(&key.to_be_bytes(), &[]).expect("seed");
@@ -795,13 +758,6 @@ fn replaced_entries_do_not_make_a_tree_grow() {
     assert!(after <= before + before / 10, "{before} -> {after} pages");
 }
 
-// Deletes and splits over keys of very different lengths must never ask an
-// interior page to hold more than it can. A separator refreshed to a leaf's
-// new first key, a key rotated through the parent, a merge or a split by key
-// count could each grow a page past its size; the rebuild then refused with
-// "interior rebuild overflowed page" after the leaves were already written,
-// and the store fenced itself on every reopen.
-
 struct Rng(u64);
 
 impl Rng {
@@ -817,8 +773,6 @@ impl Rng {
     }
 }
 
-/// Posting-shaped keys: mostly short, some near the maximum key size, all
-/// distinct. Long keys share the short keys' prefixes so they interleave.
 fn mixed_key(rng: &mut Rng, ordinal: u64, long_percent: u64) -> Vec<u8> {
     let mut key = ordinal.to_be_bytes().to_vec();
     if rng.below(100) < long_percent {
@@ -870,7 +824,6 @@ fn seeded_tree(
 
 #[test]
 fn oldest_first_posting_removal_keeps_interior_pages_within_a_page() {
-    // A retention sweep removes the oldest rows: sorted posting batches.
     for seed in 1..=12_u64 {
         let (pages, tree, keys) = seeded_tree(seed * 0x9E37_79B9, 6_000, 20);
         let mut expected: BTreeSet<Vec<u8>> = keys.iter().cloned().collect();
@@ -881,8 +834,6 @@ fn oldest_first_posting_removal_keeps_interior_pages_within_a_page() {
         while at < sorted.len() * 3 / 4 {
             let batch = 1 + rng.below(400) as usize;
             let end = (at + batch).min(sorted.len());
-            // Remove a sparse subset of the next window, like expired rows
-            // interleaved with live ones in an index ordered by value.
             let chosen: Vec<&[u8]> = sorted[at..end]
                 .iter()
                 .filter(|_| rng.below(3) != 0)
@@ -927,9 +878,6 @@ fn random_deletes_keep_interior_pages_within_a_page() {
 
 #[test]
 fn interior_split_by_key_count_cannot_overfill_one_half() {
-    // Short keys first, then a run of maximum-size keys at the end of the
-    // key space: a split at the middle key would leave every long key on
-    // the right page.
     let pages = Arc::new(PublishingPages::default());
     let tree = BTree::new(Arc::clone(&pages));
     let mut expected = Vec::new();
@@ -954,11 +902,6 @@ fn interior_split_by_key_count_cannot_overfill_one_half() {
     assert_eq!(contents(&tree), expected);
 }
 
-// One deterministic tree per rebalance path. The root holds 150 separators of
-// 100 bytes, leaving it 152 bytes free: any path that writes a 1000-byte key
-// into it overflows. Unfixed builds refuse each case with "interior rebuild
-// overflowed page".
-
 enum Shape {
     Leaf(Vec<Vec<u8>>),
     Interior(Vec<Vec<u8>>, Vec<Shape>),
@@ -966,7 +909,6 @@ enum Shape {
 
 const FULL_ROOT_SEPARATORS: u32 = 150;
 
-/// Ordered by `group`, then `tag`; padded to `len` bytes.
 fn sized_key(group: u32, tag: u8, len: usize) -> Vec<u8> {
     let mut key = group.to_be_bytes().to_vec();
     key.push(tag);
@@ -982,8 +924,6 @@ fn leaf_of(keys: Vec<Vec<u8>>) -> Shape {
     Shape::Leaf(keys)
 }
 
-/// Leaves for `group` whose separators are `tags` at `len` bytes: the first
-/// leaf starts at the group's root separator, each other at its separator.
 fn interior_of(group: u32, tags: std::ops::RangeInclusive<u8>, len: usize) -> Shape {
     let keys: Vec<Vec<u8>> = tags.map(|tag| sized_key(group, tag, len)).collect();
     let mut children = vec![leaf_of(vec![root_separator(group)])];
@@ -1023,8 +963,6 @@ fn build_shape(pages: &PublishingPages, shape: &Shape, leaves: &mut Vec<u32>) ->
     }
 }
 
-/// A tree whose root has a full set of 100-byte separators; `child` gives
-/// the subtree of each root child (group 0 is the leftmost).
 fn tree_under_full_root(
     child: impl Fn(u32) -> Shape,
 ) -> (Arc<PublishingPages>, BTree<PublishingPages>, Vec<Vec<u8>>) {
@@ -1055,8 +993,6 @@ fn root_keys(pages: &PublishingPages, tree: &BTree<PublishingPages>) -> Vec<Vec<
     read_interior_keys_children(&root).expect("root decodes").0
 }
 
-/// Delete `key` and check that the tree holds exactly the other keys, in
-/// order, with every interior page within a page.
 fn delete_and_verify(
     pages: &PublishingPages,
     tree: &BTree<PublishingPages>,
@@ -1087,8 +1023,6 @@ fn long_keys(group: u32, count: u8) -> Vec<Vec<u8>> {
 
 #[test]
 fn separator_refresh_keeps_the_old_separator_when_the_new_first_key_does_not_fit() {
-    // Deleting the target leaf's first key would make its 1000-byte second
-    // key the separator. The leaf stays full enough, so nothing else moves.
     let target = 75;
     let (pages, tree, all) = tree_under_full_root(|group| {
         let mut keys = vec![root_separator(group)];
@@ -1104,8 +1038,6 @@ fn separator_refresh_keeps_the_old_separator_when_the_new_first_key_does_not_fit
 
 #[test]
 fn leaf_borrow_from_left_that_does_not_fit_the_parent_merges_instead() {
-    // The emptied leaf would borrow 1000-byte keys from its left sibling,
-    // and the first one would become the separator.
     let target = 75;
     let (pages, tree, all) = tree_under_full_root(|group| {
         let mut keys = vec![root_separator(group)];
@@ -1124,10 +1056,7 @@ fn leaf_borrow_from_left_that_does_not_fit_the_parent_merges_instead() {
 
 #[test]
 fn leaf_borrow_from_right_that_does_not_fit_the_parent_merges_instead() {
-    // The leftmost leaf, emptied, would borrow from its right sibling and
-    // make a 1000-byte key the separator.
     let (pages, tree, all) = tree_under_full_root(|group| {
-        // Group 0's only key sorts below every root separator.
         let mut keys = vec![root_separator(group)];
         if group == 1 {
             keys.extend(long_keys(group, 10));
@@ -1144,8 +1073,6 @@ fn leaf_borrow_from_right_that_does_not_fit_the_parent_merges_instead() {
 
 #[test]
 fn leaf_left_underfull_when_neither_borrow_nor_merge_fits() {
-    // Both neighbours are almost full of 1000-byte keys: a borrow would put
-    // one in the parent and a merge would not fit one leaf.
     let target = 75;
     let (pages, tree, all) = tree_under_full_root(|group| {
         let mut keys = vec![root_separator(group)];
@@ -1161,8 +1088,6 @@ fn leaf_left_underfull_when_neither_borrow_nor_merge_fits() {
     assert_eq!(root_keys(&pages, &tree), before, "no borrow and no merge");
 }
 
-/// Root children are interior pages; the target's only separator goes when
-/// its second leaf is emptied and merged, leaving the page underfull.
 fn interior_case(
     neighbour: impl Fn(u32) -> Option<Shape>,
 ) -> (Arc<PublishingPages>, BTree<PublishingPages>, Vec<Vec<u8>>) {
@@ -1171,8 +1096,6 @@ fn interior_case(
 
 #[test]
 fn interior_borrow_from_left_that_does_not_fit_the_parent_merges_instead() {
-    // The left interior sibling can spare its last 1000-byte separator, which
-    // would replace the 100-byte one in the full root.
     let target = 75;
     let (pages, tree, all) =
         interior_case(|group| (group == target - 1).then(|| interior_of(group, 1..=6, 1000)));
@@ -1198,10 +1121,6 @@ fn interior_borrow_from_right_that_does_not_fit_the_parent_merges_instead() {
 
 #[test]
 fn keyless_interior_borrows_an_edge_child_and_splits_the_full_parent() {
-    // Both interior neighbours hold sixteen 1010-byte separators: neither
-    // merge fits one page. The emptied interior page must not stay without a
-    // separator: its left neighbour lends its last child, and the full root
-    // splits to take the lent 1010-byte separator.
     let target = 75;
     let (pages, tree, all) = interior_case(|group| {
         (group == target - 1 || group == target + 1).then(|| interior_of(group, 1..=16, 1010))
@@ -1209,9 +1128,6 @@ fn keyless_interior_borrows_an_edge_child_and_splits_the_full_parent() {
     let depth = tree_depth(&pages, &tree);
     delete_and_verify(&pages, &tree, all.clone(), &sized_key(target, 1, 100));
     assert_eq!(tree_depth(&pages, &tree), depth + 1, "the full root split");
-
-    // Before, the keyless page's only leaf emptied with no sibling to merge
-    // with: scans stopped there and sorted inserts refused the chain.
     let mut remaining = all;
     remaining.retain(|key| key.as_slice() != sized_key(target, 1, 100).as_slice());
     delete_and_verify(&pages, &tree, remaining.clone(), &root_separator(target));
@@ -1230,9 +1146,6 @@ fn keyless_interior_borrows_an_edge_child_and_splits_the_full_parent() {
 
 #[test]
 fn leaf_emptied_under_a_keyless_interior_from_an_older_build_is_removed() {
-    // Builds before this fix could leave an interior page without a
-    // separator. Emptying its only leaf must unlink and free the leaf, drop
-    // the page and its separator from the root, and leave a valid tree.
     let target = 75;
     let (pages, tree, all) = tree_under_full_root(|group| {
         if group == target {
@@ -1256,8 +1169,6 @@ fn leaf_emptied_under_a_keyless_interior_from_an_older_build_is_removed() {
 
 #[test]
 fn empty_leaf_from_an_older_build_does_not_end_scans_or_fail_sorted_inserts() {
-    // An older build could leave an empty non-root leaf in the chain. A
-    // cursor must step over it, and a sorted insert beside it must succeed.
     let target = 75;
     let (pages, tree, mut all) = tree_under_full_root(|group| {
         if group == target {
@@ -1300,9 +1211,6 @@ fn empty_leaf_from_an_older_build_does_not_end_scans_or_fail_sorted_inserts() {
     assert_eq!(contents(&tree), all);
 }
 
-/// Count empty non-root leaves and keyless non-root interior pages, asserting
-/// along the way that keys and separators respect their ancestors' bounds
-/// and that the leaf chain follows the tree order in both directions.
 fn tree_shape_defects(pages: &PublishingPages, tree: &BTree<PublishingPages>) -> (usize, usize) {
     fn walk(
         pages: &PublishingPages,
@@ -1391,7 +1299,6 @@ fn tree_shape_defects(pages: &PublishingPages, tree: &BTree<PublishingPages>) ->
         &mut empty,
         &mut keyless,
     );
-    // leaf chain matches DFS order, both directions
     for (i, id) in leaves.iter().enumerate() {
         let page = pages.read_page(*id).expect("leaf");
         let next = read_next_leaf(&page);
@@ -1409,7 +1316,6 @@ fn tree_shape_defects(pages: &PublishingPages, tree: &BTree<PublishingPages>) ->
     (empty, keyless)
 }
 
-/// [`tree_shape_defects`] must find neither defect.
 fn assert_tree_shape(pages: &PublishingPages, tree: &BTree<PublishingPages>) {
     let (empty, keyless) = tree_shape_defects(pages, tree);
     assert_eq!(empty, 0, "empty non-root leaf left in the chain");
@@ -1428,7 +1334,6 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
         let grow = (op / phase) % 2 == 0;
         let (ins, del) = if grow { (85, 100) } else { (25, 85) };
         if r < ins {
-            // insert: random prefix so long and short interleave anywhere
             let mut key = rng.below(1 << 24).to_be_bytes()[5..].to_vec();
             let extra = if rng.below(100) < long_percent {
                 500 + rng.below((MAX_KEY_SIZE - 520) as u64) as usize
@@ -1460,7 +1365,6 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
                 .unwrap_or_else(|e| panic!("seed {seed} op {op} delete: {e}")));
             model.remove(&key);
         } else {
-            // sorted posting batch from a random window
             if model.is_empty() {
                 continue;
             }
@@ -1529,10 +1433,6 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
     );
 }
 
-/// Random inserts, upserts, single deletes and sorted posting batches over
-/// keys of very different lengths, in alternating growth and shrink phases,
-/// checked against a model. `BTREE_FUZZ_SEEDS`, `BTREE_FUZZ_OPS`,
-/// `BTREE_FUZZ_PHASE` and `BTREE_FUZZ_EVERY` widen a local run.
 #[test]
 fn variable_key_model_fuzz_keeps_every_key_reachable() {
     let seeds: u64 = std::env::var("BTREE_FUZZ_SEEDS")
@@ -1576,9 +1476,6 @@ fn tree_depth(pages: &PublishingPages, tree: &BTree<PublishingPages>) -> usize {
     depth
 }
 
-// Legacy states from older builds: separator-less interior pages, empty
-// leaves and stale leaf backlinks (split_leaf did not update a successor's
-// `prev` before v1.27.10). `shape_defects` also requires uniform leaf depth.
 fn shape_defects(
     pages: &PublishingPages,
     tree: &BTree<PublishingPages>,
@@ -1692,7 +1589,6 @@ fn shape_defects(
             );
         }
     }
-    // every live page is reachable (no leaked / dangling pages)
     (empty, keyless)
 }
 
@@ -1711,8 +1607,6 @@ fn reachable_tree_pages(pages: &PublishingPages, tree: &BTree<PublishingPages>) 
     seen
 }
 
-/// Stale prev pointers exist in files written before the split backlink fix
-/// (31c370d68, v1.27.10). Cleanup of a legacy empty leaf trusts `prev`.
 #[test]
 fn legacy_cleanup_relinks_the_real_predecessor_despite_a_stale_backlink() {
     let target = 75;
@@ -1723,8 +1617,6 @@ fn legacy_cleanup_relinks_the_real_predecessor_despite_a_stale_backlink() {
             interior_of(group, 1..=1, 100)
         }
     });
-    // find the target leaf and make its prev pointer stale: point it at the
-    // leaf two places back, as a pre-backlink-fix split would have left it.
     let first = tree.find_first_leaf(tree.root_page_id()).unwrap();
     let mut chain = vec![first];
     loop {
@@ -1786,9 +1678,6 @@ fn legacy_cleanup_relinks_the_real_predecessor_despite_a_stale_backlink() {
     );
 }
 
-/// Inject old-build state into a live tree: split a level-1 interior page
-/// into a keyless page holding its first leaf plus the rest, as an old len-2
-/// split or the first #3261 revision left it; optionally empty that leaf.
 fn inject_keyless_interior(
     pages: &PublishingPages,
     tree: &BTree<PublishingPages>,
@@ -1796,7 +1685,6 @@ fn inject_keyless_interior(
     rng: &mut Rng,
     empty_leaf: bool,
 ) -> bool {
-    // collect (grandparent, parent) pairs where parent is level-1 interior
     let root = tree.root_page_id();
     let mut candidates = Vec::new();
     let mut stack = vec![(root, None::<u32>)];
@@ -1871,7 +1759,6 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
     let mut stale_set = 0usize;
     let phase = ops / 4;
     for op in 0..ops {
-        // after the first growth phase, inject legacy defects
         if op == phase {
             for i in 0..injections {
                 if inject_keyless_interior(&pages, &tree, &mut model, &mut rng, i % 2 == 0) {
@@ -1879,7 +1766,6 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
                 }
             }
             if stale_prev {
-                // stale prev on ~20% of leaves (point to prev-of-prev)
                 let mut id = tree.find_first_leaf(tree.root_page_id()).unwrap();
                 let (mut p1, mut p2) = (0u32, 0u32);
                 while id != 0 {
@@ -1985,7 +1871,6 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
                 scanned.iter().eq(model.keys()),
                 "seed {seed} op {op}: scan equality"
             );
-            // no page leaked: every stored btree page is reachable
             let reach = reachable_tree_pages(&pages, &tree);
             let stored: BTreeSet<u32> = pages
                 .pages
@@ -2033,9 +1918,6 @@ fn legacy_state_fuzz_repairs_without_losing_keys_or_pages() {
 
 #[test]
 fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
-    // 1. Ordinary 2-level immutable tree: every point lookup (`get`,
-    // `get_with_budget`, `SortedProbe::get`, `cursor_seek`) reads 2 pages
-    // (root + leaf) instead of 3 (root + leaf + duplicate leaf).
     let pages = Arc::new(PublishingPages::default());
     let tree = BTree::new(Arc::clone(&pages));
     const KEYS: u64 = 1_536;
@@ -2056,15 +1938,11 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
         (KEYS as usize) * 2,
         "2-level ordinary BTree::get must fetch exactly 2 pages per lookup (no duplicate leaf fetch)"
     );
-
-    // Absent & boundary keys also perform exactly 2 reads per lookup.
     pages.reads.store(0, AtomicOrdering::Relaxed);
     for absent in [1u64, 513, KEYS * 2 + 1, u64::MAX] {
         assert_eq!(tree.get(&absent.to_be_bytes()).expect("absent"), None);
     }
     assert_eq!(pages.reads.load(AtomicOrdering::Relaxed), 8);
-
-    // Read budget enforcement on oversized value stays exact.
     let small_budget = tree.get_with_budget(&0u64.to_be_bytes(), 16);
     assert!(matches!(
         small_budget,
@@ -2073,8 +1951,6 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
             ..
         })
     ));
-
-    // `cursor_seek` also avoids the duplicate leaf read on initial descent.
     pages.reads.store(0, AtomicOrdering::Relaxed);
     let _cursor = tree.cursor_seek(&500u64.to_be_bytes()).expect("seek");
     assert_eq!(
@@ -2082,8 +1958,6 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
         2,
         "2-level cursor_seek must fetch root + leaf once"
     );
-
-    // `SortedProbe::get` (via `leaf_for`) also avoids duplicate leaf reads.
     pages.reads.store(0, AtomicOrdering::Relaxed);
     {
         let mut probe = tree.sorted_probe();
@@ -2099,10 +1973,6 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
         2,
         "2-level SortedProbe::get must fetch root + leaf once"
     );
-
-    // 2. Verified (BLAKE3 page-proof) 2-level immutable tree:
-    // Reusing the verified leaf drops logical page fetches per lookup by 1
-    // while rejecting any tampered root or leaf page immediately.
     let v_pages = Arc::new(PublishingPages::default());
     let writer_tree = BTree::new_verified(Arc::clone(&v_pages)).expect("verified tree");
     writer_tree
@@ -2115,8 +1985,6 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
     let verified =
         BTree::with_verified_root(Arc::clone(&v_pages), v_root, v_proof).expect("open verified");
     assert_eq!(tree_depth(&v_pages, &verified), 2);
-
-    // Warm proof metadata across all leaves once, then measure exact page reads per point lookup.
     for k in 0..KEYS {
         assert_eq!(
             verified.get(&(k * 2).to_be_bytes()).expect("warm"),
@@ -2136,8 +2004,6 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
         (KEYS as usize) * 2,
         "2-level verified BTree::get must verify and read each leaf once (2 reads/lookup)"
     );
-
-    // Corrupting the root page in the underlying PageStore must still be rejected.
     {
         let mut guard = v_pages.pages.lock().expect("lock pages");
         let root_page = guard.get_mut(&v_root).expect("root exists");
@@ -2170,8 +2036,6 @@ fn b35a_last_key_and_sorted_probe_has_prefix() {
     let pages = Arc::new(PublishingPages::default());
     let tree = BTree::new(Arc::clone(&pages));
     assert_eq!(tree.last_key().expect("empty last_key"), None);
-
-    // Build a multi-level tree of 40-byte [32-byte digest || 8-byte entity_id] postings.
     let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for i in 1u64..=800 {
         let mut key = vec![0u8; 40];
@@ -2185,15 +2049,11 @@ fn b35a_last_key_and_sorted_probe_has_prefix() {
         tree.last_key().expect("multi-level last_key"),
         Some(entries.last().unwrap().0.clone())
     );
-
-    // Delete the highest key and confirm `last_key` reflects the new maximum.
     assert!(tree.delete(&entries.last().unwrap().0).expect("delete max"));
     assert_eq!(
         tree.last_key().expect("after delete last_key"),
         Some(entries[entries.len() - 2].0.clone())
     );
-
-    // SortedProbe::has_prefix across present, absent, and leaf-boundary prefixes.
     let mut probe = tree.sorted_probe();
     for i in 1u64..=800 {
         let mut absent = [0u8; 32];
@@ -2279,18 +2139,12 @@ fn m14_cursor_seek_and_first_leaf_next_zero_page_clones_on_verified_pager() {
         .expect("proof root");
     let verified =
         BTree::with_verified_root(Arc::clone(&pager), root_id, proof).expect("open verified");
-
-    // Warm all B-tree pages and proof metadata in `PageCache`.
     for k in 0..KEYS {
         assert_eq!(
             verified.get(&(k * 2).to_be_bytes()).expect("warm get"),
             Some(payload.clone())
         );
     }
-
-    // Measure `cursor_seek` + `cursor.next()` (the exact secondary hash-index
-    // point lookup access pattern) using this pager's isolated `cache_stats()`
-    // and prove ZERO 16 KiB `Page::clone` hits on every single seek+next lookup.
     let stats_before = pager.cache_stats();
     let borrowed_before = borrowed_page_stats_snapshot();
     for k in 0..512u64 {
@@ -2317,9 +2171,6 @@ fn m14_cursor_seek_and_first_leaf_next_zero_page_clones_on_verified_pager() {
         0,
         "cursor_seek + single-leaf next must perform 0 owned 16 KiB Page::clone hits on warm cache"
     );
-
-    // Also verify cross-leaf continuation after a zero-clone first-leaf `next()`
-    // returns the exact next key across every leaf boundary.
     for k in 0..512u64 {
         let key = (k * 4).to_be_bytes();
         let mut cursor = verified.cursor_seek(&key).expect("cursor_seek cross");
@@ -2390,8 +2241,6 @@ fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
         usize::MAX,
         ROWS,
     );
-
-    // Warm all pages and digests once.
     for id in 1..=ROWS {
         let entity = manager
             .try_get(EntityId::new(id), usize::MAX)

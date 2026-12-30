@@ -1,5 +1,3 @@
-//! Two transactions change the same row, and a checkpoint moves versions of it
-//! out of memory. No change may be lost without an error.
 use reddb_server::replication::ReplicationConfig;
 use reddb_server::runtime::mvcc::set_current_connection_id;
 use reddb_server::{RedDBOptions, RedDBRuntime};
@@ -9,8 +7,6 @@ const SECOND: u64 = 2;
 const SERVERS: [&str; 3] = ["default", "rows in memory", "primary"];
 const SAVES: [&str; 3] = ["never", "after the first COMMIT", "before the last COMMIT"];
 
-/// What two clients do to the row `[n, a, b] = [0, 0, 0]`, and what is left if
-/// only one of them is kept. A deleted row is `None`.
 struct Change {
     name: &'static str,
     first: &'static [&'static str],
@@ -101,7 +97,6 @@ fn on(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<(), String> {
     changed(runtime, client, sql).map(drop)
 }
 
-/// How many rows the client was told that it changed.
 fn changed(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<u64, String> {
     set_current_connection_id(client);
     let answer = runtime
@@ -110,7 +105,6 @@ fn changed(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<u64, String
     answer.map_err(|error| error.to_string().chars().take(100).collect())
 }
 
-/// `[n, a, b]` of every row with `id = 1`.
 fn left(runtime: &RedDBRuntime) -> Vec<Vec<String>> {
     set_current_connection_id(3);
     let answer = runtime
@@ -158,7 +152,6 @@ fn two_transactions_change_one_row(server: &str) {
     let mut wrong = 0;
     for kind in KINDS {
         for change in &CHANGES {
-            // `crossed`: both change the row before the first one commits.
             for crossed in [false, true] {
                 for save in SAVES {
                     let directory = tempfile::tempdir().expect("directory");
@@ -191,7 +184,6 @@ fn two_transactions_change_one_row(server: &str) {
                         second.as_ref().is_ok_and(|rows| *rows > 0) && second_end.is_ok(),
                     ];
                     let found = left(&runtime);
-                    // Both saw the row unchanged, so only one may stay.
                     let good = match kept {
                         [true, false] => found == rows(change.only_first),
                         [false, true] => found == rows(change.only_second),
@@ -229,8 +221,6 @@ fn the_second_writer_is_refused_on_a_primary() {
     two_transactions_change_one_row("primary");
 }
 
-/// A checkpoint and a cleanup, twice, with other changes in between: enough of
-/// them that the server forgets who changed which row.
 #[test]
 fn a_transaction_that_stays_open_still_knows_who_came_first() {
     for kind in KINDS {
@@ -263,7 +253,6 @@ fn a_transaction_that_stays_open_still_knows_who_came_first() {
                     ok(FIRST, "VACUUM t");
                 }
                 let case = format!("{}, {server}, many {many}", kind.0);
-                // Nobody else changed row 2.
                 ok(4, "UPDATE t SET a = 5 WHERE id = 2");
                 ok(4, "COMMIT");
                 let written = on(&runtime, SECOND, ADD);
@@ -282,8 +271,6 @@ fn a_transaction_that_stays_open_still_knows_who_came_first() {
     }
 }
 
-/// A third client marks the row on top of the second one and stays open, before
-/// or after the `COMMIT` of the first one.
 #[test]
 fn a_third_writer_hides_nobody() {
     for kind in KINDS {
@@ -340,7 +327,6 @@ fn a_third_writer_hides_nobody() {
                         assert_eq!(end.is_ok(), !between, "{case}: {end:?}");
                         let expected = rows(Some([0, if between { 10 } else { 20 }, 0]));
                         assert_eq!(left(&runtime), expected, "{case}");
-                        // The third one came last in both cases.
                         if third.is_ok() && third_ends.is_none() {
                             assert!(on(&runtime, 4, "COMMIT").is_err(), "{case}");
                             assert_eq!(left(&runtime), expected, "{case}, at the end");
@@ -352,7 +338,6 @@ fn a_third_writer_hides_nobody() {
     }
 }
 
-/// What must still be confirmed, with and without a checkpoint.
 #[test]
 fn who_did_not_come_second_is_not_refused() {
     for kind in KINDS {
@@ -365,7 +350,6 @@ fn who_did_not_come_second_is_not_refused() {
                         panic!("{}, {server}, {save}: {sql}: {error}", kind.0)
                     });
                 };
-                // The first writer takes back its change of the row.
                 for (undo, second, then) in [
                     ("ROLLBACK TO SAVEPOINT s", ADD, Some([1, 0, 0])),
                     ("ROLLBACK", ADD, Some([2, 0, 0])),
@@ -413,7 +397,6 @@ fn who_did_not_come_second_is_not_refused() {
                         );
                     }
                 }
-                // A message that came after BEGIN is for whoever takes it.
                 ok(3, "CREATE QUEUE jobs");
                 ok(SECOND, "BEGIN");
                 ok(SECOND, "SELECT n FROM t WHERE id = 1");
@@ -428,7 +411,6 @@ fn who_did_not_come_second_is_not_refused() {
     }
 }
 
-/// What a client that did not know of the TRUNCATE changed does not come back.
 #[test]
 fn a_truncated_table_stays_empty() {
     for server in SERVERS {
@@ -456,7 +438,6 @@ fn a_truncated_table_stays_empty() {
     }
 }
 
-/// A copy of the files is what a killed server leaves.
 #[test]
 fn a_start_after_a_kill_finds_one_version() {
     for kind in KINDS {
@@ -500,7 +481,6 @@ fn copy_files(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// COMMIT knows the answer without reading the rows it changed.
 #[test]
 fn a_commit_reads_no_page_of_its_rows() {
     use reddb_engine::storage::scan_metrics;
@@ -509,7 +489,6 @@ fn a_commit_reads_no_page_of_its_rows() {
         .and_then(|count| count.parse().ok())
         .unwrap_or(10_000);
     for server in SERVERS {
-        // A primary has a limit for the changes of one transaction.
         let count = if server == "primary" {
             count.min(10_000)
         } else {
@@ -585,10 +564,6 @@ fn a_rollback_after_a_checkpoint_undoes_the_change() {
     assert_eq!(wrong, 0);
 }
 
-/// The second client reads, the first one changes two rows together and
-/// commits, a checkpoint runs, and the second one goes on. `BEGIN` alone and
-/// everything above READ COMMITTED promise one picture for the whole
-/// transaction, and every level refuses the second writer of a row.
 #[test]
 fn what_a_transaction_reads_after_a_checkpoint() {
     let mut wrong = 0;

@@ -55,8 +55,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Finds a path with the fewest edges from both ends. The result reports
-    /// the BFS algorithm family through [`RuntimeGraphPathResult::algorithm`].
     pub fn graph_bidirectional_shortest_path(
         &self,
         source: &str,

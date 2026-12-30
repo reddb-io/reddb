@@ -1,22 +1,11 @@
-//! MVCC-correct table-row DML target selection.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
-
 fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert_eq!(result.result.records.len(), 1, "{sql}");
     match result.result.records[0].get(column) {
         Some(Value::Integer(value)) => *value,
@@ -26,11 +15,7 @@ fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-        .result
-        .records
-        .len()
+    rt.exec(sql).result.records.len()
 }
 
 #[test]
@@ -65,9 +50,7 @@ fn snapshot_update_targets_the_same_indexed_row_version_select_sees() {
         single_i64(&rt, "SELECT v FROM mvcc_dml_update WHERE id = 1", "v"),
         10
     );
-    let updated = rt
-        .execute_query("UPDATE mvcc_dml_update SET touched = 1 WHERE id = 1")
-        .expect("snapshot update");
+    let updated = rt.exec("UPDATE mvcc_dml_update SET touched = 1 WHERE id = 1");
     assert_eq!(updated.affected_rows, 1);
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_dml_update WHERE id = 1", "v"),
@@ -105,9 +88,7 @@ fn snapshot_delete_targets_the_same_indexed_row_version_select_sees() {
         single_i64(&rt, "SELECT v FROM mvcc_dml_delete WHERE id = 1", "v"),
         10
     );
-    let deleted = rt
-        .execute_query("DELETE FROM mvcc_dml_delete WHERE id = 1")
-        .expect("snapshot delete");
+    let deleted = rt.exec("DELETE FROM mvcc_dml_delete WHERE id = 1");
     assert_eq!(deleted.affected_rows, 1);
     assert_eq!(
         row_count(&rt, "SELECT v FROM mvcc_dml_delete WHERE id = 1"),

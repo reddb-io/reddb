@@ -22,13 +22,17 @@ fn fixture(result_limit: Option<usize>) -> RedDBRuntime {
         "CREATE INDEX admission_age ON admission (age) USING BTREE",
         "CREATE INDEX admission_city_age ON admission (city, age) USING BTREE",
     ] {
-        runtime.execute_query(sql).unwrap();
+        runtime.exec(sql);
     }
     for id in 1..=3 {
-        runtime.execute_query_with_params(
+        runtime.exec_params(
             "INSERT INTO admission (id, age, city, score, payload) VALUES ($1, 30, 'NYC', $2, $3)",
-            &[Value::Integer(id), Value::Float(id as f64 * 10.0), Value::text("x".repeat(64 * 1024))],
-        ).unwrap();
+            &[
+                Value::Integer(id),
+                Value::Float(id as f64 * 10.0),
+                Value::text("x".repeat(64 * 1024)),
+            ],
+        );
     }
     runtime
 }
@@ -119,8 +123,6 @@ fn all_direct_shapes_refuse_under_pressure_then_retry_without_changing_results()
 
 #[test]
 fn direct_shapes_discard_accepted_prefix_when_result_limit_is_exceeded() {
-    // One row fits. Multirow scans must discard their accepted prefix; the
-    // ordered path must also release all individually encoded row owners.
     let runtime = fixture(Some(80 * 1024));
     for sql in QUERIES.iter().filter(|sql| !sql.contains("id = 2")) {
         let response = try_handle_query_binary_direct(&runtime, sql).expect(sql);

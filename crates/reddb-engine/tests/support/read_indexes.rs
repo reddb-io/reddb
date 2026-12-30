@@ -1,4 +1,3 @@
-//! Resident read-index and cache behavior, shared by native and WASM hosts.
 use reddb_engine::storage::context_index::{ContextIndex, ContextSearchHit};
 use reddb_engine::storage::entity::{EntityData, EntityId, RowData, UnifiedEntity};
 use reddb_engine::storage::entity_cache::EntityCache;
@@ -126,7 +125,7 @@ fn replacement_and_scope() {
 }
 
 fn cache_invalidation() {
-    let cache = EntityCache::with_capacity(32); // Two entries in each of 16 native shards.
+    let cache = EntityCache::with_capacity(32);
     assert_eq!(cache.hit_rate(), None);
     for id in [1, 17] {
         cache.insert(

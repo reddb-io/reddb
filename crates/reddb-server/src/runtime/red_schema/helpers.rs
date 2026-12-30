@@ -1,13 +1,3 @@
-//! Shared helpers for the `red_schema` virtual-table family.
-//!
-//! Extracted from the `red_schema` dispatcher (issue #1640). Holds the
-//! value-coercion helpers (`json_value`, `timestamp_ms_value`,
-//! `value_as_ms`), the catalog name mappers (`ref_kind_name`,
-//! `collection_model_name`, `schema_mode_name`, `distance_metric_name`),
-//! the collection visibility/tenant/internal helpers shared by every
-//! family submodule, and the case-insensitive SQL string utilities used
-//! by the dispatcher's rewrite/detect logic.
-
 use super::*;
 
 pub(super) fn timestamp_ms_value(value: u128) -> Value {
@@ -99,17 +89,12 @@ pub(in crate::runtime) fn collection_tenant(
     }
 }
 
-/// No collection is called `red.`.
 pub(in crate::runtime) const CREATOR_KEYS: &str = "collection_tenants.red.created.";
 
-/// Which collection the owner of a name belongs to: the time in its contract,
-/// which replicas have too, and the tenant.
 pub(in crate::runtime) fn creator_key(collection: &str) -> String {
     format!("{CREATOR_KEYS}{collection}")
 }
 
-/// The tenant that created `collection`: `None` without a record, and
-/// `Some(None)` when the record belongs to another collection with this name.
 pub(in crate::runtime) fn collection_creator(
     db: &crate::storage::RedDB,
     collection: &str,
@@ -126,7 +111,6 @@ pub(in crate::runtime) fn collection_creator(
         Ok(_) => {}
         Err(_) => return Some(None),
     }
-    // Up to v1.62.24 there is only the name of the tenant.
     let entry = match store.try_get_config_entity(&format!("collection_tenants.{collection}")) {
         Ok(entry) => entry?,
         Err(_) => return Some(None),
@@ -137,8 +121,6 @@ pub(in crate::runtime) fn collection_creator(
     Some(recorded_with(entry.created_at, created_at).then(|| tenant.to_string()))
 }
 
-/// The tenant in a record of `set_collection_tenant`, if it belongs to the
-/// collection of this time. `0` stands for an owner that isn't certain.
 fn creator_in(record: &str, created_at: u128) -> Option<String> {
     let (time, tenant) = record.split_once(' ')?;
     (created_at != 0 && time.parse() == Ok(created_at)).then(|| tenant.to_string())
@@ -156,9 +138,6 @@ fn a_record_counts_only_with_the_time_of_the_collection() {
     }
 }
 
-/// `CREATE` stored the owner right after the collection. Two seconds before
-/// allow for the clocks of a primary and a replica, a minute after it for a
-/// slow disk. A collection without a time has no certain owner.
 fn recorded_with(entry_unix_secs: u64, created_unix_ms: u128) -> bool {
     let (entry, created) = (u128::from(entry_unix_secs), created_unix_ms / 1_000);
     created > 0 && entry + 2 >= created && entry <= created + 60
@@ -179,8 +158,6 @@ fn an_owner_of_another_time_does_not_count() {
     }
 }
 
-/// Stores which tenant created `collection` at `created_at`. `None` takes away
-/// an earlier owner, who may have dropped a collection with the same name.
 pub(crate) fn set_collection_tenant(
     store: &crate::storage::unified::UnifiedStore,
     collection: &str,
@@ -200,9 +177,6 @@ pub(crate) fn set_collection_tenant(
     Ok(())
 }
 
-/// The tenant that a collection created now belongs to. None owns what the
-/// server keeps for itself while it works for a tenant, or the KV collection
-/// that every key without a collection goes to.
 pub(crate) fn tenant_of_new_collection(collection: &str) -> Option<String> {
     let shared = crate::runtime::impl_ddl::is_system_schema_name(collection)
         || collection == crate::runtime::impl_kv::KV_DEFAULT_COLLECTION;
@@ -222,7 +196,6 @@ pub(super) fn row_text(
     }
 }
 
-/// The entities that `filter` accepts, also those that are only on disk.
 pub(super) fn stored_entities(
     manager: &crate::storage::unified::manager::SegmentManager,
     filter: impl Fn(&UnifiedEntity) -> bool,

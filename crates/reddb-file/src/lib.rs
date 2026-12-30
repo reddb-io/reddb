@@ -1,24 +1,7 @@
-//! RedDB file artifact layer.
-//!
-//! This crate owns RedDB's file-level contracts: embedded single-file `.rdb`,
-//! serverless boot artifacts, and primary-replica file/WAL planning. Runtime,
-//! SQL, and storage-engine payload semantics stay in `reddb-server`; this crate
-//! works with bytes, offsets, locks, checkpoints, manifests, and recovery rules.
-
 #![allow(clippy::unwrap_used)]
-// Legacy allow for the too_many_lines ratchet (PRD #1252): this crate has
-// pre-existing functions over the 120-line threshold. The lint bites on
-// new/changed code; remove this once the existing functions are split up.
 #![allow(clippy::too_many_lines)]
-// Legacy allow for the cast_possible_truncation ratchet (PRD #1252): this
-// crate has pre-existing truncating `as` casts on lengths/offsets. The lint
-// bites on new/changed code; remove this once those casts become explicit
-// checked conversions.
 #![allow(clippy::cast_possible_truncation)]
 
-// The MCU feature set does not carry the deterministic host-simulation
-// context. Keep crash hooks compilable and inert instead of pulling that
-// machinery into constrained builds.
 #[cfg(not(feature = "full"))]
 #[macro_export]
 macro_rules! buggify {

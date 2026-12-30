@@ -1,15 +1,5 @@
-//! Public value types — kept dependency-free on purpose so that
-//! `reddb-client` does not force a serde version on consumers.
-//!
-//! Users that want to plug serde in can implement their own
-//! conversions on top of these types. They mirror the JSON-RPC
-//! shapes documented in `PLAN_DRIVERS.md`.
-
 use std::fmt;
 
-/// A small, hand-rolled JSON value used for `insert` / `bulk_insert`
-/// payloads. We intentionally do not depend on `serde_json` so that
-/// downstream crates can pick their own serde major version.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonValue {
     Null,
@@ -75,7 +65,6 @@ fn write_json(value: &JsonValue, out: &mut String) {
                 .write_compact_to(out)
                 .expect("finite number written to String");
         }
-        // Preserve invalid input until the fallible parameter boundary rejects it.
         JsonValue::Number(n) => out.push_str(&n.to_string()),
         JsonValue::String(s) => {
             reddb_types::serde_json::write_quoted_string(out, s).expect("write to String");
@@ -105,8 +94,6 @@ fn write_json(value: &JsonValue, out: &mut String) {
     }
 }
 
-/// A scalar value as it comes out of a query. Mirrors the JSON-RPC
-/// row shape but with native Rust types.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValueOut {
     Null,
@@ -128,8 +115,6 @@ impl fmt::Display for ValueOut {
     }
 }
 
-/// Shape returned by [`crate::Reddb::query`]. Field order matches
-/// the JSON-RPC protocol so cross-language tests are trivial.
 #[derive(Debug, Clone)]
 pub struct QueryResult {
     pub statement: String,
@@ -211,8 +196,6 @@ pub struct KvWatchEvent {
 }
 
 impl QueryResult {
-    /// Build a `QueryResult` from the JSON envelope the server
-    /// emits in a `Result` frame.
     pub fn from_envelope(value: serde_json::Value) -> Self {
         let Some(obj) = value.as_object() else {
             return Self {
@@ -235,8 +218,6 @@ impl QueryResult {
                 }
             })
             .and_then(|v| v.as_str())
-            // Canonical SELECT envelopes omit statement_type; their statement
-            // field describes the result model (e.g. "table"), not the verb.
             .unwrap_or(if canonical_query { "select" } else { "" })
             .to_string();
         let affected = obj
@@ -306,12 +287,8 @@ fn parse_record(record: &serde_json::Value, columns: &[String]) -> Vec<(String, 
         .collect()
 }
 
-/// The largest whole number up to which a JSON number is exact in every client.
 const MAX_JSON_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
-/// A number that the server writes as an object of one text, because a JSON
-/// number can't hold it. It does so only when it has to: `{"$int":"5"}` is a
-/// document of the user.
 fn exact_number(value: &serde_json::Value) -> Option<ValueOut> {
     let object = value.as_object().filter(|object| object.len() == 1)?;
     let (form, text) = object.iter().next()?;
@@ -341,8 +318,6 @@ fn exact_number(value: &serde_json::Value) -> Option<ValueOut> {
     }
 }
 
-/// A list with its exact numbers as plain ones. The server writes no such forms
-/// inside a document, so what looks like one there belongs to the user.
 fn plain_list(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Array(items) => items.iter().map(plain_list).collect(),
@@ -381,18 +356,14 @@ pub(crate) fn json_to_value_out(value: &serde_json::Value) -> ValueOut {
 #[derive(Debug, Clone)]
 pub struct InsertResult {
     pub affected: u64,
-    /// Present when the engine surfaces an inserted RedDB ID.
     pub rid: Option<String>,
-    /// Legacy alias for `rid`.
     pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulkInsertResult {
     pub affected: u64,
-    /// Present when the engine surfaces inserted RedDB IDs for the batch.
     pub rids: Vec<String>,
-    /// Legacy alias for `rids`.
     pub ids: Vec<String>,
 }
 
@@ -401,7 +372,6 @@ mod query_envelope_tests {
     use super::{json_to_value_out, QueryResult, ValueOut};
     use serde_json::json;
 
-    /// B-1168: a program got `{"$int":"9007199254740993"}` as a text.
     #[test]
     fn numbers_that_json_cannot_hold_are_numbers() {
         let text = |text: &str| ValueOut::String(text.to_string());

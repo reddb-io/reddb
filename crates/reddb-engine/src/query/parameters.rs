@@ -1,11 +1,3 @@
-//! User-supplied positional parameter binding for `$N` placeholders.
-//!
-//! Tracer-bullet half of issue #353. The parser emits `Expr::Parameter`
-//! nodes when it sees `$N`; this module validates that the indices form
-//! a contiguous 0-based range and substitutes the user-provided values
-//! into the AST. Type validation is delegated to the existing engine
-//! type checker, which runs on the substituted literals downstream.
-
 use crate::query::planning::shape::bind_user_param_query;
 use reddb_rql::ast::{
     Expr, HybridQuery, JoinQuery, QueryExpr, SearchCommand, Span, VectorQuery, VectorSource,
@@ -15,29 +7,14 @@ use reddb_rql::sql_lowering::{constant_value, expr_to_filter};
 use reddb_types::vector_metadata::{MetadataFilter, MetadataValue};
 use reddb_types::Value;
 
-/// One parameter placeholder found in the parsed query AST.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParameterRef {
-    /// Zero-based index into the caller-supplied parameter slice.
     pub index: usize,
-    /// Source span of the placeholder token.
     pub span: Span,
 }
 
-/// Recursively check whether `expr` contains any `Expr::Parameter` node.
-/// Used by the INSERT parser to know when to defer literal folding to
-/// the user_params binder.
-///
-/// The implementation moved with the parser family into `reddb-io-rql`
-/// (#1103, ADR 0053) — it is pure `Expr`-tree walking and depends only on
-/// the AST that already lives in the crate. This re-export keeps the
-/// historical `storage::query::user_params::expr_contains_parameter` path
-/// resolving for the binder's call-sites.
 pub use reddb_rql::sql_lowering::expr_contains_parameter;
 
-/// Substitute every `Expr::Parameter { index }` in `expr` with
-/// `Expr::Literal { value: params[index] }`. Used by INSERT binding,
-/// which must hand a fully literal AST to `fold_expr_to_value`.
 fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserParamError> {
     match expr {
         Expr::Parameter { index, span } => {
@@ -146,11 +123,6 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
             query.query = Box::new(bind_available_parameters(&query.query, params)?);
             Ok(Expr::Subquery { query, span })
         }
-        // Window function calls don't appear in INSERT VALUES contexts
-        // (the only path that drives substitute_params_in_expr), but
-        // forward parameter substitution into the args / partition /
-        // order keys so this stays correct if a future caller routes
-        // window-bearing expressions through here.
         Expr::WindowFunctionCall {
             name,
             args,
@@ -191,25 +163,17 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
     }
 }
 
-/// Errors surfaced when binding fails. The wire layer turns these into
-/// `QUERY_ERROR` / `INVALID_PARAMS` responses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserParamError {
-    /// Caller supplied fewer or more values than the SQL references.
-    /// `expected` is the highest `$N` index in the SQL (so a SQL using
-    /// `$1` and `$3` reports `expected = 3`).
-    Arity { expected: usize, got: usize },
-    /// SQL uses `$1` and `$3` but not `$2` — placeholder indices must
-    /// be a contiguous run starting from 1.
-    Gap { missing: usize, max: usize },
-    /// The runtime accepts only `QueryExpr` variants supported by the
-    /// shape binder (Table / Join / Graph / Path / Vector / Hybrid).
-    /// Other shapes (DDL, KV ops, etc.) cannot carry placeholders in
-    /// the tracer-bullet scope.
+    Arity {
+        expected: usize,
+        got: usize,
+    },
+    Gap {
+        missing: usize,
+        max: usize,
+    },
     UnsupportedShape,
-    /// A parameter was supplied in a slot that requires a specific type
-    /// (e.g. a vector slot received a string). `slot` describes the
-    /// context, `got` describes the user-supplied value's variant.
     TypeMismatch {
         slot: &'static str,
         got: &'static str,
@@ -240,10 +204,8 @@ impl std::fmt::Display for UserParamError {
 
 impl std::error::Error for UserParamError {}
 
-/// Public bind error alias matching the parameter-contract ADR wording.
 pub type BindError = UserParamError;
 
-/// Walk `expr`, collecting parameter placeholders that carry source spans.
 pub fn scan_parameters(expr: &QueryExpr) -> Vec<ParameterRef> {
     let mut out = Vec::new();
     visit_query_expr(expr, &mut |e| match e {
@@ -257,9 +219,6 @@ pub fn scan_parameters(expr: &QueryExpr) -> Vec<ParameterRef> {
     out
 }
 
-/// Walk `expr`, collect every `Expr::Parameter { index }` encountered.
-/// Also picks up parameter slots that live outside the `Expr` tree —
-/// today only the vector slot of `SEARCH SIMILAR $N` (see #355).
 pub fn collect_indices(expr: &QueryExpr) -> Vec<usize> {
     let mut out: Vec<usize> = scan_parameters(expr)
         .into_iter()
@@ -269,13 +228,6 @@ pub fn collect_indices(expr: &QueryExpr) -> Vec<usize> {
     out
 }
 
-/// Parameter slots that live on AST nodes outside the `Expr` tree
-/// (e.g. `SearchCommand::Similar { vector_param }`).
-//
-// `clippy::collapsible_match` would have us fold each `if let Some(idx) =
-// limit_param` into the outer pattern. With 10+ near-identical SearchCommand
-// variants, the collapsed form doubles the match arm count and obscures the
-// shared shape. Keep the two-level form for symmetry.
 #[allow(clippy::collapsible_match)]
 fn collect_non_expr_indices(expr: &QueryExpr, out: &mut Vec<usize>) {
     visit_query_expr(expr, &mut |part| {
@@ -394,8 +346,6 @@ fn collect_vector_indices(query: &VectorQuery, out: &mut Vec<usize>) {
     }
 }
 
-/// Validate that the indices used by the SQL match the caller's
-/// supplied params (contiguous from 0, length match).
 pub fn validate(indices: &[usize], param_count: usize) -> Result<(), UserParamError> {
     let max_used = indices.iter().copied().max();
 
@@ -429,15 +379,12 @@ pub fn validate(indices: &[usize], param_count: usize) -> Result<(), UserParamEr
     Ok(())
 }
 
-/// One-shot helper: validate arity/gaps then substitute the values.
 pub fn bind(expr: &QueryExpr, params: &[Value]) -> Result<QueryExpr, UserParamError> {
     let indices = collect_indices(expr);
     validate(&indices, params.len())?;
     bind_validated_parameters(expr, params, !indices.is_empty())
 }
 
-/// Bind a parsed template before it can be planned or executed. The AST and
-/// its vector operands share one positional namespace, including in joins.
 pub fn bind_with_vectors(
     expr: &QueryExpr,
     vectors: &VectorBindings,
@@ -459,7 +406,6 @@ pub fn bind_with_vectors(
     Ok(bound)
 }
 
-/// Visit in parser order, finishing a source before the enclosing search.
 fn fill_searches(
     expr: &mut QueryExpr,
     searches: &mut std::slice::Iter<'_, VectorParameters>,
@@ -484,8 +430,6 @@ fn fill_searches(
     fill_vector_parameters(vector, slots, params)
 }
 
-/// The local executor owns the parsed AST. Validate even with no supplied
-/// parameters, then keep its rows instead of cloning the entire statement.
 pub(super) fn bind_owned(expr: QueryExpr, params: &[Value]) -> Result<QueryExpr, UserParamError> {
     if !params.is_empty() {
         return bind(&expr, params);
@@ -494,8 +438,6 @@ pub(super) fn bind_owned(expr: QueryExpr, params: &[Value]) -> Result<QueryExpr,
     Ok(expr)
 }
 
-/// A stored-function statement may use only a subset of its function's arguments.
-/// The function signature owns arity; individual references still need bounds checks.
 #[doc(hidden)]
 pub fn bind_available_parameters(
     expr: &QueryExpr,
@@ -560,10 +502,6 @@ fn bind_validated_parameters(
             ..hybrid.clone()
         }));
     }
-
-    // SEARCH SIMILAR $N has its parameter slot outside the `Expr`
-    // tree — handle it here rather than threading the binds through
-    // the planner's shape binder, which only knows about `Expr` slots.
     if let QueryExpr::SearchCommand(SearchCommand::Similar {
         vector,
         text,
@@ -1217,9 +1155,6 @@ fn bind_validated_parameters(
         bound.question_param = None;
         return Ok(QueryExpr::Ask(bound));
     }
-
-    // SELECT LIMIT / OFFSET $N — the planner's Expr-tree binder doesn't
-    // see these slots (they live on TableQuery, not inside any Expr).
     if let QueryExpr::Join(join) = expr {
         let expr = QueryExpr::Join(bind_joined_vector_searches(join, params)?);
         let Some(QueryExpr::Join(mut bound)) = bind_user_param_query(&expr, params) else {
@@ -1249,8 +1184,6 @@ fn bind_validated_parameters(
         }
         return Ok(QueryExpr::Join(bound));
     }
-    // Run the Expr-tree bind first, then substitute the non-Expr slots
-    // post-hoc. Mirrors the SearchCommand::Similar pattern above.
     if let QueryExpr::Table(table) = expr {
         if table.limit_param.is_some() || table.offset_param.is_some() {
             let bound_inner =
@@ -1316,8 +1249,6 @@ fn bind_validated_parameters(
     bind_user_param_query(expr, params).ok_or(UserParamError::UnsupportedShape)
 }
 
-/// The binder of joins only knows the parameters inside expressions, so the
-/// vector searches of a join get their values first.
 fn bind_joined_vector_searches(
     join: &JoinQuery,
     params: &[Value],
@@ -1333,7 +1264,6 @@ fn bind_joined_vector_searches(
     Ok(bound)
 }
 
-/// Put the given values in the places of a vector search that parameters fill.
 fn bind_vector_subquery(
     query: &VectorQuery,
     params: &[Value],
@@ -1402,8 +1332,6 @@ fn fill_vector_parameters(
     Ok(())
 }
 
-/// `next` counts the values from the left, as the parser did. `slots` are the
-/// ones that are still to be filled.
 fn bind_filter_parameters(
     filter: &mut MetadataFilter,
     next: &mut usize,
@@ -1469,15 +1397,12 @@ fn bind_filter_parameters(
     Ok(())
 }
 
-/// The same kinds of values that can be written in the text. `NULL` is not one
-/// of them: `<> NULL` would find every vector.
 fn filter_parameter_value(value: &Value) -> Result<MetadataValue, UserParamError> {
     Ok(match value {
         Value::Text(text) => MetadataValue::String(text.to_string()),
         Value::Integer(n) | Value::BigInt(n) => MetadataValue::Integer(*n),
         Value::UnsignedInteger(n) if i64::try_from(*n).is_ok() => MetadataValue::Integer(*n as i64),
         Value::Float(n) => MetadataValue::Float(*n),
-        // JSON sends a number with many digits so. In the text it is a float.
         Value::DecimalText(n) if n.parse::<f64>().is_ok() => {
             MetadataValue::Float(n.parse().unwrap_or_default())
         }
@@ -1491,12 +1416,10 @@ fn filter_parameter_value(value: &Value) -> Result<MetadataValue, UserParamError
     })
 }
 
-/// One-shot helper matching the parameter-contract ADR wording.
 pub fn bind_parameters(expr: &QueryExpr, params: &[Value]) -> Result<QueryExpr, BindError> {
     bind(expr, params)
 }
 
-/// JSON clients can write a count as `10.0`, which arrives as a float.
 fn whole_number(value: &Value) -> Value {
     match value {
         Value::Float(n) if n.fract() == 0.0 && n.abs() <= (1u64 << f64::MANTISSA_DIGITS) as f64 => {
@@ -1554,7 +1477,6 @@ fn visit_projection_parameters<F: FnMut(&Expr)>(
     }
 }
 
-/// Visit the expressions carrying input parameters, including nested calls.
 pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
     match expr {
         QueryExpr::CreateTable(table) => {
@@ -1702,7 +1624,6 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                 visit_expr(e, visit);
             }
         }
-        // Vector / Graph / Path: parameter slots in #355 / later issues.
         _ => {}
     }
 }
@@ -1778,7 +1699,6 @@ mod tests {
 
     #[test]
     fn validate_gap() {
-        // $1 and $3 used, but not $2.
         let err = validate(&[0, 2], 3).unwrap_err();
         assert!(matches!(err, UserParamError::Gap { missing: 2, .. }));
     }
@@ -1877,8 +1797,6 @@ mod tests {
 
     #[test]
     fn bind_search_similar_vector_param() {
-        // Tracer for #355: `SEARCH SIMILAR $1 COLLECTION embeddings`
-        // binds the supplied `Value::Vector` into the vector slot.
         let q = parse("SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5");
         let bound = bind(&q, &[Value::Vector(vec![0.1, 0.2, 0.3])]).unwrap();
         let QueryExpr::SearchCommand(SearchCommand::Similar {
@@ -1958,7 +1876,6 @@ mod tests {
         }
     }
 
-    /// The two texts have different lengths, so their positions differ.
     fn strip_spans(debug: &str) -> String {
         let mut out = String::new();
         let mut rest = debug;
@@ -2048,14 +1965,12 @@ mod tests {
             assert!(error.contains(message), "{sql}: {error}");
         }
         assert!(parse_multi("VECTOR SEARCH v SIMILAR TO $1 WHERE a = ?").is_err());
-        // Only the last filter counts, so $1 has no place.
         let twice = parse("VECTOR SEARCH v SIMILAR TO [0.5] WHERE a = $1 WHERE b = 2");
         assert_eq!(collect_indices(&twice), Vec::<usize>::new());
     }
 
     #[test]
     fn bind_search_similar_limit_param() {
-        // Issue #361: `LIMIT $N` binds an integer parameter.
         let q = parse("SEARCH SIMILAR [0.1, 0.2] COLLECTION embeddings LIMIT $1");
         let bound = bind(&q, &[Value::Integer(25)]).unwrap();
         let QueryExpr::SearchCommand(SearchCommand::Similar {
@@ -2211,12 +2126,6 @@ mod tests {
         ));
     }
 
-    // Note: `?` placeholder at LIMIT/MIN_SCORE is correctly handled by
-    // `parse_param_slot`, but `parse_multi` routes any `?`-bearing input
-    // to the SPARQL frontend (see modes::detect). Exercising `?` for
-    // non-Expr slots will land alongside the SPARQL detector tightening
-    // tracked separately. The Dollar path covers the same code below.
-
     #[test]
     fn bind_search_similar_rejects_non_vector_param() {
         let q = parse("SEARCH SIMILAR $1 COLLECTION embeddings");
@@ -2286,7 +2195,6 @@ mod tests {
 
     #[test]
     fn bind_search_hybrid_limit_param() {
-        // Issue #361: `SEARCH HYBRID ... LIMIT $N` binds integer parameter.
         let q = parse("SEARCH HYBRID SIMILAR [0.1, 0.2] TEXT 'q' COLLECTION svc LIMIT $1");
         let bound = bind(&q, &[Value::Integer(30)]).unwrap();
         let QueryExpr::SearchCommand(SearchCommand::Hybrid {
@@ -2301,7 +2209,6 @@ mod tests {
 
     #[test]
     fn bind_search_hybrid_k_param() {
-        // `K $N` is an alias for LIMIT in HYBRID.
         let q = parse("SEARCH HYBRID TEXT 'q' COLLECTION svc K $1");
         let bound = bind(&q, &[Value::Integer(7)]).unwrap();
         let QueryExpr::SearchCommand(SearchCommand::Hybrid {
@@ -2345,7 +2252,6 @@ mod tests {
 
     #[test]
     fn bind_search_spatial_nearest_k_param() {
-        // Issue #361: `SEARCH SPATIAL NEAREST ... K $N` binds an integer.
         let q =
             parse("SEARCH SPATIAL NEAREST 40.7128 74.0060 K $1 COLLECTION sites COLUMN location");
         let bound = bind(&q, &[Value::Integer(7)]).unwrap();
@@ -2443,7 +2349,6 @@ mod tests {
 
     #[test]
     fn bind_search_text_limit_param() {
-        // Issue #361: `SEARCH TEXT ... LIMIT $N` binds an integer.
         let q = parse("SEARCH TEXT 'hello' COLLECTION docs LIMIT $1");
         let bound = bind(&q, &[Value::Integer(15)]).unwrap();
         let QueryExpr::SearchCommand(SearchCommand::Text {
@@ -2484,7 +2389,6 @@ mod tests {
 
     #[test]
     fn bind_search_multimodal_limit_param() {
-        // Issue #361: `SEARCH MULTIMODAL ... LIMIT $N` binds an integer.
         let q = parse("SEARCH MULTIMODAL 'user:123' COLLECTION people LIMIT $1");
         let bound = bind(&q, &[Value::Integer(40)]).unwrap();
         let QueryExpr::SearchCommand(SearchCommand::Multimodal {
@@ -2525,7 +2429,6 @@ mod tests {
 
     #[test]
     fn bind_search_index_limit_param() {
-        // Issue #361: `SEARCH INDEX ... LIMIT $N` binds an integer.
         let q = parse("SEARCH INDEX cpf VALUE '000.000.000-00' COLLECTION people LIMIT $1");
         let bound = bind(&q, &[Value::Integer(50)]).unwrap();
         let QueryExpr::SearchCommand(SearchCommand::Index {
@@ -2566,7 +2469,6 @@ mod tests {
 
     #[test]
     fn bind_search_context_limit_param() {
-        // Issue #361: `SEARCH CONTEXT ... LIMIT $N` binds an integer.
         let q = parse("SEARCH CONTEXT 'hello' COLLECTION docs LIMIT $1");
         let bound = bind(&q, &[Value::Integer(60)]).unwrap();
         let QueryExpr::SearchCommand(SearchCommand::Context {
@@ -2607,7 +2509,6 @@ mod tests {
 
     #[test]
     fn bind_search_spatial_radius_limit_param() {
-        // Issue #361: `SEARCH SPATIAL RADIUS ... LIMIT $N` binds an integer.
         let q = parse(
             "SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT $1",
         );
@@ -2654,7 +2555,6 @@ mod tests {
 
     #[test]
     fn bind_search_spatial_bbox_limit_param() {
-        // Issue #361: `SEARCH SPATIAL BBOX ... LIMIT $N` binds an integer.
         let q =
             parse("SEARCH SPATIAL BBOX 0.0 0.0 1.0 1.0 COLLECTION sites COLUMN location LIMIT $1");
         let bound = bind(&q, &[Value::Integer(50)]).unwrap();
@@ -2698,8 +2598,6 @@ mod tests {
 
     #[test]
     fn bind_search_similar_text_param() {
-        // Issue #361: `SEARCH SIMILAR TEXT $N` binds a Value::Text into
-        // the text slot. The embedding pipeline reads `text` downstream.
         let q = parse("SEARCH SIMILAR TEXT $1 COLLECTION docs LIMIT 5 USING openai");
         let bound = bind(&q, &[Value::text("find vulnerabilities")]).unwrap();
         let QueryExpr::SearchCommand(SearchCommand::Similar {
@@ -2740,8 +2638,6 @@ mod tests {
 
     #[test]
     fn bind_search_similar_text_with_limit_param() {
-        // TEXT $1 + LIMIT $2 — verify both non-Expr param slots bind
-        // together without cross-talk.
         let q = parse("SEARCH SIMILAR TEXT $1 COLLECTION docs LIMIT $2");
         let bound = bind(&q, &[Value::text("hello"), Value::Integer(11)]).unwrap();
         let QueryExpr::SearchCommand(SearchCommand::Similar {
@@ -2762,8 +2658,6 @@ mod tests {
 
     #[test]
     fn bind_insert_values_with_vector_param() {
-        // Issue #355 INSERT half: $1 in VALUES is bound to a Value::Vector
-        // and surfaces in both `value_exprs` (as a Literal) and `values`.
         let q = parse("INSERT INTO embeddings (dense, content) VALUES ($1, $2)");
         let vec = Value::Vector(vec![0.1, 0.2, 0.3]);
         let bound = bind(&q, &[vec.clone(), Value::text("doc text")]).unwrap();
@@ -2776,7 +2670,6 @@ mod tests {
             matches!(insert.values[0][0], Value::Vector(ref v) if v == &vec![0.1f32, 0.2, 0.3])
         );
         assert!(matches!(insert.values[0][1], Value::Text(ref s) if s.as_ref() == "doc text"));
-        // value_exprs row 0 col 0 is now a Literal carrying the vector.
         let row0 = &insert.value_exprs[0];
         assert!(matches!(
             &row0[0],
@@ -2906,7 +2799,6 @@ mod tests {
         assert_eq!(t.offset, Some(20));
         assert_eq!(t.limit_param, None);
         assert_eq!(t.offset_param, None);
-        // WHERE id = $1 → Expr-tree bind also ran.
         assert!(t.where_expr.is_some());
     }
 

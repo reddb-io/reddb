@@ -1,8 +1,3 @@
-//! IAM / GRANT / user / policy statement-execution family extracted
-//! from `impl_core` (issue #1623, PRD #1619). Behaviour-preserving
-//! move: these methods consume the policy-column helpers that live in
-//! [`super::policy_columns`]. The central dispatch in
-//! [`super::super::impl_core`] calls the (unchanged) `pub(crate)` methods.
 use super::super::execution_context::{
     caller_account, current_auth_identity, current_auth_principal, current_tenant,
 };
@@ -26,16 +21,12 @@ impl RedDBRuntime {
             .read()
             .clone()
             .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
-
-        // Granter identity + role.
         let (gname, grole) = current_auth_identity().ok_or_else(|| {
             RedDBError::Query("GRANT requires an authenticated principal".to_string())
         })?;
         let tenant = current_tenant();
         let granter = caller_account(&gname);
         let granter_role = grole;
-
-        // Build the action set.
         let mut actions: Vec<Action> = Vec::new();
         if stmt.all {
             actions.push(Action::All);
@@ -47,16 +38,11 @@ impl RedDBRuntime {
                 actions.push(a);
             }
         }
-
-        // Only `UNMASK` is decided per column. Any other privilege would be
-        // granted for the whole table, more than the statement asks for.
         if stmt.columns.is_some() && actions.iter().any(|action| *action != Action::Unmask) {
             return Err(RedDBError::Query(
                 "GRANT with a column list is only supported for UNMASK; grant the table and deny columns with a policy on `column:<table>.<column>`".to_string(),
             ));
         }
-
-        // Audit emit (printed; structured emission is Agent #4's lane).
         let _answers = self.forget_answers_after();
         let applied = auth_store
             .as_one_change(|| {
@@ -82,8 +68,6 @@ impl RedDBRuntime {
                                 GrantPrincipal::User(UserId::from_parts(tenant.as_deref(), name))
                             }
                         };
-                        // The grant lives in the session's tenant. `AuthStore::grant`
-                        // checks the recipient and what the granter may pass on.
                         auth_store.grant_with_columns(
                             &granter,
                             granter_role,
@@ -94,10 +78,6 @@ impl RedDBRuntime {
                             tenant.clone(),
                             stmt.columns.clone(),
                         )?;
-
-                        // IAM policy translation: every GRANT also lands as a
-                        // synthetic `_grant_<id>` policy attached to the
-                        // principal so the new evaluator sees it.
                         if let Some(policy) =
                             grant_to_iam_policy(&p, &resource, &actions, tenant.as_deref())
                         {
@@ -138,7 +118,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Translate the parsed [`RevokeStmt`] into AuthStore mutations.
     pub(crate) fn execute_revoke_statement(
         &self,
         query: &str,
@@ -154,14 +133,11 @@ impl RedDBRuntime {
             .read()
             .clone()
             .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
-
         let (gname, grole) = current_auth_identity().ok_or_else(|| {
             RedDBError::Query("REVOKE requires an authenticated principal".to_string())
         })?;
         let granter = caller_account(&gname);
         let granter_role = grole;
-        // Whose grants to PUBLIC it takes back. Those of every tenant if it
-        // works for none.
         let tenant = current_tenant();
         let scope = granter.tenant.as_deref().or(tenant.as_deref());
 
@@ -212,8 +188,6 @@ impl RedDBRuntime {
                             stmt.columns.as_deref(),
                             scope,
                         )?;
-                        // `Action::Unmask` never synthesizes an IAM policy (see `grant_to_iam_policy`),
-                        // so revoking `UNMASK` must not touch a wildcard `GRANT ALL` IAM policy.
                         let iam_actions: Vec<Action> = actions
                             .iter()
                             .copied()
@@ -226,7 +200,6 @@ impl RedDBRuntime {
                                 &iam_actions,
                                 scope,
                             )?;
-                            // An older REVOKE can have left the policy behind.
                             removed = removed.max(policies);
                         }
                         total_removed += removed;
@@ -245,7 +218,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Translate the parsed [`CreateUserStmt`] into an AuthStore user.
     pub(crate) fn execute_create_user_statement(
         &self,
         query: &str,
@@ -299,13 +271,11 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Translate the parsed [`AlterUserStmt`] into AuthStore mutations.
     pub(crate) fn execute_alter_user_statement(
         &self,
         query: &str,
         stmt: &reddb_rql::ast::AlterUserStmt,
     ) -> RedDBResult<RuntimeQueryResult> {
-        use crate::auth::privileges::UserAttributes;
         use crate::auth::UserId;
         use reddb_rql::ast::AlterUserAttribute;
 
@@ -329,15 +299,12 @@ impl RedDBRuntime {
         let actor = current_auth_principal().ok_or_else(|| {
             RedDBError::Query("ALTER USER requires a credential principal".to_string())
         })?;
-        // Apply attributes incrementally — each one reads the current
-        // record, mutates the relevant field, writes back.
         let mut attrs = auth_store.user_attributes(&target);
         for attr in &stmt.attributes {
             let change = match attr {
                 AlterUserAttribute::Disable => AccountChange::Disable,
                 AlterUserAttribute::Password(_) => AccountChange::Password,
                 AlterUserAttribute::Enable => AccountChange::Enable,
-                // A later end brings an account back like `ENABLE`.
                 AlterUserAttribute::ValidUntil(end)
                     if attrs.valid_until.is_some_and(|now| {
                         parse_timestamp_to_ms(end).is_some_and(|end| end > now)
@@ -364,9 +331,6 @@ impl RedDBRuntime {
         for a in &stmt.attributes {
             match a {
                 AlterUserAttribute::ValidUntil(ts) => {
-                    // Parse ISO-ish timestamp → ms since epoch. Fall
-                    // back to integer-ms parsing for callers that pass
-                    // `'1234567890123'`.
                     let ms = parse_timestamp_to_ms(ts).ok_or_else(|| {
                         RedDBError::Query(format!("invalid VALID UNTIL timestamp `{ts}`"))
                     })?;
@@ -399,9 +363,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
-        // Each part is a change of its own, so the first ones stay when a later
-        // one fails.
         let _answers = self.forget_answers_after();
         auth_store
             .set_user_attributes(&target, attrs)
@@ -416,8 +377,6 @@ impl RedDBRuntime {
                 .set_password_by_admin(&target, new_password)
                 .map_err(|e| RedDBError::Query(e.to_string()))?;
         }
-        // Persistent sessions and refresh tokens share the registry cleared by
-        // the account mutation. An explicitly in-memory authority keeps its own.
         #[cfg(not(target_family = "wasm"))]
         if (enable_change == Some(false) || new_password_change.is_some())
             && auth_store.credential_registry.read().is_none()
@@ -447,10 +406,6 @@ impl RedDBRuntime {
         ))
     }
 
-    // -----------------------------------------------------------------
-    // IAM policy executors
-    // -----------------------------------------------------------------
-
     pub(crate) fn execute_create_iam_policy(
         &self,
         query: &str,
@@ -465,11 +420,6 @@ impl RedDBRuntime {
             .read()
             .clone()
             .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
-
-        // Parse + validate. The kernel rejects oversize / bad shape /
-        // bad action keywords. If the supplied id differs from the JSON
-        // id, override it with the SQL-provided id (the JSON id is
-        // optional context — the SQL DDL form is authoritative).
         let mut policy = Policy::from_json_str(json)
             .map_err(|e| RedDBError::Query(format!("policy parse: {e}")))?;
         if policy.id != id {
@@ -797,11 +747,6 @@ impl RedDBRuntime {
         };
 
         let mut records = Vec::with_capacity(pols.len() + 1);
-
-        // Header row (#712 / S5A): synthetic record at index 0 that
-        // reports the active PolicyEnforcementMode and the hard-cutover
-        // version, so an operator running SHOW POLICIES can see the
-        // current posture without a separate command.
         let mode = auth_store.enforcement_mode();
         let mut header = UnifiedRecord::default();
         header.set_arc(
@@ -872,17 +817,10 @@ impl RedDBRuntime {
             &user.username,
         );
         let pols = auth_store.effective_policies(&id);
-
-        // Show one row per (policy, statement) tuple, plus any
-        // resource-level filter passed by the caller.
         let mut records = Vec::new();
         for p in pols.iter() {
             for (idx, st) in p.statements.iter().enumerate() {
-                if let Some(_r) = resource {
-                    // Naive filter: render statement targets to strings
-                    // and skip if no match. Conservative default = include
-                    // (the simulator handles fine-grained matching).
-                }
+                if let Some(_r) = resource {}
                 let mut rec = UnifiedRecord::default();
                 rec.set_arc(Arc::from("policy_id"), SchemaValue::text(p.id.clone()));
                 rec.set_arc(
@@ -939,11 +877,6 @@ impl RedDBRuntime {
         use reddb_rql::ast::LintPolicySource;
         use reddb_types::Value as SchemaValue;
         use std::sync::Arc;
-
-        // Resolve the policy text. `JSON` source lints the literal
-        // verbatim; `Id` source fetches the stored document so
-        // operators can lint a policy by name without rebuilding the
-        // JSON from `SHOW POLICY`.
         let policy_text = match source {
             LintPolicySource::Json(text) => text.clone(),
             LintPolicySource::Id(id) => {
@@ -979,9 +912,6 @@ impl RedDBRuntime {
             "ok",
             crate::json::Value::Null,
         );
-
-        // One row per diagnostic. Column order matches the HTTP
-        // surface's JSON keys so the two contracts line up.
         const COLUMNS: [&str; 5] = ["severity", "code", "message", "suggested_fix", "location"];
         let schema = Arc::new(
             COLUMNS
@@ -1027,10 +957,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// `MIGRATE POLICY MODE TO '<target>' [DRY RUN]` — flip the install
-    /// from `legacy_rbac` to `policy_only` after the pre-flight delta
-    /// simulator confirms no non-admin principal would lose access.
-    /// Issue #714.
     pub(crate) fn execute_migrate_policy_mode(
         &self,
         query: &str,
@@ -1045,11 +971,6 @@ impl RedDBRuntime {
         use crate::storage::query::unified::UnifiedRecord;
         use reddb_types::Value as SchemaValue;
         use std::sync::Arc;
-
-        // Only `policy_only` is a meaningful destination for this
-        // command — flipping back to `legacy_rbac` is supported via
-        // direct config writes (it doesn't need a pre-flight). We
-        // reject everything else with the same allowlist `parse` uses.
         let parsed = PolicyEnforcementMode::parse(target).ok_or_else(|| {
             RedDBError::Query(format!(
                 "MIGRATE POLICY MODE: invalid target `{target}` (expected `policy_only`)"
@@ -1067,14 +988,6 @@ impl RedDBRuntime {
             .read()
             .clone()
             .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
-
-        // Resource enumeration: every existing collection probed as
-        // `table:<name>`. This is the realistic resource surface for
-        // the legacy_rbac fallback (the role floors gate per-table
-        // actions). Wildcard / column-scoped resources are still
-        // covered by the policy evaluator because evaluate() resolves
-        // resource patterns relative to the concrete resources we
-        // probe here.
         let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
         let resources: Vec<ResourceRef> = snapshot
             .collections
@@ -1089,10 +1002,6 @@ impl RedDBRuntime {
         let principal_str = current_auth_identity()
             .map(|(u, _)| u)
             .unwrap_or_else(|| "anonymous".into());
-
-        // Audit every issuance. The outcome line differentiates
-        // dry-run, refused, and applied — operators can grep for these
-        // strings in the audit log.
         let outcome_str = if dry_run {
             "dry_run"
         } else if deltas.is_empty() {
@@ -1117,10 +1026,6 @@ impl RedDBRuntime {
             outcome_str,
             crate::json::Value::Null,
         );
-
-        // Refuse the non-dry-run path when any principal would lose
-        // access. The error string carries a compact summary plus the
-        // delta count so operators can re-run with DRY RUN to inspect.
         if !dry_run && !deltas.is_empty() {
             let summary = deltas
                 .iter()
@@ -1146,10 +1051,6 @@ impl RedDBRuntime {
                 n = deltas.len(),
             )));
         }
-
-        // Mutate the live enforcement mode only on the non-dry-run
-        // path with an empty delta. It is also saved, so the new mode
-        // survives restart.
         if !dry_run {
             let _answers = self.forget_answers_after();
             auth_store
@@ -1286,21 +1187,14 @@ impl RedDBRuntime {
 }
 
 fn parse_timestamp_to_ms(s: &str) -> Option<u128> {
-    // Bare integer ms.
     if let Ok(n) = s.parse::<u128>() {
         return Some(n);
     }
-    // Fallback: ISO-8601 like 2030-01-02 03:04:05 — accept the date
-    // portion only (midnight UTC). Full RFC3339 parsing is a stretch
-    // goal; the common case is `'2030-01-01'`.
     if let Some(date) = s.split_whitespace().next() {
         let parts: Vec<&str> = date.split('-').collect();
         if parts.len() == 3 {
             let (y, m, d) = (parts[0], parts[1], parts[2]);
             if let (Ok(y), Ok(m), Ok(d)) = (y.parse::<i64>(), m.parse::<u32>(), d.parse::<u32>()) {
-                // Days since 1970-01-01 — simple Julian arithmetic
-                // suitable for years 1970-2100. Good enough for test
-                // fixtures; precise parsing lands when we wire chrono.
                 let days_in = days_from_civil(y, m, d);
                 return Some((days_in as u128) * 86_400_000u128);
             }
@@ -1309,12 +1203,10 @@ fn parse_timestamp_to_ms(s: &str) -> Option<u128> {
     None
 }
 
-/// Days from Unix epoch using H. Hinnant's civil-from-days algorithm.
-/// Robust for the entire Gregorian range; used by `parse_timestamp_to_ms`.
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64; // [0, 399]
+    let yoe = (y - era * 400) as u64;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5 + d as u64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe as i64 - 719468
@@ -1328,8 +1220,6 @@ mod b178_tests {
     use crate::auth::policies::Policy;
     use crate::auth::store::{AuthStore, PrincipalRef};
     use crate::auth::{AuthConfig, Role, UserId};
-
-    /// (credential, session tenant)
     type Caller = (UserId, Option<&'static str>);
 
     fn user(raw: &str) -> UserId {
@@ -1350,12 +1240,11 @@ mod b178_tests {
         sql: &str,
     ) -> Result<usize, String> {
         let bundle = SnapshotBundle {
-            anonymous: false,
-            snapshot: None,
             auth: Some((id.username.clone(), role)),
             auth_principal: Some(id),
             tenant: tenant.map(str::to_string),
             peer: crate::runtime::execution_context::RequestPeer::Unknown,
+            ..Default::default()
         };
         with_snapshot_bundle(&bundle, || rt.execute_query(sql))
             .map(|result| result.result.records.len())
@@ -1433,9 +1322,6 @@ mod b178_tests {
         .is_ok()
     }
 
-    /// The number is looked at and not only the answer: the event that the
-    /// statement writes makes every answer old by itself, and would hide that the
-    /// statement forgets to.
     #[test]
     fn b1034_a_failed_change_of_a_user_leaves_no_old_answers() {
         let (rt, store) = setup("");
@@ -1458,7 +1344,6 @@ mod b178_tests {
         for _ in 0..3 {
             assert!(reads(&rt, "plat", "b178_own"));
         }
-        // The first part stays although the second one fails.
         let before = rt.ddl_epoch();
         let sql = "ALTER USER plat DROP GROUP readers PASSWORD ''";
         run(&rt, root(), Role::Admin, sql).expect_err("no empty password");
@@ -1467,8 +1352,6 @@ mod b178_tests {
         assert!(!reads(&rt, "plat", "b178_own"), "an old answer");
     }
 
-    /// The first `GRANT UNMASK` used to end the role's rights of every user
-    /// who had no grant of their own.
     #[test]
     fn b393_a_first_unmask_grant_changes_nobody_elses_rights() {
         use crate::storage::engine::pager::{Pager, PagerConfig};
@@ -1543,8 +1426,6 @@ mod b178_tests {
         assert!(!unmasks("ben", Role::Write) && !unmasks("cat", Role::Read));
     }
 
-    /// A column list used to be stored and then ignored: the grant opened the
-    /// whole table.
     #[test]
     fn b180_a_grant_with_a_column_list_never_opens_the_whole_table() {
         let (rt, store) = setup("");
@@ -1680,7 +1561,6 @@ mod b178_tests {
                 database,
                 "{resource}"
             );
-            // An unrelated verb is still theirs to grant.
             assert!(grant(&rt, "INSERT ON TABLE b178_other"), "{resource}");
         }
         for (resource, table, schema, database) in [

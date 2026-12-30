@@ -1,16 +1,3 @@
-//! Pure offline placement advisor and dry-run simulator (ADR 0089 Step 7).
-//!
-//! Evaluates sustained write-origin and fresh-read demand, inter-region RTT, target
-//! disk capacity, hard residency/fixed-home policy constraints, cooldown/abort backoff,
-//! split-vs-whole heuristics, and migration copy payback without ever mutating catalog
-//! state.
-//!
-//! Safety defaults (ADR 0089):
-//! - [`AdvisorConfig::auto_apply`] defaults strictly to `false` (simulate/advise-only).
-//! - A single remote read or 1-window spike can never trigger a move.
-//! - Hard policy (`fixed_home`, `permitted_owner_regions`) is never violated.
-//! - Killed, witness, draining, or overloaded nodes are never selected as targets.
-
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -24,9 +11,7 @@ use super::failure_domain::MemberLayoutView;
 use super::move_range::{classify_move, MoveKind, SplitPolicy};
 use super::placement::RangeLoad;
 
-/// Structural safety default: placement recommendations are strictly dry-run by default.
 pub const DEFAULT_AUTO_APPLY: bool = false;
-/// Mode label emitted by [`PlacementAdviceReport`] and `GET /v1/ops/cluster/placement/advice`.
 pub const ADVICE_MODE_DRY_RUN: &str = "dry_run";
 pub const DEFAULT_PERSISTENCE_WINDOWS_MIN: usize = 3;
 pub const DEFAULT_COOLDOWN_MS_MIN: u64 = 15 * 60 * 1_000;
@@ -56,38 +41,21 @@ const _: () = assert!(DEFAULT_TARGET_CAPACITY_UTILIZATION_PERMILLE_MAX > 0);
 const _: () = assert!(DEFAULT_TARGET_CAPACITY_UTILIZATION_PERMILLE_MAX <= PERMILLE_SCALE);
 const _: () = assert!(CONFIDENCE_FULL_RTT_SAMPLES > 0);
 
-/// Configurable thresholds governing the placement advisor simulator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdvisorConfig {
-    /// Safety switch: defaults strictly to `false` (simulate/advise-only per ADR 0089).
-    /// [`PlacementAdvisor::simulate`] is always pure regardless of this flag.
     pub auto_apply: bool,
-    /// Consecutive completed windows required to confirm sustained demand.
     pub persistence_windows_min: usize,
-    /// Base per-range cooldown in milliseconds after any move or abort.
     pub cooldown_ms_min: u64,
-    /// Exponential backoff base raised to `recent_abort_count`.
     pub abort_backoff_multiplier: u32,
-    /// Upper cap on effective cooldown duration after repeated aborts.
     pub cooldown_ms_max: u64,
-    /// Minimum weighted RTT reduction in permille (`150` = >= 15.0% improvement).
     pub benefit_margin_permille_min: u16,
-    /// Maximum steady-traffic windows allowed for migration copy bytes to pay back.
     pub migration_payback_windows_max: u32,
-    /// Minimum total operations required in each sustained window.
     pub ops_per_window_min: u64,
-    /// Range byte ceiling above which a splittable range prefers [`AdvisorAction::SplitAndMove`].
     pub hot_range_bytes_split_threshold: u64,
-    /// Per-window op count at or above which a splittable range prefers
-    /// [`AdvisorAction::SplitAndMove`].
     pub hot_range_ops_split_threshold: u64,
-    /// Maximum single-key skew in permille where a small hot range can still split cleanly.
     pub split_key_skew_permille_max: u16,
-    /// Maximum projected target disk utilization in permille (`1..=1000`).
     pub target_capacity_utilization_permille_max: u16,
-    /// Relative weight assigned to write operations in demand-weighted RTT.
     pub write_op_weight: u64,
-    /// Relative weight assigned to fresh-read operations in demand-weighted RTT.
     pub fresh_read_op_weight: u64,
 }
 
@@ -113,7 +81,6 @@ impl Default for AdvisorConfig {
     }
 }
 
-/// Decoupled capacity and availability view of one cluster member in a region.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionCapacityView {
     pub region: String,
@@ -125,10 +92,6 @@ pub struct RegionCapacityView {
 }
 
 impl RegionCapacityView {
-    /// Construct a [`RegionCapacityView`] from a [`MemberLayoutView`] and disk usage counters.
-    ///
-    /// Returns `None` if the member lacks a `region` failure-domain label. Witnesses,
-    /// inactive/killed members, and draining members yield `is_active_data = false`.
     pub fn from_member_layout(
         member: &MemberLayoutView,
         used_bytes: u64,
@@ -145,13 +108,10 @@ impl RegionCapacityView {
         })
     }
 
-    /// Whether this member is legally eligible to receive range ownership.
     pub fn is_eligible_target(&self) -> bool {
         self.is_active_data && !self.is_draining && self.capacity_bytes > 0
     }
 
-    /// Projected disk utilization in permille (`0..=1000`, or `> 1000` if over capacity)
-    /// after adding `additional_bytes`. Uses ceiling division so utilization is fail-closed.
     pub fn projected_utilization_permille(&self, additional_bytes: u64) -> Option<u16> {
         if self.capacity_bytes == 0 {
             return None;
@@ -164,20 +124,12 @@ impl RegionCapacityView {
         Some(u16::try_from(permille).unwrap_or(u16::MAX))
     }
 
-    /// Remaining free bytes after placing `additional_bytes` on this member.
     pub fn projected_free_bytes(&self, additional_bytes: u64) -> u64 {
         let projected_used = self.used_bytes.saturating_add(additional_bytes);
         self.capacity_bytes.saturating_sub(projected_used)
     }
 }
 
-/// Explicit hard placement constraints enforced unconditionally by [`PlacementAdvisor`].
-///
-/// Demand and passive RTT savings can never override these constraints:
-/// - `pinned_region`: locks range ownership so no relocation recommendation is ever emitted.
-/// - `required_regions`: when non-empty, ownership cannot move outside these regions and
-///   every required region must remain covered by an eligible active data member.
-/// - `allowed_regions`: fail-closed allow-list of regions allowed to own the range.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardPlacementConstraints {
     pub pinned_region: Option<String>,
@@ -186,7 +138,6 @@ pub struct HardPlacementConstraints {
 }
 
 impl HardPlacementConstraints {
-    /// Construct a hard constraint pinning ownership strictly to `region`.
     pub fn pinned(region: &str) -> Self {
         let trimmed = region.trim();
         let mut allowed_regions = BTreeSet::new();
@@ -200,7 +151,6 @@ impl HardPlacementConstraints {
         }
     }
 
-    /// Construct a hard constraint allowing ownership only inside `allowed_regions`.
     pub fn allowed(allowed_regions: BTreeSet<String>) -> Self {
         Self {
             pinned_region: None,
@@ -209,7 +159,6 @@ impl HardPlacementConstraints {
         }
     }
 
-    /// Derive hard constraints from an existing [`RangePolicyConstraint`].
     pub fn from_range_policy(policy: &RangePolicyConstraint) -> Self {
         Self {
             pinned_region: policy.fixed_home.clone(),
@@ -218,7 +167,6 @@ impl HardPlacementConstraints {
         }
     }
 
-    /// Narrow `self` with `policy` fail-closed (can only narrow residency, never widen).
     pub fn intersect_with_policy(&self, policy: &RangePolicyConstraint) -> Self {
         let pinned_region = self
             .pinned_region
@@ -236,12 +184,10 @@ impl HardPlacementConstraints {
         }
     }
 
-    /// Whether the range is pinned to a fixed region and locked against relocation.
     pub fn is_pinned(&self) -> bool {
         self.pinned_region.is_some()
     }
 
-    /// Whether `region` satisfies `pinned_region`, `allowed_regions`, and `required_regions`.
     pub fn is_target_region_allowed(&self, region: &str) -> bool {
         if self.pinned_region.is_some() {
             return false;
@@ -252,7 +198,6 @@ impl HardPlacementConstraints {
         self.required_regions.is_empty() || self.required_regions.contains(region)
     }
 
-    /// Convert into a [`RangePolicyConstraint`] preserving fail-closed region intersection.
     pub fn to_range_policy(&self, splittable: bool) -> RangePolicyConstraint {
         let permitted_owner_regions = if self.required_regions.is_empty() {
             self.allowed_regions.clone()
@@ -270,10 +215,6 @@ impl HardPlacementConstraints {
     }
 }
 
-/// Hard placement residency and splitting constraints for one range.
-///
-/// `permitted_owner_regions` is fail-closed: an empty set permits no region moves so
-/// unconfigured ranges cannot cross residency boundaries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangePolicyConstraint {
     pub permitted_owner_regions: BTreeSet<String>,
@@ -282,18 +223,15 @@ pub struct RangePolicyConstraint {
 }
 
 impl RangePolicyConstraint {
-    /// Construct a [`RangePolicyConstraint`] from explicit [`HardPlacementConstraints`].
     pub fn from_hard_constraints(constraints: &HardPlacementConstraints, splittable: bool) -> Self {
         constraints.to_range_policy(splittable)
     }
 
-    /// Whether `region` is explicitly permitted to own this range.
     pub fn is_owner_region_permitted(&self, region: &str) -> bool {
         self.fixed_home.is_none() && self.permitted_owner_regions.contains(region)
     }
 }
 
-/// Read-only placement snapshot of one range evaluated by [`PlacementAdvisor::simulate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangePlacementState {
     pub collection: String,
@@ -307,7 +245,6 @@ pub struct RangePlacementState {
     pub policy: RangePolicyConstraint,
 }
 
-/// Recommended placement action produced by a dry-run simulation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdvisorAction {
     MoveWhole {
@@ -328,7 +265,6 @@ pub enum AdvisorAction {
     },
 }
 
-/// Quantified dry-run latency, WAN-traffic, and migration payback impact of a recommendation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SimulatedMoveImpact {
     pub current_weighted_rtt_ms: f64,
@@ -341,7 +277,6 @@ pub struct SimulatedMoveImpact {
     pub sustained_windows_verified: usize,
 }
 
-/// One dry-run recommendation pairing the proposed action with its quantified impact.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdvisorRecommendation {
     pub action: AdvisorAction,
@@ -349,7 +284,6 @@ pub struct AdvisorRecommendation {
     pub source_epoch: u64,
 }
 
-/// Explicit, auditable reason why a range was not recommended for relocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdvisorSkipReason {
     FixedHomeLocked,
@@ -394,7 +328,6 @@ impl fmt::Display for AdvisorSkipReason {
     }
 }
 
-/// Explainable rejection entry for one evaluated range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectedCandidate {
     pub collection: String,
@@ -402,7 +335,6 @@ pub struct RejectedCandidate {
     pub reason: AdvisorSkipReason,
 }
 
-/// Complete, pure dry-run output of [`PlacementAdvisor::simulate`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdvisorSimulationReport {
     pub simulated_at_ms: u64,
@@ -411,7 +343,6 @@ pub struct AdvisorSimulationReport {
     pub rejected: Vec<RejectedCandidate>,
 }
 
-/// One dry-run placement recommendation formatted for ops reporting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlacementAdviceItem {
     pub collection: String,
@@ -426,10 +357,6 @@ pub struct PlacementAdviceItem {
     pub blocked_by_constraint: bool,
 }
 
-/// Live-ready dry-run ops report backing `GET /v1/ops/cluster/placement/advice`.
-///
-/// Structurally guarantees `mode == "dry_run"`, `auto_apply == false`, and
-/// `constraints_honored == true`. Never mutates cluster topology.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlacementAdviceReport {
     pub mode: String,
@@ -444,7 +371,6 @@ pub struct PlacementAdviceReport {
 }
 
 impl PlacementAdviceReport {
-    /// Serialize this dry-run advice report deterministically to JSON.
     pub fn to_json(&self) -> serde_json::Value {
         assert_eq!(
             self.mode, ADVICE_MODE_DRY_RUN,
@@ -463,7 +389,6 @@ impl PlacementAdviceReport {
     }
 }
 
-/// Pure offline placement advisor and dry-run simulator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacementAdvisor {
     config: AdvisorConfig,
@@ -476,7 +401,6 @@ impl Default for PlacementAdvisor {
 }
 
 impl PlacementAdvisor {
-    /// Construct a [`PlacementAdvisor`] after validating configuration invariants.
     pub fn new(config: AdvisorConfig) -> Self {
         assert!(
             config.persistence_windows_min >= 1,
@@ -505,17 +429,14 @@ impl PlacementAdvisor {
         Self { config }
     }
 
-    /// Borrow the active advisor configuration.
     pub fn config(&self) -> &AdvisorConfig {
         &self.config
     }
 
-    /// Whether the advisor is configured strictly for dry-run advice (`auto_apply == false`).
     pub fn is_dry_run_only(&self) -> bool {
         !self.config.auto_apply
     }
 
-    /// Compute the effective cooldown in milliseconds given `recent_abort_count`.
     pub fn effective_cooldown_ms(&self, recent_abort_count: u32) -> u64 {
         if self.config.cooldown_ms_min == 0 {
             return 0;
@@ -532,8 +453,6 @@ impl PlacementAdvisor {
         cooldown_ms
     }
 
-    /// Run a pure dry-run simulation over all `ranges` using `members`, windowed
-    /// `telemetry`, and `rtt`. Never mutates catalog or input state.
     pub fn simulate(
         &self,
         now_ms: u64,
@@ -590,11 +509,6 @@ impl PlacementAdvisor {
         }
     }
 
-    /// Build a live-ready dry-run [`PlacementAdviceReport`] ready to back
-    /// `GET /v1/ops/cluster/placement/advice`.
-    ///
-    /// Structurally dry-run (`mode == "dry_run"`, `auto_apply == false`,
-    /// `constraints_honored == true`): never mutates cluster topology.
     pub fn advise(
         &self,
         now_ms: u64,
@@ -607,11 +521,6 @@ impl PlacementAdvisor {
         self.advise_with_constraints(now_ms, ranges, &empty_constraints, members, telemetry, rtt)
     }
 
-    /// Build a live-ready dry-run [`PlacementAdviceReport`] while overlaying explicit per-range
-    /// [`HardPlacementConstraints`] (keyed by `(collection, range_id)`).
-    ///
-    /// Extra `hard_constraints` are intersected fail-closed with each range's existing `policy`
-    /// so constraints can only be narrowed, never widened. Never mutates cluster topology.
     pub fn advise_with_constraints(
         &self,
         now_ms: u64,
@@ -719,8 +628,6 @@ impl PlacementAdvisor {
         report
     }
 
-    /// Serialize dry-run placement advice directly to deterministic JSON for
-    /// `GET /v1/ops/cluster/placement/advice`.
     pub fn placement_advice_json(
         &self,
         now_ms: u64,
@@ -733,8 +640,6 @@ impl PlacementAdvisor {
             .to_json()
     }
 
-    /// Serialize dry-run placement advice with explicit hard constraints directly to
-    /// deterministic JSON for `GET /v1/ops/cluster/placement/advice`.
     pub fn placement_advice_json_with_constraints(
         &self,
         now_ms: u64,
@@ -1613,8 +1518,6 @@ mod tests {
         let members = healthy_two_region_members();
         let rtt = standard_rtt();
         let range = base_range("r-0", 32 * MIB, true);
-
-        // Single remote read must never trigger a move.
         let mut single_read = DemandTelemetryCollector::new(WINDOW_MS, 0);
         assert!(single_read.record_fresh_read("accounts", "r-0", "eu-west", 1));
         assert!(single_read.record_wan_bytes("accounts", "r-0", 0, 4_096));
@@ -1632,8 +1535,6 @@ mod tests {
             report.rejected[0].reason,
             AdvisorSkipReason::SingleOrLowVolumeDemand
         );
-
-        // Massive 1-window spike after 2 local US windows must not trigger a move.
         let mut spike = DemandTelemetryCollector::new(WINDOW_MS, 0);
         for step in 1_u64..=2 {
             assert!(spike.record_write("accounts", "r-0", "us-east", 500));
@@ -1672,7 +1573,7 @@ mod tests {
 
         let mut range = base_range("r-0", 40 * MIB, true);
         range.last_move_ms = Some(now_ms);
-        range.recent_abort_count = 2; // 100_000 * 2^2 = 400_000 ms
+        range.recent_abort_count = 2;
 
         let blocked = advisor.simulate(
             now_ms + 399_999,
@@ -1729,8 +1630,6 @@ mod tests {
             fixed_report.rejected[0].reason,
             AdvisorSkipReason::FixedHomeLocked
         );
-
-        // Policy excluding eu-west fails closed with DisallowedByPolicy.
         let mut restricted = base_range("us-only", 20 * MIB, true);
         restricted.policy.permitted_owner_regions = region_set(&["us-east"]);
         let policy_report = advisor.simulate(now_ms, &[restricted], &members, &policy_col, &rtt);
@@ -1772,8 +1671,6 @@ mod tests {
         assert!(matches!(rec.action, AdvisorAction::SplitAndMove { .. }));
         assert_eq!(rec.impact.migration_copy_bytes, 256 * MIB);
         assert_eq!(rec.impact.projected_cross_region_bytes_per_window, 8 * MIB);
-
-        // Non-splittable range falls back to MoveWhole.
         let mut nonsplittable = splittable;
         nonsplittable.policy.splittable = false;
         let whole_report = advisor.simulate(now_ms, &[nonsplittable], &members, &collector, &rtt);
@@ -1785,8 +1682,6 @@ mod tests {
             whole_report.recommendations[0].impact.migration_copy_bytes,
             512 * MIB
         );
-
-        // Small hot range with extreme single-key skew (980 > 900) falls back to MoveWhole.
         let mut skew_col = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let skew_now = feed_eu_windows(
             &mut skew_col,
@@ -1810,7 +1705,6 @@ mod tests {
     fn migration_copy_cost_exceeding_payback_budget_is_rejected() {
         let advisor = PlacementAdvisor::default();
         let mut collector = DemandTelemetryCollector::new(WINDOW_MS, 0);
-        // 2 GiB range saving only 1 MiB/window -> 2_048 windows payback (> 60 max).
         let now_ms = feed_eu_windows(&mut collector, "heavy", 3, 300, 200, MIB, 2 * GIB, 200);
         let heavy = base_range("heavy", 2 * GIB, false);
 
@@ -1835,8 +1729,6 @@ mod tests {
         let mut collector = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let now_ms = feed_eu_windows(&mut collector, "r-0", 3, 600, 400, 10 * MIB, 50 * MIB, 200);
         let range = base_range("r-0", 50 * MIB, true);
-
-        // Kill all active data nodes in eu-west; keep a killed node, draining node, and witness.
         let us_owner = member_layout("us-1", "us-east", true, false, false);
         let eu_killed = member_layout("eu-1", "eu-west", false, false, false);
         let eu_draining = member_layout("eu-2", "eu-west", true, false, true);
@@ -1864,8 +1756,6 @@ mod tests {
             killed_report.rejected[0].reason,
             AdvisorSkipReason::NoEligibleTargetInRegion
         );
-
-        // Active eu-1 at 86% disk utilization exceeds 85% cap -> TargetCapacityExceeded.
         let eu_active = member_layout("eu-1", "eu-west", true, false, false);
         let overloaded = vec![
             RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB)
@@ -1885,8 +1775,6 @@ mod tests {
             overloaded_report.rejected[0].reason,
             AdvisorSkipReason::TargetCapacityExceeded
         );
-
-        // Recovering eu-1 with capacity headroom unlocks the dry-run recommendation.
         let healthy = vec![
             RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB)
                 .expect("invariant: us-1 has region"),
@@ -1913,8 +1801,6 @@ mod tests {
             now_ms += WINDOW_MS;
             assert_eq!(collector.roll_window(now_ms), 1);
         }
-
-        // Single eu-west node at 70 GiB / 100 GiB fits one 10 GiB range (80%), not two (90%).
         let members = vec![
             member_view("us-east", "us-1", 30, 100),
             member_view("eu-west", "eu-1", 70, 100),
@@ -1941,7 +1827,6 @@ mod tests {
         assert!(advisor.is_dry_run_only());
 
         let mut rtt = RttMatrix::new(500, 1.0);
-        // Feed more than MAX_RTT_SAMPLES_PER_PAIR passive observations; ring stays bounded.
         for step in 1_u64..=96 {
             let observed_at_ms = step * 1_000;
             assert!(rtt.observe_passive_rtt_symmetric("us-east", "eu-west", 90.0, observed_at_ms));
@@ -1957,7 +1842,6 @@ mod tests {
         let range = base_range("r-0", 50 * MIB, true);
         let members = healthy_two_region_members();
 
-        // While RTT samples are fresh, dry-run advice emits 1 recommendation.
         let fresh_report = advisor.advise(
             now_ms,
             std::slice::from_ref(&range),
@@ -1968,13 +1852,11 @@ mod tests {
         assert_eq!(fresh_report.recommendations.len(), 1);
         assert_eq!(fresh_report.rtt_matrix_summary.tracked_pair_count, 2);
 
-        // Expire all passive RTT observations (newest was 96_000; now_ms = 180_000, max_age = 30s).
         let evicted = rtt.evict_stale(now_ms, 30_000);
         assert_eq!(evicted, MAX_RTT_SAMPLES_PER_PAIR * 2);
         assert_eq!(rtt.tracked_pair_count(), 0);
         assert!(rtt.region_pair_stats("us-east", "eu-west").is_none());
 
-        // With stale RTT evicted, advisor fails closed with zero recommendations.
         let stale_report = advisor.advise(now_ms, &[range], &members, &collector, &rtt);
         assert!(stale_report.recommendations.is_empty());
         assert_eq!(stale_report.rtt_matrix_summary.tracked_pair_count, 0);
@@ -2000,7 +1882,6 @@ mod tests {
         let members = healthy_two_region_members();
         let mut now_ms: u64 = 0;
 
-        // Phase 1 (2 windows): 90% traffic in local owner region us-east -> zero moves.
         for _ in 0..2 {
             assert!(collector.record_write("accounts", "r-shift", "us-east", 540));
             assert!(collector.record_fresh_read("accounts", "r-shift", "us-east", 360));
@@ -2020,10 +1901,6 @@ mod tests {
         );
         assert!(phase1.recommendations.is_empty());
 
-        // Phase 2 (3 sustained windows): 90% read/write traffic shifts to eu-west.
-        // Weighted RTT at us-east = 0.9 * 90 + 0.1 * 1 = 81.1ms;
-        // Weighted RTT at eu-west = 0.9 * 1 + 0.1 * 90 = 9.9ms;
-        // Expected saving = 71.2ms.
         for _ in 0..3 {
             assert!(collector.record_write("accounts", "r-shift", "eu-west", 540));
             assert!(collector.record_fresh_read("accounts", "r-shift", "eu-west", 360));
@@ -2072,7 +1949,6 @@ mod tests {
         let members = healthy_two_region_members();
         let range = base_range("r-osc", 32 * MIB, false);
 
-        // Part A: alternating 52%/48% traffic across 6 windows -> zero recommendations.
         let mut alternating = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let mut now_ms: u64 = 0;
         for step in 0_u64..6 {
@@ -2100,7 +1976,6 @@ mod tests {
             assert!(report.constraints_honored);
         }
 
-        // Part B: steady 52% eu-west / 48% us-east across 6 windows (7.5% gain < 15% margin).
         let mut steady_margin = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let mut steady_now: u64 = 0;
         for _ in 0..6 {
@@ -2122,7 +1997,6 @@ mod tests {
         assert_eq!(steady_report.suppressed_by_hysteresis_count, 1);
         assert_eq!(steady_report.suppressed_by_cooldown_count, 0);
 
-        // Part C: immediate 90% shift after a recent move is suppressed by cooldown window.
         let mut recent_col = DemandTelemetryCollector::new(WINDOW_MS, DEFAULT_COOLDOWN_MS_MIN * 2);
         let recent_now = feed_eu_windows(
             &mut recent_col,
@@ -2218,7 +2092,6 @@ mod tests {
         assert_eq!(report.mode, ADVICE_MODE_DRY_RUN);
         assert!(!report.auto_apply);
 
-        // Also verify conversion helper RangePolicyConstraint::from_hard_constraints fails closed.
         let mut policy_range = base_range("r-required-us-only", 20 * MIB, true);
         policy_range.policy = RangePolicyConstraint::from_hard_constraints(
             &HardPlacementConstraints {
@@ -2262,7 +2135,6 @@ mod tests {
         );
         assert_eq!(json_first.to_string(), json_second.to_string());
 
-        // Even if someone constructs a config with auto_apply=true, advice JSON stays dry_run.
         let strict_dry_run = PlacementAdvisor::new(AdvisorConfig {
             auto_apply: true,
             ..AdvisorConfig::default()

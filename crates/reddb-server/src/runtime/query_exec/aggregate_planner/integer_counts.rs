@@ -1,8 +1,6 @@
 use super::{ast::PlanError, planner::admit_group};
 use std::collections::HashMap;
 
-// The SQL cardinality sweep measured that result materialization already
-// exceeds the partition buffers at this many distinct keys.
 const STREAMING_GROUPS: usize = 8192;
 const BATCH_ROWS: usize = 262_144;
 const PARTITION_BITS: u32 = 8;
@@ -52,8 +50,6 @@ impl IntegerCounts {
         }
 
         let available = limit - other - self.partition_groups;
-        // Near the ceiling, an exact probe costs less than flushing hundreds
-        // of buckets to admit only a handful of rows.
         if available < self.buckets.len() {
             self.flush();
             let current = (other + self.partition_groups).saturating_add(1);
@@ -64,8 +60,6 @@ impl IntegerCounts {
         } else {
             self.buckets[partition(key)].keys.push(key);
             self.pending += 1;
-            // In the worst case every buffered row creates a group. Resolve
-            // them before a later input could cross the admission ceiling.
             if self.pending >= available.min(BATCH_ROWS) {
                 self.flush();
             }
@@ -88,8 +82,6 @@ impl IntegerCounts {
             for key in bucket.keys.drain(..) {
                 *bucket.counts.entry(key).or_default() += 1;
             }
-            // A hot partition can change between batches. Keep reusable space
-            // for ordinary variation, and release unusually large buffers.
             if bucket.keys.capacity() > 2 * (BATCH_ROWS >> PARTITION_BITS) {
                 bucket.keys = Vec::new();
             }

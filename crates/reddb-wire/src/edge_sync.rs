@@ -1,50 +1,20 @@
-//! ADR 0046 / ADR 0089 edge synchronization wire contracts.
-//!
-//! This module defines the transport-agnostic vocabulary shared across devices,
-//! optional redundant gateways, forwarding mesh peers, and receiving cloud
-//! services:
-//! - [`StreamIdentity`] and [`SampleIdentity`] uniquely identify offline
-//!   measurements by `(tenant, device, stream, generation, sequence)`.
-//! - [`SampleRecord`] and [`SyncBatch`] carry bounded, strictly monotonic
-//!   sample batches with per-payload BLAKE3 integrity digests so receivers can
-//!   detect corruption and reject conflicting payloads for the same identity.
-//! - [`CustodyTier`], [`CustodyReceiptPayload`], and [`CustodyReceipt`] carry
-//!   signed durable custody proofs with deterministic canonical signing bytes
-//!   for Ed25519 signing/verification.
-//! - [`RelayStatus`] and [`RelayEnvelope`] represent peer forwarding without
-//!   carrying a [`CustodyReceipt`], making forwarding peers structurally
-//!   incapable of authorizing local journal eviction.
-//! - [`StreamStatus`] exposes the cloud read-only view (last contiguous
-//!   sequence, last contact timestamp, and known gaps).
-//!
-//! No `serde` derive dependency is pulled into `reddb-wire`, matching the
-//! existing crate codec discipline (`topology.rs`, `moved.rs`, `replication/`).
-//! Binary and JSON codecs validate all untrusted bounds before allocating.
-
 use std::fmt;
 
 use reddb_types::encoding::{base64::Base64, hex};
 use serde_json::{Map, Value};
 
-/// Wire protocol version for ADR 0089 edge synchronization messages.
 pub const EDGE_SYNC_PROTOCOL_VERSION: u16 = 1;
 
-/// Maximum UTF-8 byte length of any stream/authority/key/peer identifier.
 pub const EDGE_ID_LEN_MAX: usize = 128;
 
-/// Maximum byte length of one sample payload (1 MiB).
 pub const EDGE_SAMPLE_PAYLOAD_BYTES_MAX: usize = 1024 * 1024;
 
-/// Maximum number of sample records carried in one [`SyncBatch`].
 pub const EDGE_BATCH_RECORDS_MAX: usize = 4096;
 
-/// Maximum number of gap ranges reported in one [`StreamStatus`].
 pub const EDGE_GAPS_MAX: usize = 1024;
 
-/// Maximum byte length of a custody receipt signature.
 pub const EDGE_SIGNATURE_BYTES_MAX: usize = 128;
 
-/// Domain separation prefix prepended to [`CustodyReceiptPayload::canonical_signing_bytes`].
 pub const EDGE_CUSTODY_RECEIPT_SIGNING_DOMAIN: &[u8] = b"REDDB-EDGE-CUSTODY-RECEIPT-V1\0";
 
 const SYNC_BATCH_WIRE_MAGIC: [u8; 4] = *b"RDEB";
@@ -62,7 +32,6 @@ const _: () = {
     assert!(EDGE_SIGNATURE_BYTES_MAX >= 64);
 };
 
-/// Validation and codec errors for ADR 0089 edge synchronization contracts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EdgeSyncError {
     UnsupportedProtocolVersion {
@@ -248,7 +217,6 @@ impl fmt::Display for EdgeSyncError {
 
 impl std::error::Error for EdgeSyncError {}
 
-/// Unique identity of one device stream incarnation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamIdentity {
     pub tenant: String,
@@ -258,7 +226,6 @@ pub struct StreamIdentity {
 }
 
 impl StreamIdentity {
-    /// Construct and validate a [`StreamIdentity`].
     pub fn new(
         tenant: impl Into<String>,
         device: impl Into<String>,
@@ -275,7 +242,6 @@ impl StreamIdentity {
         Ok(identity)
     }
 
-    /// Validate all identifier bounds and `generation >= 1`.
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         validate_identifier("tenant", &self.tenant)?;
         validate_identifier("device", &self.device)?;
@@ -288,7 +254,6 @@ impl StreamIdentity {
         Ok(())
     }
 
-    /// Encode this identity into a JSON object value.
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -302,7 +267,6 @@ impl StreamIdentity {
         Ok(Value::Object(obj))
     }
 
-    /// Decode and validate a [`StreamIdentity`] from a JSON value.
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "stream identity must be a JSON object",
@@ -318,7 +282,6 @@ impl StreamIdentity {
     }
 }
 
-/// Unique identity of one sample within a [`StreamIdentity`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SampleIdentity {
     pub stream: StreamIdentity,
@@ -326,14 +289,12 @@ pub struct SampleIdentity {
 }
 
 impl SampleIdentity {
-    /// Construct and validate a [`SampleIdentity`].
     pub fn new(stream: StreamIdentity, sequence: u64) -> Result<Self, EdgeSyncError> {
         let identity = Self { stream, sequence };
         identity.validate()?;
         Ok(identity)
     }
 
-    /// Validate stream identity and `sequence >= 1`.
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         self.stream.validate()?;
         if self.sequence == 0 {
@@ -345,7 +306,6 @@ impl SampleIdentity {
     }
 }
 
-/// One measurement record with its BLAKE3 content digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SampleRecord {
     pub sequence: u64,
@@ -355,7 +315,6 @@ pub struct SampleRecord {
 }
 
 impl SampleRecord {
-    /// Construct a validated [`SampleRecord`] and compute its BLAKE3 digest.
     pub fn new(sequence: u64, event_time_ns: i64, payload: Vec<u8>) -> Result<Self, EdgeSyncError> {
         if sequence == 0 {
             return Err(EdgeSyncError::InvalidSequence { sequence });
@@ -381,7 +340,6 @@ impl SampleRecord {
         Ok(record)
     }
 
-    /// Verify that `payload_blake3` matches the BLAKE3 digest of `payload`.
     pub fn verify_payload_hash(&self) -> Result<(), EdgeSyncError> {
         let actual = *blake3::hash(&self.payload).as_bytes();
         if actual != self.payload_blake3 {
@@ -392,7 +350,6 @@ impl SampleRecord {
         Ok(())
     }
 
-    /// Validate sequence, payload size bound, and payload BLAKE3 digest.
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         if self.sequence == 0 {
             return Err(EdgeSyncError::InvalidSequence {
@@ -408,8 +365,6 @@ impl SampleRecord {
         self.verify_payload_hash()
     }
 
-    /// Encode this record into a JSON object (`payload` as standard base64,
-    /// `payload_blake3` as 64-char lowercase hex).
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -429,7 +384,6 @@ impl SampleRecord {
         Ok(Value::Object(obj))
     }
 
-    /// Decode and validate a [`SampleRecord`] from a JSON value.
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "sample record must be a JSON object",
@@ -437,7 +391,6 @@ impl SampleRecord {
         let sequence = json_u64(obj, "sequence")?;
         let event_time_ns = json_i64(obj, "event_time_ns")?;
         let payload_b64 = json_str(obj, "payload")?;
-        // Reject oversized base64 strings before decoding into memory.
         let encoded_len_max = EDGE_SAMPLE_PAYLOAD_BYTES_MAX.div_ceil(3) * 4;
         if payload_b64.len() > encoded_len_max {
             return Err(EdgeSyncError::PayloadTooLarge {
@@ -466,7 +419,6 @@ impl SampleRecord {
     }
 }
 
-/// Bounded batch of strictly monotonic sample records for one stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncBatch {
     pub protocol_version: u16,
@@ -475,7 +427,6 @@ pub struct SyncBatch {
 }
 
 impl SyncBatch {
-    /// Construct and validate a v1 [`SyncBatch`].
     pub fn new(stream: StreamIdentity, records: Vec<SampleRecord>) -> Result<Self, EdgeSyncError> {
         let batch = Self {
             protocol_version: EDGE_SYNC_PROTOCOL_VERSION,
@@ -486,8 +437,6 @@ impl SyncBatch {
         Ok(batch)
     }
 
-    /// Validate version, stream identity, non-empty bounded records, strictly
-    /// increasing sequences, and every record's BLAKE3 digest.
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         validate_protocol_version(self.protocol_version)?;
         self.stream.validate()?;
@@ -514,7 +463,6 @@ impl SyncBatch {
         Ok(())
     }
 
-    /// Encode this batch into a JSON value.
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -531,7 +479,6 @@ impl SyncBatch {
         Ok(Value::Object(obj))
     }
 
-    /// Decode and validate a [`SyncBatch`] from a JSON value.
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "sync batch must be a JSON object",
@@ -570,7 +517,6 @@ impl SyncBatch {
     }
 }
 
-/// Inclusive range of missing sequence numbers reported in [`StreamStatus`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GapRange {
     pub start_seq: u64,
@@ -578,7 +524,6 @@ pub struct GapRange {
 }
 
 impl GapRange {
-    /// Construct and validate a [`GapRange`].
     pub fn new(start_seq: u64, end_seq_inclusive: u64) -> Result<Self, EdgeSyncError> {
         let range = Self {
             start_seq,
@@ -588,7 +533,6 @@ impl GapRange {
         Ok(range)
     }
 
-    /// Validate `start_seq >= 1 && start_seq <= end_seq_inclusive`.
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         if self.start_seq == 0 || self.start_seq > self.end_seq_inclusive {
             return Err(EdgeSyncError::InvalidGapRange {
@@ -599,7 +543,6 @@ impl GapRange {
         Ok(())
     }
 
-    /// Encode this gap range into a JSON value.
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -614,7 +557,6 @@ impl GapRange {
         Ok(Value::Object(obj))
     }
 
-    /// Decode and validate a [`GapRange`] from a JSON value.
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "gap range must be a JSON object",
@@ -626,7 +568,6 @@ impl GapRange {
     }
 }
 
-/// Authority class that issued a [`CustodyReceipt`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CustodyTier {
     Cloud,
@@ -634,8 +575,6 @@ pub enum CustodyTier {
 }
 
 impl CustodyTier {
-    /// Whether this custody tier authorizes local device journal eviction under
-    /// the stream's configured gateway-custody policy.
     pub fn authorizes_eviction(&self, allow_gateway_custody: bool) -> bool {
         match self {
             Self::Cloud => true,
@@ -643,7 +582,6 @@ impl CustodyTier {
         }
     }
 
-    /// Minimum durable replica count required for a valid receipt at this tier.
     pub fn min_durable_replica_count(&self) -> u16 {
         match self {
             Self::Cloud => 1,
@@ -651,7 +589,6 @@ impl CustodyTier {
         }
     }
 
-    /// Canonical wire string for JSON representation.
     pub fn as_wire_str(&self) -> &'static str {
         match self {
             Self::Cloud => "cloud",
@@ -659,7 +596,6 @@ impl CustodyTier {
         }
     }
 
-    /// Parse a custody tier from its canonical JSON wire string.
     pub fn from_wire_str(value: &str) -> Result<Self, EdgeSyncError> {
         match value {
             "cloud" => Ok(Self::Cloud),
@@ -688,7 +624,6 @@ impl CustodyTier {
     }
 }
 
-/// Unsigned payload of a durable custody receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustodyReceiptPayload {
     pub protocol_version: u16,
@@ -702,8 +637,6 @@ pub struct CustodyReceiptPayload {
 }
 
 impl CustodyReceiptPayload {
-    /// Validate all fields, including `durable_replica_count >= 2` for
-    /// [`CustodyTier::RedundantGateway`].
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         validate_protocol_version(self.protocol_version)?;
         validate_identifier("authority_id", &self.authority_id)?;
@@ -720,9 +653,6 @@ impl CustodyReceiptPayload {
         Ok(())
     }
 
-    /// Produce the deterministic domain-separated little-endian binary encoding
-    /// used as the exact input to Ed25519 signing and verification across Rust
-    /// and language SDKs.
     pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, EdgeSyncError> {
         self.validate()?;
         let mut out = Vec::with_capacity(
@@ -749,7 +679,6 @@ impl CustodyReceiptPayload {
         Ok(out)
     }
 
-    /// Encode this payload into a JSON value.
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -782,7 +711,6 @@ impl CustodyReceiptPayload {
         Ok(Value::Object(obj))
     }
 
-    /// Decode and validate a [`CustodyReceiptPayload`] from a JSON value.
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "custody receipt payload must be a JSON object",
@@ -814,8 +742,6 @@ impl CustodyReceiptPayload {
     }
 }
 
-/// Signed durable custody receipt returned by cloud or an authorized redundant
-/// gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustodyReceipt {
     pub payload: CustodyReceiptPayload,
@@ -823,14 +749,12 @@ pub struct CustodyReceipt {
 }
 
 impl CustodyReceipt {
-    /// Construct and validate a [`CustodyReceipt`].
     pub fn new(payload: CustodyReceiptPayload, signature: Vec<u8>) -> Result<Self, EdgeSyncError> {
         let receipt = Self { payload, signature };
         receipt.validate()?;
         Ok(receipt)
     }
 
-    /// Validate receipt payload and signature bounds.
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         self.payload.validate()?;
         if self.signature.is_empty() || self.signature.len() > EDGE_SIGNATURE_BYTES_MAX {
@@ -842,15 +766,12 @@ impl CustodyReceipt {
         Ok(())
     }
 
-    /// Whether this receipt's custody tier authorizes local journal eviction
-    /// under `allow_gateway_custody`.
     pub fn authorizes_eviction(&self, allow_gateway_custody: bool) -> bool {
         self.payload
             .custody_tier
             .authorizes_eviction(allow_gateway_custody)
     }
 
-    /// Encode this receipt into a JSON value (`signature` as lowercase hex).
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -862,7 +783,6 @@ impl CustodyReceipt {
         Ok(Value::Object(obj))
     }
 
-    /// Decode and validate a [`CustodyReceipt`] from a JSON value.
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "custody receipt must be a JSON object",
@@ -884,29 +804,22 @@ impl CustodyReceipt {
     }
 }
 
-/// Forwarding status of a mesh peer relay envelope.
-///
-/// Ordinary mesh peers may only forward batches; they never issue custody
-/// receipts or authorize local eviction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RelayStatus {
     ForwardedOnly,
 }
 
 impl RelayStatus {
-    /// Forwarding peers never authorize local eviction.
     pub const fn authorizes_eviction(&self) -> bool {
         false
     }
 
-    /// Canonical wire string for JSON representation.
     pub const fn as_wire_str(&self) -> &'static str {
         match self {
             Self::ForwardedOnly => "forwarded_only",
         }
     }
 
-    /// Parse a relay status from its canonical JSON wire string.
     pub fn from_wire_str(value: &str) -> Result<Self, EdgeSyncError> {
         match value {
             "forwarded_only" => Ok(Self::ForwardedOnly),
@@ -917,10 +830,6 @@ impl RelayStatus {
     }
 }
 
-/// Envelope used by an ordinary mesh peer to forward a [`SyncBatch`].
-///
-/// Structurally incapable of carrying a [`CustodyReceipt`] or authorizing
-/// eviction on the originating device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayEnvelope {
     pub relay_peer_id: String,
@@ -930,7 +839,6 @@ pub struct RelayEnvelope {
 }
 
 impl RelayEnvelope {
-    /// Construct and validate a [`RelayEnvelope`].
     pub fn new(
         relay_peer_id: impl Into<String>,
         hop_count: u8,
@@ -946,18 +854,15 @@ impl RelayEnvelope {
         Ok(envelope)
     }
 
-    /// Relay envelopes never authorize local eviction.
     pub const fn authorizes_eviction(&self) -> bool {
         self.status.authorizes_eviction()
     }
 
-    /// Validate peer identity and inner [`SyncBatch`].
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         validate_identifier("relay_peer_id", &self.relay_peer_id)?;
         self.batch.validate()
     }
 
-    /// Encode this relay envelope into a JSON value.
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -977,7 +882,6 @@ impl RelayEnvelope {
         Ok(Value::Object(obj))
     }
 
-    /// Decode and validate a [`RelayEnvelope`] from a JSON value.
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "relay envelope must be a JSON object",
@@ -1000,7 +904,6 @@ impl RelayEnvelope {
     }
 }
 
-/// Cloud-side read-only view of one device stream's synchronization progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamStatus {
     pub stream: StreamIdentity,
@@ -1011,7 +914,6 @@ pub struct StreamStatus {
 }
 
 impl StreamStatus {
-    /// Validate stream identity and bounded gap ranges.
     pub fn validate(&self) -> Result<(), EdgeSyncError> {
         self.stream.validate()?;
         if self.known_gaps.len() > EDGE_GAPS_MAX {
@@ -1026,7 +928,6 @@ impl StreamStatus {
         Ok(())
     }
 
-    /// Encode this stream status into a JSON value.
     pub fn to_json_value(&self) -> Result<Value, EdgeSyncError> {
         self.validate()?;
         let mut obj = Map::new();
@@ -1048,7 +949,6 @@ impl StreamStatus {
         Ok(Value::Object(obj))
     }
 
-    /// Decode and validate a [`StreamStatus`] from a JSON value.
     pub fn from_json_value(value: &Value) -> Result<Self, EdgeSyncError> {
         let obj = value.as_object().ok_or(EdgeSyncError::InvalidJson {
             reason: "stream status must be a JSON object",
@@ -1091,7 +991,6 @@ impl StreamStatus {
     }
 }
 
-/// Encode a [`SyncBatch`] to the compact deterministic binary wire format.
 pub fn encode_sync_batch(batch: &SyncBatch) -> Result<Vec<u8>, EdgeSyncError> {
     batch.validate()?;
     let payload_bytes_total: usize = batch
@@ -1121,11 +1020,6 @@ pub fn encode_sync_batch(batch: &SyncBatch) -> Result<Vec<u8>, EdgeSyncError> {
     Ok(out)
 }
 
-/// Decode and validate a [`SyncBatch`] from the compact binary wire format.
-///
-/// Rejects invalid magic, unsupported protocol versions, oversized lengths,
-/// truncated inputs, trailing bytes, non-monotonic sequences, and BLAKE3
-/// payload mismatches.
 pub fn decode_sync_batch(bytes: &[u8]) -> Result<SyncBatch, EdgeSyncError> {
     let mut cursor = WireCursor::new(bytes);
     cursor.expect_magic(SYNC_BATCH_WIRE_MAGIC)?;
@@ -1171,7 +1065,6 @@ pub fn decode_sync_batch(bytes: &[u8]) -> Result<SyncBatch, EdgeSyncError> {
     Ok(batch)
 }
 
-/// Encode a [`CustodyReceipt`] to the compact deterministic binary wire format.
 pub fn encode_custody_receipt(receipt: &CustodyReceipt) -> Result<Vec<u8>, EdgeSyncError> {
     receipt.validate()?;
     let mut out = Vec::with_capacity(
@@ -1195,7 +1088,6 @@ pub fn encode_custody_receipt(receipt: &CustodyReceipt) -> Result<Vec<u8>, EdgeS
     Ok(out)
 }
 
-/// Decode and validate a [`CustodyReceipt`] from the compact binary wire format.
 pub fn decode_custody_receipt(bytes: &[u8]) -> Result<CustodyReceipt, EdgeSyncError> {
     let mut cursor = WireCursor::new(bytes);
     cursor.expect_magic(CUSTODY_RECEIPT_WIRE_MAGIC)?;
@@ -1223,45 +1115,37 @@ pub fn decode_custody_receipt(bytes: &[u8]) -> Result<CustodyReceipt, EdgeSyncEr
     CustodyReceipt::new(payload, signature)
 }
 
-/// Encode a [`SyncBatch`] as JSON bytes.
 pub fn encode_sync_batch_json(batch: &SyncBatch) -> Result<Vec<u8>, EdgeSyncError> {
     encode_json_value(&batch.to_json_value()?)
 }
 
-/// Decode and validate a [`SyncBatch`] from JSON bytes.
 pub fn decode_sync_batch_json(bytes: &[u8]) -> Result<SyncBatch, EdgeSyncError> {
     let value = parse_json_slice(bytes)?;
     SyncBatch::from_json_value(&value)
 }
 
-/// Encode a [`CustodyReceipt`] as JSON bytes.
 pub fn encode_custody_receipt_json(receipt: &CustodyReceipt) -> Result<Vec<u8>, EdgeSyncError> {
     encode_json_value(&receipt.to_json_value()?)
 }
 
-/// Decode and validate a [`CustodyReceipt`] from JSON bytes.
 pub fn decode_custody_receipt_json(bytes: &[u8]) -> Result<CustodyReceipt, EdgeSyncError> {
     let value = parse_json_slice(bytes)?;
     CustodyReceipt::from_json_value(&value)
 }
 
-/// Encode a [`RelayEnvelope`] as JSON bytes.
 pub fn encode_relay_envelope_json(envelope: &RelayEnvelope) -> Result<Vec<u8>, EdgeSyncError> {
     encode_json_value(&envelope.to_json_value()?)
 }
 
-/// Decode and validate a [`RelayEnvelope`] from JSON bytes.
 pub fn decode_relay_envelope_json(bytes: &[u8]) -> Result<RelayEnvelope, EdgeSyncError> {
     let value = parse_json_slice(bytes)?;
     RelayEnvelope::from_json_value(&value)
 }
 
-/// Encode a [`StreamStatus`] as JSON bytes.
 pub fn encode_stream_status_json(status: &StreamStatus) -> Result<Vec<u8>, EdgeSyncError> {
     encode_json_value(&status.to_json_value()?)
 }
 
-/// Decode and validate a [`StreamStatus`] from JSON bytes.
 pub fn decode_stream_status_json(bytes: &[u8]) -> Result<StreamStatus, EdgeSyncError> {
     let value = parse_json_slice(bytes)?;
     StreamStatus::from_json_value(&value)

@@ -1,78 +1,12 @@
-//! Vector + TurboQuant introspection — issue #743.
-//!
-//! Red UI vector toolbars need to render, for every vector collection:
-//!
-//!   - "what is this collection?" — source column / payload field,
-//!     dimensions, metric, index type, row count, whether SEARCH is
-//!     currently answerable;
-//!   - "what is the artifact?" — build state, whether an encoded
-//!     artifact is on disk, the stable TurboQuant / TurboVec
-//!     parameters, whether we are serving searches off a scalar
-//!     fallback, rebuild progress (when one is in flight), and the
-//!     last error if the most recent build failed.
-//!
-//! The frontend must answer those questions **without** depending on
-//! the layout of `engine::vector_store`, `engine::turboquant::*`,
-//! segment-state enums, or any on-disk binary shape — those internals
-//! churn faster than the UI contract can. This module is the stable
-//! surface that mediates between them: a small set of plain-data types
-//! (`VectorMetadata`, `ArtifactMetadata`, the `ArtifactState` enum and
-//! its companions) plus an in-memory registry the runtime publishes to
-//! whenever a collection's vector or artifact state changes.
-//!
-//! Lifecycle model — the five states Red UI distinguishes:
-//!
-//! - [`ArtifactState::Unavailable`] — no artifact has ever been built
-//!   for this collection (e.g. it was just created, or the artifact
-//!   was explicitly dropped). SEARCH against it falls through to the
-//!   row store or returns NOT_READY depending on the kind.
-//! - [`ArtifactState::Building`] — a background rebuild is in flight.
-//!   `rebuild_progress_pct` may be populated when the builder can
-//!   estimate it. SEARCH callers see NOT_READY until the build
-//!   completes.
-//! - [`ArtifactState::Ready`] — the artifact is loaded, current with
-//!   the row store, and SEARCH is served from it.
-//! - [`ArtifactState::Failed`] — the last build attempt errored;
-//!   `last_error` carries the operator-facing message. SEARCH may
-//!   fall through to the scalar path if `scalar_fallback_active` is
-//!   true, otherwise it returns NOT_READY.
-//! - [`ArtifactState::Fallback`] — the artifact is intentionally not
-//!   the primary search path right now (e.g. dimensions changed and
-//!   we are serving scalar until the rebuild finishes). Distinct from
-//!   `Building` because the artifact on disk may itself be `Ready`
-//!   for *some* shape — the runtime has just decided not to use it.
-//!
-//! Independence from internal storage modules is the load-bearing
-//! property here. The registry stores `String` enum tags for index
-//! type / param family rather than re-exporting the engine enums
-//! (the metric names the keystone `reddb_types::DistanceMetric`, which
-//! is an authority type, not an engine internal), precisely so a
-//! future internal rename in
-//! `engine::turboquant` does not force a Red UI release. The follow-up
-//! slice that wires concrete publish points from the engine into this
-//! registry is tracked in PRD #735; the public Rust surface here is
-//! the contract those publish points target and does not change when
-//! they land.
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// Stable lifecycle bucket for a vector collection's search artifact.
-/// Snapshot consumers (Red UI, virtual tables) read this flag and
-/// never re-derive the rule from internal engine state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactState {
-    /// No artifact has ever been built for this collection.
     Unavailable,
-    /// A background rebuild is in flight.
     Building,
-    /// Artifact is loaded and serving SEARCH.
     Ready,
-    /// The most recent build attempt failed; see `last_error`.
     Failed,
-    /// The runtime is intentionally serving SEARCH off a scalar
-    /// fallback path rather than the artifact (e.g. dimension drift,
-    /// codebook mismatch). Distinct from `Building` and `Failed`.
     Fallback,
 }
 
@@ -88,16 +22,9 @@ impl ArtifactState {
     }
 }
 
-/// Where a vector collection's vectors come from. Red UI surfaces this
-/// so an operator can tell "this is a typed `VECTOR` column" apart
-/// from "this is a JSON payload field we lift at ingest time".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VectorSource {
-    /// Typed `VECTOR(<dim>)` column on a SQL collection. The string is
-    /// the column name.
     Column(String),
-    /// Embedded payload field on a document/blob collection. The
-    /// string is the dotted path.
     Payload(String),
 }
 
@@ -116,18 +43,12 @@ impl VectorSource {
     }
 }
 
-/// Operator-facing index kind tag. We deliberately ship this as a
-/// small string-backed enum rather than re-exporting
-/// `engine::IndexType`, so an internal rename of the engine enum does
-/// not break the UI contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorIndexType {
     Hnsw,
     Ivf,
     TurboQuant,
     TurboVec,
-    /// Scalar / brute-force scan. Stable name even though "no index"
-    /// is the underlying truth.
     Scalar,
 }
 
@@ -145,9 +66,6 @@ impl VectorIndexType {
 
 pub use reddb_types::distance::DistanceMetric;
 
-/// The stable string contract Red UI reads. Lives here rather than on the
-/// keystone enum so the wire spelling stays owned by the introspection
-/// surface that publishes it.
 pub fn distance_metric_as_str(metric: DistanceMetric) -> &'static str {
     match metric {
         DistanceMetric::Cosine => "cosine",
@@ -156,26 +74,14 @@ pub fn distance_metric_as_str(metric: DistanceMetric) -> &'static str {
     }
 }
 
-/// Stable subset of the TurboQuant / TurboVec parameters Red UI is
-/// allowed to display. Anything that is not yet load-bearing or that
-/// the engine considers internal is intentionally omitted — adding a
-/// field here is a contract change.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurboArtifactParams {
-    /// Family tag — `"turboquant"` or `"turbovec"`. Free string so
-    /// future variants don't force an enum migration on the UI.
     pub family: String,
-    /// Number of codebook subspaces (`M` in PQ-style schemes).
     pub subspaces: Option<u32>,
-    /// Bits per code symbol.
     pub bits_per_code: Option<u32>,
-    /// Codebook entry count per subspace (typically `1 << bits_per_code`).
     pub codebook_size: Option<u32>,
 }
 
-/// Per-collection metadata about the vector data itself. Independent
-/// of artifact state — a collection can have meaningful metadata even
-/// when its artifact is `Unavailable`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorMetadata {
     pub collection: String,
@@ -184,44 +90,20 @@ pub struct VectorMetadata {
     pub metric: DistanceMetric,
     pub index_type: VectorIndexType,
     pub row_count: u64,
-    /// Whether SEARCH against this collection can return rows right
-    /// now. Convenience flag derived from artifact state + fallback
-    /// availability at publish time, so the UI does not have to
-    /// re-derive it from the artifact row.
     pub search_capable: bool,
 }
 
-/// Per-collection metadata about the on-disk / in-memory artifact
-/// (TurboQuant / TurboVec / scalar fallback). Carries enough for Red
-/// UI to render the toolbar without inspecting the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactMetadata {
     pub collection: String,
     pub state: ArtifactState,
-    /// True when an encoded artifact (e.g. a `.tv` snapshot) is
-    /// present and loadable; orthogonal to `state` because an
-    /// artifact can be present-but-`Fallback` or
-    /// present-but-`Building` (a newer one is being rebuilt over it).
     pub encoded_artifact_present: bool,
-    /// Stable, operator-facing slice of the TurboQuant / TurboVec
-    /// parameters. `None` for scalar-only collections.
     pub params: Option<TurboArtifactParams>,
-    /// Whether SEARCH is currently being answered (or could be) from
-    /// the scalar fallback path rather than the artifact.
     pub scalar_fallback_active: bool,
-    /// 0..=100, when the builder can estimate it; `None` otherwise
-    /// (including outside `Building`).
     pub rebuild_progress_pct: Option<u8>,
-    /// Operator-facing message from the most recent build failure.
-    /// Populated in `Failed`; may also be populated in `Fallback` to
-    /// explain *why* we are falling back. Cleared when the next build
-    /// succeeds.
     pub last_error: Option<String>,
 }
 
-/// One row of vector + artifact introspection. Snapshot consumers get
-/// the two halves bundled so the UI does not have to join on
-/// `collection` itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorIntrospection {
     pub vector: VectorMetadata,
@@ -234,11 +116,6 @@ struct Entry {
     artifact: ArtifactMetadata,
 }
 
-/// Process-local registry the runtime publishes vector/artifact state
-/// into. The shape mirrors `storage::queue::presence::ConsumerPresenceRegistry`
-/// from issue #742: cheap mutex + small hashmap is the right fit
-/// because the cardinality is bounded by the operator's collection
-/// count (dozens, not millions) and reads are dominated by snapshot.
 #[derive(Debug, Default)]
 pub struct VectorIntrospectionRegistry {
     entries: Mutex<HashMap<String, Entry>>,
@@ -249,11 +126,6 @@ impl VectorIntrospectionRegistry {
         Self::default()
     }
 
-    /// Publish (or replace) the full introspection row for a
-    /// collection. Callers in the engine compute the typed shape once
-    /// at the right moment (collection create, artifact build start /
-    /// finish, fallback toggle) and hand it over; the registry does
-    /// not try to derive anything.
     pub fn publish(&self, vector: VectorMetadata, artifact: ArtifactMetadata) {
         debug_assert_eq!(
             vector.collection, artifact.collection,
@@ -264,18 +136,10 @@ impl VectorIntrospectionRegistry {
         map.insert(key, Entry { vector, artifact });
     }
 
-    /// Replace only the artifact half (build start/finish, fallback
-    /// toggle, error). No-op if the collection has not been published
-    /// yet, because the artifact row alone has no useful meaning
-    /// without the vector row it sits next to.
     pub fn update_artifact(&self, artifact: ArtifactMetadata) -> bool {
         let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         match map.get_mut(&artifact.collection) {
             Some(entry) => {
-                // Keep `search_capable` consistent with the new
-                // artifact state. Specifically: a Ready artifact, or a
-                // Fallback / Failed with the scalar fallback active,
-                // can answer SEARCH; everything else cannot.
                 let capable = match artifact.state {
                     ArtifactState::Ready => true,
                     ArtifactState::Fallback | ArtifactState::Failed => {
@@ -293,15 +157,11 @@ impl VectorIntrospectionRegistry {
         }
     }
 
-    /// Drop a collection's introspection row (e.g. on `DROP COLLECTION`).
     pub fn forget(&self, collection: &str) -> bool {
         let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         map.remove(collection).is_some()
     }
 
-    /// Snapshot of every tracked collection, deterministically ordered
-    /// by `collection` so test assertions and Red UI tables both see
-    /// a stable shape.
     pub fn snapshot(&self) -> Vec<VectorIntrospection> {
         let map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         let mut rows: Vec<VectorIntrospection> = map
@@ -315,8 +175,6 @@ impl VectorIntrospectionRegistry {
         rows
     }
 
-    /// Single-collection lookup, for the per-collection metadata
-    /// endpoint Red UI hits when it opens one vector's toolbar.
     pub fn get(&self, collection: &str) -> Option<VectorIntrospection> {
         let map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         map.get(collection).map(|e| VectorIntrospection {
@@ -367,11 +225,6 @@ mod tests {
         }
     }
 
-    /// Acceptance: "Tests cover a basic vector collection".
-    ///
-    /// A ready TurboQuant collection round-trips through the registry
-    /// with every field intact, surfaces as `search_capable`, and is
-    /// reachable by both `snapshot()` and `get()`.
     #[test]
     fn ready_collection_round_trips_through_registry() {
         let reg = VectorIntrospectionRegistry::new();
@@ -402,13 +255,6 @@ mod tests {
         assert_eq!(snap[0].vector.collection, "docs");
     }
 
-    /// Acceptance: "Tests cover ... at least one unavailable or
-    /// fallback artifact state."
-    ///
-    /// Encodes both: a freshly-created collection lands as
-    /// `Unavailable` and not search-capable; switching it to
-    /// `Fallback` with `scalar_fallback_active=true` flips
-    /// `search_capable` back on without losing the artifact row.
     #[test]
     fn unavailable_then_fallback_states_are_distinguishable() {
         let reg = VectorIntrospectionRegistry::new();
@@ -464,13 +310,6 @@ mod tests {
         );
     }
 
-    /// Acceptance: "The contract distinguishes unavailable, building,
-    /// ready, failed, and fallback states."
-    ///
-    /// Walks the artifact through Building → Failed → Ready and
-    /// verifies `search_capable` tracks the rules in
-    /// `update_artifact`: only Ready (or a state with the scalar
-    /// fallback active) keeps SEARCH alive.
     #[test]
     fn artifact_states_distinct_and_search_capability_tracks_them() {
         let reg = VectorIntrospectionRegistry::new();
@@ -511,10 +350,6 @@ mod tests {
             row.artifact.last_error.as_deref(),
             Some("codec error: subspace=3 page=12")
         );
-
-        // Recover to Ready — search_capable must flip back on and the
-        // stale error must be cleared by the caller (the registry
-        // stores what it is handed, by design).
         assert!(reg.update_artifact(ready_artifact("k")));
         let row = reg.get("k").unwrap();
         assert_eq!(row.artifact.state, ArtifactState::Ready);
@@ -556,7 +391,6 @@ mod tests {
     #[test]
     fn snapshot_is_deterministically_ordered() {
         let reg = VectorIntrospectionRegistry::new();
-        // Insert shuffled.
         reg.publish(ready_vector("zeta", 8), ready_artifact("zeta"));
         reg.publish(ready_vector("alpha", 8), ready_artifact("alpha"));
         reg.publish(ready_vector("mu", 8), ready_artifact("mu"));
@@ -572,9 +406,6 @@ mod tests {
         );
     }
 
-    /// The five public `ArtifactState` variants must serialize to the
-    /// stable string tags Red UI relies on. Treat this as the contract
-    /// pin — changing any of these strings is a breaking change.
     #[test]
     fn artifact_state_strings_are_stable() {
         assert_eq!(ArtifactState::Unavailable.as_str(), "unavailable");

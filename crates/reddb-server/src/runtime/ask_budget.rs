@@ -1,5 +1,3 @@
-//! One estimated USD ledger for a single ASK turn. The planner callbacks are
-//! synchronous and can share the ledger even when routing falls through to RAG.
 use std::cell::Cell;
 
 use crate::api::{RedDBError, RedDBResult};
@@ -19,7 +17,6 @@ pub(super) struct Spend {
 
 #[derive(Clone, Copy)]
 struct Rates {
-    // Picodollars per token, i.e. millionths of a USD per million tokens.
     input: u128,
     output: u128,
 }
@@ -61,8 +58,6 @@ impl Spend {
     pub fn transport(&self, runtime: &RedDBRuntime) -> AiTransport {
         let mut config = AiTransportConfig::from_runtime(runtime);
         if self.limit.is_some() {
-            // A transport retry has no independent reservation. Explicit ASK
-            // retries and provider failover still go through reserve each time.
             config.retry.max_attempts = 1;
         }
         AiTransport::new(config).for_ask()
@@ -70,7 +65,6 @@ impl Spend {
 
     fn rates(&self, provider: &str, model: &str) -> RedDBResult<Rates> {
         let Some(prices) = &self.prices else {
-            // Same fallback as estimate_ask_cost_usd and the tenant daily guard.
             return Ok(Rates {
                 input: MILLION,
                 output: MILLION,
@@ -106,8 +100,6 @@ impl Spend {
         )
     }
 
-    /// Hold the full estimate before dispatch. A failed attempt or missing
-    /// provider usage keeps its reservation, so retrying cannot reuse it.
     pub fn reserve(
         &self,
         provider: &str,
@@ -183,7 +175,6 @@ mod tests {
         plan.settle(Some(20), Some(10)).unwrap();
         let retry = spend.reserve("b", "m", 20, 40).unwrap();
         assert_eq!(retry.max_output, 40);
-        // No settle on a transport failure. The next provider sees ten microdollars.
         assert!(spend.reserve("a", "m", 10, 1).is_err());
         let last = spend.reserve("a", "m", 9, 10).unwrap();
         assert_eq!(last.max_output, 1);

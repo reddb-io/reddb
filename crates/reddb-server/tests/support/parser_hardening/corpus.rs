@@ -1,17 +1,3 @@
-//! Adversarial-input fixtures.
-//!
-//! Each entry is an `(name, input)` pair. The same corpus is
-//! consumed by:
-//!   - the panic-safety property tests in
-//!     `tests/parser_hardening.rs`
-//!   - the fuzz seed corpus loaded by `fuzz_targets/sql_parser.rs`
-//!
-//! Adding a regression case here automatically extends both
-//! safety nets.
-
-/// Adversarial inputs that historically (or theoretically) trip
-/// recursion / memory paths. None of these should panic; all
-/// should either parse or return an `Err`.
 pub fn adversarial_inputs() -> Vec<(&'static str, String)> {
     vec![
         ("empty", String::new()),
@@ -51,18 +37,8 @@ pub fn adversarial_inputs() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Adversarial inputs that target the time-series DSL surface (issue
-/// #102). These exercise the `parse_create_timeseries_body`,
-/// `parse_create_hypertable_body`, the bare `CHUNK_INTERVAL` literal
-/// validator, and the materialized-view envelope continuous
-/// aggregates ride through today.
-///
-/// Every entry must surface as `Ok` *or* a structured `Err` — never a
-/// panic. The fuzz seed corpus in `fuzz/corpus/sql_parser/` is
-/// derived from this same list.
 pub fn timeseries_adversarial_inputs() -> Vec<(&'static str, String)> {
     vec![
-        // CREATE TIMESERIES surface --------------------------------
         ("ts_eof_after_create", "CREATE TIMESERIES".to_string()),
         ("ts_eof_after_name", "CREATE TIMESERIES m1".to_string()),
         (
@@ -93,7 +69,6 @@ pub fn timeseries_adversarial_inputs() -> Vec<(&'static str, String)> {
             "ts_downsample_bad_aggregation_separator",
             "CREATE TIMESERIES m1 DOWNSAMPLE 1h-5m-avg".to_string(),
         ),
-        // CREATE HYPERTABLE surface --------------------------------
         ("ht_eof_after_create", "CREATE HYPERTABLE".to_string()),
         (
             "ht_missing_time_column",
@@ -143,7 +118,6 @@ pub fn timeseries_adversarial_inputs() -> Vec<(&'static str, String)> {
             "ht_nul_byte",
             "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'\0".to_string(),
         ),
-        // Continuous aggregate envelope ---------------------------
         (
             "cagg_eof_after_view",
             "CREATE MATERIALIZED VIEW".to_string(),
@@ -159,10 +133,6 @@ pub fn timeseries_adversarial_inputs() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Adversarial inputs that target the migration DSL surface (issue
-/// #88). These exercise the `parse_create_migration_body`,
-/// `parse_apply_migration`, `parse_rollback_migration_after_keyword`,
-/// and `parse_explain_migration_after_keyword` entry points.
 pub fn migration_adversarial_inputs() -> Vec<(&'static str, String)> {
     vec![
         ("migration_eof_after_create", "CREATE MIGRATION".to_string()),
@@ -212,19 +182,8 @@ pub fn migration_adversarial_inputs() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Adversarial inputs that target the geo / spatial surface (issue
-/// #104). These exercise `parse_search_spatial`, RTREE index DDL,
-/// and the geo scalar functions in projection position.
-///
-/// Out-of-range coordinates (lat=91, lon=-181) are included on
-/// purpose: the parser does not semantically validate ranges today,
-/// so these inputs *parse* (which is fine — the harness only
-/// guarantees no panics). Once range validation is added in a future
-/// slice the FIXME pin in `tests/geo_parser.rs` will start to fail
-/// and force a snapshot refresh.
 pub fn geo_adversarial_inputs() -> Vec<(&'static str, String)> {
     vec![
-        // ----- bare / EOF shapes ---------------------------------
         ("geo_eof_after_search_spatial", "SEARCH SPATIAL".to_string()),
         ("geo_eof_after_radius", "SEARCH SPATIAL RADIUS".to_string()),
         (
@@ -235,7 +194,6 @@ pub fn geo_adversarial_inputs() -> Vec<(&'static str, String)> {
             "geo_eof_after_bbox",
             "SEARCH SPATIAL BBOX 0.0 0.0".to_string(),
         ),
-        // ----- out-of-range latitude / longitude -----------------
         (
             "geo_lat_91_out_of_range",
             "SEARCH SPATIAL RADIUS 91.0 0.0 10.0 COLLECTION c COLUMN col".to_string(),
@@ -246,21 +204,14 @@ pub fn geo_adversarial_inputs() -> Vec<(&'static str, String)> {
         ),
         (
             "geo_nearest_lat_neg91",
-            // Note: leading unary `-` does not lex as a float here;
-            // it tokenises as Minus + Float(91.0). The parse_float
-            // call only accepts Float/Integer, so this *errors*
-            // before even reaching the range check. See FIXME pin.
             "SEARCH SPATIAL NEAREST -91.0 0.0 K 5 COLLECTION c COLUMN col".to_string(),
         ),
         (
             "geo_nearest_lon_neg181",
             "SEARCH SPATIAL NEAREST 0.0 -181.0 K 5 COLLECTION c COLUMN col".to_string(),
         ),
-        // ----- numeric edge cases --------------------------------
         (
             "geo_radius_negative",
-            // `parse_float` rejects unary minus; the parser surfaces
-            // an "expected number" error at the radius position.
             "SEARCH SPATIAL RADIUS 0.0 0.0 -10.0 COLLECTION c COLUMN col".to_string(),
         ),
         (
@@ -277,16 +228,12 @@ pub fn geo_adversarial_inputs() -> Vec<(&'static str, String)> {
         ),
         (
             "geo_radius_nan_literal",
-            // `NaN` is not a recognised literal in the lexer; this
-            // tokenises as an Ident and `parse_float` errors with
-            // "expected number". The harness only asserts no panic.
             "SEARCH SPATIAL RADIUS NaN NaN 10.0 COLLECTION c COLUMN col".to_string(),
         ),
         (
             "geo_radius_infinity_literal",
             "SEARCH SPATIAL RADIUS Infinity 0.0 10.0 COLLECTION c COLUMN col".to_string(),
         ),
-        // ----- structural malformations --------------------------
         (
             "geo_radius_missing_collection_kw",
             "SEARCH SPATIAL RADIUS 0.0 0.0 10.0 sites COLUMN col".to_string(),
@@ -303,7 +250,6 @@ pub fn geo_adversarial_inputs() -> Vec<(&'static str, String)> {
             "geo_unknown_subcommand",
             "SEARCH SPATIAL POLYGON 0.0 0.0 COLLECTION c COLUMN col".to_string(),
         ),
-        // ----- RTREE index DDL -----------------------------------
         (
             "geo_rtree_no_columns",
             "CREATE INDEX gix ON sites () USING RTREE".to_string(),
@@ -312,7 +258,6 @@ pub fn geo_adversarial_inputs() -> Vec<(&'static str, String)> {
             "geo_rtree_unknown_method",
             "CREATE INDEX gix ON sites (location) USING WRONGTREE".to_string(),
         ),
-        // ----- distance fns --------------------------------------
         (
             "geo_distance_no_args",
             "SELECT GEO_DISTANCE() FROM t".to_string(),
@@ -321,7 +266,6 @@ pub fn geo_adversarial_inputs() -> Vec<(&'static str, String)> {
             "geo_haversine_dangling_comma",
             "SELECT HAVERSINE(0.0, 0.0, 1.0,) FROM t".to_string(),
         ),
-        // ----- bulk / DoS shapes ---------------------------------
         (
             "geo_radius_oversized",
             format!(
@@ -371,7 +315,6 @@ pub fn graph_dsl_adversarial_inputs() -> Vec<(&'static str, String)> {
         ),
         (
             "graph_match_deep_chain",
-            // 200 hops of `(x)-[]->` to stress the depth tracker.
             format!("MATCH (a){} RETURN a", "-[]->(x)".repeat(200),),
         ),
         (
@@ -387,14 +330,12 @@ pub fn graph_dsl_adversarial_inputs() -> Vec<(&'static str, String)> {
             "MATCH (a)-[r]->(b) RETURN a\0".to_string(),
         ),
         ("graph_match_garbage", "MATCH @#$%".to_string()),
-        // PATH FROM ... TO ... surface
         ("graph_path_eof", "PATH".to_string()),
         ("graph_path_no_to", "PATH FROM host('x')".to_string()),
         (
             "graph_path_garbage_via",
             "PATH FROM host('a') TO host('b') VIA @#$%".to_string(),
         ),
-        // GRAPH command surface
         ("graph_cmd_eof", "GRAPH".to_string()),
         ("graph_cmd_unknown_subcmd", "GRAPH NONESUCH".to_string()),
         (
@@ -409,9 +350,6 @@ pub fn graph_dsl_adversarial_inputs() -> Vec<(&'static str, String)> {
             "graph_traverse_garbage_strategy",
             "GRAPH TRAVERSE 'a' STRATEGY".to_string(),
         ),
-        // Phase A: CREATE NODE / CREATE EDGE shapes do not exist in
-        // the SQL grammar (they ship as API calls). The parser must
-        // surface a Syntax error rather than panicking.
         (
             "graph_create_node_attempt",
             "CREATE NODE (a:person {name: 'x'})".to_string(),
@@ -425,7 +363,6 @@ pub fn graph_dsl_adversarial_inputs() -> Vec<(&'static str, String)> {
 
 pub fn queue_adversarial_inputs() -> Vec<(&'static str, String)> {
     vec![
-        // CREATE QUEUE — invalid MAX_SIZE values.
         ("queue_create_eof_after_keyword", "CREATE QUEUE".to_string()),
         (
             "queue_create_missing_name",
@@ -463,7 +400,6 @@ pub fn queue_adversarial_inputs() -> Vec<(&'static str, String)> {
             "queue_create_with_dlq_no_name",
             "CREATE QUEUE q WITH DLQ".to_string(),
         ),
-        // PUSH — malformed and oversized payloads.
         ("queue_push_eof", "QUEUE PUSH".to_string()),
         ("queue_push_missing_payload", "QUEUE PUSH q".to_string()),
         (
@@ -486,10 +422,8 @@ pub fn queue_adversarial_inputs() -> Vec<(&'static str, String)> {
             "queue_push_priority_no_value",
             "QUEUE PUSH q 'x' PRIORITY".to_string(),
         ),
-        // POP / aliases.
         ("queue_pop_eof", "QUEUE POP".to_string()),
         ("queue_pop_count_no_value", "QUEUE POP q COUNT".to_string()),
-        // Consumer group syntax.
         ("queue_group_create_eof", "QUEUE GROUP CREATE".to_string()),
         (
             "queue_group_create_missing_group",
@@ -516,7 +450,6 @@ pub fn queue_adversarial_inputs() -> Vec<(&'static str, String)> {
             "QUEUE ACK q GROUP g".to_string(),
         ),
         ("queue_unknown_subcommand", "QUEUE FROBNICATE q".to_string()),
-        // Bytes-level adversarial inputs.
         ("queue_garbage_after_keyword", "QUEUE @#$%".to_string()),
         ("queue_nul_byte", "CREATE QUEUE q\0".to_string()),
         (
@@ -537,21 +470,13 @@ pub fn ask_adversarial_inputs() -> Vec<(&'static str, String)> {
         ),
         ("ask_using_no_provider", "ASK 'q' USING".to_string()),
         ("ask_model_no_string", "ASK 'q' MODEL".to_string()),
-        (
-            "ask_model_unquoted_ident",
-            // MODEL slot expects a string literal, not a bare ident.
-            "ASK 'q' MODEL gpt4".to_string(),
-        ),
+        ("ask_model_unquoted_ident", "ASK 'q' MODEL gpt4".to_string()),
         ("ask_depth_no_int", "ASK 'q' DEPTH".to_string()),
         ("ask_depth_negative", "ASK 'q' DEPTH -1".to_string()),
         ("ask_limit_garbage", "ASK 'q' LIMIT @#$%".to_string()),
         ("ask_collection_no_ident", "ASK 'q' COLLECTION".to_string()),
         (
             "ask_more_than_five_clauses",
-            // Parser caps the optional-clause loop at 5 iterations;
-            // a 6th repeat must round-trip without panic (it parses
-            // partially and the trailing tokens become a follow-on
-            // statement which the top-level loop rejects).
             "ASK 'q' USING a MODEL 'm' DEPTH 1 LIMIT 2 COLLECTION c USING b".to_string(),
         ),
         (
@@ -571,7 +496,6 @@ pub fn ask_adversarial_inputs() -> Vec<(&'static str, String)> {
             "ASK 'q\0nul' USING openai".to_string(),
         ),
         ("ask_garbage_payload", "ASK @#$%".to_string()),
-        // SEARCH CONTEXT adversarial shapes
         ("search_context_eof", "SEARCH CONTEXT".to_string()),
         (
             "search_context_missing_string",
@@ -598,7 +522,6 @@ pub fn ask_adversarial_inputs() -> Vec<(&'static str, String)> {
 
 pub fn vector_search_adversarial_inputs() -> Vec<(&'static str, String)> {
     vec![
-        // ---- malformed vector literals -------------------------
         ("vector_eof_after_lbracket", "SEARCH SIMILAR [".to_string()),
         (
             "vector_unterminated_literal",
@@ -616,7 +539,6 @@ pub fn vector_search_adversarial_inputs() -> Vec<(&'static str, String)> {
             "vector_garbage_in_literal",
             "SEARCH SIMILAR [0.1, @#$, 0.3] COLLECTION c".to_string(),
         ),
-        // ---- gigantic dims -------------------------------------
         ("vector_huge_dim_4096", {
             let dims: Vec<String> = (0..4096)
                 .map(|i| format!("{:.4}", i as f32 / 4096.0))
@@ -626,20 +548,10 @@ pub fn vector_search_adversarial_inputs() -> Vec<(&'static str, String)> {
                 dims.join(", ")
             )
         }),
-        (
-            "vector_silly_dim_50000_under_limit",
-            // Stays under the 1 MiB max_input_bytes default by
-            // virtue of short floats. Targets the vector-literal
-            // comma-loop without tripping the size guard.
-            {
-                let dims: Vec<String> = (0..50_000).map(|_| "0.1".to_string()).collect();
-                format!("SEARCH SIMILAR [{}] COLLECTION big", dims.join(","))
-            },
-        ),
-        // ---- NaN / Infinity floats -----------------------------
-        // The lexer accepts these as identifiers (NaN / Infinity
-        // are not numeric tokens), so the parser bails inside
-        // `parse_float`. Pin the no-panic invariant.
+        ("vector_silly_dim_50000_under_limit", {
+            let dims: Vec<String> = (0..50_000).map(|_| "0.1".to_string()).collect();
+            format!("SEARCH SIMILAR [{}] COLLECTION big", dims.join(","))
+        }),
         (
             "vector_nan_in_literal",
             "SEARCH SIMILAR [0.1, NaN, 0.3] COLLECTION c".to_string(),
@@ -660,7 +572,6 @@ pub fn vector_search_adversarial_inputs() -> Vec<(&'static str, String)> {
             "vector_too_huge_float",
             "SEARCH SIMILAR [1e500] COLLECTION c".to_string(),
         ),
-        // ---- structural breakage -------------------------------
         ("similar_eof", "SEARCH SIMILAR".to_string()),
         (
             "similar_no_collection",
@@ -678,7 +589,6 @@ pub fn vector_search_adversarial_inputs() -> Vec<(&'static str, String)> {
             "similar_unterminated_text",
             "SEARCH SIMILAR TEXT 'unterminated COLLECTION c".to_string(),
         ),
-        // ---- AUTO EMBED malformed shapes -----------------------
         (
             "auto_embed_eof_after_keyword",
             "INSERT INTO t (a) VALUES ('x') WITH AUTO EMBED".to_string(),
@@ -699,7 +609,6 @@ pub fn vector_search_adversarial_inputs() -> Vec<(&'static str, String)> {
             "auto_embed_model_no_string",
             "INSERT INTO t (a) VALUES ('x') WITH AUTO EMBED (a) USING openai MODEL".to_string(),
         ),
-        // ---- HYBRID FROM malformed -----------------------------
         (
             "hybrid_no_fusion",
             "HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] LIMIT 10".to_string(),
@@ -721,7 +630,6 @@ pub fn vector_search_adversarial_inputs() -> Vec<(&'static str, String)> {
 
 pub fn probabilistic_adversarial_inputs() -> Vec<(&'static str, String)> {
     vec![
-        // ----- CREATE envelope: missing names / EOF --------------
         ("prob_create_eof_after_keyword", "CREATE".to_string()),
         ("prob_create_hll_no_name", "CREATE HLL".to_string()),
         ("prob_create_sketch_no_name", "CREATE SKETCH".to_string()),
@@ -731,14 +639,12 @@ pub fn probabilistic_adversarial_inputs() -> Vec<(&'static str, String)> {
             "prob_create_hll_dangling_if",
             "CREATE HLL IF NOT EXISTS".to_string(),
         ),
-        // ----- CREATE FILTER capacity edge cases -----------------
         (
             "prob_filter_capacity_no_value",
             "CREATE FILTER f1 CAPACITY".to_string(),
         ),
         (
             "prob_filter_capacity_negative",
-            // Lexer emits Minus, then Integer; parse_integer errors.
             "CREATE FILTER f1 CAPACITY -1".to_string(),
         ),
         (
@@ -753,7 +659,6 @@ pub fn probabilistic_adversarial_inputs() -> Vec<(&'static str, String)> {
             "prob_filter_capacity_overflow",
             "CREATE FILTER f1 CAPACITY 99999999999999999999".to_string(),
         ),
-        // ----- CREATE SKETCH width / depth edge cases ------------
         (
             "prob_sketch_width_no_value",
             "CREATE SKETCH s1 WIDTH".to_string(),
@@ -776,16 +681,12 @@ pub fn probabilistic_adversarial_inputs() -> Vec<(&'static str, String)> {
         ),
         (
             "prob_sketch_depth_zero",
-            // `Token::Depth` lexes as a keyword; the modifier loop
-            // never matches, so `DEPTH 0` ends up as trailing
-            // tokens and the top-level dispatcher errors.
             "CREATE SKETCH s1 DEPTH 0".to_string(),
         ),
         (
             "prob_sketch_width_then_depth",
             "CREATE SKETCH s1 WIDTH 100 DEPTH 5".to_string(),
         ),
-        // ----- HLL operational surface ---------------------------
         ("prob_hll_eof_after_keyword", "HLL".to_string()),
         ("prob_hll_unknown_subcmd", "HLL FROBNICATE x".to_string()),
         ("prob_hll_add_no_name", "HLL ADD".to_string()),
@@ -796,7 +697,6 @@ pub fn probabilistic_adversarial_inputs() -> Vec<(&'static str, String)> {
         ),
         ("prob_hll_count_no_name", "HLL COUNT".to_string()),
         ("prob_hll_merge_no_dest", "HLL MERGE".to_string()),
-        // ----- SKETCH operational surface ------------------------
         ("prob_sketch_eof_after_keyword", "SKETCH".to_string()),
         ("prob_sketch_add_no_name", "SKETCH ADD".to_string()),
         (
@@ -805,7 +705,6 @@ pub fn probabilistic_adversarial_inputs() -> Vec<(&'static str, String)> {
         ),
         (
             "prob_sketch_add_unquoted_element",
-            // ADD requires a string literal at the element slot.
             "SKETCH ADD events bareword".to_string(),
         ),
         (
@@ -816,7 +715,6 @@ pub fn probabilistic_adversarial_inputs() -> Vec<(&'static str, String)> {
             "prob_sketch_count_no_element",
             "SKETCH COUNT events".to_string(),
         ),
-        // ----- FILTER operational surface ------------------------
         ("prob_filter_eof_after_keyword", "FILTER".to_string()),
         ("prob_filter_add_no_name", "FILTER ADD".to_string()),
         ("prob_filter_add_no_element", "FILTER ADD seen".to_string()),
@@ -833,14 +731,12 @@ pub fn probabilistic_adversarial_inputs() -> Vec<(&'static str, String)> {
             "prob_filter_check_unquoted_element",
             "FILTER CHECK seen bareword".to_string(),
         ),
-        // ----- DROP envelope -------------------------------------
         ("prob_drop_eof", "DROP".to_string()),
         ("prob_drop_unknown_kind", "DROP BLOOM b1".to_string()),
         (
             "prob_drop_hll_dangling_if",
             "DROP HLL IF EXISTS".to_string(),
         ),
-        // ----- DoS / bytes-level shapes --------------------------
         (
             "prob_long_hll_name",
             format!("CREATE HLL {}", "h".repeat(10_000)),
@@ -853,16 +749,10 @@ pub fn probabilistic_adversarial_inputs() -> Vec<(&'static str, String)> {
             "prob_hll_add_oversized_payload",
             format!("HLL ADD visitors '{}'", "x".repeat(2 * 1024 * 1024)),
         ),
-        (
-            "prob_hll_add_many_elements",
-            // 5_000 single-char string literals — exercises the
-            // `HllAdd` accumulator loop without tripping the input
-            // size guard.
-            {
-                let els: Vec<String> = (0..5_000).map(|_| "'x'".to_string()).collect();
-                format!("HLL ADD visitors {}", els.join(" "))
-            },
-        ),
+        ("prob_hll_add_many_elements", {
+            let els: Vec<String> = (0..5_000).map(|_| "'x'".to_string()).collect();
+            format!("HLL ADD visitors {}", els.join(" "))
+        }),
         ("prob_nul_byte_after_create", "CREATE HLL h1\0".to_string()),
         ("prob_garbage_after_filter_kw", "FILTER @#$%".to_string()),
         (
@@ -878,7 +768,6 @@ pub fn probabilistic_adversarial_inputs() -> Vec<(&'static str, String)> {
 
 pub fn subquery_adversarial_inputs() -> Vec<(&'static str, String)> {
     vec![
-        // ----- WHERE x IN (SELECT …) ----------------------------
         (
             "subq_in_eof_after_lparen",
             "SELECT * FROM t WHERE id IN (".to_string(),
@@ -899,7 +788,6 @@ pub fn subquery_adversarial_inputs() -> Vec<(&'static str, String)> {
             "subq_not_in_subquery",
             "SELECT * FROM t WHERE id NOT IN (SELECT id FROM u)".to_string(),
         ),
-        // ----- WHERE EXISTS (SELECT …) --------------------------
         (
             "subq_exists_eof_after_keyword",
             "SELECT * FROM t WHERE EXISTS".to_string(),
@@ -916,7 +804,6 @@ pub fn subquery_adversarial_inputs() -> Vec<(&'static str, String)> {
             "subq_not_exists_subquery",
             "SELECT * FROM t WHERE NOT EXISTS (SELECT id FROM u)".to_string(),
         ),
-        // ----- scalar `= (SELECT …)` ----------------------------
         (
             "subq_scalar_eq_eof",
             "SELECT * FROM t WHERE x = (SELECT".to_string(),
@@ -929,7 +816,6 @@ pub fn subquery_adversarial_inputs() -> Vec<(&'static str, String)> {
             "subq_scalar_lt_subquery",
             "SELECT * FROM t WHERE x < (SELECT MAX(y) FROM u)".to_string(),
         ),
-        // ----- FROM (SELECT …) AS sub ---------------------------
         (
             "subq_from_eof_after_lparen",
             "SELECT * FROM (".to_string(),
@@ -954,7 +840,6 @@ pub fn subquery_adversarial_inputs() -> Vec<(&'static str, String)> {
             "subq_from_double_subquery",
             "SELECT * FROM ((SELECT id FROM t) AS inner_q) AS outer_q".to_string(),
         ),
-        // ----- correlated outer/inner refs ----------------------
         (
             "subq_correlated_outer_dot_col",
             "SELECT * FROM users u WHERE u.id IN (SELECT user_id FROM orders o WHERE o.user_id = u.id)".to_string(),
@@ -963,7 +848,6 @@ pub fn subquery_adversarial_inputs() -> Vec<(&'static str, String)> {
             "subq_correlated_dangling_dot",
             "SELECT * FROM users u WHERE u.id IN (SELECT user_id FROM orders o WHERE o. = u.id)".to_string(),
         ),
-        // ----- depth-guard pins (issue #91 SELECT-recursion) ---
         (
             "subq_deeply_nested_select_50",
             {
@@ -992,7 +876,6 @@ pub fn subquery_adversarial_inputs() -> Vec<(&'static str, String)> {
                 s
             },
         ),
-        // ----- bytes-level adversarial --------------------------
         (
             "subq_in_oversized_inner",
             format!(

@@ -1,6 +1,3 @@
-//! Apply one authorized snapshot to the local embedded database. This method
-//! never opens a remote connection or holds a transaction over network I/O.
-
 use super::{
     error_code, ParamValue, QueryRequest, QueryRequestExecutor, RedDBRuntime, Session, Value,
 };
@@ -33,8 +30,6 @@ pub(super) fn reconcile(
             expected,
         } => {
             let text = |s: &str| ParamValue::Text(s.to_owned());
-            // Only the validated local identifier is interpolated. A stale
-            // response must fail if either revision changed during the fetch.
             let mut values = vec![
                 text(id),
                 text(revision),

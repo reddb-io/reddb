@@ -1,12 +1,7 @@
-//! Keep the chunk list of hypertables and time series complete. A query answers
-//! a time range that no listed chunk covers without reading a row, so a chunk
-//! that is missing there hides its rows.
-
 use super::RedDBRuntime;
 use crate::storage::timeseries::hypertable::StoredChunks;
 use crate::storage::{RedDB, StoreError, UnifiedEntity};
 
-/// Call this before `rows` are stored in `collection`.
 pub(crate) fn list_chunks_of_new_rows<'a>(
     db: &RedDB,
     collection: &str,
@@ -24,8 +19,6 @@ pub(crate) fn list_chunks_of_new_rows<'a>(
 }
 
 impl RedDBRuntime {
-    /// The list is saved with each checkpoint. After a crash, the rows that
-    /// were stored since then come from the log and stand in memory.
     pub(super) fn list_chunks_of_recovered_rows(&self) {
         let db = self.db();
         let registry = db.hypertables();
@@ -42,21 +35,17 @@ impl RedDBRuntime {
             });
             registry.add_stored_chunks(&spec.name, &found);
             if !manager.has_backing() {
-                // Those were all its rows.
                 registry.set_chunks_complete(&spec.name);
             }
         }
     }
 
-    /// The tables whose list can miss chunks, because an older version wrote it.
     pub(super) fn tables_with_unlisted_chunks(&self) -> Vec<String> {
         let mut specs = self.db().hypertables().list();
         specs.retain(|spec| !spec.chunks_complete);
         specs.into_iter().map(|spec| spec.name).collect()
     }
 
-    /// Read `table` once and list all its chunks. Until this is done, queries
-    /// read the rows. It gives up when `stopped` says so.
     pub(super) fn list_all_chunks(
         &self,
         table: &str,
@@ -72,8 +61,6 @@ impl RedDBRuntime {
         let schema = schema.as_ref().map(|names| names.as_slice());
         let mut found = StoredChunks::default();
         let mut finished = true;
-        // Every stored version of a row: one that is hidden now can be visible
-        // to an older reader.
         manager.try_for_each_entity(usize::MAX, |entity| {
             found.add(&spec, entity, schema);
             finished = !stopped();
@@ -179,8 +166,6 @@ mod tests {
         add(0);
         runtime.checkpoint().expect("checkpoint");
         add(3);
-
-        // The files as a crash leaves them now.
         let crashed = directory.path().join("crashed");
         copy(&live, &crashed);
         drop(runtime);
@@ -227,9 +212,7 @@ mod tests {
                 "ts".into(),
                 reddb_types::Value::Integer((START + hour * HOUR) as i64),
             )],
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         };
         crate::application::EntityUseCases::new(&runtime)
             .create_row(row(5))
@@ -258,8 +241,6 @@ mod tests {
             assert!(!complete(&runtime, "t"));
             let sql = "SELECT v FROM t WHERE ts < 6000000000000000";
             assert_eq!(found(&runtime, sql), 1, "{time}");
-
-            // The list can't become complete while that row exists.
             runtime.list_all_chunks("t", || false).expect("list");
             assert!(!complete(&runtime, "t"));
         }
@@ -276,7 +257,6 @@ mod tests {
                 late + 1
             ),
         );
-        // As such a version left it after a crash.
         let db = runtime.db();
         let mut spec = db.hypertables().get("t").expect("spec");
         spec.chunks_complete = false;

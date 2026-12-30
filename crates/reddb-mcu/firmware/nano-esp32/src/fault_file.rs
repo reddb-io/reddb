@@ -160,8 +160,6 @@ impl VfsFile for ResetOnceFile {
 
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(bytes)?;
-        // Database::open scans every record before the SQL callback can yield.
-        // Let the FreeRTOS idle task run after releasing the file lock.
         if self.last_yield.elapsed() >= Duration::from_millis(250) {
             unsafe { sys::vTaskDelay(1) };
             self.last_yield = Instant::now();

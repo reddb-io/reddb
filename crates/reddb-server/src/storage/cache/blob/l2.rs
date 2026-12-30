@@ -16,31 +16,6 @@ use reddb_file::{
     L2Control, L2Record, L2_BLOB_MAGIC, L2_FORMAT_V1_RAW, L2_FORMAT_V2_FRAMED,
 };
 
-/// Split-block Bloom filter for the L2 membership synopsis (#146).
-///
-/// # Sizing
-///
-/// The canonical split-block Bloom primitive sizes itself at about 10 bits
-/// per entry for an approximately 1% false-positive rate. At the cache default
-/// (`n = 10_000`) this allocates 512 split blocks, or 16 KB per namespace.
-/// With
-/// [`super::config::DEFAULT_BLOB_MAX_NAMESPACES`] = 256 the worst-case
-/// synopsis state is ~4 MB — acceptable next to a 256 MB L1 budget.
-///
-/// # Contract
-///
-/// - `probe_bytes(key)` returning `false` ALWAYS means absent (no
-///   false-negatives).
-/// - `probe_bytes(key)` returning `true` means MaybePresent — callers MUST
-///   verify against the authoritative L2 metadata B+ tree.
-/// - Bits cannot be cleared without losing the no-false-negatives guarantee,
-///   so deletes / expirations leave stale bits behind. Stale bits cause extra
-///   L2 metadata verifications, never spurious `Present` answers. A periodic
-///   full rebuild from the metadata B+ tree (currently startup-only) reclaims
-///   that space.
-/// - The synopsis is never persisted; it is rebuilt from the L2 metadata B+
-///   tree at startup. The canonical byte-key hasher is stable across processes
-///   anyway, so rebuild and probe use the same bit mapping.
 type L2Synopsis = SplitBlockBloom;
 
 pub(super) struct BlobCacheL2 {
@@ -54,17 +29,10 @@ pub(super) struct BlobCacheL2 {
     negative_skips: AtomicU64,
     synopsis_metadata_reads: AtomicU64,
     bytes_max: u64,
-    /// Number of L2 entries written through the `Zstd` variant.
     compression_compressed_count: AtomicU64,
-    /// Sum of `original_len` over compressed entries (numerator of the
-    /// observed-ratio metric).
     compression_original_bytes_sum: AtomicU64,
-    /// Sum of `stored_len` over compressed entries (denominator of the
-    /// observed-ratio metric).
     compression_stored_bytes_sum: AtomicU64,
-    /// Cumulative bytes saved by the compressor across all L2 puts.
     compression_bytes_saved: AtomicU64,
-    /// Number of L2 entries the compressor returned as `Raw`.
     compression_skipped_count: AtomicU64,
     #[cfg(test)]
     fault_after_blob_write: std::sync::atomic::AtomicBool,
@@ -484,10 +452,6 @@ impl BlobCacheL2 {
         self.synopsis.read().values().map(synopsis_heap_bytes).sum()
     }
 
-    /// RAM held by L2 (ADR 0073 §2): the resident pages of the metadata B+
-    /// tree plus the per-namespace Bloom synopsis filters. The disk extent is
-    /// not memory and is deliberately excluded — `stats_bytes_in_use` reports
-    /// that separately.
     pub(super) fn resident_metadata_bytes(&self) -> u64 {
         let metadata_pages = self.pager.cache_len() as u64;
         metadata_pages
@@ -537,7 +501,6 @@ impl BlobCacheL2 {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Test-only escape hatch that synthesises a legacy `V1Raw` L2 entry.
     #[cfg(test)]
     pub(super) fn inject_v1_entry(
         &self,
@@ -652,8 +615,6 @@ impl BlobCacheL2 {
 }
 
 fn generation_key(namespace: &str) -> Vec<u8> {
-    // An encoded cache key declares a key length after the namespace.  The
-    // marker declares a nonempty key but carries no bytes, so it cannot collide.
     let mut key = vec![0; 16];
     let namespace_len = u16::try_from(namespace.len()).unwrap_or(u16::MAX);
     key.extend_from_slice(&namespace_len.to_le_bytes());
@@ -734,13 +695,6 @@ mod tests {
     }
 
     fn cleanup_l2(path: &Path) {
-        // Remove the L2 `.rdb` AND every sidecar so nothing is left for the leak
-        // guard (scripts/check-temp-residue.sh). The blob-cache L2 file format is
-        // owned by reddb-file, so derive each sidecar path through its
-        // authoritative helpers rather than re-declaring suffix literals here
-        // (enforced by `server_does_not_redeclare_blob_cache_l2_file_format`).
-        // Callers must drop the cache BEFORE calling this so the pager's
-        // drop-time flush cannot re-create a sidecar after removal.
         let control = reddb_file::blob_cache_control_path(path);
         for sidecar in [
             path.to_path_buf(),

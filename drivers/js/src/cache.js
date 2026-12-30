@@ -1,23 +1,9 @@
-/**
- * Cache client — exposes cache.{get,put,exists,invalidate,invalidatePrefix,
- * invalidateTags,flushNamespace} via the embedded or remote transport.
- *
- * The HTTP data-plane endpoints under /cache/ns/* authorize the caller's
- * tenant and cache namespace. Invalidation is local to the addressed server.
- * Use the HTTP transport for remote cache operations.
- *
- * Values are base64-encoded in transit so binary payloads survive JSON.
- */
-
 export class CacheClient {
   static [Symbol.hasInstance](value) {
     const candidate = value?.__reddbClientInstance ?? value
     return this.prototype.isPrototypeOf(candidate)
   }
 
-  /**
-   * @param {{ call: Function }} client
-   */
   constructor(client) {
     this._client = client
   }
@@ -29,29 +15,12 @@ export class CacheClient {
     return new ScopedCacheClient(this, namespace)
   }
 
-  /**
-   * Fetch a cached value. Returns a Uint8Array on hit, null on miss.
-   * @param {string} namespace
-   * @param {string} key
-   * @returns {Promise<Uint8Array | null>}
-   */
   async get(namespace, key) {
     const result = await this._client.call('cache.get', { namespace, key })
     if (result == null || result.value == null) return null
     return base64ToBytes(result.value)
   }
 
-  /**
-   * Store a value in the cache.
-   * @param {string} namespace
-   * @param {string} key
-   * @param {Uint8Array | Buffer | string} value  String is UTF-8 encoded.
-   * @param {object} [opts]
-   * @param {number} [opts.ttl_ms]
-   * @param {string[]} [opts.tags]
-   * @param {object} [opts.policy]
-   * @returns {Promise<void>}
-   */
   async put(namespace, key, value, opts = {}) {
     const encoded = bytesToBase64(value)
     await this._client.call('cache.put', {
@@ -62,55 +31,25 @@ export class CacheClient {
     })
   }
 
-  /**
-   * Check whether a key is present.
-   * @param {string} namespace
-   * @param {string} key
-   * @returns {Promise<'present' | 'absent' | 'maybe'>}
-   */
   async exists(namespace, key) {
     const result = await this._client.call('cache.exists', { namespace, key })
     return result?.status ?? 'maybe'
   }
 
-  /**
-   * Remove a single entry.
-   * @param {string} namespace
-   * @param {string} key
-   * @returns {Promise<void>}
-   */
   async invalidate(namespace, key) {
     await this._client.call('cache.invalidate', { namespace, key })
   }
 
-  /**
-   * Remove all entries whose key starts with `prefix`.
-   * @param {string} namespace
-   * @param {string} prefix
-   * @returns {Promise<number>} Number of entries removed.
-   */
   async invalidatePrefix(namespace, prefix) {
     const result = await this._client.call('cache.invalidate_prefix', { namespace, prefix })
     return result?.removed ?? 0
   }
 
-  /**
-   * Remove all entries tagged with any of the given tags.
-   * @param {string} namespace
-   * @param {string[]} tags
-   * @returns {Promise<number>} Number of entries removed.
-   */
   async invalidateTags(namespace, tags) {
     const result = await this._client.call('cache.invalidate_tags', { namespace, tags })
     return result?.removed ?? 0
   }
 
-  /**
-   * Remove all entries in a namespace.
-   * Uses the caller-scoped POST /cache/ns/:namespace/flush endpoint.
-   * @param {string} namespace
-   * @returns {Promise<void>}
-   */
   async flushNamespace(namespace) {
     await this._client.call('cache.flush_namespace', { namespace })
   }
@@ -129,10 +68,6 @@ export class ScopedCacheClient {
   invalidateTags(tags) { return this.cacheClient.invalidateTags(this.namespace, tags) }
   flush() { return this.cacheClient.flushNamespace(this.namespace) }
 }
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 function bytesToBase64(value) {
   if (typeof value === 'string') {

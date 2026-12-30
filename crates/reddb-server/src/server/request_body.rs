@@ -23,8 +23,6 @@ pub(crate) fn extract_query(body: &[u8]) -> Result<String, HttpResponse> {
 }
 
 pub(crate) fn is_trivial_scalar_query(body: &[u8]) -> bool {
-    // Fast rejection: any trivial `SELECT 1 [AS alias]` body is short and must
-    // contain `1` and `select` (case-insensitive) without `from`/`where`.
     if body.len() > 256 || !body.contains(&b'1') {
         return false;
     }
@@ -75,20 +73,12 @@ pub(crate) fn extract_query_request(body: &[u8]) -> Result<ParsedQueryRequest, H
     })
 }
 
-/// Extract a query request from `body`, merging additive HTTP headers and URL
-/// query parameters using strict fail-closed validation on every present source.
-///
-/// Precedence for fields accepted in multiple positions:
-/// `JSON body > HTTP header > URL query parameter > default (None / false)`.
 pub(crate) fn extract_query_request_with_http_context(
     body: &[u8],
     headers: &BTreeMap<String, String>,
     query_params: &BTreeMap<String, String>,
 ) -> Result<ParsedQueryRequest, HttpResponse> {
     let raw = parse_query_request_body(body)?;
-
-    // Always validate every present header and query parameter before applying
-    // precedence so malformed transport inputs never silently pass through.
     let header_operation_id = parse_header_token(
         headers,
         "x-reddb-operation-id",
@@ -437,9 +427,6 @@ fn parse_commit_policy_field(
     }
 }
 
-/// Parse the optional `params` JSON array on a query request body.
-/// JSON transports decode into the Request module's transport-neutral
-/// parameter vocabulary before execution.
 fn parse_params_field(
     json: &JsonValue,
 ) -> Result<Option<Vec<crate::runtime::query_request::ParamValue>>, HttpResponse> {
@@ -555,8 +542,6 @@ mod tests {
             Some(MAX_BOOKMARK_WAIT_TIMEOUT_MS)
         );
         assert_eq!(parsed.causal_fallback.as_deref(), Some("wait_then_forward"));
-
-        // Exact boundary, zero, large u64::MAX, and fail_closed variant.
         for (raw_timeout, expected) in [
             ("0", 0_u64),
             ("15000", 15_000_u64),
@@ -592,8 +577,6 @@ mod tests {
             "rbm2:header".to_string(),
         );
         let empty_query = BTreeMap::new();
-
-        // Headers populate fields for both JSON and raw SQL bodies.
         for body in [
             br#"{"query":"SELECT 1"}"#.as_slice(),
             b"SELECT 1".as_slice(),
@@ -607,8 +590,6 @@ mod tests {
             assert!(req.range_trace);
             assert_eq!(req.min_bookmark.as_deref(), Some("rbm2:header"));
         }
-
-        // Query ?range_trace=true activates opt-in trace when body and headers omit it.
         let mut query_params = BTreeMap::new();
         query_params.insert("range_trace".to_string(), "true".to_string());
         let from_query = expect_parsed(
@@ -620,8 +601,6 @@ mod tests {
             "query range_trace parses",
         );
         assert!(from_query.range_trace);
-
-        // Header overrides query parameter when body omits range_trace.
         let mut header_false = BTreeMap::new();
         header_false.insert("x-reddb-range-trace".to_string(), "false".to_string());
         let header_wins = expect_parsed(
@@ -633,8 +612,6 @@ mod tests {
             "header overrides query",
         );
         assert!(!header_wins.range_trace);
-
-        // Explicit JSON body values override HTTP headers and query parameters.
         let body_override = br#"{
             "query": "SELECT 1",
             "operation_id": "body-op",
@@ -697,8 +674,6 @@ mod tests {
                 .expect_err(&format!("expected 400 for body: {body}"));
             assert_eq!(err.status, 400, "body: {body}");
         }
-
-        // Invalid headers and query parameters fail closed even when body provides valid fields.
         let valid_body = br#"{"query":"SELECT 1","operation_id":"ok","range_trace":false}"#;
         let bad_header_cases = [
             ("x-reddb-operation-id", "   "),

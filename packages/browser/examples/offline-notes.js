@@ -1,8 +1,5 @@
-// Use '@reddb-io/browser/sync' when importing from the installed package.
 import { syncTable } from '../src/sync.js'
 
-// One account and server per local file. The remote notes table contains
-// (id TEXT PRIMARY KEY, revision TEXT NOT NULL, body TEXT).
 export function notes(local) {
   return syncTable(local, { table: 'notes', drafts: 'note_drafts' })
 }

@@ -1,9 +1,4 @@
-//! Canonical transactional reservation recipe.
-//!
-//! The recipe is intentionally expressed through public SQL. It combines
-//! `UPDATE ... CLAIM`, an application-owned idempotency table, and queue work
-//! inside one explicit transaction boundary.
-
+use crate::runtime_ext::exec;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -31,7 +26,7 @@ enum ReservationAttempt {
 }
 
 fn in_memory_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("runtime should open in-memory")
 }
 
 fn persistent_runtime(db: &support::TempDbFile) -> RedDBRuntime {
@@ -44,19 +39,12 @@ fn persistent_runtime(db: &support::TempDbFile) -> RedDBRuntime {
     .expect("persistent runtime")
 }
 
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
-
 fn setup_reservation_schema(rt: &RedDBRuntime) {
     exec(
         rt,
         "CREATE TABLE inventory_units \
          (sku TEXT, unit_id INT PRIMARY KEY, status TEXT, reservation_key TEXT)",
     );
-    // ADR 0063: the reservation claim orders by `unit_id`, which must be
-    // served through a compatible index.
     exec(
         rt,
         "CREATE INDEX idx_inventory_units_unit_id ON inventory_units (unit_id)",
@@ -220,8 +208,6 @@ fn batch_mutates_collection(actions: &[Vec<u8>], expected: &str) -> bool {
     })
 }
 
-/// Corrupt one selected WAL record by dropping its last byte and every later
-/// record, simulating a crash that tore that commit batch before durability.
 fn tear_wal_record_at(path: &Path, record_start: u64, record_end: u64) {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -464,10 +450,6 @@ fn reservation_commit_recovers_all_three_effects_after_reopen() {
         );
         clear_current_connection_id();
     }
-
-    // Reopen from the WAL: a clean commit must replay all three effects
-    // together — the claimed units, the idempotency key, and the queued
-    // downstream work.
     {
         let rt = persistent_runtime(&db);
         set_current_connection_id(145607);
@@ -499,13 +481,8 @@ fn torn_reservation_commit_batch_recovers_none_of_the_three_effects() {
     {
         let rt = persistent_runtime(&db);
         setup_reservation_schema(&rt);
-        // Freeze a durable prefix that predates the reservation transaction:
-        // schema, three available units, an empty idempotency table, and an
-        // empty queue.
         rt.checkpoint().expect("checkpoint stable prefix");
     }
-    // Windows holds a writer range lock for the runtime lifetime. Copy only
-    // after close so the same crash fixture is portable across CI platforms.
     std::fs::copy(db.path(), &stable_db_image).expect("copy stable db image");
 
     {
@@ -523,10 +500,6 @@ fn torn_reservation_commit_batch_recovers_none_of_the_three_effects() {
     }
     let (reservation_record_start, reservation_record_end) =
         commit_batch_span_containing(&wal_path, "reserve-crash");
-
-    // Simulate a crash that tore the commit batch before it fully landed:
-    // restore the pre-transaction image and drop the tail byte of the WAL so
-    // the reservation commit record can no longer be decoded.
     std::fs::copy(&stable_db_image, db.path()).expect("restore stable db image");
     let _ = std::fs::remove_file(&stable_db_image);
     tear_wal_record_at(&wal_path, reservation_record_start, reservation_record_end);

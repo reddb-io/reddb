@@ -1,5 +1,3 @@
-//! A lookup by an index takes no lock that a checkpoint waits for. It may come
-//! for the tree after the checkpoint counted the readers.
 use crate::{RedDBOptions, RedDBRuntime};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -16,13 +14,7 @@ fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
     )
     .expect("open store");
     runtime.stop_background_tasks_for_test();
-    let sql = |sql: &str| {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
-            .result
-            .records
-    };
+    let sql = |sql: &str| runtime.exec(sql).result.records;
     sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER)");
     sql("CREATE INDEX scores_score ON scores (score)");
     for start in (0..6_000).step_by(500) {
@@ -34,8 +26,6 @@ fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
     }
     runtime.checkpoint().expect("first checkpoint");
     sql("UPDATE scores SET score = score + 100 WHERE id < 100");
-
-    // What a lookup keeps between two of them.
     let trees: Vec<_> = runtime.db().store().key_indices.read()["scores"]
         .secondary
         .values()
@@ -62,7 +52,6 @@ fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
                     entries
                 };
                 let first = entries();
-                // Not before: the change could be over by the first reading.
                 took.send(()).expect("the checkpoint waits");
                 std::thread::sleep(Duration::from_millis(500));
                 first == entries()

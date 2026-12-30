@@ -1,13 +1,5 @@
-//! Login-protection settings in `red.config` (`auth.login.*`,
-//! `auth.session_ttl_secs`): validation and admin gating on write, and the
-//! hot reload that applies them to the auth store. See
-//! [`crate::auth::login_config`].
-
 use super::*;
 
-/// Config namespaces whose values only an admin may read (or write): they
-/// steer where data goes (backup, WAL archive, AI egress, replication) or
-/// who may read it (secrets, IAM, ACL, auth).
 pub(crate) const SENSITIVE_CONFIG_NAMESPACES: &[&str] = &[
     "secret",
     "backup",
@@ -19,10 +11,8 @@ pub(crate) const SENSITIVE_CONFIG_NAMESPACES: &[&str] = &[
     "replication",
 ];
 
-/// What a non-admin sees instead of a sensitive config value.
 pub(crate) const REDACTED_CONFIG_VALUE: &str = "<redacted>";
 
-/// Columns of a config listing that describe a value without revealing it.
 const CONFIG_METADATA_COLUMNS: &[&str] = &[
     "collection",
     "key",
@@ -37,7 +27,6 @@ const CONFIG_METADATA_COLUMNS: &[&str] = &[
     "lsn",
 ];
 
-/// Whether `key` is in a sensitive config namespace (any case).
 pub(crate) fn is_sensitive_config_key(key: &str) -> bool {
     let key = key.trim().to_ascii_lowercase();
     SENSITIVE_CONFIG_NAMESPACES.iter().any(|namespace| {
@@ -48,8 +37,6 @@ pub(crate) fn is_sensitive_config_key(key: &str) -> bool {
     })
 }
 
-/// A config key every write path accepts: dot-separated, non-empty
-/// segments, no whitespace, no `/`, no control characters.
 pub(crate) fn validate_config_key_shape(key: &str) -> RedDBResult<()> {
     let malformed = key.is_empty()
         || key.split('.').any(str::is_empty)
@@ -65,23 +52,13 @@ pub(crate) fn validate_config_key_shape(key: &str) -> RedDBResult<()> {
 }
 
 impl RedDBRuntime {
-    /// Whether the caller may read sensitive config values: an admin, or a
-    /// caller with no authenticated identity on a store that lets it in
-    /// (embedded use, anonymous access with auth not required), the same
-    /// rule the config write gate applies.
     pub(crate) fn may_read_sensitive_config(&self) -> bool {
         if self.auth_store().is_none() {
             return true;
         }
-        // An admin or an embedded call; never an authenticated non-admin or
-        // an anonymous request on a server with auth enabled.
         super::execution_context::current_caller_is_privileged()
     }
 
-    /// Replace the values of sensitive config keys with
-    /// [`REDACTED_CONFIG_VALUE`] in a config listing, unless the caller may
-    /// read them. The `key` column decides; metadata columns stay. Records
-    /// about engine state (see [`super::engine_config_keys`]) go entirely.
     pub(crate) fn redact_sensitive_config_records(&self, result: &mut UnifiedResult) {
         if !self.may_read_engine_config() {
             result.records.retain(|record| {
@@ -111,22 +88,12 @@ impl RedDBRuntime {
         }
     }
 
-    /// The gate every `red.config` write path applies to each key it
-    /// writes or deletes, the same one `SET CONFIG` uses: the managed-config
-    /// guardrail, then the config-write privilege (IAM `config:write`, or
-    /// under legacy RBAC a write role, and an admin for the sensitive
-    /// namespaces: `auth.`, `ai.`, `backup.`, `wal.`, `secret.`, `iam.`,
-    /// `acl.`, `policy.`, `replication.`, `grpc.`, `redwire.`; their
-    /// administrator has no tenant).
     pub(crate) fn authorize_red_config_write(&self, key: &str) -> RedDBResult<()> {
         validate_config_key_shape(key)?;
         self.check_managed_config_write_for_set_config(key)?;
         self.check_config_write_privilege(key)
     }
 
-    /// [`Self::authorize_red_config_write`] for the keyed CONFIG surface
-    /// (`PUT`/`ROTATE`/`DELETE CONFIG red.config <key>`), whose IAM
-    /// resource is `config:red.config/<key>`.
     pub(crate) fn authorize_keyed_red_config_write(&self, key: &str) -> RedDBResult<()> {
         validate_config_key_shape(key)?;
         self.check_managed_config_write_for_set_config(key)?;
@@ -136,11 +103,6 @@ impl RedDBRuntime {
         )
     }
 
-    /// Gate `red.config` writes outside `SET CONFIG` (the HTTP config API):
-    /// each `(key, value)` is a leaf written, or deleted when the value is
-    /// `None`. Every key goes through [`Self::authorize_red_config_write`],
-    /// and every login-protection value must pass its bounds. Returns
-    /// whether a login-protection setting is touched.
     pub(crate) fn check_red_config_writes(
         &self,
         writes: &[(String, Option<Value>)],
@@ -161,10 +123,6 @@ impl RedDBRuntime {
             .any(|(key, _)| crate::auth::login_config::setting(key).is_some()))
     }
 
-    /// After an HTTP config write: audit each key with the actor (the SQL
-    /// path audits each statement itself), and apply login-protection,
-    /// durability and backup changes. Returns what the caller should know
-    /// about them.
     pub(crate) fn finish_red_config_writes(
         &self,
         writes: &[(String, Option<Value>)],
@@ -190,9 +148,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Re-resolve the login-protection settings from the environment and
-    /// `red.config` and apply them in place. Runs on a config change, never
-    /// on the login path.
     pub fn reload_login_settings(&self) {
         let Some(auth_store) = self.auth_store() else {
             return;
@@ -206,8 +161,6 @@ impl RedDBRuntime {
         auth_store.apply_login_settings(resolved);
     }
 
-    /// Effective login-protection settings, from the auth store when one is
-    /// attached, otherwise resolved on the spot.
     pub(crate) fn login_settings(&self) -> Vec<crate::auth::login_config::Effective> {
         if let Some(auth_store) = self.auth_store() {
             return auth_store.login_settings().as_ref().clone();
@@ -221,10 +174,6 @@ impl RedDBRuntime {
         .effective
     }
 
-    /// Audit a `red.config` change made outside `SET CONFIG` (which audits
-    /// every statement itself): one `config.write` (or `config.delete`)
-    /// event per key, naming the actor. Values of `secret.*` keys are not
-    /// recorded.
     pub(crate) fn audit_red_config_write(&self, key: &str, value: Option<&Value>) {
         use crate::runtime::control_events::{EventKind, Outcome, Sensitivity};
         let mut fields = vec![("key".to_string(), Sensitivity::raw(key))];
@@ -253,7 +202,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// `SHOW CONFIG auth.login[...]`: `key`, `value`, `source` per setting.
     pub(crate) fn show_login_settings(
         &self,
         query: &str,
@@ -348,15 +296,9 @@ mod tests {
     fn set_config_applies_login_settings_without_restart() {
         let (runtime, auth) = runtime_with_auth();
         assert_eq!(auth.login_rate_limiter().config().principal.burst, 10);
-        runtime
-            .execute_query("SET CONFIG auth.login.principal.burst = 2")
-            .expect("set burst");
-        runtime
-            .execute_query("SET CONFIG auth.login.ban.source = 'on'")
-            .expect("set source bans");
-        runtime
-            .execute_query("SET CONFIG auth.login.account_delay.mode = 'off'")
-            .expect("set delay mode");
+        runtime.exec("SET CONFIG auth.login.principal.burst = 2");
+        runtime.exec("SET CONFIG auth.login.ban.source = 'on'");
+        runtime.exec("SET CONFIG auth.login.account_delay.mode = 'off'");
         assert_eq!(auth.login_rate_limiter().config().principal.burst, 2);
         assert!(auth.login_guard().config().source.is_enabled());
         assert_eq!(
@@ -368,9 +310,7 @@ mod tests {
             ("5".to_string(), SettingSource::Default)
         );
 
-        let shown = runtime
-            .execute_query("SHOW CONFIG auth.login.principal")
-            .expect("show");
+        let shown = runtime.exec("SHOW CONFIG auth.login.principal");
         let row = shown
             .result
             .records
@@ -443,9 +383,7 @@ mod tests {
     fn session_ttl_is_read_from_config() {
         let (runtime, auth) = runtime_with_auth();
         auth.create_user("alice", "pw", Role::Read).unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.session_ttl_secs = 120")
-            .expect("set ttl");
+        runtime.exec("SET CONFIG auth.session_ttl_secs = 120");
         let session = auth.authenticate("alice", "pw").unwrap();
         assert_eq!(session.expires_at - session.created_at, 120_000);
         assert_eq!(
@@ -457,39 +395,19 @@ mod tests {
     #[test]
     fn changing_limits_mid_flight_keeps_buckets_and_bans() {
         let (runtime, auth) = runtime_with_auth();
-        runtime
-            .execute_query("SET CONFIG auth.login.principal.burst = 2")
-            .unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.login.account_delay.mode = 'on'")
-            .unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.login.account_delay.threshold = 1")
-            .unwrap();
-        // Slow enough that nothing refills or expires during the test.
-        runtime
-            .execute_query("SET CONFIG auth.login.principal.refill_per_sec = 0.001")
-            .unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.login.account_delay.min_ms = 60000")
-            .unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.login.account_delay.max_ms = 60000")
-            .unwrap();
-        // One failure: alice's delay starts. Then drain bob's bucket.
+        runtime.exec("SET CONFIG auth.login.principal.burst = 2");
+        runtime.exec("SET CONFIG auth.login.account_delay.mode = 'on'");
+        runtime.exec("SET CONFIG auth.login.account_delay.threshold = 1");
+        runtime.exec("SET CONFIG auth.login.principal.refill_per_sec = 0.001");
+        runtime.exec("SET CONFIG auth.login.account_delay.min_ms = 60000");
+        runtime.exec("SET CONFIG auth.login.account_delay.max_ms = 60000");
         let attempt = auth.admit_login(None, "alice", None).unwrap();
         auth.record_login_outcome::<()>(attempt, &Err(AuthError::InvalidCredentials));
         drop(auth.admit_login(None, "bob", None).unwrap());
         drop(auth.admit_login(None, "bob", None).unwrap());
         assert!(auth.admit_login(None, "bob", None).is_err());
-
-        // Raising limits does not hand out fresh tokens or lift the delay.
-        runtime
-            .execute_query("SET CONFIG auth.login.principal.burst = 100")
-            .unwrap();
-        runtime
-            .execute_query("SET CONFIG auth.login.account_delay.threshold = 50")
-            .unwrap();
+        runtime.exec("SET CONFIG auth.login.principal.burst = 100");
+        runtime.exec("SET CONFIG auth.login.account_delay.threshold = 50");
         assert!(matches!(
             auth.admit_login(None, "bob", None),
             Err(AuthError::RateLimited(_))
@@ -500,9 +418,6 @@ mod tests {
         ));
     }
 
-    /// The keyed CONFIG surface (`PUT CONFIG red.config …`, `/v1/config`,
-    /// MCP) takes the `SET CONFIG` gate for red.config, even for keys its
-    /// grammar cannot name today.
     #[test]
     fn keyed_config_writes_to_red_config_take_the_set_config_gate() {
         use reddb_rql::ast::ConfigCommand;

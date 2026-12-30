@@ -1,16 +1,8 @@
-//! Reusable parser-hardening test harness (issue #87).
-//!
-//! See `README.md` in this directory for the consumer story.
-//!
-//! The harness is intentionally generic: it talks to a parser via
-//! a trait so subsequent slices (#88, #89, #90) plug in their own
-//! parsers without touching the harness internals.
-
 #![allow(dead_code)]
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use reddb_rql::parser::ParserLimits;
+use reddb_rql::parser::{self, ParseError, ParserLimits};
 
 pub mod ask_grammar;
 pub mod corpus;
@@ -26,24 +18,54 @@ pub mod subquery_grammar;
 pub mod timeseries_grammar;
 pub mod vector_search_grammar;
 
-/// Parser-agnostic interface every consumer of the harness
-/// implements. The associated `Error` type lets callers preserve
-/// rich error information for snapshot assertions while keeping
-/// the harness generic.
 pub trait HardenedParser {
     type Error: std::fmt::Debug + std::fmt::Display;
 
-    /// Parse input under default DoS limits.
     fn parse(input: &str) -> Result<(), Self::Error>;
 
-    /// Parse input under explicit DoS limits. Used by the
-    /// limit-enforcement property tests.
     fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error>;
 }
 
-/// Test-only limits that keep recursion well below the test
-/// thread's default 2 MiB stack. Production limits ship in
-/// `ParserLimits::default()` and rely on a larger thread stack.
+pub struct RqlHardenedParser;
+
+impl HardenedParser for RqlHardenedParser {
+    type Error = ParseError;
+
+    fn parse(input: &str) -> Result<(), Self::Error> {
+        parser::parse(input).map(|_| ())
+    }
+
+    fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error> {
+        let mut p = parser::Parser::with_limits(input, limits)?;
+        p.parse().map(|_| ())
+    }
+}
+
+pub fn run_adversarial_corpus(label: &str, inputs: Vec<(&'static str, String)>) {
+    let label = label.to_string();
+    let handle = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            for (name, input) in inputs {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    assert_no_panic_on::<RqlHardenedParser>(&input);
+                }));
+                if result.is_err() {
+                    panic!("{label} adversarial corpus entry {name} panicked");
+                }
+            }
+        })
+        .expect("spawn corpus thread");
+    handle.join().expect("corpus thread panic");
+}
+
+pub fn fmt_parse_error(input: &str) -> String {
+    match parser::parse(input) {
+        Ok(_) => format!("UNEXPECTED OK\ninput: {:?}\n", input),
+        Err(e) => format!("input: {:?}\nkind:  {:?}\nerror: {}\n", input, e.kind, e),
+    }
+}
+
 pub fn test_safe_limits() -> ParserLimits {
     ParserLimits {
         max_depth: 32,
@@ -53,10 +75,6 @@ pub fn test_safe_limits() -> ParserLimits {
     }
 }
 
-/// Run `parse` on `input` and verify it does not panic. Either
-/// `Ok` or `Err` is acceptable; only an `unwind_panic` is a
-/// regression. This is the single safety invariant the fuzzer and
-/// the property suite both lean on.
 pub fn assert_no_panic_on<P: HardenedParser>(input: &str) {
     let result = catch_unwind(AssertUnwindSafe(|| {
         P::parse_with_limits(input, test_safe_limits())
@@ -76,19 +94,10 @@ pub fn assert_no_panic_on<P: HardenedParser>(input: &str) {
     }
 }
 
-/// Round-trip property: parse(input) must not panic and must
-/// terminate. Strict AST-equality round-trip would require a
-/// `Display` impl on every AST node which the production code
-/// does not yet ship; that is tracked separately. The parsing-
-/// stable invariant captured here is sufficient to catch grammar
-/// holes the table-driven tests miss.
 pub fn roundtrip_property<P: HardenedParser>(input: &str) {
     assert_no_panic_on::<P>(input);
 }
 
-/// Run `parse` and confirm the parser refuses inputs that
-/// exceed the supplied DoS limits. Returns the formatted error
-/// for snapshot assertions.
 pub fn parse_under_limits<P: HardenedParser>(
     input: &str,
     limits: ParserLimits,
@@ -96,9 +105,6 @@ pub fn parse_under_limits<P: HardenedParser>(
     P::parse_with_limits(input, limits).map_err(|e| format!("{}", e))
 }
 
-/// Reusable snapshot helper. Wraps `insta::assert_snapshot!` with
-/// a parser-agnostic shape so each consumer of the harness gets
-/// uniform formatting.
 #[macro_export]
 macro_rules! snapshot_parse_error {
     ($parser:ty, $name:expr, $input:expr) => {{

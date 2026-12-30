@@ -388,7 +388,6 @@ test('unsupported storage remains explicit and does not enable write controls', 
   } finally { await browser.close() }
 })
 
-
 test('official DS marks/fonts remain byte-identical and light/dark layouts pass WCAG AA', async () => {
   const browser = await chromium.launch({ headless: true })
   try {
@@ -433,7 +432,6 @@ test('official DS marks/fonts remain byte-identical and light/dark layouts pass 
   } finally { await browser.close() }
 })
 
-
 test('quick preferences follow the system, allow overrides and reset on reload', async () => {
   const browser = await chromium.launch()
   try {
@@ -471,7 +469,6 @@ test('query workspace follows the DS reference with a code editor, real result g
     assert.equal(await page.locator('main').count(), 1)
     assert.equal(await page.getByRole('heading', { level: 1 }).count(), 1)
     assert.equal(await page.locator('html').getAttribute('data-density'), 'compact')
-    // ready() has focused the result tab; check the bypass explicitly.
     await page.locator('a[href="#main-content"]').focus()
     await page.keyboard.press('Enter')
     assert.equal(await page.evaluate(() => document.activeElement.id), 'main-content')
@@ -536,7 +533,6 @@ test('query workspace follows the DS reference with a code editor, real result g
     assert.ok(containedFile.y >= containedResults.y + containedResults.height, 'the layout follows its own container on a wide viewport')
   } finally { await browser.close() }
 })
-
 
 for (const [name, browserType] of Object.entries({ chromium, firefox })) {
   test(`${name}: an installed update waits for explicit activation, retains OPFS and supports a versioned URL offline`, { skip: !!process.env.REDDB_BROWSER_EXAMPLE_URL }, () => installedUpdate(browserType))

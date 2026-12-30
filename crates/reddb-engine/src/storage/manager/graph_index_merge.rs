@@ -1,10 +1,8 @@
-//! Merge physical graph candidates; visibility and authorization remain at the read boundary.
 use super::*;
 use crate::storage::segment::{GraphIndexCursor, SCAN_BATCH_SIZE};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-// Bound each source/key read-ahead independently of its incident degree.
 const GRAPH_MERGE_BATCH_SIZE: usize = 32;
 
 type GraphSource = (usize, Arc<ShardedRwLock<GrowingSegment>>);
@@ -20,9 +18,6 @@ struct GraphIndexMergeStream {
 }
 
 impl SegmentManager {
-    /// Emit candidates in physical-ID, collection-ordinal order. Duplicate
-    /// occurrences stay adjacent, including across aliases and segments. The
-    /// caller decides which collection has the first visible copy before RLS.
     #[doc(hidden)]
     pub fn visit_ordered_graph_index_batches<E>(
         managers: &[(usize, Arc<Self>)],
@@ -53,8 +48,6 @@ impl SegmentManager {
         }
         let mut streams = Vec::new();
         let mut heads = BinaryHeap::new();
-        // Capture every key's bound and initial buffer before any consumer can
-        // mutate the store. Empty keys do not allocate persistent stream slots.
         for (source_index, (collection, source)) in sources.iter().enumerate() {
             if !source.read().may_contain_graph_kind(kind) {
                 continue;
@@ -88,7 +81,6 @@ impl SegmentManager {
                 if stream.count == 0 {
                     continue;
                 }
-                // Includes Vec/heap growth and simultaneous old/new backing.
                 admit(
                     4 * (std::mem::size_of::<GraphIndexMergeStream>()
                         + std::mem::size_of::<GraphHead>()),
@@ -119,8 +111,6 @@ impl SegmentManager {
                 heads.push(Reverse((stream.ids[stream.position], collection, index)));
             }
             if count == SCAN_BATCH_SIZE || heads.is_empty() {
-                // Cancelled partial buffers never reach the consumer. No source
-                // or topology lock is held during admission or delivery.
                 if !before_work() || !consume(&output[..count])? {
                     return Ok(false);
                 }

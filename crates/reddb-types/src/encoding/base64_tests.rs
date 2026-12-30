@@ -14,8 +14,6 @@ fn canonical_padding_and_alphabets() {
     }
 }
 
-// Independent scalar reference. Consume a stream of bits, six at a time,
-// without using the encoder's tables, word loads or tail handling.
 fn reference(input: &[u8], codec: Base64) -> String {
     let alphabet = match codec {
         Standard => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
@@ -82,7 +80,6 @@ fn every_one_and_two_byte_tail() {
 #[test]
 fn every_pair_index_in_each_word_position() {
     for index in 0..4096u64 {
-        // Distinct consecutive indices catch swapped or repeated lanes.
         let mut word = 0;
         for offset in 0..4 {
             word = (word << 12) | ((index + offset) & 4095);
@@ -133,8 +130,6 @@ fn invalid_symbols_and_noncanonical_trailing_bits() {
     }
 }
 
-// Run the const builders at runtime too. Check every entry, including the
-// invalid-byte sentinel in each lane, independently of the decoder.
 #[test]
 fn lookup_tables_cover_every_pair_and_input_byte() {
     for alphabet in [super::STANDARD, super::URL_SAFE] {

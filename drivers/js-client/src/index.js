@@ -1,31 +1,3 @@
-/**
- * @reddb-io/client — thin remote-only RedDB driver.
- *
- * Public API:
- *   import { connect } from '@reddb-io/client'
- *   const db = await connect('red://reddb.example.com:5050')
- *   const result = await db.query('SELECT * FROM users LIMIT 10')
- *   await db.close()
- *
- * Accepted URIs:
- *   - 'red://host:port'        — RedWire TCP (default)
- *   - 'reds://host:port'       — RedWire over TLS
- *   - 'grpc://host:port'       — gRPC
- *   - 'grpcs://host:port'      — gRPC over TLS
- *   - 'http://host:port'       — HTTP JSON-RPC
- *   - 'https://host:port'      — HTTPS JSON-RPC
- *
- * Rejected URIs (use @reddb-io/sdk for these):
- *   - 'memory://', 'memory:'   — in-memory embedded engine
- *   - 'file:///abs/path'       — file-backed embedded engine
- *   - 'red://', 'red:///path'  — same shapes via the unified scheme
- *   - 'red://:memory[:]'       — SQLite-style embedded alias
- *
- * The thin `red_client` binary does not bundle the storage engine —
- * the package is roughly 10x smaller than `@reddb-io/sdk`. If you
- * need an embedded engine, install `@reddb-io/sdk` instead.
- */
-
 import {
   RedDBError,
   RedDB as CoreRedDB,
@@ -69,45 +41,21 @@ export {
   HASH_SLOT_GOLDEN_VECTORS,
 } from './core/blake3.js'
 
-// The `node:stream`-based streaming implementation, injected into the core
-// `RedDB` so its `stream()` / `inputStream()` return Node streams. The core
-// itself never statically references `node:stream`.
 const NODE_STREAMING = { createSelectStream, createInputStream }
 
-/**
- * Connect to a remote RedDB instance.
- *
- * @param {string} uri Connection URI. See module docstring for accepted schemes.
- * @param {object} [options]
- * @param {object} [options.auth] Authentication credentials.
- * @param {string} [options.auth.token] Bearer / API-key token.
- * @param {string} [options.auth.apiKey] Alias for `token`.
- * @param {string} [options.auth.username] Username for password login.
- * @param {string} [options.auth.password] Password for password login.
- * @param {string} [options.auth.loginUrl] Override URL for the password
- *   exchange (defaults to deriving `/auth/login` from `uri`).
- * @param {object|true} [options.tls] Use TLS, with these TLS / mTLS options.
- * @returns {Promise<RedDB>}
- */
 export async function connect(uri, options = {}) {
   return connectRouted(uri, options, connectDirect)
 }
 
 async function connectDirect(uri, options = {}, discovery = false) {
-  // Reject embedded shapes upfront with the same wording the Rust
-  // binary uses, before the URL parser would map them to kind=embedded.
   rejectEmbeddedUri(uri)
 
   const parsed = parseUri(uri, Boolean(options.tls))
 
-  // Belt-and-braces: if the parser still produced an embedded kind
-  // (e.g. via a URI shape we forgot to enumerate above), reject it.
   if (parsed.kind === 'embedded') {
     throw new EmbeddedNotSupported(uri)
   }
 
-  // `connect()` hands every transport of a connection the same credential
-  // pool, so a password is exchanged for a session token once and reused.
   const credentials = options[CREDENTIALS] ?? new CredentialPool(mergeAuthFromUri(parsed, options.auth))
 
   if (parsed.kind === 'redws' || parsed.kind === 'redwss') {
@@ -182,13 +130,6 @@ async function connectDirect(uri, options = {}, discovery = false) {
   )
 }
 
-/**
- * Resolve TLS options for a redwire(s) connection. Source order:
- *   1. caller-supplied `options.tls` object.
- *   2. `parsed.kind === 'reds' | 'grpcs'`; `tls: true` and `?tls=true` lead here too.
- *   3. `?ca=`, `?cert=`, `?key=`, `?servername=`, `?rejectUnauthorized=false`
- *      URL params (path or PEM string).
- */
 function buildTlsOpts(parsed, callerTls) {
   if (callerTls && typeof callerTls === 'object') {
     return callerTls
@@ -205,19 +146,7 @@ function buildTlsOpts(parsed, callerTls) {
   }
 }
 
-/**
- * Node connection handle. The full request-shaping surface lives in the
- * transport-agnostic core `RedDB`; this subclass exists only to inject the
- * `node:stream`-based streaming implementation so `stream()` / `inputStream()`
- * return Node streams. The public surface — every method, the `kv`/`config`/
- * `vault` factory shapes, the `cache`/`queue`/`documents` clients — is the
- * core's, unchanged.
- *
- * The `Collection` handle (`db.collection(name)`) is re-exported from the
- * core verbatim.
- */
 export class RedDB extends CoreRedDB {
-  /** @param {HttpRpcClient | import('./redwire.js').RedWireClient} client */
   constructor(client) {
     super(client, NODE_STREAMING)
   }

@@ -95,8 +95,6 @@ SQL_FORMS = [
         ORDER BY id NULLS LAST;
     """),
 ]
-# Keep the original corpus above as a stable baseline. These forms exercise
-# common application SQL across DDL, writes, transactions, and read queries.
 SQL_FORMS += [
     ("ddl", "table_defaults", """
         CREATE TABLE vocab_defaults (id integer PRIMARY KEY, state text DEFAULT 'new');
@@ -327,7 +325,6 @@ SQL_FORMS += [
     """),
 ]
 
-# NetBird v0.84.1 management queries and SQL emitted by PostgreSQL drivers.
 SQL_FORMS += [
     ("netbird", "get_groups_correlated_array_agg", r"""
         CREATE TABLE vocab_nb_groups (id text PRIMARY KEY, account_id text, name text);
@@ -588,5 +585,4 @@ SQL_FORMS += [
     """),
 ]
 
-# Reproduced through PGWire against the PostgreSQL 17.12 control.
 KNOWN_GAPS: frozenset[str] = frozenset()

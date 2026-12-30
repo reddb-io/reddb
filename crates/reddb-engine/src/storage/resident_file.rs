@@ -1,5 +1,3 @@
-//! Single-owner publication of committed logical store batches in a native artifact.
-//! SQL/catalog admission and application transactions are supplied by the host.
 #![deny(
     clippy::unwrap_used,
     clippy::too_many_lines,
@@ -16,16 +14,8 @@ use reddb_file::{EmbeddedRdbArtifact, EmbeddedRdbFile, EmbeddedRdbOpen, VfsFile}
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-/// Extra disk reservation for normal embedded overflow checkpoints, not a
-/// per-write buffer allocation. Fresh files stay at 64 KiB. A single larger
-/// indivisible action retains the existing capacity/oversize contract.
 pub const EMBEDDED_WAL_HEADROOM_LIMIT: u64 = 1024 * 1024;
 
-/// The host retains its exclusive file/worker fence for this object's lifetime.
-/// Reads return owned values so a caller cannot observe provisional mutations.
-/// An ambiguous write or interrupted publication fences reads and writes until
-/// reopen. This controller publishes committed logical batches; it does not
-/// supply SQL transaction isolation or catalog policy.
 pub struct EmbeddedResidentStore<F: VfsFile> {
     file: EmbeddedRdbFile<F>,
     resident: ResidentStore,
@@ -125,10 +115,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         Ok(resident)
     }
 
-    /// No caller can read staged rows while this exclusive mutable borrow is
-    /// publishing. The batch becomes available only after the native WAL and
-    /// root barriers succeed. A rejected batch reloads the committed image;
-    /// ambiguous I/O keeps the instance fenced instead.
     pub fn publish_actions(&mut self, actions: &[StoreWalAction]) -> Result<(), StoreError> {
         self.check_healthy()?;
         if actions.is_empty() {
@@ -142,8 +128,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         };
         let encoded_len =
             EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).map_err(file_error)?;
-
-        // Set before mutation/I/O so unwinding cannot expose provisional state.
         self.failed = true;
         self.reserve_wal_capacity(encoded_len)?;
         for action in actions {
@@ -176,8 +160,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
             .wal_region_bytes
             .saturating_sub(state.manifest.wal_live_bytes);
         if encoded_len > available {
-            // Fold the old committed state before staging this batch. Never
-            // checkpoint provisional rows to make room for their own WAL.
             let snapshot = self
                 .resident
                 .snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
@@ -190,8 +172,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         Ok(())
     }
 
-    /// The host may call this only for the controller's committed state; SQL
-    /// provisional versions and catalog changes must not be staged here.
     pub fn checkpoint(&mut self) -> Result<(), StoreError> {
         self.check_healthy()?;
         self.failed = true;
@@ -203,8 +183,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         Ok(())
     }
 
-    /// Publish an exclusively staged catalog/data image with the canonical
-    /// snapshot root barriers. The live resident changes only after durability.
     pub fn publish_snapshot(&mut self, snapshot: &[u8]) -> Result<(), StoreError> {
         self.check_healthy()?;
         let resident = ResidentStore::from_snapshot(
@@ -222,7 +200,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         Ok(())
     }
 
-    /// Read a physical record; query visibility is supplied by the host.
     pub fn get(
         &self,
         collection: &str,
@@ -252,7 +229,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         Ok(state)
     }
 
-    /// Consume the controller to close or reopen its exclusively owned handle.
     pub fn into_inner(self) -> F {
         self.file.into_inner()
     }
@@ -266,7 +242,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         Ok(())
     }
 
-    /// Internal read-only orchestration over the recovered committed image.
     pub(crate) fn committed_resident(&self) -> Result<&ResidentStore, StoreError> {
         self.check_healthy()?;
         Ok(&self.resident)

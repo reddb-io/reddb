@@ -1,20 +1,8 @@
-//! GRANT → IAM policy compatibility shim.
-//!
-//! Validates that calling `AuthStore::grant` registers a synthetic
-//! `_grant_*` policy that's discoverable through the IAM API while
-//! the legacy grant table continues to satisfy `effective_grants` /
-//! `check_grant`. This protects Agent #27's existing test suite from
-//! regressing once the IAM lane lands.
-
 use reddb::auth::privileges::{Action, GrantPrincipal, Resource};
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
 
 #[test]
 fn grant_creates_synthetic_iam_policy() {
-    // The synthetic-policy translation lives in the runtime's
-    // execute_grant_statement, not in `AuthStore::grant` itself. To
-    // exercise it without booting the full runtime, register the
-    // synthetic policy directly.
     use reddb::auth::policies::{ActionPattern, Effect, Policy, ResourcePattern, Statement};
 
     let store = AuthStore::new(AuthConfig::default());
@@ -22,8 +10,6 @@ fn grant_creates_synthetic_iam_policy() {
     store.create_user("alice", "p", Role::Read).unwrap();
     let admin = UserId::platform("admin");
     let alice = UserId::platform("alice");
-
-    // Legacy GRANT path keeps working.
     store
         .grant(
             &admin,
@@ -38,9 +24,6 @@ fn grant_creates_synthetic_iam_policy() {
 
     let effective = store.effective_grants(&alice);
     assert_eq!(effective.len(), 1);
-
-    // Manually construct what the runtime's translation layer would
-    // produce (synthetic id starting with `_grant_`) and persist it.
     let synthetic = Policy {
         id: "_grant_test_001".into(),
         version: 1,
@@ -65,8 +48,6 @@ fn grant_creates_synthetic_iam_policy() {
             "_grant_test_001",
         )
         .unwrap();
-
-    // The IAM layer now reflects the synthetic grant.
     let pols = store.effective_policies(&alice);
     assert!(pols.iter().any(|p| p.id == "_grant_test_001"));
     let listed: Vec<String> = store

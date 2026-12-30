@@ -1,4 +1,3 @@
-//! Isolate scalar decoding and equality for the large-ID VECTORREF filter fixture.
 use reddb_engine::query::runtime::values::runtime_values_equal;
 use reddb_file::native_value::{NativeReader, StorageValueWriter};
 use reddb_types::Value;

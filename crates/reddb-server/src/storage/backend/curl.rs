@@ -1,14 +1,9 @@
-//! One way to start `curl(1)` for all backends. Every account of the machine
-//! can read the arguments of a process, so the address and the headers go to
-//! its standard input and the body of a request to a file of its own.
-
 use std::ffi::OsString;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
 use super::BackendError;
 
-/// Run `curl` and return its output. `args` must hold nothing secret.
 pub(super) fn run(
     args: &[&str],
     address: &str,
@@ -24,7 +19,6 @@ pub(super) fn run(
 
     let mut cmd = command();
     cmd.args(args).args(["--config", "-"]);
-    // Only the owner can read the file, and it is removed when this returns.
     let file = body.map(body_file).transpose()?;
     if let Some(file) = &file {
         let mut from = OsString::from("@");
@@ -37,7 +31,6 @@ pub(super) fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| BackendError::Transport(format!("curl not available: {e}")))?;
-    // `curl` reads all of it before it does anything else.
     let sent = child
         .stdin
         .take()
@@ -66,8 +59,6 @@ fn body_file(body: &str) -> Result<tempfile::NamedTempFile, BackendError> {
     })
 }
 
-/// Add a line to the options that `curl` reads. A line break in the value
-/// would start another option.
 fn add_option(
     config: &mut String,
     option: &str,
@@ -108,11 +99,9 @@ pub(super) mod tests {
     use std::path::PathBuf;
 
     thread_local! {
-        /// A shell script that this thread starts in the place of `curl`.
         pub(super) static STAND_IN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
 
-    /// What a stand-in for `curl` was given.
     #[cfg(unix)]
     pub(in crate::storage::backend) struct Seen {
         pub(in crate::storage::backend) args: String,
@@ -120,8 +109,6 @@ pub(super) mod tests {
         pub(in crate::storage::backend) body: String,
     }
 
-    /// Run `request` with a stand-in for `curl` that prints `answer`. Returns
-    /// what the last start of it was given.
     #[cfg(unix)]
     pub(in crate::storage::backend) fn with_stand_in<T>(
         answer: &str,
@@ -167,7 +154,6 @@ cat '{at}/answer'
     fn only_the_input_and_a_file_hold_the_secrets() {
         let address = "https://user:made-up@store.example/files";
         let headers = [("Authorization", r#"Bearer to"k\en"#)];
-        // More than Linux allows in one argument.
         let body = "private ".repeat(100_000);
         let (output, seen) = with_stand_in("fine", || {
             run(&["-sS", "-X", "POST"], address, &headers, Some(&body))

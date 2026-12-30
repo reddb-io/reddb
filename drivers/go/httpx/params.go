@@ -8,19 +8,8 @@ import (
 	"time"
 )
 
-// UUID mirrors `redwire.UUID` for the HTTP transport. Kept here to avoid an
-// httpx → redwire dependency cycle; callers passing UUIDs go through the
-// top-level driver facade which accepts `redwire.UUID` and converts.
 type UUID [16]byte
 
-// paramToJSON converts one Go parameter to its JSON shape per ADR 0011.
-// Native JSON types pass through; non-native types use envelope objects:
-//   - []byte                -> {"$bytes": <base64>}
-//   - time.Time             -> {"$ts": <unix seconds>}
-//   - UUID                  -> {"$uuid": "xxxxxxxx-..."}
-//   - []float32 / []float64 -> JSON number array (Vector)
-//
-// Pointers follow their pointee; nil pointers become JSON null.
 func paramToJSON(v any) (any, error) {
 	switch x := v.(type) {
 	case nil:
@@ -74,7 +63,6 @@ func paramToJSON(v any) (any, error) {
 
 func formatUUID(u UUID) string {
 	const hex = "0123456789abcdef"
-	// Layout: 8-4-4-4-12 = 36 chars incl. hyphens.
 	out := make([]byte, 36)
 	pos := 0
 	groups := []int{4, 2, 2, 2, 6}

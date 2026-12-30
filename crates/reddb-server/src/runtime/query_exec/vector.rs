@@ -1,12 +1,3 @@
-//! Vector similarity search executor.
-//!
-//! Handles `Vector` query expressions — exact or explicitly approximate search over a collection's
-//! registered vector index with optional metadata pre/post-filters.
-//! Split out of `query_exec.rs` to keep the main executor focused on
-//! table-scan paths.
-//!
-//! Uses `use super::*;` to inherit the parent executor's imports.
-
 use super::*;
 use crate::runtime::vector_index::VectorTopK;
 use crate::storage::engine::distance::DistanceMetric;
@@ -29,7 +20,6 @@ pub(crate) fn execute_runtime_vector_query(
 
     vector_stats.rows_returned = records.len() as u64;
     if crate::runtime::rls_injection::caller_reads_a_part(runtime, &query.collection) {
-        // These numbers also count the vectors that the policy refused.
         vector_stats = VectorQueryStats {
             operators: Vec::new(),
             approximate_distance_evaluations: 0,
@@ -168,12 +158,6 @@ pub(crate) fn runtime_vector_matches(
         .store()
         .get_collection(&query.collection)
         .ok_or_else(|| RedDBError::NotFound(query.collection.clone()))?;
-
-    // Issue #693 — `vector.turbo` SEARCH goes through the
-    // TurboQuantIndex, which dispatches scoring through
-    // `select_scorer()` (scalar / AVX2 / AVX-512BW / NEON, runtime
-    // selected). Legacy `vector` collections continue on the
-    // brute-force path below.
     stats.mode_requested = match query.mode {
         VectorSearchMode::Exact => "exact",
         VectorSearchMode::Approximate => "approximate",
@@ -188,11 +172,6 @@ pub(crate) fn runtime_vector_matches(
         stats.mode_executed = "approximate".to_string();
         stats.access_path = "vector_turbo_search".to_string();
         stats.index_used = true;
-        // Issue #673 — wait briefly for the background rebuild to
-        // finish. If the timeout fires, return a structured NOT_READY
-        // signal instead of silently blocking or returning empty.
-        // The bounded wait lets fast rebuilds satisfy the caller
-        // transparently while slow ones surface as actionable errors.
         let wait_ms = {
             #[cfg(not(test))]
             {
@@ -213,12 +192,6 @@ pub(crate) fn runtime_vector_matches(
             }
         };
         if !state.wait_until_ready(std::time::Duration::from_millis(wait_ms)) {
-            // Fall back to a synchronous populate from the calling
-            // thread. The rebuild may have raced with the wait
-            // (cheap collections finish before the worker is even
-            // scheduled); the explicit populate doubles as a
-            // last-chance unblock so a SEARCH after restart on a
-            // single-vector collection never spuriously 503s.
             state.ensure_populated(&db.store(), &query.collection)?;
             if !state.is_ready() {
                 return Err(RedDBError::InvalidOperation(format!(
@@ -227,25 +200,14 @@ pub(crate) fn runtime_vector_matches(
                 )));
             }
         }
-        // TurboQuant returns *approximate* (quantised) scores; on small or
-        // low-dimensional collections the quantisation collapses the scores
-        // and the approximate order is wrong (#1372). Over-fetch a generous
-        // candidate set from the index, then re-rank with full-precision
-        // exact distances. Packed scoring still visits the entire collection;
-        // only the full-precision reranking candidate set is reduced.
         const RERANK_OVERFETCH: usize = 32;
         let k = query.k.max(1);
         let collection_count = manager.count().max(1);
-        // An RLS predicate can reject every normally overfetched candidate.
-        // Consider the whole index before authorizing and exact ranking;
-        // limiting first would lose lower-scoring records the caller may read.
         let mut candidates_left = if rls_enabled || effective_vector_filter(query).is_some() {
             usize::MAX
         } else {
             k.saturating_mul(RERANK_OVERFETCH)
         };
-        // Deleted and replaced vectors stay in the index. They must not take the
-        // places of vectors that can be found.
         let indexed = state.index.read().len();
         let mut search_k = candidates_left.saturating_add(indexed.saturating_sub(collection_count));
         let nearest = |count: usize| -> RedDBResult<Vec<_>> {
@@ -300,13 +262,6 @@ pub(crate) fn runtime_vector_matches(
                     };
                     (entity, None)
                 };
-                // The TurboQuant index is append-only and never prunes
-                // deleted/superseded vectors (#673/#688 own removal). Post-
-                // filter every candidate through the current-snapshot
-                // visibility gate — which hides any tombstoned/superseded
-                // physical version (`xmax != 0`) even in autocommit (where
-                // there is no captured snapshot context) — so a deleted or
-                // version-superseded vector never reaches the results.
                 if !crate::runtime::impl_core::entity_visible_under_current_snapshot(&entity) {
                     stats.visibility_rejected += 1;
                     continue;
@@ -329,8 +284,6 @@ pub(crate) fn runtime_vector_matches(
                         continue;
                     }
                 }
-                // Exact re-rank against the stored full-precision vector using
-                // PreparedQuery SIMD (AVX/FMA or NEON, reusing query norm).
                 let (score, distance) = match &entity.data {
                     EntityData::Vector(data) => {
                         stats.exact_distance_evaluations += 1;
@@ -363,8 +316,6 @@ pub(crate) fn runtime_vector_matches(
             if candidates_left == 0 || raw.len() < search_k {
                 break;
             }
-            // Vectors of open and undone transactions took these places. Look
-            // further away for the ones that this statement can see.
             visited.extend(raw.iter().map(|hit| hit.entity_id));
             search_k = search_k.saturating_mul(4);
             stats.approximate_distance_evaluations += state.index.read().len() as u64;
@@ -379,14 +330,6 @@ pub(crate) fn runtime_vector_matches(
     let prepared_query = crate::storage::engine::simd_distance::PreparedQuery::new(vector, metric);
     let k = query.k.max(1);
     let mut top = VectorTopK::new(k);
-
-    // Exact-reranked SQ8 quantized vector cache (`M-05` / `M-19`):
-    // - 4× smaller RAM & scan bandwidth via 4-way cache-tiled `f32 × u8` SIMD
-    // - EXACT mode: mathematically provable Cauchy-Schwarz lower-bound pruning
-    //   (strict `lower_bound > worst_distance` so recall & tie-breaking stay
-    //   100% identical to full FP32 exact scan)
-    // - APPROXIMATE mode: exact FP32 rerank of the `k * overfetch` nearest
-    //   visible rows (the full collection when RLS or metadata filter is active)
     let snapshot_blocks_sq8 = snapshot.as_ref().is_some_and(|ctx| {
         ctx.branch.is_some()
             || ctx.requires_index_fallback
@@ -438,9 +381,6 @@ pub(crate) fn runtime_vector_matches(
                 let mut examined = 0u64;
                 let mut reranked = 0u64;
                 let is_approx = query.mode == VectorSearchMode::Approximate;
-                // An approximate search compares only this many of the nearest
-                // rows at full precision. Rows hidden from this statement do not
-                // count: they must not take the place of rows it can return.
                 let mut rerank_left = (is_approx && !rls_enabled && filter.is_none()).then(|| {
                     k.saturating_mul(crate::storage::engine::vector_sq8::SQ8_APPROX_OVERFETCH)
                 });
@@ -454,9 +394,6 @@ pub(crate) fn runtime_vector_matches(
                     stats.access_path = "vector_exact_scan".to_string();
                     stats.mode_executed = "exact".to_string();
                 }
-
-                // Compare one row at full precision. The copy only finds
-                // candidates: visibility, policies and filters are checked here.
                 let mut compare = |id: EntityId,
                                    top: &mut VectorTopK,
                                    stats: &mut VectorQueryStats|
@@ -505,8 +442,6 @@ pub(crate) fn runtime_vector_matches(
                         }
                         return Ok(outcome);
                     }
-                    // Row policies can run arbitrary reads, so evaluate them on
-                    // an owned copy outside the segment lock.
                     let row =
                         db.store()
                             .try_get_with_metadata(&query.collection, id, usize::MAX)?;
@@ -532,21 +467,13 @@ pub(crate) fn runtime_vector_matches(
                     rank(&entity);
                     Ok(VectorCandidate::Visited)
                 };
-
-                // The copy is out of date for these rows, so read them first.
                 for &id in &changed {
                     crate::runtime::function_budget::charge(1)?;
                     compare(id, &mut top, stats)?;
                 }
-
-                // Visit the nearest candidates first, in batches, instead of
-                // sorting all of them. Results do not depend on the visit order:
-                // `VectorTopK` ranks by exact score, then entity ID.
                 let first_batch = rerank_left.unwrap_or(k.saturating_mul(4).max(64));
                 let mut batch_len = first_batch;
                 let mut sort_batch = true;
-                // Hold one block of candidates, or one batch of the nearest ones,
-                // at a time: a full list would grow with the collection.
                 let mut candidates = Vec::new();
                 let mut next_row = 0usize;
                 let mut last_visited = None;
@@ -577,9 +504,6 @@ pub(crate) fn runtime_vector_matches(
                     }
                     if !is_approx {
                         if let Some(worst) = top.worst_distance() {
-                            // The worst retained score never drops, so candidates
-                            // that cannot reach it now can never enter. Compare
-                            // scores: a rounded tie is still decided by entity ID.
                             let worst_score = score_of(worst);
                             let before = candidates.len();
                             candidates.retain(|cand| {
@@ -603,8 +527,6 @@ pub(crate) fn runtime_vector_matches(
                         );
                     }
                     if is_approx && rerank_left.is_none() {
-                        // Every remaining candidate is visited, so ordering the
-                        // rest would not save any work.
                         batch_len = usize::MAX;
                         sort_batch = false;
                     } else {
@@ -681,8 +603,6 @@ pub(crate) fn runtime_vector_matches(
             )
         })
     });
-
-    // Read hidden versions only when they have a cache to go to.
     let physical = sq8_builder.is_some();
     let mut consider = |entity: &UnifiedEntity,
                         preloaded_metadata: Option<Option<&Metadata>>|
@@ -690,11 +610,6 @@ pub(crate) fn runtime_vector_matches(
         stats.candidates_examined += 1;
         let visible = (snapshot.is_some() || entity.xmax == 0)
             && crate::runtime::impl_core::entity_visible_with_context(snapshot.as_ref(), entity);
-        // Piggyback SQ8 quantization on every stored matching-dim vector before
-        // visibility and query-specific RLS/metadata filtering. The cache key
-        // counts stored rows and does not change on commit, so a row left out
-        // because only this snapshot cannot see it would stay lost to later
-        // searches. They check visibility again when they rerank.
         if let EntityData::Vector(data) = &entity.data {
             if data.dense.len() == vector.len() {
                 if let Some(builder) = sq8_builder.as_mut() {
@@ -750,9 +665,6 @@ pub(crate) fn runtime_vector_matches(
         top.consider(entity, score, distance);
         Ok(())
     };
-    // The segment cursor fixes membership and append boundaries without an
-    // O(N) ID list. Scoring, top-k copies and reentrant policies stay outside
-    // segment locks; only one bounded payload batch is resident here.
     let cold_cursor = {
         let store = db.store();
         let _publication = store.vault_publication_lock.lock();
@@ -812,11 +724,6 @@ enum VectorCandidate {
     Filtered,
 }
 
-/// Run `visit` on a candidate that is visible and matches `filter`.
-///
-/// Resident entities are borrowed under the segment lock rather than cloned, so
-/// a rejected candidate never copies its vector. `visible` and `visit` must not
-/// read the store.
 fn visit_vector_candidate(
     manager: &crate::storage::unified::SegmentManager,
     id: EntityId,
@@ -840,7 +747,6 @@ fn visit_vector_candidate(
     if let Some(candidate) = resident {
         return Ok(candidate);
     }
-    // Cold records decode the entity and its metadata together.
     let Some((entity, metadata, _)) = manager.try_get_cold_with_metadata(id, usize::MAX)? else {
         return Ok(VectorCandidate::NotVisible);
     };
@@ -906,7 +812,6 @@ fn runtime_vector_metadata_matches_filter(
     runtime_metadata_matches_vector_filter(&|key| metadata?.get(key), filter)
 }
 
-/// `field` returns the stored value of a metadata field.
 fn runtime_metadata_matches_vector_filter<'m>(
     field: &impl Fn(&str) -> Option<&'m UnifiedMetadataValue>,
     filter: &VectorMetadataFilter,
@@ -914,7 +819,6 @@ fn runtime_metadata_matches_vector_filter<'m>(
     evaluate_vector_metadata_filter(field, filter) == Some(true)
 }
 
-/// `None` is unknown, because the entry has no value to compare.
 fn evaluate_vector_metadata_filter<'m>(
     field: &impl Fn(&str) -> Option<&'m UnifiedMetadataValue>,
     filter: &VectorMetadataFilter,
@@ -957,8 +861,6 @@ fn evaluate_vector_metadata_filter<'m>(
         | VectorMetadataFilter::EndsWith(key, _)
         | VectorMetadataFilter::Exists(key)
         | VectorMetadataFilter::NotExists(key) => {
-            // Each of these reads one key. Lists and references are compared
-            // as text, so only they need a converted copy.
             let converted;
             let value = match field(key) {
                 None | Some(UnifiedMetadataValue::Null) => None,
@@ -1090,23 +992,14 @@ mod b50_cold_vector_metadata_tests {
             let mut tech_ids = Vec::new();
             {
                 let rt = RedDBRuntime::with_options(open_opts()).expect("open initial");
-                rt.execute_query("CREATE VECTOR emb DIM 4 METRIC cosine")
-                    .expect("create vector collection");
-
-                // Insert 72 vectors (> MIN_SQ8_VECTORS=64) so cold reopen exercises
-                // cold_cursor exact scan, warm SQ8 cache, AND TurboQuant approximate search:
-                // - 6 matching via `VECTOR (embedding, content, metadata)` JSON column
-                // - 6 matching via `WITH METADATA (...)`
-                // - 60 non-matching (`category='art'` / `category='news'`)
+                rt.exec("CREATE VECTOR emb DIM 4 METRIC cosine");
                 for i in 0..6usize {
                     let y = 0.01 * (i as f32 + 1.0);
-                    let res = rt
-                        .execute_query(&format!(
-                            "INSERT INTO emb VECTOR (embedding, content, metadata) \
+                    let res = rt.exec(&format!(
+                        "INSERT INTO emb VECTOR (embedding, content, metadata) \
                              VALUES ([1.0, {y:.4}, 0.0, 0.0], 'json-tech-{i}', \
                              '{{\"category\":\"tech\",\"tier\":1}}')"
-                        ))
-                        .expect("insert json metadata vector");
+                    ));
                     if let Some(id) = res
                         .result
                         .records
@@ -1123,33 +1016,25 @@ mod b50_cold_vector_metadata_tests {
                 }
                 for i in 0..6usize {
                     let y = 0.02 * (i as f32 + 1.0);
-                    rt.execute_query(&format!(
+                    rt.exec(&format!(
                         "INSERT INTO emb VECTOR (dense, content) \
                          VALUES ([1.0, {y:.4}, 0.05, 0.0], 'with-tech-{i}') \
                          WITH METADATA (category='tech', tier=2)"
-                    ))
-                    .expect("insert WITH METADATA vector");
+                    ));
                 }
                 for i in 0..60usize {
                     let cat = if i % 2 == 0 { "art" } else { "news" };
                     let y = 0.001 * (i as f32 + 1.0);
-                    // Make non-matching vectors even closer to [1,0,0,0] so unfiltered
-                    // top-k would be 100% art/news unless metadata filtering works.
-                    rt.execute_query(&format!(
+                    rt.exec(&format!(
                         "INSERT INTO emb VECTOR (embedding, content, metadata) \
                          VALUES ([1.0, {y:.5}, 0.0, 0.0], '{cat}-{i}', \
                          '{{\"category\":\"{cat}\",\"tier\":9}}')"
-                    ))
-                    .expect("insert non-matching vector");
+                    ));
                 }
-
-                // Live verification before checkpoint/reopen.
-                let live_exact = rt
-                    .execute_query(
-                        "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
+                let live_exact = rt.exec(
+                    "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
                          WHERE category = 'tech' MODE EXACT LIMIT 12",
-                    )
-                    .expect("live exact filtered search");
+                );
                 assert_eq!(
                     live_exact.result.records.len(),
                     12,
@@ -1171,8 +1056,6 @@ mod b50_cold_vector_metadata_tests {
                     rt.checkpoint().expect("checkpoint");
                 }
             }
-
-            // Reopen from disk (cold backing active for bounded_paged_ckpt).
             let rt = RedDBRuntime::with_options(open_opts()).expect("cold reopen");
             if paged && explicit_checkpoint {
                 let mgr = rt
@@ -1185,14 +1068,10 @@ mod b50_cold_vector_metadata_tests {
                     "{label}: reopened bounded collection must be cold-backed on disk"
                 );
             }
-
-            // 1) First exact filtered search (cold_cursor path; populates SQ8 cache).
-            let cold_exact_1 = rt
-                .execute_query(
-                    "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
+            let cold_exact_1 = rt.exec(
+                "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
                      WHERE category = 'tech' MODE EXACT LIMIT 12",
-                )
-                .expect("cold exact filtered search #1");
+            );
             let contents_1 = extract_contents(&cold_exact_1);
             assert_eq!(
                 contents_1.len(),
@@ -1225,14 +1104,10 @@ mod b50_cold_vector_metadata_tests {
                 stats_1.metadata_rejected, 60,
                 "{label}: cold exact #1 metadata_rejected should be 60, not 72"
             );
-
-            // 2) Second exact filtered search (warm SQ8 cache path over cold backing).
-            let cold_exact_2 = rt
-                .execute_query(
-                    "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
+            let cold_exact_2 = rt.exec(
+                "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
                      WHERE category = 'tech' AND tier = 2 MODE EXACT LIMIT 10",
-                )
-                .expect("cold exact filtered search #2 (SQ8 path)");
+            );
             let contents_2 = extract_contents(&cold_exact_2);
             assert_eq!(
                 contents_2.len(),
@@ -1243,14 +1118,10 @@ mod b50_cold_vector_metadata_tests {
                 contents_2.iter().all(|c| c.starts_with("with-tech-")),
                 "{label}: unexpected SQ8 cold results: {contents_2:?}"
             );
-
-            // 3) Approximate filtered search (TurboQuant index path over cold backing).
-            let cold_approx = rt
-                .execute_query(
-                    "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
+            let cold_approx = rt.exec(
+                "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
                      WHERE category = 'tech' MODE APPROXIMATE LIMIT 12",
-                )
-                .expect("cold approximate filtered search (turbo path)");
+            );
             let contents_approx = extract_contents(&cold_approx);
             assert_eq!(
                 contents_approx.len(),
@@ -1268,8 +1139,6 @@ mod b50_cold_vector_metadata_tests {
                 60,
                 "{label}: TurboQuant approximate metadata_rejected should be 60"
             );
-
-            // 4) Direct store metadata accessors & search_ivf on cold backing.
             for id in &tech_ids {
                 let md = rt
                     .db()
@@ -1334,7 +1203,6 @@ mod b50_cold_vector_metadata_tests {
             }
             rt.checkpoint().expect("checkpoint");
         }
-
         let rt = RedDBRuntime::with_options(open_opts()).expect("reopen");
         assert!(
             rt.db()
@@ -1374,7 +1242,6 @@ mod b144_vector_topk_tests {
     const ROWS: usize = 1500;
     const DIM: usize = 8;
 
-    /// Every fifth vector repeats, so equal scores must fall back to entity ID.
     fn values(row: usize) -> Vec<f32> {
         let seed = if row % 5 == 0 { 0 } else { row };
         (0..DIM)
@@ -1392,8 +1259,7 @@ mod b144_vector_topk_tests {
 
     fn runtime(metric: &str) -> RedDBRuntime {
         let rt = RedDBRuntime::in_memory().expect("runtime");
-        rt.execute_query(&format!("CREATE VECTOR v DIM {DIM} METRIC {metric}"))
-            .expect("create");
+        rt.exec(&format!("CREATE VECTOR v DIM {DIM} METRIC {metric}"));
         insert_rows(&rt);
         rt
     }
@@ -1409,18 +1275,16 @@ mod b144_vector_topk_tests {
                     row % 7
                 )
             };
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'c{row}'){metadata}",
                 vector(row)
-            ))
-            .expect("insert");
+            ));
         }
     }
 
     type Hit = (u64, u64, u64, Option<Value>);
 
     fn search(rt: &RedDBRuntime, sql: &str) -> (Vec<Hit>, VectorQueryStats) {
-        // Otherwise a repeated search only returns the stored answer.
         rt.invalidate_result_cache();
         let result = rt.execute_query(sql).expect(sql).result;
         let bits = |record: &UnifiedRecord, key: &str| match record.get(key) {
@@ -1452,8 +1316,7 @@ mod b144_vector_topk_tests {
         let _lock = vector_sq8_override_lock();
         for metric in ["cosine", "l2", "inner_product"] {
             let rt = runtime(metric);
-            rt.execute_query("DELETE FROM v WHERE content = 'c3'")
-                .expect("delete");
+            rt.exec("DELETE FROM v WHERE content = 'c3'");
             let mut cached = 0;
             for filter in [
                 "",
@@ -1472,7 +1335,6 @@ mod b144_vector_topk_tests {
                             search(&rt, &sql).0
                         };
                         let _on = ScopedVectorSq8Override::force(true);
-                        // The first search builds the cache when it is missing.
                         search(&rt, &sql);
                         for _ in 0..5 {
                             let (hits, stats) = search(&rt, &sql);
@@ -1488,15 +1350,12 @@ mod b144_vector_topk_tests {
         }
     }
 
-    /// The rounding error of these vectors exceeds their real differences, so
-    /// pruning on the approximate distance would lose true matches.
     #[test]
     fn b144_exact_search_survives_quantization_error() {
         let _lock = vector_sq8_override_lock();
         let clustered = |row: usize| {
             let values: Vec<String> = (0..DIM)
                 .map(|dim| match dim {
-                    // A wide value range makes the quantization steps coarse.
                     0 => "1.0".to_string(),
                     1 => "-1.0".to_string(),
                     _ => {
@@ -1509,14 +1368,12 @@ mod b144_vector_topk_tests {
         };
         for metric in ["cosine", "l2", "inner_product"] {
             let rt = RedDBRuntime::in_memory().expect("runtime");
-            rt.execute_query(&format!("CREATE VECTOR v DIM {DIM} METRIC {metric}"))
-                .expect("create");
+            rt.exec(&format!("CREATE VECTOR v DIM {DIM} METRIC {metric}"));
             for row in 0..ROWS {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'c{row}')",
                     clustered(row)
-                ))
-                .expect("insert");
+                ));
             }
             for limit in [1, 10, 64] {
                 for row in [1, 42, 777] {
@@ -1529,7 +1386,6 @@ mod b144_vector_topk_tests {
                         search(&rt, &sql).0
                     };
                     let _on = ScopedVectorSq8Override::force(true);
-                    // The first search builds the cache when it is missing.
                     search(&rt, &sql);
                     assert_eq!(search(&rt, &sql).0, full, "{metric}: {sql}");
                 }
@@ -1537,8 +1393,6 @@ mod b144_vector_topk_tests {
         }
     }
 
-    /// B-945: vectors that nobody committed took the places of the ones that a
-    /// search can return.
     #[test]
     fn b945_a_search_finds_all_it_can_behind_uncommitted_vectors() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -1569,20 +1423,18 @@ mod b144_vector_topk_tests {
             (before.0.len(), before.1.len(), before.2.len(), before.3),
             (10, 10, 10, 10)
         );
-        // At first as many as the search wants, then more than it looks at in one go.
         for (connection, copies, end) in [
             (7, 10, Some("ROLLBACK")),
             (8, 10, None),
             (9, 400, Some("ROLLBACK")),
         ] {
             set_current_connection_id(connection);
-            rt.execute_query("BEGIN").expect("begin");
+            rt.exec("BEGIN");
             for copy in 0..copies {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'hidden{copy}')",
                     vector(42)
-                ))
-                .expect("insert");
+                ));
             }
             if let Some(end) = end {
                 rt.execute_query(end).expect(end);
@@ -1593,7 +1445,6 @@ mod b144_vector_topk_tests {
         }
     }
 
-    /// Deleted vectors stay in the index of `CREATE VECTOR`.
     #[test]
     fn approximate_search_finds_the_rest_after_deletes() {
         let rt = runtime("cosine");
@@ -1621,7 +1472,6 @@ mod b144_vector_topk_tests {
                 assert_eq!(stats.access_path, "vector_turbo_search");
                 assert_eq!(hits.len(), full.len(), "{filter} {limit}");
                 if !filter.is_empty() || limit >= ROWS - 200 {
-                    // Every vector is a candidate, so the answer is exact.
                     assert_eq!(hits, full, "{filter} {limit}");
                 } else {
                     let most = limit * 32 + near.len();
@@ -1636,8 +1486,6 @@ mod b144_vector_topk_tests {
         use crate::storage::engine::vector_sq8::SQ8_APPROX_OVERFETCH;
 
         let _lock = vector_sq8_override_lock();
-        // Without `CREATE VECTOR` there is no turbo index, so approximate
-        // searches use the SQ8 cache.
         let rt = RedDBRuntime::in_memory().expect("runtime");
         insert_rows(&rt);
         for filter in ["", "WHERE bucket = 7", "WHERE bucket < 50 AND tag != 't3'"] {
@@ -1653,7 +1501,6 @@ mod b144_vector_topk_tests {
                         search(&rt, &sql("EXACT")).0
                     };
                     let _on = ScopedVectorSq8Override::force(true);
-                    // The first search builds the cache when it is missing.
                     search(&rt, &sql("EXACT"));
                     for _ in 0..5 {
                         let (hits, stats) = search(&rt, &sql("APPROXIMATE"));
@@ -1678,21 +1525,16 @@ mod b144_vector_topk_tests {
 
         let _lock = vector_sq8_override_lock();
         let rt = RedDBRuntime::in_memory().expect("runtime");
-        // Without `CREATE VECTOR`, approximate searches use the SQ8 cache too.
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'first')",
             vector(0)
-        ))
-        .expect("insert");
+        ));
         let store = rt.db().store();
         let entities = (1..MANY)
             .map(|row| UnifiedEntity::vector(store.next_entity_id(), "v", values(row)))
             .collect();
         store.bulk_insert("v", entities).expect("bulk insert");
-
-        // The nearest rows are in the first, the second or the last block.
         for row in [42, SQ8_SCORE_BLOCK + 1, MANY - 1] {
-            // The largest limits keep more candidates than one block holds.
             for limit in [1, 10, 100, 300, SQ8_SCORE_BLOCK + 10] {
                 let sql = |mode: &str| {
                     format!(
@@ -1705,7 +1547,6 @@ mod b144_vector_topk_tests {
                     search(&rt, &sql("EXACT")).0
                 };
                 let _on = ScopedVectorSq8Override::force(true);
-                // The first search builds the cache when it is missing.
                 search(&rt, &sql("EXACT"));
                 let (hits, stats) = search(&rt, &sql("EXACT"));
                 assert_eq!(hits, full, "row {row}, limit {limit}");
@@ -1808,10 +1649,6 @@ mod b144_vector_topk_tests {
     }
 }
 
-/// B-234: the SQ8 cache is shared by every later search, so a statement must not
-/// store it without a vector that only its own snapshot cannot see. A statement
-/// frame fixes the snapshot first; running the search inside it later puts the
-/// write exactly between the snapshot and the cache, without any timing.
 #[cfg(test)]
 mod b234_vector_cache_snapshot_tests {
     use super::*;
@@ -1849,18 +1686,14 @@ mod b234_vector_cache_snapshot_tests {
         }
     }
 
-    /// `c0` is the closest row and each following one is a little farther.
     fn seed(rt: &RedDBRuntime) {
-        // No `CREATE VECTOR`: without a turbo index, approximate searches also
-        // use the SQ8 cache.
         for row in 0..ROWS {
             let angle = 0.2 + row as f32 * 0.005;
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO v VECTOR (dense, content) VALUES ([{}, {}, 0.0, 0.0], 'c{row}')",
                 angle.cos(),
                 angle.sin()
-            ))
-            .expect("insert");
+            ));
         }
     }
 
@@ -1922,8 +1755,6 @@ mod b234_vector_cache_snapshot_tests {
         (dir, rt)
     }
 
-    /// Run `write` between the snapshot of a search and the cache it stores,
-    /// then `settle`. Returns what the earlier statement and a new one find.
     fn write_in_the_gap(
         paged: bool,
         write: impl Fn(&RedDBRuntime),
@@ -1961,8 +1792,6 @@ mod b234_vector_cache_snapshot_tests {
         let (hits, stats) = search(&rt, &late, APPROXIMATE, true);
         assert_eq!(stats.access_path, "vector_sq8_approx_rerank");
         assert_eq!(hits, late_hits, "approximate search after the write");
-
-        // The cache now comes from a later statement than this one.
         assert_eq!(
             search(&rt, &early, EXACT, true).0,
             early_hits,
@@ -1984,9 +1813,6 @@ mod b234_vector_cache_snapshot_tests {
     const WITH_BEST: [&str; 5] = ["best", "c0", "c1", "c2", "c3"];
     const WITHOUT_C0: [&str; 5] = ["c1", "c2", "c3", "c4", "c5"];
 
-    /// B-306: a collection that is dropped and created again with the same name
-    /// and number of rows has the same counters. A search of the new one must not
-    /// use the copy of the dropped one.
     #[test]
     fn b306_recreated_collection_does_not_reuse_the_dropped_copy() {
         let _lock = vector_sq8_override_lock();
@@ -1994,7 +1820,7 @@ mod b234_vector_cache_snapshot_tests {
             for sql in [EXACT, APPROXIMATE] {
                 let (_dir, rt) = database(paged);
                 let recreate = || {
-                    rt.execute_query("DROP VECTOR v").expect("drop");
+                    rt.exec("DROP VECTOR v");
                     seed(&rt);
                     if paged {
                         rt.checkpoint().expect("checkpoint");
@@ -2033,9 +1859,6 @@ mod b234_vector_cache_snapshot_tests {
         }
     }
 
-    // Vector writes outside a transaction are not versioned, so the earlier
-    // statement can already see them. `write_in_the_gap` checks that it sees
-    // the same rows with and without the cache.
     #[test]
     fn b234_autocommit_insert_in_the_gap_is_found_later() {
         let _lock = vector_sq8_override_lock();
@@ -2050,8 +1873,8 @@ mod b234_vector_cache_snapshot_tests {
         let _lock = vector_sq8_override_lock();
         for paged in [false, true] {
             let begin = |rt: &RedDBRuntime| {
-                rt.execute_query("BEGIN").expect("begin");
-                rt.execute_query(INSERT_BEST).expect("insert");
+                rt.exec("BEGIN");
+                rt.exec(INSERT_BEST);
             };
             let (early, late) = write_in_the_gap(paged, begin, sql("COMMIT"));
             assert_eq!(early, SEEDED, "paged={paged}");
@@ -2064,8 +1887,8 @@ mod b234_vector_cache_snapshot_tests {
         let _lock = vector_sq8_override_lock();
         for paged in [false, true] {
             let begin = |rt: &RedDBRuntime| {
-                rt.execute_query("BEGIN").expect("begin");
-                rt.execute_query(INSERT_BEST).expect("insert");
+                rt.exec("BEGIN");
+                rt.exec(INSERT_BEST);
             };
             let (early, late) = write_in_the_gap(paged, begin, sql("ROLLBACK"));
             assert_eq!(early, SEEDED, "paged={paged}");
@@ -2073,8 +1896,6 @@ mod b234_vector_cache_snapshot_tests {
         }
     }
 
-    /// Rows that only newer statements see must not use up the rerank window of
-    /// an approximate search, whichever statement built the cache.
     #[test]
     fn b234_newer_rows_do_not_crowd_out_an_earlier_approximate_search() {
         let _lock = vector_sq8_override_lock();
@@ -2084,14 +1905,12 @@ mod b234_vector_cache_snapshot_tests {
             let early = frame(&rt);
             {
                 let _writer = Connection::enter(WRITER);
-                rt.execute_query("BEGIN").expect("begin");
-                // More than twice the window of 80, all nearer than `c0`.
+                rt.exec("BEGIN");
                 for _ in 0..200 {
-                    rt.execute_query(INSERT_BEST).expect("insert");
+                    rt.exec(INSERT_BEST);
                 }
-                rt.execute_query("COMMIT").expect("commit");
+                rt.exec("COMMIT");
             }
-            // Every row is visible to the statement that builds the cache.
             let late = frame(&rt);
             search(&rt, &late, EXACT, true);
 
@@ -2116,7 +1935,6 @@ mod b234_vector_cache_snapshot_tests {
         assert!(try_move_row(rt, content, vector), "move {content}");
     }
 
-    /// Whether the row was there and could be changed.
     fn try_move_row(rt: &RedDBRuntime, content: &str, vector: &str) -> bool {
         let manager = rt.db().store().get_collection("v").expect("collection");
         let mut id = None;
@@ -2150,7 +1968,6 @@ mod b234_vector_cache_snapshot_tests {
     fn b234_update_in_the_gap_is_found_later() {
         let _lock = vector_sq8_override_lock();
         for paged in [false, true] {
-            // The farthest row becomes the closest one.
             let last = format!("c{}", ROWS - 1);
             let move_last = |rt: &RedDBRuntime| move_row(rt, &last, "[1.0, 0.0, 0.0, 0.0]");
             let (_, late) = write_in_the_gap(paged, move_last, nothing);
@@ -2159,8 +1976,6 @@ mod b234_vector_cache_snapshot_tests {
         }
     }
 
-    /// Both search modes find what a full scan finds. Returns the contents and
-    /// how many rows the exact search read.
     fn check(rt: &RedDBRuntime, step: &str) -> (Vec<String>, u64) {
         let _reader = Connection::enter(READER);
         let now = frame(rt);
@@ -2175,7 +1990,6 @@ mod b234_vector_cache_snapshot_tests {
         )
     }
 
-    /// B-288: a few writes must not make the next search read every row again.
     #[test]
     fn b288_searches_keep_the_copy_after_a_few_writes() {
         let _lock = vector_sq8_override_lock();
@@ -2245,8 +2059,6 @@ mod b234_vector_cache_snapshot_tests {
             assert_eq!(copied(), ROWS as u64, "new copy after: {step}");
             assert!(examined < ROWS as u64, "{step}: read {examined} rows");
         }
-
-        // A checkpoint moves the changed rows, so the next search copies again.
         rt.checkpoint().expect("checkpoint");
         run("DELETE FROM v WHERE content = 'c2'");
         let (found, examined) = check(&rt, "checkpoint and delete");
@@ -2266,7 +2078,7 @@ mod b234_vector_cache_snapshot_tests {
         let _writer = Connection::enter(WRITER);
         for row in 0..65 {
             assert_eq!(copied(), ROWS as u64, "{row} new rows");
-            rt.execute_query(INSERT_BEST).expect("insert");
+            rt.exec(INSERT_BEST);
             check(&rt, "insert");
         }
         assert_eq!(copied(), ROWS as u64 + 65);
@@ -2279,7 +2091,6 @@ mod b234_vector_cache_snapshot_tests {
             .with_auto_checkpoint(0)
     }
 
-    /// Deterministic, so that a failing case fails again.
     struct Random(u64);
 
     impl Random {
@@ -2291,15 +2102,12 @@ mod b234_vector_cache_snapshot_tests {
             (self.0 >> 33) % limit
         }
 
-        /// One of 64 directions, so that many rows are equally near.
         fn vector(&mut self) -> String {
             let angle = self.below(64) as f32 * std::f32::consts::TAU / 64.0;
             format!("[{:.5}, {:.5}, 0.0, 0.0]", angle.cos(), angle.sin())
         }
     }
 
-    /// B-288: whatever is written between two searches, both modes find what a
-    /// full scan finds. So does a statement that started before the writes.
     #[test]
     fn b288_random_writes_match_a_full_scan_1() {
         random_writes_match_a_full_scan(0..2);
@@ -2320,8 +2128,6 @@ mod b234_vector_cache_snapshot_tests {
         random_writes_match_a_full_scan(6..8);
     }
 
-    // Two cases for each mix of saved or resident rows, with and without a row
-    // policy. Four tests, so that each stays inside the time limit of one test.
     fn random_writes_match_a_full_scan(cases: std::ops::Range<u64>) {
         let _lock = vector_sq8_override_lock();
         for case in cases {
@@ -2393,7 +2199,7 @@ mod b234_vector_cache_snapshot_tests {
                     }
                     25 if !policy => {
                         early.clear();
-                        rt.execute_query("DROP VECTOR v").expect("drop");
+                        rt.exec("DROP VECTOR v");
                         seed(&rt);
                         rows = ROWS as u64;
                         ("drop and create", true)
@@ -2438,7 +2244,6 @@ mod b234_vector_cache_snapshot_tests {
                     }
                 }
             }
-            // Otherwise this test shows nothing.
             assert!(found > 500, "case {case}: found {found}");
             assert!(with_copy > 50, "case {case}: {with_copy} used the copy");
             assert_eq!(refused > 0, policy, "case {case}: refused {refused}");

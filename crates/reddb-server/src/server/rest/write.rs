@@ -21,8 +21,6 @@ fn return_preference(headers: &Args) -> Result<Option<&str>> {
     Ok(wanted)
 }
 
-// A mutable item route must identify at most one engine row even when an
-// operator publishes a non-unique field or changes the collection schema.
 fn mutation_key<'a>(
     rt: &RedDBRuntime,
     name: &str,
@@ -39,8 +37,6 @@ fn mutation_key<'a>(
     if !unique {
         return Err(config_error());
     }
-    // Mutation predicates compare typed values. Keep numeric-looking text keys
-    // intact, but bind integer path segments as integers on integer columns.
     let kind = contract
         .declared_columns
         .iter()
@@ -112,8 +108,6 @@ pub(super) fn mutate(
             let representation = preference == Some("representation");
             let res = if representation {
                 item(rt, name, spec, id)?;
-                // DELETE RETURNING uses the original SQL for its pre-image read.
-                // The path parser admits only bounded ASCII application keys.
                 let literal = match value {
                     JsonValue::Integer(n) => n.to_string(),
                     _ => format!("'{id}'"),

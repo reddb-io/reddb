@@ -1,10 +1,6 @@
-//! Serverless multi-instance writer drill.
-//!
-//! RedDB serverless is deliberately lease-fenced rather than multi-WAL: many
-//! instances may race to become the writer, but only one may mutate or publish
-//! the shared remote database at a time. This test composes the real runtime,
-//! write gate, CAS lease store, remote snapshot transport, and cold reopen.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 
@@ -68,8 +64,7 @@ fn attach_writer(
 
 fn row_count(runtime: &RedDBRuntime) -> usize {
     runtime
-        .execute_query("SELECT * FROM serverless_writes")
-        .expect("serverless rows are readable")
+        .exec("SELECT * FROM serverless_writes")
         .result
         .records
         .len()
@@ -166,9 +161,6 @@ fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
         remote_key.exists(),
         "winner published the shared remote database"
     );
-
-    // A losing contender may checkpoint its local cache, but it must not
-    // overwrite the winner's remote object while its lease gate is closed.
     let loser = nodes
         .iter()
         .enumerate()
@@ -201,10 +193,7 @@ fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
     );
     successor
         .runtime
-        .execute_query(
-            "INSERT INTO serverless_writes (id, holder) VALUES (100, 'writer-successor')",
-        )
-        .expect("successor writes after takeover");
+        .exec("INSERT INTO serverless_writes (id, holder) VALUES (100, 'writer-successor')");
     successor
         .runtime
         .checkpoint()

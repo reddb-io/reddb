@@ -1,4 +1,3 @@
-//! Regular views are still there after a restart.
 use super::*;
 use std::path::Path;
 
@@ -7,17 +6,11 @@ fn open(path: &Path) -> RedDBRuntime {
 }
 
 fn ok(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
-/// The values of a row in the order of the columns, without the row ids.
 fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        .result;
+    let result = runtime.exec(sql).result;
     let mut rows: Vec<_> = result
         .records
         .iter()
@@ -66,7 +59,6 @@ fn views_give_the_same_rows_after_a_restart() {
         "SELECT id FROM users UNION ALL SELECT id FROM orders",
         "SELECT name FROM red.collections WHERE name = 'users'",
         "SELECT * FROM red.columns WHERE collection = 'users'",
-        // A view that reads another one.
         "SELECT COUNT(*) AS c FROM v0",
     ];
     for (index, body) in bodies.iter().enumerate() {
@@ -92,8 +84,6 @@ fn views_give_the_same_rows_after_a_restart() {
     };
     let before = answers(&runtime);
     assert!(before.iter().all(|rows| !rows.is_empty()), "{before:?}");
-
-    // The files as they are now, without a clean stop.
     let killed = directory.path().join("killed");
     std::fs::create_dir(&killed).expect("folder");
     for file in std::fs::read_dir(directory.path()).expect("files") {
@@ -147,7 +137,6 @@ fn the_newest_definition_of_a_name_comes_back() {
     assert_eq!(rows(&runtime, "SELECT id FROM stored").len(), 3);
     ok(&runtime, "DROP MATERIALIZED VIEW stored");
     drop(runtime);
-    // Not the regular view that had this name before.
     let runtime = open(&path);
     assert!(runtime.execute_query("SELECT id FROM stored").is_err());
 }
@@ -159,7 +148,6 @@ fn a_table_wins_over_a_saved_view_of_its_name() {
     let runtime = with_users(&path);
     ok(&runtime, "CREATE VIEW taken AS SELECT id FROM users");
     ok(&runtime, "CREATE VIEW other AS SELECT id FROM users");
-    // An older version has no views after its start.
     runtime.inner.views.write().clear();
     runtime.invalidate_plan_cache();
     ok(&runtime, "CREATE TABLE taken (id INT, note TEXT)");
@@ -179,9 +167,7 @@ fn a_table_wins_over_a_saved_view_of_its_name() {
         "INSERT INTO taken (id, note) VALUES (100, 'more')",
     );
     assert_eq!(rows(&runtime, "SELECT id FROM taken").len(), 2);
-    let error = runtime
-        .execute_query("CREATE OR REPLACE VIEW taken AS SELECT id FROM users")
-        .expect_err("the name belongs to the table");
+    let error = runtime.exec_err("CREATE OR REPLACE VIEW taken AS SELECT id FROM users");
     assert!(error.to_string().contains("already exists"), "{error}");
 }
 
@@ -217,7 +203,6 @@ fn a_view_that_cannot_be_used_does_not_stop_the_start() {
     let runtime = open(&path);
     assert_eq!(rows(&runtime, "SELECT id FROM fine").len(), 3);
     assert!(runtime.execute_query("SELECT id FROM broken").is_err());
-    // It can be made again.
     ok(
         &runtime,
         "CREATE OR REPLACE VIEW broken AS SELECT id FROM users",

@@ -1,11 +1,3 @@
-//! A row policy and the objects of the nested fields that it reads.
-//!
-//! A row of a table can lack the object `deep`. Then `deep.n` is NULL, and
-//! `deep.n NOT IN (10)` accepted the row where one row was tested alone, but not
-//! in a plain SELECT. So a condition that can accept NULL also needs the object,
-//! for every action. `body` is such an object too, unless a row has a field of
-//! that name.
-
 use std::collections::BTreeSet;
 
 use reddb_engine::query::parameters::visit_expr;
@@ -19,8 +11,6 @@ use crate::catalog::SchemaMode;
 use crate::physical::CollectionContract;
 use crate::RedDB;
 
-/// Let each condition of a policy of `table` need the objects of its fields.
-/// Collections of documents and points have their own rule for a missing field.
 pub(super) fn with_its_objects(db: &RedDB, table: &str, policy: Filter) -> Filter {
     let contract = db.collection_contract_arc(table).filter(|contract| {
         contract.declared_model.is_table() && contract.schema_mode != SchemaMode::Dynamic
@@ -58,7 +48,6 @@ fn needing_objects(contract: &CollectionContract, table: &str, policy: Filter) -
     }
 }
 
-/// The name of `field` in a row of `table`, without the name of the table.
 fn own_name(field: &FieldRef, table: &str) -> Option<String> {
     let FieldRef::TableColumn {
         table: before,
@@ -71,15 +60,12 @@ fn own_name(field: &FieldRef, table: &str) -> Option<String> {
         return Some(column.clone());
     }
     let name = format!("{before}.{column}");
-    // The name of a table can have a dot too.
     Some(match name.strip_prefix(table) {
         Some(rest) if rest.starts_with('.') => rest[1..].to_string(),
         _ => name,
     })
 }
 
-/// The names that `select`, a subquery of the policy, takes from the row with
-/// the name of its table in front.
 fn names_from_outside(select: &QueryExpr, table: &str, names: &mut BTreeSet<String>) {
     let scopes = relation_scopes_for_query(select);
     if scopes.iter().any(|name| name == table) {
@@ -105,8 +91,6 @@ fn names_from_outside(select: &QueryExpr, table: &str, names: &mut BTreeSet<Stri
     }
 }
 
-/// The condition that a row has the object of the field `name`. A row can also
-/// have a field that is called `deep.n`.
 fn has_object(table: &str, name: &str) -> Option<Filter> {
     let object = object_of(name)?;
     let field = |name: &str| FieldRef::column(table, name);
@@ -116,8 +100,6 @@ fn has_object(table: &str, name: &str) -> Option<Filter> {
     ))
 }
 
-/// The object that holds the field `name`: `deep.a` for `deep.a.n`. If a row has
-/// it, it has the objects around it too. A name in brackets can have a dot.
 fn object_of(name: &str) -> Option<&str> {
     let mut end = 0;
     let mut in_brackets = false;
@@ -132,8 +114,6 @@ fn object_of(name: &str) -> Option<&str> {
     Some(&name[..end]).filter(|object| !object.is_empty())
 }
 
-/// The condition that `field` holds an object. `JSON_TYPEOF(field)` alone would
-/// also accept text that reads as one.
 fn is_object(field: FieldRef) -> Filter {
     let call = |name: &str, args| Expr::FunctionCall {
         name: name.to_string(),
@@ -150,7 +130,6 @@ fn is_object(field: FieldRef) -> Filter {
     }
 }
 
-/// Whether a condition is never true for a column without a value.
 fn refuses_null(condition: &Filter) -> bool {
     match condition {
         Filter::Compare { op, value, .. } => *op != CompareOp::Ne && !value.is_null(),

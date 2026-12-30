@@ -1,11 +1,9 @@
+use crate::runtime_ext::rt as runtime;
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     CreateTimeSeriesInput, CreateTimeSeriesPointInput, EntityUseCases, SchemaUseCases,
 };
 use reddb::runtime::RedDBRuntime;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn create_timeseries(rt: &RedDBRuntime, name: &str) {
     SchemaUseCases::new(rt)
@@ -36,8 +34,7 @@ fn write_point(rt: &RedDBRuntime, collection: &str, host: &str, timestamp_ns: u6
 fn per_collection_series_ceiling_rejects_only_new_series_and_can_be_raised() {
     let rt = runtime();
     create_timeseries(&rt, "metrics");
-    rt.execute_query("SET CONFIG storage.time_series.collections.metrics.max_series = 2")
-        .expect("set series ceiling");
+    rt.exec("SET CONFIG storage.time_series.collections.metrics.max_series = 2");
 
     write_point(&rt, "metrics", "a", 1);
     write_point(&rt, "metrics", "b", 2);
@@ -59,7 +56,6 @@ fn per_collection_series_ceiling_rejects_only_new_series_and_can_be_raised() {
         "error must name collection and ceiling, got {message}"
     );
 
-    rt.execute_query("SET CONFIG storage.time_series.collections.metrics.max_series = 3")
-        .expect("raise series ceiling");
+    rt.exec("SET CONFIG storage.time_series.collections.metrics.max_series = 3");
     write_point(&rt, "metrics", "c", 5);
 }

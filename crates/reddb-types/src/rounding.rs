@@ -1,17 +1,7 @@
-//! `ROUND(value, places)`, and `ROUND`, `FLOOR` and `CEIL` of a `DECIMAL`.
-//!
-//! The typed evaluator and both older dispatchers call this module, so a
-//! projection, `WHERE`, `ORDER BY` and a join give the same result.
-//! Halves round away from zero. `DECIMAL` and whole numbers stay exact. A
-//! `FLOAT` rounds the decimal number it is shown as: `ROUND(1.005, 2)` is
-//! 1.01, although the stored binary number is slightly less than 1.005.
-
 use crate::types::{Value, DECIMAL_SCALE};
 
 pub const OUT_OF_RANGE: &str = "ROUND: the result is out of range";
 
-/// `None` leaves the call to the caller: another function, or a call with one
-/// argument that is not a `DECIMAL`.
 pub fn evaluate(name: &str, args: &[Value]) -> Option<Result<Value, &'static str>> {
     let round = name.eq_ignore_ascii_case("ROUND");
     let floor = name.eq_ignore_ascii_case("FLOOR");
@@ -43,7 +33,6 @@ fn whole_places(places: &Value) -> Result<i64, &'static str> {
     match places {
         Value::Integer(places) | Value::BigInt(places) => Ok(*places),
         Value::UnsignedInteger(places) => Ok(i64::try_from(*places).unwrap_or(i64::MAX)),
-        // A client may send the parameter 2 as 2.0. The cast saturates.
         Value::Float(places) if places.is_finite() && places.fract() == 0.0 => Ok(*places as i64),
         Value::Decimal(scaled) if scaled % 10_i64.pow(u32::from(DECIMAL_SCALE)) == 0 => {
             Ok(scaled / 10_i64.pow(u32::from(DECIMAL_SCALE)))
@@ -53,7 +42,6 @@ fn whole_places(places: &Value) -> Result<i64, &'static str> {
 }
 
 fn round_to(value: &Value, places: i64) -> Result<Value, &'static str> {
-    // No supported number has a digit this far from the decimal point.
     let places = places.clamp(-1_000, 1_000);
     match value {
         Value::Integer(n) => round_whole(i128::from(*n), places).map(Value::Integer),
@@ -70,7 +58,6 @@ fn round_to(value: &Value, places: i64) -> Result<Value, &'static str> {
     }
 }
 
-/// `n` without its last `drop` digits; a half rounds away from zero.
 fn drop_digits(n: i128, drop: i64) -> i128 {
     let Some(unit) = power_of_ten(drop) else {
         return 0;
@@ -87,8 +74,6 @@ fn power_of_ten(exponent: i64) -> Option<i128> {
     10_i128.checked_pow(u32::try_from(exponent).ok()?)
 }
 
-/// Round `n` at a digit left of its last one. `places` is zero or more when
-/// `n` has no such digit to round.
 fn round_whole<T: TryFrom<i128>>(n: i128, places: i64) -> Result<T, &'static str> {
     let rounded = if places >= 0 {
         n
@@ -105,7 +90,6 @@ fn round_float(x: f64, places: i64) -> Result<f64, &'static str> {
     if !x.is_finite() {
         return Err("ROUND: the first argument is NaN or infinite");
     }
-    // The shortest digits that identify the number, at most 17: "-2.345e0".
     let text = format!("{x:e}");
     let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -115,15 +99,12 @@ fn round_float(x: f64, places: i64) -> Result<f64, &'static str> {
         return Ok(x);
     }
     let rounded = drop_digits(digits, scale - places);
-    // Parsing gives the closest FLOAT, which a multiplication may miss.
     match format!("{rounded}e{}", -places).parse::<f64>() {
         Ok(result) if result.is_finite() => Ok(result),
         _ => Err(OUT_OF_RANGE),
     }
 }
 
-/// The digits of an exact decimal without its point, and how many of them
-/// follow the point.
 fn decimal_text_digits(text: &str) -> Result<(i128, i64), &'static str> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     format!("{whole}{fraction}")
@@ -157,7 +138,6 @@ fn round_decimal_text(text: &str, places: i64) -> Result<Value, &'static str> {
     Ok(Value::DecimalText(format!("{sign}{whole}.{fraction}")))
 }
 
-/// `FLOOR` or `CEIL` of an exact decimal.
 fn whole_decimal(value: &Value, floor: bool) -> Result<Value, &'static str> {
     let whole = |digits: i128, unit: i128| {
         if floor {
@@ -175,7 +155,6 @@ fn whole_decimal(value: &Value, floor: bool) -> Result<Value, &'static str> {
         }
         Value::DecimalText(text) => {
             let (digits, scale) = decimal_text_digits(text)?;
-            // More decimals than 38 leave no digit before the point.
             let unit = power_of_ten(scale).unwrap_or(i128::MAX);
             Ok(Value::DecimalText(whole(digits, unit).to_string()))
         }

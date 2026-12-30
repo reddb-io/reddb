@@ -1,3 +1,6 @@
+use crate::runtime_ext::{
+    attach_alice_policy, exec, only_record, read_event_payload, rt as runtime,
+};
 #[allow(dead_code)]
 mod support;
 
@@ -14,29 +17,10 @@ use reddb::storage::query::unified::UnifiedRecord;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
-
 fn err_string(rt: &RedDBRuntime, sql: &str) -> String {
     rt.execute_query(sql)
         .expect_err("query should fail")
         .to_string()
-}
-
-fn only_record(result: &reddb::runtime::RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "{:?}",
-        result.result.records
-    );
-    &result.result.records[0]
 }
 
 fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
@@ -62,25 +46,6 @@ fn text_field(record: &UnifiedRecord, field: &str) -> String {
     }
 }
 
-fn read_event_payload(rt: &RedDBRuntime, queue: &str) -> serde_json::Value {
-    let result = exec(
-        rt,
-        &format!("QUEUE READ {queue} GROUP evt_readers CONSUMER c1 COUNT 1"),
-    );
-    let record = result
-        .result
-        .records
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("no event in queue {queue}"));
-    match record.get("payload") {
-        Some(Value::Json(bytes)) => {
-            serde_json::from_slice(bytes).expect("event payload should be valid JSON")
-        }
-        other => panic!("expected Json payload, got {other:?}"),
-    }
-}
-
 fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
     as_login(reddb::auth::UserId::platform(name), role, f)
 }
@@ -90,25 +55,6 @@ fn as_login<T>(login: reddb::auth::UserId, role: Role, f: impl FnOnce() -> T) ->
     let out = f();
     clear_current_auth_identity();
     out
-}
-
-fn attach_alice_policy(store: &AuthStore, id: &str, statements: &str) {
-    let policy = format!(
-        r#"{{
-        "id":"{id}",
-        "version":1,
-        "statements":{statements}
-    }}"#
-    );
-    store
-        .put_policy(reddb::auth::policies::Policy::from_json_str(&policy).unwrap())
-        .unwrap();
-    store
-        .attach_policy(
-            reddb::auth::store::PrincipalRef::User(reddb::auth::UserId::platform("alice")),
-            id,
-        )
-        .unwrap();
 }
 
 #[test]
@@ -374,8 +320,6 @@ fn claim_candidate_selection_requires_read_visibility() {
         &rt,
         "CREATE TABLE claim_read_tasks (id INT, tenant_id TEXT, rank INT, status TEXT)",
     );
-    // ADR 0063: a concurrent CLAIM must order candidates through a compatible
-    // index; `ORDER BY rank` requires an index on `rank`.
     exec(
         &rt,
         "CREATE INDEX idx_claim_read_rank ON claim_read_tasks (rank)",
@@ -427,7 +371,6 @@ fn claim_exact_miss_counts_only_read_visible_candidates() {
         &rt,
         "CREATE TABLE claim_exact_read_tasks (id INT, tenant_id TEXT, rank INT, status TEXT)",
     );
-    // ADR 0063: index-backed claim ordering on `rank`.
     exec(
         &rt,
         "CREATE INDEX idx_claim_exact_read_rank ON claim_exact_read_tasks (rank)",
@@ -487,7 +430,6 @@ fn claim_state_transition_requires_update_policy() {
         &rt,
         "CREATE TABLE claim_update_tasks (id INT, tenant_id TEXT, rank INT, status TEXT)",
     );
-    // ADR 0063: index-backed claim ordering on `rank`.
     exec(
         &rt,
         "CREATE INDEX idx_claim_update_rank ON claim_update_tasks (rank)",
@@ -542,8 +484,6 @@ fn explicit_document_update_emits_event_and_cdc_identity() {
         r#"INSERT INTO conformance_docs DOCUMENT VALUES ({"name":"doc","score":10}) RETURNING rid"#,
     );
     let rid = uint_field(only_record(&inserted), "rid");
-    // This subscription includes both operations. Read the insert while it
-    // is the only event, so the update can be checked against the same RID.
     let insert = read_event_payload(&rt, "conformance_doc_events");
     assert_eq!(insert["op"].as_str(), Some("insert"));
     assert_eq!(insert["collection"].as_str(), Some("conformance_docs"));
@@ -598,13 +538,8 @@ fn document_update_keeps_body_json_in_sync_with_promoted_column() {
         &rt,
         "UPDATE body_sync_docs SET score = 42 WHERE name = 'doc'",
     );
-
-    // The promoted top-level column reflects the new value.
     let promoted = exec(&rt, "SELECT score FROM body_sync_docs WHERE name = 'doc'");
     assert_eq!(int_field(only_record(&promoted), "score"), 42);
-
-    // The full document body JSON must be re-serialized so it agrees with the
-    // promoted column. Other fields must be preserved untouched.
     let with_body = exec(&rt, "SELECT body FROM body_sync_docs WHERE name = 'doc'");
     let body = json_field(only_record(&with_body), "body");
     assert_eq!(
@@ -644,9 +579,6 @@ fn document_path_update_keeps_nested_sibling_fields() {
     assert_eq!(body["keep"].as_str(), Some("me"));
 }
 
-// #1712: a nested SET creates the intermediate objects it traverses, keeps
-// sibling keys, and the flattened top-level read surface reflects the change
-// immediately (the promoted `settings` column is the freshly created object).
 #[test]
 fn document_nested_set_creates_intermediate_objects() {
     let rt = runtime();
@@ -673,9 +605,6 @@ fn document_nested_set_creates_intermediate_objects() {
         "intermediate objects must be created by the nested SET, got {body:?}"
     );
     assert_eq!(body["keep"].as_str(), Some("me"), "siblings must survive");
-
-    // Immediate flattened read: the newly created top-level `settings` object is
-    // promoted as a column and reflects the merge without a re-open.
     let promoted = exec(
         &rt,
         "SELECT settings FROM body_intermediate_docs WHERE name = 'doc'",
@@ -684,9 +613,6 @@ fn document_nested_set_creates_intermediate_objects() {
     assert_eq!(settings["notifications"]["email"].as_str(), Some("on"));
 }
 
-// #1712 / ADR 0066: a nested SET may not introduce a reserved envelope name at
-// the top level — it is rejected with the upgraded reserved-field error and the
-// document is left untouched.
 #[test]
 fn document_nested_set_rejects_reserved_top_level() {
     let rt = runtime();
@@ -708,8 +634,6 @@ fn document_nested_set_rejects_reserved_top_level() {
         error.contains("reserved") && error.contains("rkind"),
         "reserved top-level SET must be rejected with the ADR 0066 error, got: {error}"
     );
-
-    // The rejected UPDATE must not have mutated the document body.
     let with_body = exec(
         &rt,
         "SELECT body FROM body_reserved_docs WHERE name = 'doc'",
@@ -723,9 +647,6 @@ fn document_nested_set_rejects_reserved_top_level() {
     );
 }
 
-// #1712: setting a path *through* a scalar (here `count` is a number) fails with
-// a clear error and leaves the document untouched — consistent with the HTTP
-// JSON-patch contract, which never clobbers a scalar into an object.
 #[test]
 fn document_nested_set_through_scalar_rejected() {
     let rt = runtime();
@@ -753,11 +674,6 @@ fn document_nested_set_through_scalar_rejected() {
     );
 }
 
-// #1712: array positional paths stay unsupported on the SQL nested-SET surface,
-// matching the HTTP patch contract. A numeric path segment is not a valid SQL
-// identifier, so it is rejected at parse time — the array is left untouched.
-// (The executor's `reject_document_array_position_path` guard remains as
-// defense-in-depth and covers the HTTP JSON-pointer path where `0` is a string.)
 #[test]
 fn document_nested_set_array_positional_rejected() {
     let rt = runtime();
@@ -785,8 +701,6 @@ fn document_nested_set_array_positional_rejected() {
     );
 }
 
-// #1712: setting a path *through* an array (a non-numeric key under an array
-// value) is rejected by the executor's path-through-non-object guard.
 #[test]
 fn document_nested_set_through_array_rejected() {
     let rt = runtime();
@@ -804,7 +718,6 @@ fn document_nested_set_through_array_rejected() {
         error.contains("not an object"),
         "path-through-array must fail with a clear error, got: {error}"
     );
-
     let with_body = exec(
         &rt,
         "SELECT body FROM body_thru_array_docs WHERE name = 'doc'",
@@ -817,7 +730,6 @@ fn document_nested_set_through_array_rejected() {
     );
 }
 
-// #1712: RETURNING reflects the post-merge document body.
 #[test]
 fn document_nested_set_returning_reflects_merge() {
     let rt = runtime();

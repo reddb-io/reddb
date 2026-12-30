@@ -1,43 +1,14 @@
-//! Slim wire-side snapshot secret redactor (issue #98).
-//!
-//! Mirror of `crates/reddb-server/tests/support/parser_hardening/
-//! secret_redactor.rs`. The wire crate's parser-hardening harness is
-//! a deliberate duplicate of the server-side one (#90 keeps the
-//! crates' test trees independent), so the redactor lives here too.
-//!
-//! Patterns and placeholders MUST stay byte-for-byte identical to
-//! the server-side module — both versions feed the same lint test
-//! that walks every `*.snap` file in the workspace. If you tweak a
-//! pattern here, mirror the change in the server crate (and vice
-//! versa) before merging.
-//!
-//! Usage from a wire-side snapshot test:
-//!
-//! ```ignore
-//! let _guard = secret_redactor::install_redactions();
-//! insta::assert_snapshot!(name, formatted);
-//! ```
-
 #![allow(dead_code)]
 
 use insta::internals::SettingsBindDropGuard;
 use insta::Settings;
 
-/// Placeholder used for `sk_/rs_/reddb_`-prefixed API keys (and any
-/// future generic-secret pattern that lacks its own placeholder).
 pub const TOKEN_PLACEHOLDER: &str = "<TOKEN-REDACTED>";
 
-/// Placeholder used for JWT-shaped strings (three base64url
-/// segments separated by `.`).
 pub const JWT_PLACEHOLDER: &str = "<JWT-REDACTED>";
 
-/// Placeholder used for the body of an `Authorization: Bearer …`
-/// header or any standalone `Bearer …` substring.
 pub const BEARER_PLACEHOLDER: &str = "Bearer <REDACTED>";
 
-/// Placeholder used for the value of a credential-bearing
-/// connection-string query parameter (`token=`, `cert=`, `key=`,
-/// `ca=`).
 pub const PARAM_PLACEHOLDER: &str = "<REDACTED>";
 
 const JWT_PATTERN: &str = r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+";
@@ -45,8 +16,6 @@ const BEARER_PATTERN: &str = r"(?i)Bearer\s+[A-Za-z0-9._\-+/=]+";
 const PARAM_PATTERN: &str = r"(?i)(?P<sep>[?&])(?P<name>token|cert|key|ca)=[^&#\s]+";
 const API_KEY_PATTERN: &str = r"(?:sk|rs|reddb)_[A-Za-z0-9_]{16,}";
 
-/// Build an `insta::Settings` pre-loaded with the four redaction
-/// filters. Filter order matches the server-side module.
 pub fn settings_with_redactions() -> Settings {
     let mut settings = Settings::clone_current();
 
@@ -61,16 +30,11 @@ pub fn settings_with_redactions() -> Settings {
     settings
 }
 
-/// Install the redaction filters for the lifetime of the returned
-/// guard. Drop the guard at the end of the test scope.
 #[must_use = "drop the guard at the end of the test scope"]
 pub fn install_redactions() -> SettingsBindDropGuard {
     settings_with_redactions().bind_to_scope()
 }
 
-/// Apply the same regex chain insta installs, but to an arbitrary
-/// string. Used by the wire-side snapshot lint and by the unit
-/// tests below.
 pub fn redact(input: &str) -> String {
     use regex::Regex;
     let mut out = input.to_string();
@@ -93,10 +57,6 @@ pub fn redact(input: &str) -> String {
     out
 }
 
-/// Return every secret-shaped substring `s` still contains after
-/// the redaction filter chain. Empty vec means clean. Matches whose
-/// payload is a documented placeholder are skipped so the lint
-/// doesn't re-flag the redactor's own output.
 pub fn find_unmasked_secrets(s: &str) -> Vec<UnmaskedHit> {
     use regex::Regex;
     let patterns: &[(&str, &str)] = &[
@@ -138,10 +98,6 @@ pub struct UnmaskedHit {
 
 #[cfg(test)]
 mod tests {
-    //! Wire-side unit tests pinning each redaction pattern. Mirror
-    //! of the server-side suite — keep the four `_is_masked` test
-    //! names identical so a regression in either crate trips a
-    //! recognisable failure.
 
     use super::*;
     use crate::support::parser_hardening::secret_fixture_gen as gen;

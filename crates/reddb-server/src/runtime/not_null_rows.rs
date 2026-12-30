@@ -1,7 +1,4 @@
-//! `ALTER TABLE` looks at the stored rows before a column gets `NOT NULL`.
-
 use reddb_rql::ast::AlterOperation;
-use reddb_types::Value;
 
 use super::index_store::index_field_value_from_entity;
 use super::*;
@@ -10,13 +7,6 @@ use crate::physical::CollectionContract;
 use crate::storage::unified::{EntityData, SegmentManager};
 
 impl RedDBRuntime {
-    /// Refuses `SET NOT NULL`, and `ADD COLUMN … NOT NULL` without a default,
-    /// for a column in which a stored row has no value. A row can have one for
-    /// a new column too, a document for example.
-    ///
-    /// The caller holds the locks that keep writers out. A column that already
-    /// is `NOT NULL` is not looked at: an older version may have let rows
-    /// without a value through, and they stay.
     pub(super) fn check_rows_have_values(
         &self,
         table: &str,
@@ -49,7 +39,6 @@ impl RedDBRuntime {
                 )
             })
         };
-        // A virtual column is computed for each read, no row stores it.
         let columns: Vec<&str> = after
             .declared_columns
             .iter()
@@ -100,7 +89,6 @@ impl RedDBRuntime {
                         snapshots.is_active(entity.xmin) || snapshots.is_active(entity.xmax);
                 }
             }
-            // Whether such a row stays is known only after the other COMMIT.
             !uncommitted
         })?;
         if uncommitted {

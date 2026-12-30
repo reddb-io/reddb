@@ -18,7 +18,6 @@ mod high_level;
 use proto::red_db_client::RedDbClient;
 use proto::*;
 
-/// Shared tokio runtime for all connections
 pub(crate) fn get_runtime() -> &'static tokio::runtime::Runtime {
     use std::sync::OnceLock;
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -33,7 +32,6 @@ pub(crate) fn get_runtime() -> &'static tokio::runtime::Runtime {
 
 type Client = RedDbClient<tonic::transport::Channel>;
 
-/// Native RedDB connection — compiled Rust gRPC client (like psycopg2 for PostgreSQL).
 #[pyclass]
 struct Connection {
     client: Arc<Mutex<Client>>,
@@ -41,7 +39,6 @@ struct Connection {
 
 #[pymethods]
 impl Connection {
-    /// Execute a SQL query and return the result as a JSON string.
     fn query(&self, sql: &str) -> PyResult<String> {
         let client = self.client.clone();
         let sql = sql.to_string();
@@ -59,7 +56,6 @@ impl Connection {
         })
     }
 
-    /// Execute a SQL query, return (result_json, record_count).
     fn execute(&self, sql: &str) -> PyResult<(String, u64)> {
         let client = self.client.clone();
         let sql = sql.to_string();
@@ -77,7 +73,6 @@ impl Connection {
         })
     }
 
-    /// Bulk insert rows as JSON payloads.
     fn bulk_insert(&self, collection: &str, payloads: Vec<String>) -> PyResult<u64> {
         let client = self.client.clone();
         let collection = collection.to_string();
@@ -94,7 +89,6 @@ impl Connection {
         })
     }
 
-    /// Create a single row.
     fn create_row(&self, collection: &str, payload_json: &str) -> PyResult<u64> {
         let client = self.client.clone();
         let collection = collection.to_string();
@@ -112,8 +106,6 @@ impl Connection {
         })
     }
 
-    /// Execute multiple queries in a single gRPC round-trip.
-    /// Returns a list of JSON result strings.
     fn batch_query(&self, queries: Vec<String>) -> PyResult<Vec<String>> {
         let client = self.client.clone();
         get_runtime().block_on(async {
@@ -131,19 +123,11 @@ impl Connection {
         })
     }
 
-    /// Close the connection.
     fn close(&self) -> PyResult<()> {
         Ok(())
     }
 }
 
-/// Connect to a RedDB server. Returns a native Connection object.
-///
-/// Usage:
-///   import reddb_python
-///   conn = reddb_python.connect("127.0.0.1:55055")
-///   result = conn.query("SELECT * FROM users WHERE rid = 1")
-///   conn.bulk_insert("users", ['{"fields":{"name":"Alice"}}'])
 #[pyfunction]
 #[pyo3(name = "legacy_grpc_connect")]
 fn legacy_grpc_connect(addr: &str) -> PyResult<Connection> {
@@ -169,17 +153,12 @@ fn legacy_grpc_connect(addr: &str) -> PyResult<Connection> {
     })
 }
 
-// ═══════════════════════════════════════════════════════════════
-// Wire Protocol Connection — raw TCP, zero overhead
-// ═══════════════════════════════════════════════════════════════
-
 const WIRE_MSG_QUERY: u8 = 0x01;
 const WIRE_MSG_RESULT: u8 = 0x02;
 const WIRE_MSG_ERROR: u8 = 0x03;
 const WIRE_MSG_BULK_INSERT: u8 = 0x04;
 const WIRE_MSG_BULK_OK: u8 = 0x05;
 
-/// Abstraction over plain TCP and TLS streams.
 enum TlsOrPlain {
     Plain(TcpStream),
     Tls(rustls::StreamOwned<rustls::ClientConnection, TcpStream>),
@@ -209,8 +188,6 @@ impl Write for TlsOrPlain {
     }
 }
 
-/// Wire protocol connection — raw TCP binary, zero JSON/protobuf overhead.
-/// Supports both plaintext and TLS-encrypted connections.
 #[pyclass]
 struct WireConnection {
     stream: std::sync::Mutex<TlsOrPlain>,
@@ -222,7 +199,6 @@ impl WireConnection {
         msg_type: u8,
         payload: &[u8],
     ) -> Result<(u8, Vec<u8>), String> {
-        // Send: [total_len:u32 LE][msg_type:u8][payload...]
         let total_len = (1 + payload.len()) as u32;
         stream
             .write_all(&total_len.to_le_bytes())
@@ -230,8 +206,6 @@ impl WireConnection {
         stream.write_all(&[msg_type]).map_err(|e| e.to_string())?;
         stream.write_all(payload).map_err(|e| e.to_string())?;
         stream.flush().map_err(|e| e.to_string())?;
-
-        // Recv: [total_len:u32 LE][msg_type:u8][payload...]
         let mut header = [0u8; 5];
         stream.read_exact(&mut header).map_err(|e| e.to_string())?;
         let resp_len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
@@ -249,7 +223,6 @@ impl WireConnection {
 
 #[pymethods]
 impl WireConnection {
-    /// Execute a SQL query. Returns the result JSON string.
     fn query(&self, sql: &str) -> PyResult<String> {
         let mut stream = self
             .stream
@@ -262,12 +235,9 @@ impl WireConnection {
             let msg = String::from_utf8_lossy(&payload);
             return Err(PyRuntimeError::new_err(msg.to_string()));
         }
-
-        // Result is JSON string (wire protocol sends pre-serialized JSON)
         Ok(String::from_utf8_lossy(&payload).to_string())
     }
 
-    /// Execute a SQL query, return raw bytes (for benchmarking — skip Python dict creation).
     fn query_raw(&self, sql: &str) -> PyResult<usize> {
         let mut stream = self
             .stream
@@ -280,12 +250,9 @@ impl WireConnection {
                 String::from_utf8_lossy(&payload).to_string(),
             ));
         }
-        // Return number of bytes received (skip decoding for max throughput measurement)
         Ok(payload.len())
     }
 
-    /// Execute a SQL query with BINARY result encoding (zero JSON).
-    /// Returns number of bytes received (for benchmarking).
     fn query_binary_raw(&self, sql: &str) -> PyResult<usize> {
         let mut stream = self
             .stream
@@ -301,10 +268,8 @@ impl WireConnection {
         Ok(payload.len())
     }
 
-    /// Bulk insert rows.
     fn bulk_insert(&self, collection: &str, payloads: Vec<String>) -> PyResult<u64> {
         let mut buf = Vec::with_capacity(collection.len() + 6 + payloads.len() * 256);
-        // [coll_len:u16][coll_bytes][n:u32][json_len:u32 + json_bytes]...
         buf.extend_from_slice(&(collection.len() as u16).to_le_bytes());
         buf.extend_from_slice(collection.as_bytes());
         buf.extend_from_slice(&(payloads.len() as u32).to_le_bytes());
@@ -332,9 +297,6 @@ impl WireConnection {
         }
     }
 
-    /// Binary bulk insert — sends typed values directly, zero JSON parsing on server.
-    /// columns: list of column names
-    /// rows: list of tuples/lists of values (str, int, float, bool, None)
     fn bulk_insert_binary(
         &self,
         collection: &str,
@@ -346,8 +308,6 @@ impl WireConnection {
             let nrows = rows.len();
             let mut buf =
                 Vec::with_capacity(collection.len() + 6 + ncols * 20 + nrows * ncols * 12);
-
-            // [coll_len:u16][coll][ncols:u16][col_names...][nrows:u32]
             buf.extend_from_slice(&(collection.len() as u16).to_le_bytes());
             buf.extend_from_slice(collection.as_bytes());
             buf.extend_from_slice(&(ncols as u16).to_le_bytes());
@@ -361,7 +321,7 @@ impl WireConnection {
                 for val in row {
                     let val = val.bind(py);
                     if val.is_none() {
-                        buf.push(0); // NULL
+                        buf.push(0);
                     } else if let Ok(v) = val.extract::<bool>() {
                         buf.push(4);
                         buf.push(v as u8);
@@ -414,12 +374,8 @@ fn decode_wire_result_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> 
     }
 
     let mut pos = 0;
-
-    // ncols
     let ncols = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
     pos += 2;
-
-    // Column names
     let mut col_names = Vec::with_capacity(ncols);
     for _ in 0..ncols {
         let name_len = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
@@ -428,12 +384,8 @@ fn decode_wire_result_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> 
         pos += name_len;
         col_names.push(name);
     }
-
-    // nrows
     let nrows = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
-
-    // Rows
     let rows = PyList::empty(py);
     for _ in 0..nrows {
         let dict = PyDict::new(py);
@@ -448,19 +400,16 @@ fn decode_wire_result_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> 
                     dict.set_item(col, py.None())?;
                 }
                 1 => {
-                    // i64
                     let v = i64::from_le_bytes(data[pos..pos + 8].try_into().unwrap_or([0; 8]));
                     pos += 8;
                     dict.set_item(col, v)?;
                 }
                 2 => {
-                    // f64
                     let v = f64::from_le_bytes(data[pos..pos + 8].try_into().unwrap_or([0; 8]));
                     pos += 8;
                     dict.set_item(col, v)?;
                 }
                 3 => {
-                    // text
                     let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap_or([0; 4]))
                         as usize;
                     pos += 4;
@@ -469,13 +418,11 @@ fn decode_wire_result_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> 
                     dict.set_item(col, s.as_ref())?;
                 }
                 4 => {
-                    // bool
                     let v = data[pos] != 0;
                     pos += 1;
                     dict.set_item(col, v)?;
                 }
                 5 => {
-                    // u64
                     let v = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap_or([0; 8]));
                     pos += 8;
                     dict.set_item(col, v)?;
@@ -491,11 +438,6 @@ fn decode_wire_result_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> 
     Ok(rows.into())
 }
 
-/// Connect to RedDB wire protocol (raw TCP). Ultra-fast, zero overhead.
-///
-/// Usage:
-///   conn = reddb_python.wire_connect("127.0.0.1:5050")
-///   rows = conn.query("SELECT * FROM users WHERE rid = 1")
 #[pyfunction]
 fn wire_connect(addr: &str) -> PyResult<WireConnection> {
     let stream = TcpStream::connect(addr)
@@ -508,11 +450,6 @@ fn wire_connect(addr: &str) -> PyResult<WireConnection> {
     })
 }
 
-/// Connect to RedDB wire protocol with TLS encryption.
-///
-/// Usage:
-///   conn = reddb_python.wire_connect_tls("127.0.0.1:55555")
-///   conn = reddb_python.wire_connect_tls("127.0.0.1:55555", ca_cert="/path/to/cert.pem")
 #[pyfunction]
 #[pyo3(signature = (addr, ca_cert=None, accept_invalid_certs=false))]
 fn wire_connect_tls(
@@ -524,11 +461,7 @@ fn wire_connect_tls(
     use std::io::BufReader;
 
     let mut root_store = rustls::RootCertStore::empty();
-
-    // Add system root certs
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    // Add custom CA cert if provided
     if let Some(ca_path) = ca_cert {
         let ca_pem = std::fs::read(ca_path)
             .map_err(|e| PyRuntimeError::new_err(format!("read CA cert: {e}")))?;
@@ -543,7 +476,6 @@ fn wire_connect_tls(
     }
 
     let config = if accept_invalid_certs {
-        // Dev mode: accept self-signed certs
         ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(DangerousVerifier))
@@ -555,8 +487,6 @@ fn wire_connect_tls(
     };
 
     let connector = std::sync::Arc::new(config);
-
-    // Parse host:port
     let (host, _port) = addr
         .rsplit_once(':')
         .ok_or_else(|| PyRuntimeError::new_err("addr must be host:port"))?;
@@ -577,7 +507,6 @@ fn wire_connect_tls(
     })
 }
 
-/// Dangerous certificate verifier that accepts any cert (dev mode only).
 #[derive(Debug)]
 struct DangerousVerifier;
 
@@ -618,23 +547,8 @@ impl rustls::client::danger::ServerCertVerifier for DangerousVerifier {
     }
 }
 
-/// Python module — exposed as `reddb` (matches `[lib].name` in Cargo.toml).
-///
-/// High-level API (recommended):
-///     import reddb
-///     db = reddb.connect("memory://")            # or "file:///path", "grpc://host:port"
-///     db.insert("users", {"name": "Alice"})
-///     rows = db.query("SELECT * FROM users")
-///     db.close()
-///
-/// Low-level API (kept for power users):
-///     reddb.legacy_grpc_connect("127.0.0.1:55055")  -> Connection
-///     reddb.wire_connect("127.0.0.1:5050")          -> WireConnection
 #[pymodule]
 fn reddb(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // High-level: the one users should care about. Only available when
-    // the `embedded` feature is on — the high-level driver routes
-    // every helper call through the in-process engine today.
     #[cfg(feature = "embedded")]
     {
         m.add_function(wrap_pyfunction!(high_level::connect, m)?)?;
@@ -650,8 +564,6 @@ fn reddb(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<high_level::TxClient>()?;
         m.add("helper_spec_version", high_level::HELPER_SPEC_VERSION)?;
     }
-
-    // Legacy: keep the existing classes available for power users.
     m.add_function(wrap_pyfunction!(legacy_grpc_connect, m)?)?;
     m.add_function(wrap_pyfunction!(wire_connect, m)?)?;
     m.add_function(wrap_pyfunction!(wire_connect_tls, m)?)?;

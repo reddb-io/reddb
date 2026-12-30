@@ -1,4 +1,3 @@
-//! Runtime ownership of optional graph contracts and projected-state validation.
 use super::*;
 use reddb_engine::catalog::GraphContract;
 use reddb_engine::transaction::read::{entity_visibility_check, SnapshotContext};
@@ -17,8 +16,6 @@ impl RedDBRuntime {
         self.has_graph_contract(collection) || self.participates_in_foreign_key(collection)
     }
 
-    /// Whether an UPDATE of a node or an edge writes a new version and keeps
-    /// the old one, so that a ROLLBACK can bring the old one back.
     pub(crate) fn update_keeps_old_version(&self, collection: &str) -> RedDBResult<bool> {
         Ok(self.vcs_is_versioned(collection)? || self.needs_constraint_publication(collection))
     }
@@ -77,8 +74,6 @@ impl RedDBRuntime {
             for snapshot in self.vcs_live_graph_validation_contexts(collection)? {
                 self.validate_graph_projection(collection, graph, &snapshot, &[], &[])?;
             }
-            // Earlier readers must reject the file instead of ignoring a contract
-            // they cannot enforce. V14 also carries branch provenance.
             if store.format_version() < reddb_file::native_store::STORE_VERSION_V14 {
                 let previous = store.format_version();
                 store.set_format_version(reddb_file::native_store::STORE_VERSION_V14);
@@ -132,8 +127,6 @@ impl RedDBRuntime {
         self.validate_graph_projection(collection, graph, &snapshot, added, removed)
     }
 
-    /// Called under the publication fence, before committing the transaction.
-    /// Refresh only the writer epoch; inherited branches retain their fork view.
     pub(crate) fn validate_graph_contracts_at_commit(&self) -> RedDBResult<()> {
         let (mut context, _retention) = self.native_read_snapshot()?;
         context.snapshot = self.snapshot_manager().fresh_read_snapshot();
@@ -162,9 +155,6 @@ impl RedDBRuntime {
             graph.validate_entities(entities)?;
             return Ok(());
         };
-        // Integrity is checked across all tenants, but a tenant's edge may only
-        // resolve endpoints in its own graph. RLS cannot hide invalid endpoints
-        // from admission or let another tenant satisfy an endpoint reference.
         let mut tenants: HashMap<String, Vec<&UnifiedEntity>> = HashMap::new();
         for &entity in entities {
             let properties = match &entity.data {

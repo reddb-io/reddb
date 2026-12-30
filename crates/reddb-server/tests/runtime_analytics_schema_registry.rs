@@ -1,15 +1,11 @@
-//! Issue #577 — Analytics slice 2: AnalyticsSchemaRegistry end-to-end.
-//!
-//! Drives the registry through the runtime: register a schema, see it
-//! survive a re-open of `latest()` / `list()`, then exercise the
-//! `red.schema_registry` virtual table over the public SQL surface and
-//! confirm the INSERT hook rejects bad payloads.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::analytics_schema_registry as registry;
-use reddb_server::{RedDBError, RedDBOptions, RedDBRuntime};
+use reddb_server::{RedDBError, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots")
+    RedDBRuntime::in_memory().expect("runtime boots")
 }
 
 const PAGE_VIEW_SCHEMA: &str =
@@ -26,9 +22,7 @@ fn schema_persisted_and_surfaced_via_virtual_table() {
     assert_eq!(v, 1);
     assert!(schema.contains("\"url\""));
 
-    let res = rt
-        .execute_query("SELECT event_name, version FROM red.schema_registry")
-        .expect("query schema_registry virtual table");
+    let res = rt.exec("SELECT event_name, version FROM red.schema_registry");
     let rows = &res.result.records;
     assert_eq!(rows.len(), 1, "expected one schema row, got {:?}", rows);
 }
@@ -38,12 +32,10 @@ fn insert_with_valid_payload_lands() {
     let rt = rt();
     let store = rt.db().store();
     registry::register(store.as_ref(), "page_view", PAGE_VIEW_SCHEMA).unwrap();
-    rt.execute_query("CREATE TIMESERIES events")
-        .expect("create timeseries collection");
-    rt.execute_query(
+    rt.exec("CREATE TIMESERIES events");
+    rt.exec(
         r#"INSERT INTO events (metric, value, event_name, payload) VALUES ('events', 1.0, 'page_view', '{"url":"/x"}')"#,
-    )
-    .expect("valid payload accepted");
+    );
 }
 
 #[test]
@@ -51,13 +43,11 @@ fn insert_missing_required_field_rejected() {
     let rt = rt();
     let store = rt.db().store();
     registry::register(store.as_ref(), "page_view", PAGE_VIEW_SCHEMA).unwrap();
-    rt.execute_query("CREATE TIMESERIES events")
-        .expect("create timeseries collection");
+    rt.exec("CREATE TIMESERIES events");
     let err = rt
-        .execute_query(
+        .exec_err(
             r#"INSERT INTO events (metric, value, event_name, payload) VALUES ('events', 1.0, 'page_view', '{}')"#,
-        )
-        .unwrap_err();
+        );
     match err {
         RedDBError::InvalidOperation(body) => {
             assert!(
@@ -78,12 +68,11 @@ fn insert_unknown_field_rejected() {
     let rt = rt();
     let store = rt.db().store();
     registry::register(store.as_ref(), "page_view", PAGE_VIEW_SCHEMA).unwrap();
-    rt.execute_query("CREATE TIMESERIES events").unwrap();
+    rt.exec("CREATE TIMESERIES events");
     let err = rt
-        .execute_query(
+        .exec_err(
             r#"INSERT INTO events (metric, value, event_name, payload) VALUES ('events', 1.0, 'page_view', '{"url":"/x","mystery":"y"}')"#,
-        )
-        .unwrap_err();
+        );
     match err {
         RedDBError::InvalidOperation(body) => {
             assert!(
@@ -97,8 +86,6 @@ fn insert_unknown_field_rejected() {
 
 #[test]
 fn red_schema_registry_surfaces_every_version() {
-    // #581 acceptance: red.schema_registry exposes every version,
-    // not just the latest.
     let rt = rt();
     let store = rt.db().store();
     registry::register(
@@ -118,9 +105,7 @@ fn red_schema_registry_surfaces_every_version() {
     .expect("additive evolution");
     assert_eq!(v2, 2);
 
-    let res = rt
-        .execute_query("SELECT event_name, version FROM red.schema_registry")
-        .expect("query schema_registry virtual table");
+    let res = rt.exec("SELECT event_name, version FROM red.schema_registry");
     let rows = &res.result.records;
     assert_eq!(
         rows.len(),
@@ -131,8 +116,6 @@ fn red_schema_registry_surfaces_every_version() {
 
 #[test]
 fn breaking_change_rejected_at_register() {
-    // Demo path from the brief: rename amount → total is rejected,
-    // and the caller should pick a fresh event_name.
     let rt = rt();
     let store = rt.db().store();
     registry::register(
@@ -161,12 +144,9 @@ fn breaking_change_rejected_at_register() {
 
 #[test]
 fn insert_for_unregistered_event_name_accepted() {
-    // Collections without any registered schema for the event_name
-    // accept the row as today (back-compat criterion).
     let rt = rt();
-    rt.execute_query("CREATE TIMESERIES events").unwrap();
-    rt.execute_query(
+    rt.exec("CREATE TIMESERIES events");
+    rt.exec(
         r#"INSERT INTO events (metric, value, event_name, payload) VALUES ('events', 1.0, 'never_registered', '{"anything":1}')"#,
-    )
-    .expect("unregistered event_name should be accepted");
+    );
 }

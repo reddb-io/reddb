@@ -1,5 +1,3 @@
-//! The condition of a `VECTOR SEARCH` treats a key that is missing or null as an
-//! unknown value.
 use reddb_server::runtime::RuntimeQueryResult;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
@@ -17,8 +15,6 @@ fn names(result: RuntimeQueryResult, column: &str) -> Vec<String> {
     names
 }
 
-/// Name, `kind`, `n`. Each stands twice among the entries: where a value is
-/// `None`, one has no such key and the other has null.
 const ENTRIES: [(&str, Option<&str>, Option<i64>); 6] = [
     ("a", Some("x"), Some(1)),
     ("b", Some("y"), Some(2)),
@@ -28,7 +24,6 @@ const ENTRIES: [(&str, Option<&str>, Option<i64>); 6] = [
     ("f", Some("z"), Some(1)),
 ];
 
-/// Each condition with the names of the entries that it finds.
 const CONDITIONS: [(&str, &str); 22] = [
     ("kind = 'x'", "ac"),
     ("kind <> 'x'", "bf"),

@@ -220,7 +220,6 @@ mod query_tests {
 
     #[test]
     fn test_cte_builder() {
-        // Build a query with a non-recursive CTE
         let inner_query = QueryExpr::table("hosts")
             .filter(Filter::compare(
                 FieldRef::column("", "os"),
@@ -245,7 +244,6 @@ mod query_tests {
 
     #[test]
     fn test_recursive_cte() {
-        // Build a recursive CTE for hierarchical data
         let base_query = QueryExpr::table("hosts")
             .filter(Filter::compare(
                 FieldRef::column("", "ip"),

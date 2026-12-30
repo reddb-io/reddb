@@ -1,6 +1,3 @@
-//! End-to-end HTTP + disk persistence tests for ADR 0089 Step 8 live server
-//! edge synchronization (`/v1/edge/...`, `RedDbEdgeStore`, and `EdgeUploader`).
-
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -39,10 +36,6 @@ impl HttpReply {
     }
 }
 
-/// Live in-process HTTP/1.1 keep-alive server harness backed by
-/// [`RedDBServer::serve_one_on`]. Dropping the keep-alive TCP connection stops
-/// the server thread deterministically and releases all [`RedDBRuntime`] file
-/// handles so crash/restart tests can reopen the exact same `.rdb` file.
 struct LiveEdgeHttpServer {
     addr: SocketAddr,
     stream: Mutex<Option<TcpStream>>,
@@ -364,8 +357,6 @@ fn fill_bounded_disk_journal(journal_path: &Path) -> EdgeJournal<StdFile> {
     let layout = journal.layout();
     assert_eq!(layout.data_start_offset, 16 * 1024);
     assert_eq!(layout.segment_count, 12);
-
-    // 1900-byte payloads fit 2 per 4 KiB segment -> 24 samples fill all 12 segments.
     for seq in 1..=24u64 {
         let mut payload = vec![u8::try_from(seq).expect("small seq fits u8"); 1900];
         payload[0..8].copy_from_slice(&seq.to_le_bytes());
@@ -388,9 +379,6 @@ fn fill_bounded_disk_journal(journal_path: &Path) -> EdgeJournal<StdFile> {
             } if dropped_samples_total == expected_drops
         ));
     }
-
-    // Reserved headroom bytes between control region (8 KiB) and data region (16 KiB)
-    // must remain untouched zeros even while full.
     let raw_bytes = std::fs::read(journal_path).expect("read journal file bytes");
     let headroom_start =
         usize::try_from(EDGE_JOURNAL_CONTROL_REGION_BYTES).expect("8192 fits usize");
@@ -657,8 +645,6 @@ fn edge_http_offline_fill_gap_sync_conflict_reclaim_and_server_crash_restart() {
     let del_reply = server1.request("DELETE", &samples_path, None, None, &[]);
     assert_eq!(del_reply.status, 403);
     assert!(String::from_utf8_lossy(&del_reply.body).contains("read-only"));
-
-    // Crash/kill server #1 without checkpoint() and reopen server #2 on same `.rdb`.
     server1.shutdown_and_release_db();
     drop(server1);
 

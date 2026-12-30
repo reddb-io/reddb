@@ -78,9 +78,6 @@ test('npm-installed platform package keeps the red binary executable', () => {
     outDir: out,
     platforms: [linux],
   })
-  // Registry processing can normalize ordinary payloads to 0644. The package
-  // manifest must identify the native payload as a binary so pack/install
-  // restores the executable contract instead of publishing a dead ELF file.
   chmodSync(path.join(packageDir, 'bin', 'red'), 0o644)
   const packDir = mkdtempSync(path.join(tmpdir(), 'reddb-packed-'))
   const [{ filename }] = JSON.parse(execFileSync('npm', [
@@ -187,7 +184,6 @@ test('every platform asset maps to the release asset naming scheme', () => {
   }
 })
 
-
 test('platform flags omit disabled targets without weakening selected asset checks', () => {
   const selected = enabledPlatforms({
     ENABLE_LINUX_X64: 'true',
@@ -228,7 +224,6 @@ test('buildPackages enforces unpacked size budget across binary, addon, and mani
     },
   })
 
-  // Passes cleanly when combined binary + addon + package.json fits within the budget.
   const okOut = mkdtempSync(path.join(tmpdir(), 'reddb-size-ok-'))
   const dirs = buildPackages({
     version: '9.9.9',
@@ -239,7 +234,6 @@ test('buildPackages enforces unpacked size budget across binary, addon, and mani
   })
   assert.equal(dirs.length, 1)
 
-  // Fails closed with an actionable diagnostic before writing an oversized package.
   const failOut = mkdtempSync(path.join(tmpdir(), 'reddb-size-fail-'))
   assert.throws(
     () => buildPackages({

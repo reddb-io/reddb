@@ -1,14 +1,8 @@
-//! Transaction isolation level acceptance tests.
-//!
-//! reddb accepts PG isolation-level syntax and routes SERIALIZABLE to SSI.
-
+use crate::runtime_ext::rt;
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
-}
 
 fn try_exec(rt: &RedDBRuntime, sql: &str) -> Result<(), String> {
     rt.execute_query(sql).map(|_| ()).map_err(|e| e.to_string())
@@ -64,17 +58,8 @@ fn start_transaction_isolation_level_is_accepted() {
     clear_current_connection_id();
 }
 
-// ─────────────────────────────────────────────────────────────────────
-// MVCC reads — issue #29.
-//
-// Verifies that the autocommit `SELECT` path consults the snapshot
-// manager so concurrent uncommitted writes from another transaction
-// stay invisible. Connections are simulated by toggling the per-thread
-// connection-id, mirroring the pattern in e2e_cross_model_tx.rs.
-// ─────────────────────────────────────────────────────────────────────
-
 fn select_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.execute_query(sql).expect("select").result.records.len()
+    rt.exec(sql).result.records.len()
 }
 
 fn text_cell(row: &reddb::storage::query::unified::UnifiedRecord, column: &str) -> String {
@@ -129,9 +114,7 @@ fn begin_isolation_level_round_trips_to_transaction_status() {
         set_current_connection_id(9960 + offset as u64);
         try_exec(&rt, sql).expect("BEGIN with isolation level should be accepted");
 
-        let status = rt
-            .execute_query("SELECT isolation_level, effective_isolation_level FROM red.status")
-            .expect("red.status should expose transaction isolation");
+        let status = rt.exec("SELECT isolation_level, effective_isolation_level FROM red.status");
         assert_eq!(status.result.records.len(), 1, "one red.status row");
         let row = &status.result.records[0];
         assert_eq!(text_cell(row, "isolation_level"), requested, "{sql}");
@@ -215,13 +198,9 @@ fn read_committed_refreshes_snapshot_per_statement_but_snapshot_does_not() {
 
 #[test]
 fn writer_sees_own_uncommitted_row() {
-    // Read-your-own-writes inside a single transaction. The writer's
-    // own xid lands in `own_xids` so its uncommitted row is visible
-    // to subsequent SELECTs on the same connection.
     let rt = rt();
     set_current_connection_id(9910);
     try_exec(&rt, "CREATE TABLE ryo (id INT, val TEXT)").unwrap();
-
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(&rt, "INSERT INTO ryo (id, val) VALUES (1, 'self')").unwrap();
     let own = select_count(&rt, "SELECT * FROM ryo WHERE id = 1");
@@ -244,9 +223,7 @@ fn read_committed_keeps_own_writes_visible_across_statement_snapshots() {
         "INSERT INTO rc_own_writes (id, label) VALUES (1, 'parent')",
     )
     .unwrap();
-    let first = rt
-        .execute_query("SELECT id FROM rc_own_writes")
-        .expect("select own write");
+    let first = rt.exec("SELECT id FROM rc_own_writes");
     assert_eq!(first.result.records.len(), 1);
     assert_eq!(int_cell(&first.result.records[0], "id"), 1);
 
@@ -260,9 +237,7 @@ fn read_committed_keeps_own_writes_visible_across_statement_snapshots() {
     try_exec(&rt, "COMMIT").unwrap();
 
     set_current_connection_id(9980);
-    let second = rt
-        .execute_query("SELECT id FROM rc_own_writes")
-        .expect("select own and concurrent writes");
+    let second = rt.exec("SELECT id FROM rc_own_writes");
     let mut ids: Vec<i64> = second
         .result
         .records
@@ -277,15 +252,10 @@ fn read_committed_keeps_own_writes_visible_across_statement_snapshots() {
 
 #[test]
 fn other_connection_does_not_see_uncommitted_row() {
-    // Cross-connection visibility — the load-bearing #29 assertion.
-    // Conn A writes inside a tx; Conn B autocommit SELECT must not
-    // see the row; after Conn A commits, Conn B sees it.
     let rt = rt();
 
     set_current_connection_id(9920);
     try_exec(&rt, "CREATE TABLE iso_check (id INT, val TEXT)").unwrap();
-
-    // Conn A: open tx, write, do not commit.
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(
         &rt,
@@ -294,16 +264,12 @@ fn other_connection_does_not_see_uncommitted_row() {
     .unwrap();
     let writer_view = select_count(&rt, "SELECT * FROM iso_check WHERE id = 42");
     assert_eq!(writer_view, 1, "writer sees own uncommitted row");
-
-    // Conn B: switch connection, autocommit SELECT — must not see it.
     set_current_connection_id(9921);
     let outsider_view = select_count(&rt, "SELECT * FROM iso_check WHERE id = 42");
     assert_eq!(
         outsider_view, 0,
         "other connection must not see pre-commit row"
     );
-
-    // Conn A: commit. Now Conn B sees it.
     set_current_connection_id(9920);
     try_exec(&rt, "COMMIT").unwrap();
 
@@ -316,15 +282,9 @@ fn other_connection_does_not_see_uncommitted_row() {
 
 #[test]
 fn autocommit_insert_stamps_xmin_greater_than_zero() {
-    // #30: every freshly-written entity must carry xmin > 0. Pre-fix
-    // autocommit INSERTs left xmin at 0 ("pre-MVCC, always visible").
-    // Post-fix: a fresh xid is allocated from the coordinator and
-    // committed up-front so the row's xmin is meaningful.
     let rt = rt();
-    rt.execute_query("CREATE TABLE xmin_check (id INT, name TEXT)")
-        .unwrap();
-    rt.execute_query("INSERT INTO xmin_check (id, name) VALUES (1, 'fresh')")
-        .unwrap();
+    rt.exec("CREATE TABLE xmin_check (id INT, name TEXT)");
+    rt.exec("INSERT INTO xmin_check (id, name) VALUES (1, 'fresh')");
 
     let store = rt.db().store();
     let mgr = store.get_collection("xmin_check").expect("collection");
@@ -339,43 +299,24 @@ fn autocommit_insert_stamps_xmin_greater_than_zero() {
 
 #[test]
 fn snapshot_isolation_blocks_read_skew() {
-    // #31 read-skew assertion: two reads inside the same SNAPSHOT tx
-    // must return the same value even when a concurrent autocommit
-    // write commits between them. The tx's snapshot was captured at
-    // BEGIN; later commits stay invisible to it.
     let rt = rt();
     set_current_connection_id(9940);
     try_exec(&rt, "CREATE TABLE skew_check (id INT, v INT)").unwrap();
     try_exec(&rt, "INSERT INTO skew_check (id, v) VALUES (1, 10)").unwrap();
-    let inserted = rt
-        .execute_query("SELECT rid FROM skew_check WHERE id = 1")
-        .unwrap();
+    let inserted = rt.exec("SELECT rid FROM skew_check WHERE id = 1");
     let rid = match inserted.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
         other => panic!("expected rid, got {other:?}"),
     };
-
-    // Conn A: BEGIN — captures snapshot, sees v=10.
     try_exec(&rt, "BEGIN").unwrap();
-    let res1 = rt
-        .execute_query("SELECT v FROM skew_check WHERE id = 1")
-        .unwrap();
+    let res1 = rt.exec("SELECT v FROM skew_check WHERE id = 1");
     assert_eq!(res1.result.records.len(), 1, "first read sees row");
     assert_eq!(res1.result.records[0].get("v"), Some(&Value::Integer(10)));
-
-    // Conn B: autocommit UPDATE, commits.
     set_current_connection_id(9941);
     try_exec(&rt, "UPDATE skew_check SET v = 99 WHERE id = 1").unwrap();
-
-    // Conn A: second read in same tx — snapshot pinned at BEGIN, so
-    // the new value is invisible. The row count must stay stable;
-    // the pinned-snapshot guarantee is exactly that the tx never
-    // sees writes committed after it started.
     set_current_connection_id(9940);
-    let res2 = rt
-        .execute_query("SELECT v FROM skew_check WHERE id = 1")
-        .unwrap();
+    let res2 = rt.exec("SELECT v FROM skew_check WHERE id = 1");
     assert_eq!(
         res2.result.records.len(),
         res1.result.records.len(),
@@ -388,9 +329,7 @@ fn snapshot_isolation_blocks_read_skew() {
     );
     try_exec(&rt, "COMMIT").unwrap();
 
-    let res3 = rt
-        .execute_query(&format!("SELECT v FROM skew_check WHERE rid = {rid}"))
-        .unwrap();
+    let res3 = rt.exec(&format!("SELECT v FROM skew_check WHERE rid = {rid}"));
     assert_eq!(res3.result.records.len(), 1, "new snapshot sees row");
     assert_eq!(
         res3.result.records[0].get("v"),
@@ -407,30 +346,23 @@ fn transaction_update_write_set_rolls_back_cleanly() {
     set_current_connection_id(9950);
     try_exec(&rt, "CREATE TABLE tx_update_ws (id INT, v INT)").unwrap();
     try_exec(&rt, "INSERT INTO tx_update_ws (id, v) VALUES (1, 10)").unwrap();
-    let inserted = rt
-        .execute_query("SELECT rid FROM tx_update_ws WHERE id = 1")
-        .unwrap();
+    let inserted = rt.exec("SELECT rid FROM tx_update_ws WHERE id = 1");
     let rid = match inserted.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
         other => panic!("expected rid, got {other:?}"),
     };
-
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(
         &rt,
         &format!("UPDATE tx_update_ws SET v = 20 WHERE rid = {rid}"),
     )
     .unwrap();
-    let writer = rt
-        .execute_query(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"))
-        .unwrap();
+    let writer = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(writer.result.records[0].get("v"), Some(&Value::Integer(20)));
 
     set_current_connection_id(9951);
-    let outsider = rt
-        .execute_query(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"))
-        .unwrap();
+    let outsider = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(
         outsider.result.records[0].get("v"),
         Some(&Value::Integer(10)),
@@ -439,9 +371,7 @@ fn transaction_update_write_set_rolls_back_cleanly() {
 
     set_current_connection_id(9950);
     try_exec(&rt, "ROLLBACK").unwrap();
-    let after_rollback = rt
-        .execute_query(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"))
-        .unwrap();
+    let after_rollback = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(
         after_rollback.result.records[0].get("v"),
         Some(&Value::Integer(10)),
@@ -455,9 +385,7 @@ fn transaction_update_write_set_rolls_back_cleanly() {
     )
     .unwrap();
     try_exec(&rt, "COMMIT").unwrap();
-    let after_commit = rt
-        .execute_query(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"))
-        .unwrap();
+    let after_commit = rt.exec(&format!("SELECT v FROM tx_update_ws WHERE rid = {rid}"));
     assert_eq!(
         after_commit.result.records[0].get("v"),
         Some(&Value::Integer(30)),
@@ -469,13 +397,9 @@ fn transaction_update_write_set_rolls_back_cleanly() {
 
 #[test]
 fn rolled_back_writer_row_stays_invisible_to_other_connection() {
-    // ROLLBACK must hide the row from every other connection — same
-    // mechanism as commit-aware visibility, but exercises the
-    // is_aborted gate in the visibility predicate.
     let rt = rt();
     set_current_connection_id(9930);
     try_exec(&rt, "CREATE TABLE rollback_check (id INT)").unwrap();
-
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(&rt, "INSERT INTO rollback_check (id) VALUES (7)").unwrap();
     try_exec(&rt, "ROLLBACK").unwrap();

@@ -4,10 +4,6 @@ use std::sync::Arc;
 
 use crate::types::Value;
 
-/// Stable key family for ordered secondary indexes.
-///
-/// Families are intentionally narrow: range pushdown is only considered safe
-/// when all indexed values in a column belong to the same family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CanonicalKeyFamily {
     Null,
@@ -59,12 +55,6 @@ pub enum CanonicalKeyFamily {
     Password,
 }
 
-/// Canonical multi-type key used by ordered in-memory indexes.
-///
-/// The ordering is stable and type-aware. Different families never compare
-/// equal and range pushdown is only enabled when a column stays within one
-/// family. Exact point lookups remain safe even when a column has mixed
-/// families because BTree point seeks are still exact on the encoded key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CanonicalKey {
     Null,
@@ -72,13 +62,6 @@ pub enum CanonicalKey {
     Signed(CanonicalKeyFamily, i64),
     Unsigned(CanonicalKeyFamily, u64),
     Float(u64),
-    /// Text-kind values. `Arc<str>` instead of `String` so
-    /// `Value::Text(Arc<str>)` roundtrips free (Arc bump) rather than
-    /// allocating a new String per encode. Text-like variants built
-    /// from `String` (NodeRef, EdgeRef, Email, Url, TableRef,
-    /// Password) pay one Arc::from allocation at encode time — same
-    /// cost as the previous String clone. Net: GROUP BY over a
-    /// `TEXT` column stops paying N allocations per scan.
     Text(CanonicalKeyFamily, Arc<str>),
     Bytes(CanonicalKeyFamily, Box<[u8]>),
     PairTextU64(CanonicalKeyFamily, Box<(String, u64)>),

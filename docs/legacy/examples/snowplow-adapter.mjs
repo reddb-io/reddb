@@ -1,9 +1,4 @@
 #!/usr/bin/env node
-// Snowplow tracker -> RedDB batch insert adapter.
-// Translates a Snowplow `payload_data` array into rows for the
-// `events` collection and POSTs them via /collections/events/bulk/rows
-// (the batch insert endpoint). Referenced from
-// docs/migrating-from-snowplow.md.
 
 import { pathToFileURL } from 'node:url';
 

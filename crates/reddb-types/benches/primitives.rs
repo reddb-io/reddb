@@ -1,4 +1,3 @@
-//! Run with cargo bench -p reddb-io-types --bench primitives.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use reddb_types::encoding::{base64::Base64, hex};
 use reddb_types::{numeric, text};
@@ -51,7 +50,6 @@ fn numbers_and_suggestions(c: &mut Criterion) {
             });
         });
     }
-    // Mix digit counts, signs and table indices in the JSON/wire append path.
     let mut values: Vec<_> = (0..1024u64)
         .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
         .collect();

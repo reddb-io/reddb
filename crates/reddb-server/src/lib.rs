@@ -1,23 +1,15 @@
 #![allow(clippy::unwrap_used)]
 #![allow(dead_code, unused_imports)]
-// Structural lints we accept for API design reasons:
 #![allow(
-    clippy::too_many_arguments,   // complex DB operations legitimately need many params
-    clippy::type_complexity,      // internal types with nested generics
-    clippy::result_large_err,     // tonic::Status is 176 bytes, can't box it
-    clippy::should_implement_trait, // from_str() returns Option, not Result — different semantics
-    clippy::new_without_default,  // some constructors have side effects
-    clippy::enum_variant_names,   // JoinPhase variants all end in Start by design
-    clippy::wrong_self_convention, // to_bytes on Copy types in our serialization
-    clippy::len_without_is_empty, // segment structs don't need is_empty
-    // Legacy allow for the too_many_lines ratchet (PRD #1252): this crate has
-    // many pre-existing functions over the 120-line threshold. The lint bites
-    // on new/changed code; remove once those functions are split up.
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::result_large_err,
+    clippy::should_implement_trait,
+    clippy::new_without_default,
+    clippy::enum_variant_names,
+    clippy::wrong_self_convention,
+    clippy::len_without_is_empty,
     clippy::too_many_lines,
-    // Legacy allow for the cast_possible_truncation ratchet (PRD #1252): this
-    // crate has many pre-existing truncating `as` casts on lengths/offsets and
-    // numeric narrowing. The lint bites on new/changed code; remove once those
-    // casts become explicit checked conversions.
     clippy::cast_possible_truncation
 )]
 
@@ -57,7 +49,6 @@ pub mod operational_bootstrap;
 pub mod pager_zone_migration;
 pub mod physical;
 pub(crate) mod presentation;
-// Tests of the engine compare what a client gets.
 #[cfg(test)]
 pub(crate) use presentation::entity_json::entity_json;
 pub(crate) mod query_payload_render;
@@ -83,22 +74,9 @@ pub mod utils;
 #[cfg(not(target_family = "wasm"))]
 pub mod wire;
 
-/// Re-export of the shared `reddb-wire` crate.
-///
-/// `reddb-wire` is the transport-agnostic protocol vocabulary:
-/// connection strings, audit-safe sanitizers, RedWire frames/codecs,
-/// payloads, topology, and replication wire messages. Exposed here so
-/// existing `use reddb::...` callers can reach the shared protocol
-/// contracts without a separate dependency.
+#[doc = "Protocol authority re-export for connection strings, audit-safe sanitizers, RedWire frames/codecs, payloads, topology, and replication wire messages."]
 pub use reddb_wire as wire_proto;
 
-/// Re-export shim for the in-house JSON aggregator + `json!` macro
-/// (ADR 0053). Both the `crate::json::{Value, Map, to_vec, ...}`
-/// aggregator module and the `crate::json!` macro now live in
-/// `reddb-io-types`; this single re-export carries both namespaces so
-/// every existing call-site (200+ uses of `crate::json::...` and
-/// `crate::json!(...)`) compiles unchanged. Replaces the former
-/// `pub mod json;` + local `json.rs` aggregator.
 pub use reddb_types::json;
 
 pub mod prelude {
@@ -209,7 +187,6 @@ pub use reddb_file::{TimelineHistory, TimelineId};
 
 pub use crate::storage::*;
 
-/// Process-wide environment must be set before any runtime or worker starts.
 #[cfg(all(test, not(target_family = "wasm")))]
 fn ran_with_test_env(vars: &[(&str, &str)]) -> bool {
     const CHILD: &str = "REDDB_ISOLATED_ENV_TEST";

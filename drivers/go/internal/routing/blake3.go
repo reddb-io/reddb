@@ -5,17 +5,13 @@ import (
 	"math/bits"
 )
 
-// HashSlotCount is the canonical cluster hash-slot ring size shared across the
-// server and all client drivers (B-118a/d).
 const HashSlotCount uint16 = 16384
 
-// HashSlotGoldenVector pairs a shard key with its canonical 16,384-slot index.
 type HashSlotGoldenVector struct {
 	Key  []byte
 	Slot uint16
 }
 
-// HashSlotGoldenVectors matches reddb_wire::routing::HASH_SLOT_GOLDEN_VECTORS.
 var HashSlotGoldenVectors = []HashSlotGoldenVector{
 	{Key: []byte(""), Slot: 8614},
 	{Key: []byte("a"), Slot: 9299},
@@ -183,7 +179,6 @@ func blake3ChunkOutput(chunk []byte, counter uint64) blake3Output {
 	}
 }
 
-// Blake3 computes the standard 32-byte BLAKE3 digest of input without external dependencies.
 func Blake3(input []byte) [32]byte {
 	if len(input) <= blake3ChunkLen {
 		return blake3ChunkOutput(input, 0).rootBytes32()
@@ -213,16 +208,12 @@ func Blake3(input []byte) [32]byte {
 	return out.rootBytes32()
 }
 
-// HashShardKeyToSlot maps shardKey into 0..16383 identically to
-// reddb_wire::routing::hash_shard_key_to_slot:
-// u64::from_be_bytes(blake3(shard_key)[..8]) % 16_384.
 func HashShardKeyToSlot(shardKey []byte) uint16 {
 	digest := Blake3(shardKey)
 	prefix := binary.BigEndian.Uint64(digest[:8])
 	return uint16(prefix % uint64(HashSlotCount))
 }
 
-// HashShardKeyToRangeKey returns the big-endian 2-byte range key for shardKey.
 func HashShardKeyToRangeKey(shardKey []byte) [2]byte {
 	slot := HashShardKeyToSlot(shardKey)
 	return [2]byte{byte(slot >> 8), byte(slot)}

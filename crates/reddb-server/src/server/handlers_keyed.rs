@@ -500,7 +500,7 @@ mod b130_tests {
     use crate::auth::policies::Policy;
     use crate::auth::store::PrincipalRef;
     use crate::auth::{AuthConfig, AuthStore, Role, UserId};
-    use crate::{RedDBOptions, RedDBRuntime};
+    use crate::RedDBRuntime;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
@@ -539,12 +539,11 @@ mod b130_tests {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
             .spawn(|| {
-                let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory())
+                let runtime = RedDBRuntime::in_memory()
                     .expect("in-memory runtime");
-                runtime.execute_query("CREATE KV b130_secrets").expect("KV");
+                runtime.exec("CREATE KV b130_secrets");
                 runtime
-                    .execute_query("KV PUT b130_secrets.token = 'B130_PRIVATE_CANARY'")
-                    .expect("committed event");
+                    .exec("KV PUT b130_secrets.token = 'B130_PRIVATE_CANARY'");
                 let auth = Arc::new(AuthStore::new(AuthConfig {
                     enabled: true,
                     require_auth: true,
@@ -579,11 +578,10 @@ mod b130_tests {
                 assert_eq!(permitted.0, 200, "{permitted:?}");
                 assert!(permitted.1.contains("B130_PRIVATE_CANARY"));
 
-                let open = RedDBRuntime::with_options(RedDBOptions::in_memory())
+                let open = RedDBRuntime::in_memory()
                     .expect("no-auth runtime");
-                open.execute_query("CREATE KV b130_open").expect("open KV");
-                open.execute_query("KV PUT b130_open.token = 'B130_OPEN_CANARY'")
-                    .expect("open event");
+                open.exec("CREATE KV b130_open");
+                open.exec("KV PUT b130_open.token = 'B130_OPEN_CANARY'");
                 let open_server = RedDBServer::new(open);
                 let open_response = get(
                     &open_server,

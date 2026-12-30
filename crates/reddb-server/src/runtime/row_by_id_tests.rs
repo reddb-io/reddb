@@ -1,6 +1,3 @@
-//! Calls without SQL that name a row by its id: change it, remove it. They
-//! have to do what an `UPDATE` or a `DELETE` of the same row does.
-
 use crate::application::entity::{DeleteEntityInput, PatchEntityInput};
 use crate::application::ports::RuntimeEntityPort;
 use crate::runtime::mvcc::set_current_connection_id;
@@ -16,7 +13,6 @@ fn open(path: &Path) -> RedDBRuntime {
     .expect("open")
 }
 
-/// The server as a kill at this moment would leave it.
 fn killed(directory: &Path) -> (tempfile::TempDir, RedDBRuntime) {
     let copy = tempfile::tempdir().expect("copy");
     let mut folders = vec![(directory.to_path_buf(), copy.path().to_path_buf())];
@@ -48,8 +44,6 @@ fn run(
         .map_err(|error| error.to_string())
 }
 
-/// The rows that `client` sees. A read through an index has to agree with the
-/// full read; if not, the difference is in the answer.
 fn rows(runtime: &RedDBRuntime, client: u64) -> String {
     let read = |condition: &str| {
         let sql = format!("SELECT id, v, n FROM d{condition}");
@@ -90,19 +84,14 @@ fn rows(runtime: &RedDBRuntime, client: u64) -> String {
 const CHANGE: &str = "UPDATE d SET n = 7 WHERE id = 2";
 const AGAIN: &str = "UPDATE d SET n = 9 WHERE id = 2";
 const DELETE: &str = "DELETE FROM d WHERE id = 2";
-/// The call by row id.
 const CALL: &str = "call";
 const CHECKPOINT: &str = "checkpoint";
-/// Row 1, which nobody touches.
 const OTHER: &str = "1 old 0";
 
-/// Whether the call was done, whether all else was, and row 2 after it if the
-/// call is a change of `v` to `x`, and if it is a removal.
 type Allowed = (bool, bool, &'static str, &'static str);
 
 struct Case {
     name: &'static str,
-    /// Client and statement.
     steps: &'static [(u64, &'static str)],
     allowed: &'static [Allowed],
 }
@@ -325,7 +314,6 @@ fn a_call_by_row_id_does_what_sql_does() {
     assert_eq!(wrong, 0, "wrong cases, see the lines above");
 }
 
-/// A transaction reads the state of its start, whoever changes the row.
 #[test]
 fn an_older_transaction_still_sees_the_row() {
     let mut wrong = 0;

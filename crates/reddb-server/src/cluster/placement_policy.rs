@@ -1,13 +1,3 @@
-//! Hierarchical placement policy resolution and topology admission (ADR 0089).
-//!
-//! Placement policy follows an explicit `database -> collection -> partition`
-//! hierarchy. Descendants may only narrow permitted residency regions and may
-//! only strengthen durability and minimum replica count. Impossible policies
-//! are rejected before any bytes move.
-//!
-//! This module is pure (no filesystem, clock, or network I/O) and builds
-//! directly on [`super::failure_domain`].
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -21,7 +11,6 @@ use super::failure_domain::{
 const MIN_GLOBAL_STRICT_REGIONS: usize = 2;
 const MIN_GLOBAL_STRICT_REPLICAS: usize = 2;
 
-/// Canonical JSON persistence schema version for [`PlacementPolicyStore`].
 pub const POLICY_STORE_SCHEMA_VERSION: u32 = 1;
 
 const _: () = assert!(MIN_GLOBAL_STRICT_REGIONS == 2);
@@ -32,7 +21,6 @@ fn default_min_regions() -> usize {
     1
 }
 
-/// Ordered durability floor from weakest (`Local`) to strongest (`GlobalStrict`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DurabilityFloor {
@@ -55,7 +43,6 @@ impl fmt::Display for DurabilityFloor {
     }
 }
 
-/// Scope level in the placement policy inheritance hierarchy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyLevel {
@@ -74,7 +61,6 @@ impl fmt::Display for PolicyLevel {
     }
 }
 
-/// Placement role constrained by a region residency allow-list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementRole {
@@ -95,7 +81,6 @@ impl fmt::Display for PlacementRole {
     }
 }
 
-/// Partial placement policy declared at database, collection, or partition level.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacementPolicyLayer {
     pub owner_regions: Option<BTreeSet<String>>,
@@ -115,7 +100,6 @@ pub struct PlacementPolicyLayer {
     pub spread_key: Option<String>,
 }
 
-/// Fully resolved and validated placement policy after inheritance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectivePlacementPolicy {
     pub owner_regions: Option<BTreeSet<String>>,
@@ -161,7 +145,6 @@ impl EffectivePlacementPolicy {
     }
 }
 
-/// Deterministic, policy-compliant owner and mirror selection against live topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegalPlacementPlan {
     pub owner_node_id: String,
@@ -174,7 +157,6 @@ pub struct LegalPlacementPlan {
     pub replication_factor: usize,
 }
 
-/// Exhaustive typed rejection for invalid inheritance or impossible placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyViolation {
     EmptyPermittedRegions {
@@ -361,12 +343,6 @@ impl fmt::Display for PolicyViolation {
 
 impl std::error::Error for PolicyViolation {}
 
-/// Resolve `database -> collection -> partition` layers into an
-/// [`EffectivePlacementPolicy`].
-///
-/// Descendants may only narrow region residency (`child <= parent`) and may
-/// only strengthen durability (`child >= parent`) and `min_replicas`
-/// (`child >= parent`). Constraints are never silently dropped or weakened.
 pub fn resolve_effective_policy(
     database: &PlacementPolicyLayer,
     collection: Option<&PlacementPolicyLayer>,
@@ -383,12 +359,6 @@ pub fn resolve_effective_policy(
     state.finalize()
 }
 
-/// Validate an [`EffectivePlacementPolicy`] against live cluster member views
-/// and return a deterministic [`LegalPlacementPlan`].
-///
-/// Fails closed before any bytes move when witnesses, draining/inactive nodes,
-/// missing spread domains, missing required regions, or insufficient regions
-/// for `min_regions` / `GlobalStrict` make the policy impossible.
 pub fn validate_policy_against_topology(
     policy: &EffectivePlacementPolicy,
     members: &[MemberLayoutView],
@@ -489,7 +459,6 @@ pub fn validate_policy_against_topology(
     )
 }
 
-/// Typed codec and state-validation errors for [`PlacementPolicyStore`] persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyStoreCodecError {
     EncodeFailed(String),
@@ -516,8 +485,6 @@ impl fmt::Display for PolicyStoreCodecError {
 
 impl std::error::Error for PolicyStoreCodecError {}
 
-/// Durable hierarchical placement-policy registry (`database -> collection -> partition`)
-/// plus fail-closed `colocate_with` co-location group graph (ADR 0089 Step 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacementPolicyStore {
     schema_version: u32,
@@ -534,7 +501,6 @@ impl Default for PlacementPolicyStore {
 }
 
 impl PlacementPolicyStore {
-    /// Construct an empty policy store at [`POLICY_STORE_SCHEMA_VERSION`].
     pub fn new() -> Self {
         Self {
             schema_version: POLICY_STORE_SCHEMA_VERSION,
@@ -545,12 +511,10 @@ impl PlacementPolicyStore {
         }
     }
 
-    /// Declared database-level policy layer, if configured.
     pub fn database_policy(&self, database: &str) -> Option<&PlacementPolicyLayer> {
         self.databases.get(database)
     }
 
-    /// Declared collection-level policy layer, if configured.
     pub fn collection_policy(
         &self,
         database: &str,
@@ -561,7 +525,6 @@ impl PlacementPolicyStore {
             .and_then(|collections| collections.get(collection))
     }
 
-    /// Declared partition-level policy layer, if configured.
     pub fn partition_policy(
         &self,
         database: &str,
@@ -574,7 +537,6 @@ impl PlacementPolicyStore {
             .and_then(|partitions| partitions.get(partition))
     }
 
-    /// Immediate `colocate_with` target collection declared for `(database, collection)`.
     pub fn colocate_with(&self, database: &str, collection: &str) -> Option<&str> {
         self.colocate_with
             .get(database)
@@ -582,8 +544,6 @@ impl PlacementPolicyStore {
             .map(String::as_str)
     }
 
-    /// Register or update a database-level policy layer atomically (fail-closed if any
-    /// descendant collection, partition, or co-location binding becomes invalid).
     pub fn set_database_policy(
         &mut self,
         database: impl Into<String>,
@@ -598,8 +558,6 @@ impl PlacementPolicyStore {
         Ok(effective)
     }
 
-    /// Register or update a collection-level policy layer atomically (fail-closed on
-    /// inheritance widening/weakening, invalid partitions, or incompatible co-location).
     pub fn set_collection_policy(
         &mut self,
         database: impl Into<String>,
@@ -620,8 +578,6 @@ impl PlacementPolicyStore {
         Ok(effective)
     }
 
-    /// Register or update a partition-level policy layer atomically (fail-closed on
-    /// inheritance widening or weakening).
     pub fn set_partition_policy(
         &mut self,
         database: impl Into<String>,
@@ -646,11 +602,6 @@ impl PlacementPolicyStore {
         Ok(effective)
     }
 
-    /// Bind `(database, collection)` to co-locate with `target_collection`.
-    ///
-    /// Fails closed on self-colocation (`A -> A`), multi-hop cycles (`A -> B -> A`),
-    /// or incompatible effective placement constraints (`required_regions`, `min_regions`,
-    /// `replication_factor`, residency allow-lists, durability, `fixed_home`, or `spread_key`).
     pub fn set_colocate_with(
         &mut self,
         database: impl Into<String>,
@@ -672,9 +623,6 @@ impl PlacementPolicyStore {
         Ok(())
     }
 
-    /// Bind `(database, collection)` to co-locate with `target_collection` while
-    /// also verifying that `target_collection` (and any transitive root) exists in
-    /// `known_collections`.
     pub fn set_colocate_with_validated(
         &mut self,
         database: impl Into<String>,
@@ -705,8 +653,6 @@ impl PlacementPolicyStore {
         Ok(())
     }
 
-    /// Validate all `colocate_with` bindings in `database` against `known_collections`
-    /// plus cycle and constraint-compatibility invariants.
     pub fn validate_colocation_targets(
         &self,
         database: &str,
@@ -727,7 +673,6 @@ impl PlacementPolicyStore {
         Ok(())
     }
 
-    /// Remove a collection's `colocate_with` binding, returning the prior target if any.
     pub fn clear_colocate_with(&mut self, database: &str, collection: &str) -> Option<String> {
         let removed = self
             .colocate_with
@@ -743,8 +688,6 @@ impl PlacementPolicyStore {
         removed
     }
 
-    /// Resolve the ultimate co-location root collection for `(database, collection)`.
-    /// Returns `Ok(None)` if `collection` has no `colocate_with` binding.
     pub fn resolve_colocation_root(
         &self,
         database: &str,
@@ -756,8 +699,6 @@ impl PlacementPolicyStore {
         detect_colocation_root(database, collection, links)
     }
 
-    /// Return all collections in `database` sharing the co-location group rooted at
-    /// `root_collection` (empty if no child co-locates onto `root_collection`).
     pub fn colocation_group_members(
         &self,
         database: &str,
@@ -778,7 +719,6 @@ impl PlacementPolicyStore {
         Ok(members)
     }
 
-    /// Resolve effective policy across `database -> collection -> partition`.
     pub fn resolve_effective_policy(
         &self,
         database: &str,
@@ -792,7 +732,6 @@ impl PlacementPolicyStore {
         resolve_effective_policy(db_layer, coll_layer, part_layer)
     }
 
-    /// Validate every stored database, collection, partition, and co-location invariant.
     pub fn validate_all(&self) -> Result<(), PolicyViolation> {
         let mut all_databases: BTreeSet<&str> = BTreeSet::new();
         for db in self.databases.keys() {
@@ -830,7 +769,6 @@ impl PlacementPolicyStore {
         Ok(())
     }
 
-    /// Encode this store into deterministic canonical JSON bytes for durable catalog storage.
     pub fn encode_json_bytes(&self) -> Result<Vec<u8>, PolicyStoreCodecError> {
         if self.schema_version != POLICY_STORE_SCHEMA_VERSION {
             return Err(PolicyStoreCodecError::UnsupportedSchemaVersion {
@@ -844,7 +782,6 @@ impl PlacementPolicyStore {
             .map_err(|err| PolicyStoreCodecError::EncodeFailed(err.to_string()))
     }
 
-    /// Decode and fail-closed validate a [`PlacementPolicyStore`] from JSON bytes.
     pub fn decode_json_bytes(bytes: &[u8]) -> Result<Self, PolicyStoreCodecError> {
         let store: Self = ::serde_json::from_slice(bytes)
             .map_err(|err| PolicyStoreCodecError::DecodeFailed(err.to_string()))?;
@@ -2030,8 +1967,6 @@ mod tests {
     fn validate_topology_enforces_global_strict_witness_drain_and_home_rules() {
         let mut draining = member("zz-drain", 5005, "region=eu-west,zone=eu-b,host=h5", false);
         draining.is_draining = true;
-
-        // aa-* sort before zz-1 so the GlobalStrict remote-mirror path is exercised.
         let members = [
             member(
                 "aa-1",
@@ -2087,8 +2022,6 @@ mod tests {
             plan.replica_regions_covered,
             regions(&["us-east", "eu-west"])
         );
-
-        // Witness-only region cannot satisfy owner_regions or GlobalStrict second region.
         let witness_owner =
             resolve_effective_policy(&layer(Some(&["ap-south"]), None, None, Some(1)), None, None)
                 .expect("invariant: policy resolves");
@@ -2113,8 +2046,6 @@ mod tests {
                 available_regions: regions(&["us-east"]),
             })
         );
-
-        // Preferred home falls back to legal active owner; fixed_home fails closed.
         let mut pref = layer(
             Some(&["ap-south", "eu-west"]),
             Some(&["ap-south", "eu-west"]),
@@ -2220,8 +2151,6 @@ mod tests {
                 .as_deref(),
             Some("eu-west")
         );
-
-        // Kill all replicas in eu-west; witness in ap-south + 3 us-east nodes fail closed.
         for node in &mut members {
             if node.failure_domains.region() == Some("eu-west") {
                 node.is_active = false;
@@ -2298,14 +2227,10 @@ mod tests {
         assert_eq!(eff.min_regions, 2);
         assert_eq!(eff.replication_factor(), 3);
         assert_eq!(eff.spread_level(), Some(SpreadLevel::Zone));
-
-        // Reject self-colocation (A -> A).
         assert!(matches!(
             store.set_colocate_with("prod", "accounts", "accounts"),
             Err(PolicyViolation::ColocationCycle { .. })
         ));
-
-        // Valid co-location with known collection registry succeeds.
         let known = regions(&["accounts", "ai_credit_ledger", "settlements"]);
         store
             .set_colocate_with_validated("prod", "ai_credit_ledger", "accounts", &known)
@@ -2320,14 +2245,10 @@ mod tests {
                 .expect("invariant: resolves root"),
             Some("accounts".to_owned())
         );
-
-        // Reject cycle A -> B -> A.
         assert!(matches!(
             store.set_colocate_with("prod", "accounts", "ai_credit_ledger"),
             Err(PolicyViolation::ColocationCycle { .. })
         ));
-
-        // Reject 3-node cycle settlements -> ai_credit_ledger -> accounts -> settlements.
         store
             .set_collection_policy("prod", "settlements", coll_layer)
             .expect("invariant: settlements policy accepted");
@@ -2350,8 +2271,6 @@ mod tests {
             store.set_colocate_with("prod", "accounts", "settlements"),
             Err(PolicyViolation::ColocationCycle { .. })
         ));
-
-        // Reject non-existent target collection when validated against known collections.
         assert_eq!(
             store.set_colocate_with_validated("prod", "ai_credit_ledger", "ghost_table", &known),
             Err(PolicyViolation::ColocationTargetNotFound {
@@ -2369,8 +2288,6 @@ mod tests {
                 target_collection: "accounts".to_owned(),
             })
         );
-
-        // Reject incompatible placement constraints (different RF, min_regions, required_regions).
         let diff_rf = PlacementPolicyLayer {
             owner_regions: Some(regions(&["us-east", "eu-west"])),
             replica_regions: Some(regions(&["us-east", "eu-west"])),
@@ -2418,8 +2335,6 @@ mod tests {
             store.set_colocate_with("prod", "tri_region", "accounts"),
             Err(PolicyViolation::IncompatibleColocationPolicy { .. })
         ));
-
-        // Mutating a co-located parent policy so it diverges from children fails atomically.
         let bumped_parent = PlacementPolicyLayer {
             owner_regions: Some(regions(&["us-east", "eu-west"])),
             replica_regions: Some(regions(&["us-east", "eu-west"])),
@@ -2468,8 +2383,6 @@ mod tests {
         store_a
             .set_colocate_with("alpha", "ai_credit_ledger", "accounts")
             .expect("invariant: colocate");
-
-        // Populate in reverse order and assert byte-identical JSON output.
         let mut store_b = PlacementPolicyStore::default();
         store_b
             .set_database_policy("beta", base_db.clone())
@@ -2492,8 +2405,6 @@ mod tests {
         let decoded = PlacementPolicyStore::decode_json_bytes(&bytes_a)
             .expect("invariant: decode round-trips cleanly");
         assert_eq!(decoded, store_a);
-
-        // Tampered JSON containing a co-location cycle fails closed on decode.
         let cyclic_json = br#"{
             "schema_version": 1,
             "databases": {},
@@ -2507,8 +2418,6 @@ mod tests {
                 PolicyViolation::ColocationCycle { .. }
             ))
         ));
-
-        // Unsupported schema version fails closed on decode.
         let bad_version = br#"{
             "schema_version": 99,
             "databases": {},
@@ -2576,8 +2485,6 @@ mod tests {
             plan.replica_regions_covered,
             regions(&["us-east", "eu-west", "ap-south"])
         );
-
-        // Dropping a parent required_region or weakening min_regions in child fails closed.
         let parent = PlacementPolicyLayer {
             required_regions: Some(regions(&["us-east", "eu-west"])),
             min_regions: Some(2),

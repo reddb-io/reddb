@@ -1,16 +1,3 @@
-//! PLAN.md Phase 4 — Backup and restore contract.
-//!
-//! Asserts:
-//!   1. A snapshot uploaded by `archive_snapshot` carries a SHA-256
-//!      in its companion manifest.
-//!   2. PITR restore from a clean snapshot+manifest succeeds.
-//!   3. PITR restore from a snapshot whose bytes were corrupted after
-//!      upload (manifest still matches the original) fails closed
-//!      with a clear error before the destination database is
-//!      opened.
-//!   4. Manifests written before the checksum field was introduced
-//!      (`snapshot_sha256: None`) still restore — backward compat.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -65,11 +52,6 @@ fn pitr_restore_succeeds_from_clean_snapshot() {
     let snapshot_dir = work.join("snapshots");
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     let restore_path = work.join("restore").join("data.rdb");
-
-    // Use an empty RedDB on the snapshot path so PITR's RedDB::open
-    // succeeds against a real engine file. The snapshot bytes are
-    // copied verbatim into the destination, so we can pre-stage one
-    // by opening + flushing.
     let snapshot = snapshot_dir.join("000001-100.snapshot");
     reddb::storage::RedDB::open(&snapshot)
         .unwrap()
@@ -110,16 +92,11 @@ fn pitr_restore_fails_closed_when_snapshot_bytes_corrupted() {
     let snapshot_dir = work.join("snapshots");
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     let restore_path = work.join("restore").join("data.rdb");
-
     let snapshot = snapshot_dir.join("000001-100.snapshot");
     reddb::storage::RedDB::open(&snapshot)
         .unwrap()
         .flush()
         .unwrap();
-
-    // Hash the *original* bytes for the manifest, then corrupt the
-    // file on disk. The manifest now references a hash that no longer
-    // matches what the backend will serve back.
     let original_hash = SnapshotManifest::compute_snapshot_sha256(&snapshot).unwrap();
     publish_snapshot_manifest(
         &LocalBackend,
@@ -142,8 +119,6 @@ fn pitr_restore_fails_closed_when_snapshot_bytes_corrupted() {
             .write(true)
             .open(&snapshot)
             .unwrap();
-        // Flip a single byte deep inside the file. If the file is
-        // shorter than 64 bytes, fall back to flipping the last byte.
         let len = f.metadata().unwrap().len();
         let target_offset = if len > 64 { 64 } else { len.saturating_sub(1) };
         f.seek(SeekFrom::Start(target_offset)).unwrap();
@@ -172,16 +147,10 @@ fn pitr_restore_fails_closed_when_snapshot_bytes_corrupted() {
 
 #[test]
 fn pitr_restore_proceeds_when_manifest_predates_checksum_field() {
-    // Backwards-compat: a manifest written before the
-    // snapshot_sha256 field existed serializes with no checksum
-    // (snapshot_sha256: None). Restore must still succeed (with a
-    // logged warning), so existing dev backups don't suddenly become
-    // unrestorable after upgrade.
     let work = temp_dir("legacy-manifest");
     let snapshot_dir = work.join("snapshots");
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     let restore_path = work.join("restore").join("data.rdb");
-
     let snapshot = snapshot_dir.join("000001-100.snapshot");
     reddb::storage::RedDB::open(&snapshot)
         .unwrap()

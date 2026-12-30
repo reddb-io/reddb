@@ -1,21 +1,9 @@
-//! PostgreSQL type OID mapping (Phase 3.1 PG parity).
-//!
-//! PG clients identify column types by OID (see `pg_catalog.pg_type`).
-//! RedDB's `Value` enum is richer than PG's canonical set, so we collapse
-//! domain-specific variants (`Email`, `Phone`, `Money`, ...) onto their
-//! closest PG equivalent — TEXT, NUMERIC, etc. This keeps generic clients
-//! working; clients that need the fine-grained types call the native
-//! gRPC path.
-//!
-//! Reference: PostgreSQL source `src/include/catalog/pg_type_d.h`.
-
 pub(super) use super::arrays::pg_array_oid;
 use crate::runtime::query_request::ParamValue;
 use reddb_types::coerce::trim_integer_whitespace;
 use reddb_types::encoding::hex;
 use reddb_types::Value;
 
-/// A subset of PG type OIDs that cover every case we need to encode.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PgOid {
@@ -44,9 +32,6 @@ pub enum PgOid {
     Uuid = 2950,
     UuidArray = 2951,
     Jsonb = 3802,
-    /// RedDB-reserved synthetic vector OID. PostgreSQL extension OIDs are
-    /// cluster-local; RedDB uses a stable high value for wire clients that
-    /// want to bind vector parameters explicitly.
     Vector = 38000,
 }
 
@@ -87,8 +72,6 @@ impl PgOid {
         }
     }
 
-    /// Preferred type OID for a runtime `Value`. Used by
-    /// `RowDescription` to tell the client what each column is.
     pub fn from_value(value: &Value) -> Self {
         match value {
             Value::Null => PgOid::Text,
@@ -108,7 +91,6 @@ impl PgOid {
             Value::Timestamp(_) => PgOid::TimestampTz,
             Value::TimestampMs(_) => PgOid::TimestampTz,
             Value::Vector(_) => PgOid::Vector,
-            // Domain / richer types collapse to TEXT so psql can render them.
             _ => PgOid::Text,
         }
     }
@@ -152,7 +134,6 @@ fn pg_text_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, String
                 .map_err(|e| format!("invalid integer parameter {text:?}: {e}"))
         }
         PgOid::Oid => {
-            // PostgreSQL accepts signed 32-bit spellings of unsigned OIDs.
             let oid = text
                 .parse::<u32>()
                 .or_else(|_| text.parse::<i32>().map(i32::cast_unsigned))
@@ -248,7 +229,6 @@ fn pg_binary_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, Stri
         PgOid::Bytea => Ok(ParamValue::Bytes(bytes.to_vec())),
         PgOid::Json => ParamValue::from_json_bytes(bytes),
         PgOid::Jsonb => match bytes.split_first() {
-            // PostgreSQL binary JSONB wire format prefixes a 0x01 version byte.
             Some((&1, payload)) => ParamValue::from_json_bytes(payload),
             Some((version, _)) => Err(format!("unsupported binary jsonb version {version}")),
             None => Err("empty binary jsonb parameter".to_string()),
@@ -283,7 +263,6 @@ fn pg_binary_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, Stri
             if matches!(micros, i64::MIN | i64::MAX) {
                 return Err("infinite timestamps are unsupported".to_string());
             }
-            // PostgreSQL counts microseconds from 2000. RedDB stores milliseconds from 1970.
             Ok(ParamValue::TimestampMs(
                 946_684_800_000 + micros.div_euclid(1000),
             ))
@@ -363,16 +342,12 @@ fn parse_uuid_text(text: &str) -> Result<[u8; 16], String> {
     Ok(out)
 }
 
-/// Encode a `Value` as the UTF-8 text representation PG's text mode expects.
-///
-/// Returns `None` for `Value::Null` (the caller emits a `-1` length).
 pub fn value_to_pg_wire_bytes(value: &Value) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     append_text(&mut out, value)?;
     Some(out)
 }
 
-/// Append directly to a DataRow. A NULL leaves the output unchanged.
 pub(super) fn append_text(out: &mut Vec<u8>, value: &Value) -> Option<()> {
     use std::io::Write;
     match value {
@@ -407,7 +382,6 @@ pub(super) fn append_text(out: &mut Vec<u8>, value: &Value) -> Option<()> {
             out.push(b']');
         }
         Value::Blob(b) => {
-            // PG bytea text format: `\xHEX...`. Two chars per byte.
             out.extend_from_slice(b"\\x");
             hex::append(b, out);
         }
@@ -415,7 +389,6 @@ pub(super) fn append_text(out: &mut Vec<u8>, value: &Value) -> Option<()> {
         Value::Timestamp(_) | Value::TimestampMs(_) => {
             out.extend_from_slice(reddb_types::coerce::sql_timestamp_text(value)?.as_bytes())
         }
-        // Other values use their RedDB display representation.
         other => write!(out, "{other}").expect("write to Vec"),
     }
     Some(())
@@ -549,7 +522,6 @@ mod tests {
 
     #[test]
     fn pg_binary_jsonb_date_time_and_typed_array_vector_float_wire_codecs() {
-        // Binary JSONB strips 0x01 version byte; invalid version or empty is rejected.
         let binary_jsonb = [b"\x01".as_slice(), br#"{"ok":true}"#].concat();
         assert_eq!(
             pg_param_to_param_value(PgOid::Jsonb.as_u32(), 1, Some(&binary_jsonb)).unwrap(),
@@ -557,13 +529,10 @@ mod tests {
         );
         assert!(pg_param_to_param_value(PgOid::Jsonb.as_u32(), 1, Some(b"\x02{}")).is_err());
         assert!(pg_param_to_param_value(PgOid::Jsonb.as_u32(), 1, Some(b"")).is_err());
-        // Binary JSON (OID 114) has no version byte prefix.
         assert_eq!(
             pg_param_to_param_value(PgOid::Json.as_u32(), 1, Some(br#"{"ok":true}"#)).unwrap(),
             ParamValue::Json(br#"{"ok":true}"#.to_vec())
         );
-
-        // Binary DATE (0 = 2000-01-01) and binary TIME (14:30:00 = 52_200_000_000 us).
         assert_eq!(
             pg_param_to_param_value(PgOid::Date.as_u32(), 1, Some(&0i32.to_be_bytes())).unwrap(),
             ParamValue::Text("2000-01-01".to_string())
@@ -577,8 +546,6 @@ mod tests {
             .unwrap(),
             ParamValue::Text("14:30:00".to_string())
         );
-
-        // Non-finite floats emit PostgreSQL text literals, not Rust `inf`/`-inf`.
         assert_eq!(
             value_to_pg_wire_bytes(&Value::Float(f64::INFINITY)).as_deref(),
             Some(b"Infinity".as_slice())
@@ -591,14 +558,10 @@ mod tests {
             value_to_pg_wire_bytes(&Value::Float(f64::NAN)).as_deref(),
             Some(b"NaN".as_slice())
         );
-
-        // Vector text encoding matches pgvector `[f0,f1,...]` round-trip format.
         assert_eq!(
             value_to_pg_wire_bytes(&Value::Vector(vec![1.0, -0.5])).as_deref(),
             Some(b"[1,-0.5]".as_slice())
         );
-
-        // Homogeneous non-text arrays report typed PostgreSQL array OIDs and `{...}` text.
         let int_arr = Value::Array(vec![Value::BigInt(1), Value::Null, Value::Integer(3)]);
         assert_eq!(PgOid::from_value(&int_arr), PgOid::Int8Array);
         assert_eq!(

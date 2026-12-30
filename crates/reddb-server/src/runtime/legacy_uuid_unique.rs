@@ -1,6 +1,3 @@
-//! Startup-only physical repair. The writer owns the file and the runtime has
-//! not admitted sessions yet. WAL replay precedes this pass. Reopening after
-//! publication restores index overlays from the replayed rows in the usual way.
 use crate::storage::unified::store::RowPublication;
 use crate::storage::{EntityData, EntityId, SegmentManager, UnifiedEntity};
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
@@ -9,7 +6,6 @@ use reddb_types::{DataType, Value};
 use std::collections::{BTreeMap, HashMap};
 
 impl RedDBRuntime {
-    /// First unresolved diagnostic per table, for the local database operator.
     pub fn legacy_uuid_unique_diagnostic(&self, table: &str) -> Option<&str> {
         self.inner
             .legacy_uuid_conflicts
@@ -20,7 +16,6 @@ impl RedDBRuntime {
 
     pub(crate) fn check_legacy_uuid_writable(&self, table: &str) -> RedDBResult<()> {
         if self.legacy_uuid_unique_diagnostic(table).is_some() {
-            // A client may only be entitled to one tenant's rows.
             return Err(RedDBError::InvalidOperation(format!(
                 "writes to '{table}' are blocked by legacy UUID UNIQUE repair; see the operator diagnostic"
             )));
@@ -98,8 +93,6 @@ impl RedDBRuntime {
             && self.db().options().replication.role
                 == crate::replication::ReplicationRole::Standalone
         {
-            // Persist the small updated catalog once for all freshly checked
-            // immutable bases. No user rows or runtime indexes need rewriting.
             self.db().store().flush_paged_registry()?;
         }
         if !conflicts.is_empty() {
@@ -145,8 +138,6 @@ impl RedDBRuntime {
             && self.db().options().replication.role
                 != crate::replication::ReplicationRole::Standalone
         {
-            // Logical replication bypasses local DML fences and does not ship
-            // physical replacements. Do not serve divergent keys on promotion.
             return Err(RedDBError::InvalidOperation(format!(
                 "legacy UUID UNIQUE on '{table}' requires offline standalone repair before starting replication"
             )));
@@ -213,8 +204,6 @@ impl RedDBRuntime {
         }
         drop(workspace);
         self.rebuild_runtime_indexes_for_table(table)?;
-        // The old paged signature describes the pre-repair tree. The next
-        // clean open can certify its replacement after publication.
         if !self.db().is_paged() && !hidden_legacy {
             if let Some(signature) = signature {
                 manager.remember_verified_uuid(signature);
@@ -230,8 +219,6 @@ impl RedDBRuntime {
     }
 }
 
-/// Embedded marks belong to the checksummed row snapshot. A paged mark also
-/// identifies the sealed primary tree and is unusable with a resident overlay.
 fn verification_signature<'a>(
     table: &'a str,
     names: impl ExactSizeIterator<Item = &'a str>,
@@ -302,8 +289,6 @@ impl UuidRepairPlan {
                     entity.id.raw()
                 ));
             };
-            // Publication holds both row images, WAL encoding and rollback
-            // state until the whole table is durable. Charge before cloning.
             let row_bytes = if replacement.is_none() {
                 crate::storage::unified::memory_size::entity_bytes(entity).saturating_mul(8)
             } else {

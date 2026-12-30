@@ -8,7 +8,6 @@ async function bundledModule() {
   return WebAssembly.compile(await readFile(new URL('./wasm/reddb_ffi.wasm', import.meta.url)))
 }
 
-/** Share only compiled code. Every connection owns its own memory and database. */
 export async function connectMemory({ module, memoryBudgetBytes } = {}) {
   if (memoryBudgetBytes !== undefined && (!Number.isSafeInteger(memoryBudgetBytes) || memoryBudgetBytes <= 0)) {
     throw new RedDBError('INVALID_ARGUMENT', 'memoryBudgetBytes must be a positive safe integer')

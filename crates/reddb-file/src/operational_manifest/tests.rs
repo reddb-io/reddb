@@ -347,8 +347,6 @@ fn unique_quarantine_path_adds_suffix_when_needed() {
     );
 }
 
-// Write bytes straight to a collection's file so the fork isolation tests
-// have observable per-collection content to diverge.
 fn write_collection(manifest: &OperationalManifest, name: &str, bytes: &[u8]) {
     fs::write(manifest.collection_path_for_test(name), bytes).unwrap();
 }
@@ -366,19 +364,13 @@ fn fork_create_is_metadata_only_and_copies_no_data() {
 
     parent.create_fork("exp", 42).unwrap();
     let fork = parent.fork_handle("exp");
-
-    // The fork references the parent's collection file by path; it did not
-    // materialize its own copy at create time.
     assert!(!fork.collection_path_for_test("users").exists());
-    // Listing reports the parent identity and the pinned fork LSN.
     let forks = parent.list_forks().unwrap();
     assert_eq!(forks.len(), 1);
     assert_eq!(forks[0].name, "exp");
     assert_eq!(forks[0].fork_lsn, 42);
     assert_eq!(forks[0].parent_store, parent.store_identity());
-    // The fork's own manifest carries the origin.
     assert_eq!(fork.fork_origin().unwrap().unwrap().fork_lsn, 42);
-    // The parent is not itself a fork.
     assert!(parent.fork_origin().unwrap().is_none());
 }
 
@@ -390,15 +382,11 @@ fn fork_writes_are_invisible_to_parent() {
     write_collection(&parent, "users", b"v0");
     parent.create_fork("exp", 1).unwrap();
     let fork = parent.fork_handle("exp");
-
-    // Fork writes: hydrate (copy-on-write) then mutate the fork's own copy.
     fork.hydrate_collection("users").unwrap();
     write_collection(&fork, "users", b"fork-only");
 
     assert_eq!(read_collection(&fork, "users"), b"fork-only");
-    // Parent is untouched by the fork's write.
     assert_eq!(read_collection(&parent, "users"), b"v0");
-    // Hydration dropped the shared reference.
     assert!(fork.fork_origin().unwrap().is_some());
 }
 
@@ -448,13 +436,8 @@ fn parent_writes_after_fork_are_invisible_to_fork() {
     write_collection(&parent, "users", b"as-of-fork");
     parent.create_fork("exp", 5).unwrap();
     let fork = parent.fork_handle("exp");
-
-    // Parent write: snapshot referencing forks first (copy-on-write on the
-    // parent side), then mutate the parent's file in place.
     parent.materialize_forks_before_write("users").unwrap();
     write_collection(&parent, "users", b"parent-moved-on");
-
-    // Fork still sees the as-of-fork snapshot; parent's later write is invisible.
     assert_eq!(read_collection(&fork, "users"), b"as-of-fork");
     assert_eq!(read_collection(&parent, "users"), b"parent-moved-on");
 }
@@ -472,11 +455,9 @@ fn drop_fork_removes_private_files_and_leaves_parent_intact() {
     let fork_root = fork.root.clone();
 
     assert!(parent.drop_fork("exp").unwrap());
-    // Fork-private files are gone; the parent's data survives untouched.
     assert!(!fork_root.exists());
     assert_eq!(read_collection(&parent, "users"), b"keep-me");
     assert!(parent.list_forks().unwrap().is_empty());
-    // Dropping again is idempotent.
     assert!(!parent.drop_fork("exp").unwrap());
 }
 
@@ -636,7 +617,6 @@ fn detach_fork_releases_parent_retention_pin() {
 fn fork_creation_rejects_duplicate_and_missing_parent() {
     let path = temp_db_path("fork_errors");
     let parent = OperationalManifest::for_db_path(&path);
-    // A store with no manifest cannot be forked.
     assert_eq!(
         parent.create_fork("exp", 0).unwrap_err().kind(),
         io::ErrorKind::InvalidData

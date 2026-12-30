@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 #[path = "logical_helpers.rs"]
 mod logical_helpers;
 
-use crate::storage::query::is_universal_entity_source as is_universal_query_source;
 use crate::storage::RedDB;
 use reddb_engine::query::runtime::aggregation::has_aggregate_projections;
 use reddb_rql::ast::{
@@ -15,7 +14,6 @@ use reddb_rql::sql_lowering::{
     effective_join_projections, effective_path_filter, effective_path_projections,
     effective_vector_filter,
 };
-use reddb_types::Value;
 
 use super::{AccessPathDecision, CanonicalLogicalNode, CardinalityEstimate, CostEstimator};
 use logical_helpers::*;
@@ -50,13 +48,12 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             );
             let mut node = CanonicalLogicalNode {
                 operator: access.path.to_string(),
-                source: None,
                 details,
                 estimated_rows: estimate.rows,
                 estimated_selectivity: estimate.selectivity,
                 estimated_confidence: estimate.confidence,
                 operator_cost: operator_cost_estimate(access.path, estimate.rows),
-                children: Vec::new(),
+                ..Default::default()
             };
             if let Some(filter) = &effective_filter {
                 node = wrap_unary_plan(
@@ -276,13 +273,12 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             );
             let mut node = CanonicalLogicalNode {
                 operator: access.path.to_string(),
-                source: None,
                 details,
                 estimated_rows: estimate.rows,
                 estimated_selectivity: estimate.selectivity,
                 estimated_confidence: estimate.confidence,
                 operator_cost: operator_cost_estimate(access.path, estimate.rows),
-                children: Vec::new(),
+                ..Default::default()
             };
             if let Some(filter) = &effective_filter {
                 node = wrap_unary_plan(
@@ -478,113 +474,16 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                 node
             }
         }
-        // DML/DDL statements produce a simple passthrough plan node
-        QueryExpr::Insert(_)
-        | QueryExpr::Update(_)
-        | QueryExpr::Delete(_)
-        | QueryExpr::Function(_)
-        | QueryExpr::CreateTable(_)
-        | QueryExpr::CreateCollection(_)
-        | QueryExpr::CreateVector(_)
-        | QueryExpr::DropTable(_)
-        | QueryExpr::DropGraph(_)
-        | QueryExpr::DropVector(_)
-        | QueryExpr::DropDocument(_)
-        | QueryExpr::DropKv(_)
-        | QueryExpr::DropCollection(_)
-        | QueryExpr::Truncate(_)
-        | QueryExpr::AlterTable(_)
-        | QueryExpr::CreateVcsRef(_)
-        | QueryExpr::DropVcsRef(_)
-        | QueryExpr::ForkStore(_)
-        | QueryExpr::PromoteFork(_)
-        | QueryExpr::DropFork(_)
-        | QueryExpr::VcsCommand(_)
-        | QueryExpr::GraphCommand(_)
-        | QueryExpr::SearchCommand(_)
-        | QueryExpr::CreateIndex(_)
-        | QueryExpr::DropIndex(_)
-        | QueryExpr::ProbabilisticCommand(_)
-        | QueryExpr::Ask(_)
-        | QueryExpr::SetConfig { .. }
-        | QueryExpr::ShowConfig { .. }
-        | QueryExpr::Scrub { .. }
-        | QueryExpr::SetSecret { .. }
-        | QueryExpr::DeleteSecret { .. }
-        | QueryExpr::SetKv { .. }
-        | QueryExpr::DeleteKv { .. }
-        | QueryExpr::ShowSecrets { .. }
-        | QueryExpr::SetTenant(_)
-        | QueryExpr::ShowTenant
-        | QueryExpr::CreateTimeSeries(_)
-        | QueryExpr::DropTimeSeries(_)
-        | QueryExpr::CreateQueue(_)
-        | QueryExpr::AlterQueue(_)
-        | QueryExpr::DropQueue(_)
-        | QueryExpr::QueueSelect(_)
-        | QueryExpr::QueueCommand(_)
-        | QueryExpr::CreateStream(_)
-        | QueryExpr::AlterStream(_)
-        | QueryExpr::DropStream(_)
-        | QueryExpr::StreamCommand(_)
-        | QueryExpr::KvCommand(_)
-        | QueryExpr::ConfigCommand(_)
-        | QueryExpr::CreateTree(_)
-        | QueryExpr::DropTree(_)
-        | QueryExpr::TreeCommand(_)
-        | QueryExpr::ExplainAlter(_)
-        | QueryExpr::TransactionControl(_)
-        | QueryExpr::MaintenanceCommand(_)
-        | QueryExpr::CreateSchema(_)
-        | QueryExpr::DropSchema(_)
-        | QueryExpr::CreateSequence(_)
-        | QueryExpr::DropSequence(_)
-        | QueryExpr::CopyFrom(_)
-        | QueryExpr::CreateView(_)
-        | QueryExpr::DropView(_)
-        | QueryExpr::RefreshMaterializedView(_)
-        | QueryExpr::CreatePolicy(_)
-        | QueryExpr::DropPolicy(_)
-        | QueryExpr::CreateServer(_)
-        | QueryExpr::DropServer(_)
-        | QueryExpr::CreateForeignTable(_)
-        | QueryExpr::DropForeignTable(_)
-        | QueryExpr::Grant(_)
-        | QueryExpr::Revoke(_)
-        | QueryExpr::AlterUser(_)
-        | QueryExpr::CreateUser(_)
-        | QueryExpr::CreateMetric(_)
-        | QueryExpr::AlterMetric(_)
-        | QueryExpr::CreateSlo(_)
-        | QueryExpr::CreateIamPolicy { .. }
-        | QueryExpr::DropIamPolicy { .. }
-        | QueryExpr::AttachPolicy { .. }
-        | QueryExpr::DetachPolicy { .. }
-        | QueryExpr::ShowPolicies { .. }
-        | QueryExpr::ShowEffectivePermissions { .. }
-        | QueryExpr::RankOf(_)
-        | QueryExpr::ApproxRankOf(_)
-        | QueryExpr::RankRange(_)
-        | QueryExpr::SimulatePolicy { .. }
-        | QueryExpr::LintPolicy { .. }
-        | QueryExpr::MigratePolicyMode { .. }
-        | QueryExpr::CreateMigration(_)
-        | QueryExpr::ApplyMigration(_)
-        | QueryExpr::RollbackMigration(_)
-        | QueryExpr::ExplainMigration(_)
-        | QueryExpr::EventsBackfill(_)
-        | QueryExpr::EventsBackfillStatus { .. } => {
+        _ => {
             let mut details = BTreeMap::new();
             details.insert("type".to_string(), "dml_ddl".to_string());
             CanonicalLogicalNode {
                 operator: "dml_ddl".to_string(),
-                source: None,
                 details,
-                estimated_rows: 0.0,
                 estimated_selectivity: 1.0,
                 estimated_confidence: 1.0,
                 operator_cost: 1.0,
-                children: Vec::new(),
+                ..Default::default()
             }
         }
     }
@@ -607,7 +506,6 @@ impl reddb_engine::query::planning::TablePlanningHost for NativeTablePlanningHos
         } else if access.path == "index_seek"
             && reddb_rql::sql_lowering::effective_table_filter(query).is_some()
         {
-            // A seek yields the predicate's candidates, not the collection (#2895).
             table_filtered_cardinality(self.0, query)
         } else {
             base_collection_cardinality(self.0, query.table.as_str())
@@ -628,11 +526,6 @@ impl reddb_engine::query::planning::TablePlanningHost for NativeTablePlanningHos
     }
 }
 
-/// The canonical table operators for a read whose rows are a known set of
-/// index candidates (#3074). Execution follows only the operators, which are
-/// the ones [`NativeTablePlanningHost`] yields for the same query; the
-/// catalog-wide access path and statistics, which walk every resident entity,
-/// are not consulted.
 pub(super) fn table_plan_node_over_candidates(
     db: &RedDB,
     query: &TableQuery,

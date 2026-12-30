@@ -1,7 +1,3 @@
-//! Tonic gRPC service implementation for [`reddb_grpc_proto::supervisor::red_db_supervisor_server::RedDbSupervisor`]
-//! plus the standalone [`WitnessGrpcServer`] that mounts ONLY the supervisor
-//! service (structurally excluding `RedDbServer` and `RedDBRuntime`).
-
 use std::sync::Arc;
 
 use reddb_grpc_proto::supervisor::red_db_supervisor_server::{
@@ -27,7 +23,6 @@ use tonic::{Request, Response, Status};
 use crate::grpc::{configured_transport_builder, log_grpc_tls_identity, GrpcServerOptions};
 use crate::replication::supervisor::SupervisorNode;
 
-/// Tonic handler delegating every `RedDbSupervisor` RPC to a live [`SupervisorNode`].
 #[derive(Clone)]
 pub struct GrpcSupervisorService {
     node: Arc<SupervisorNode>,
@@ -134,8 +129,6 @@ impl RedDbSupervisor for GrpcSupervisorService {
         }
         let observe = request.metadata().get("x-reddb-observe").is_some()
             && self.node.inventory_id().is_some();
-        // Write preflight needs only the authenticated identity. A full status
-        // reads the durable LSN under the same publication lock as WAL replay.
         let status = if !observe
             && self.node.inventory_id().is_some()
             && request
@@ -535,10 +528,6 @@ impl RedDbSupervisor for GrpcSupervisorService {
     }
 }
 
-/// Standalone gRPC server for Witness nodes (`--role witness`, ADR 0030).
-///
-/// Mounts ONLY [`RedDbSupervisorServer`] — structurally holds NO `RedDBRuntime`
-/// and NO `RedDbServer`, so any data-plane RPC receives gRPC `UNIMPLEMENTED`.
 #[derive(Clone)]
 pub struct WitnessGrpcServer {
     supervisor: Arc<SupervisorNode>,

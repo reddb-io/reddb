@@ -1,8 +1,3 @@
-//! Decimal digits for JSON and wire writers. Both signed and unsigned values
-//! fit in 20 bytes, including the sign of i64::MIN.
-
-// One shared, read-only 40 KB table. Four digits per lookup halves the
-// number of loads and stores compared with formatting pairs of digits.
 static QUADS: [[u8; 4]; 10_000] = {
     let mut quads = [[0; 4]; 10_000];
     let mut i = 0;
@@ -39,8 +34,6 @@ fn leading_zeroes(n: u32) -> usize {
 #[inline]
 fn decimal(buf: &mut [u8; 20], n: u64, negative: bool) -> &[u8] {
     let mut pos = buf.len();
-    // Split at most twice. Both four-digit lookups in each chunk use
-    // 32-bit arithmetic and keep their leading zeroes.
     let mut head = n;
     while head >= 100_000_000 {
         let chunk = (head % 100_000_000) as u32;
@@ -49,8 +42,6 @@ fn decimal(buf: &mut [u8; 20], n: u64, negative: bool) -> &[u8] {
         buf[pos..pos + 4].copy_from_slice(&QUADS[(chunk / 10_000) as usize]);
         buf[pos + 4..pos + 8].copy_from_slice(&QUADS[(chunk % 10_000) as usize]);
     }
-    // Only the most significant group may lose leading zeroes. Keep
-    // one digit even for zero, and space for the sign of i64::MIN.
     let mut head = head as u32;
     if head >= 10_000 {
         pos -= 4;
@@ -100,7 +91,6 @@ mod tests {
                 let shift = 10_000u64.pow(position);
                 if let Some(n) = digits.checked_mul(shift) {
                     check(&mut buf, n);
-                    // Force the group into the middle, retaining zeroes.
                     if let Some(padded) = n.checked_add(10_000_000_000_000_000) {
                         check(&mut buf, padded);
                     }

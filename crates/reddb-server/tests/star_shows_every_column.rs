@@ -1,10 +1,9 @@
-//! `SELECT *` lists every column that some row of the answer has, also when it
-//! is one row of many (B-475).
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::auth::{store::AuthStore, AuthConfig};
 use reddb_server::grpc::proto::{red_db_client::RedDbClient, QueryRequest};
 use reddb_server::grpc::{GrpcServerOptions, RedDBGrpcServer};
-use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{RedDBRuntime, RedDBServer};
 use reddb_types::Value;
 use reddb_wire::query_with_params::encode_query_with_params;
 use reddb_wire::redwire::{
@@ -12,6 +11,7 @@ use reddb_wire::redwire::{
     build_query_with_params_frame, read_frame_async, write_frame_async, Frame, MessageKind,
     MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
 };
+use runtime_ext::RuntimeTestExt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -21,15 +21,11 @@ const ROWS: i64 = 100;
 const WITH_RARE: i64 = 42;
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
-/// A table `t` and documents `d` with the same rows. One row has a value for
-/// `rare`. The table `o` has the ids only.
 fn start() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(&runtime, "CREATE TABLE t (id INT, a TEXT)");
     run(&runtime, "CREATE DOCUMENT d");
     run(&runtime, "CREATE TABLE o (id INT)");
@@ -75,11 +71,7 @@ fn a_column_of_one_row_is_in_the_answer() {
             ("SELECT * FROM {t} WHERE id IN (SELECT id FROM o)", 1),
         ] {
             let sql = sql.replace("{t}", name);
-            let answer = runtime
-                .execute_query(&sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
-                .result;
-            // Without an ORDER BY, LIMIT may keep any rows.
+            let answer = runtime.exec(&sql).result;
             let has_rare = |record: &&reddb_server::storage::query::UnifiedRecord| {
                 matches!(record.get("id"), Some(Value::Integer(WITH_RARE)))
             };
@@ -104,11 +96,8 @@ fn a_column_of_one_row_is_in_the_answer() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Tables `t0`, `t1` and so on with 22 rows. Two of them have a value for `home`
-/// and one has a `note`. Rows that were changed come in no fixed order, so one
-/// table is not enough.
 fn tables_with_a_rare_column(count: usize) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for table in (0..count).map(|number| format!("t{number}")) {
         run(
             &runtime,
@@ -198,7 +187,6 @@ fn names_that_begin_with_an_underscore_stay_out() {
     }
 }
 
-/// `columns` and the rows of the `result` in a JSON answer.
 fn assert_rare_columns(way: &str, sql: &str, answer: &str) {
     let answer: serde_json::Value =
         serde_json::from_str(answer).unwrap_or_else(|error| panic!("{way}: {error}: {answer}"));
@@ -317,7 +305,6 @@ async fn every_interface_lists_the_column() {
     }
 }
 
-/// The rows of a join with the names `p`, `q`, `r` and `s`, sorted.
 fn joined(runtime: &RedDBRuntime, sql: &str) -> Vec<[Option<i64>; 4]> {
     let answer = runtime.execute_query(sql).expect(sql).result;
     let mut rows: Vec<_> = answer
@@ -335,11 +322,10 @@ fn joined(runtime: &RedDBRuntime, sql: &str) -> Vec<[Option<i64>; 4]> {
     rows
 }
 
-/// Joins of three and four tables, where one row matches and where many do.
 #[test]
 fn a_join_of_more_tables_has_the_values_of_each() {
     for matching in [1, 2, 20] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         for sql in [
             "CREATE TABLE a (id INT, an INT)",
             "CREATE TABLE b (id INT, a_id INT, bn INT)",
@@ -371,7 +357,6 @@ fn a_join_of_more_tables_has_the_values_of_each() {
                 );
             }
         }
-        // The values of `a`, `b`, `c` and `e`, where the row has them.
         let expect = |tables: [bool; 4], all: bool| -> Vec<[Option<i64>; 4]> {
             (1..=if all { 20 } else { matching })
                 .map(|id| {
@@ -429,7 +414,6 @@ fn a_join_of_more_tables_has_the_values_of_each() {
         ] {
             assert_eq!(joined(&runtime, &sql), expected, "{matching}: {sql}");
         }
-        // One table three times: each name has the value of its own row.
         let sql = "SELECT x.an AS p, y.an AS q, z.an AS r FROM a x \
                    JOIN b l ON l.a_id = x.id JOIN a y ON y.id = l.id JOIN a z ON z.id = y.id";
         let same: Vec<_> = (1..=matching)

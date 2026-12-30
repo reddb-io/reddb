@@ -19,7 +19,6 @@ if (!env.CC_wasm32_wasip1 || !env.AR_wasm32_wasip1 || !env.WASI_SYSROOT) {
   env.AR_wasm32_wasip1 ??= join(sdk, 'bin', 'llvm-ar' + ext)
   env.WASI_SYSROOT ??= join(sdk, 'share', 'wasi-sysroot')
 }
-// Include the source digest in the link argument so Cargo relinks after C edits.
 const heap = join(root, 'packages/browser/scripts/wasm-heap.c')
 const digest = createHash('sha256').update(readFileSync(heap)).digest('hex').slice(0, 16)
 const object = join(metadata.target_directory, 'wasm-heap-' + digest + '.o')

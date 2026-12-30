@@ -1,5 +1,3 @@
-//! Prometheus / OpenMetrics HTTP endpoint.
-
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -7,12 +5,9 @@ use crate::runtime::lifecycle::Phase;
 use crate::runtime::probe_answers::Kept;
 use crate::server::handlers_admin::sanitize_label;
 
-/// The page and the time at which it was begun.
 pub(crate) type KeptMetrics = Kept<(Instant, HttpResponse)>;
 
 impl RedDBServer {
-    /// The page for a scraper. Many of its numbers need a lock of the store,
-    /// so after `wait` the last page is used. Its age is one of the metrics.
     pub(crate) fn metrics_for_probe(&self, wait: Duration) -> HttpResponse {
         let server = self.clone();
         let kept = self.kept_metrics.get(wait, move || {
@@ -41,15 +36,6 @@ impl RedDBServer {
         }
     }
 
-    /// `GET /metrics` — Prometheus / OpenMetrics exposition.
-    ///
-    /// Initial metric set (PLAN.md Phase 5.1) covers the
-    /// orchestrator-relevant signals: uptime, health phase, read-
-    /// only state, replication role, last-backup outcome, on-disk
-    /// size when known. Counters that need request-path
-    /// instrumentation (ops_total, query_duration_seconds_bucket)
-    /// land in a follow-up commit so this endpoint can ship today
-    /// against the existing data sources.
     pub(crate) fn handle_metrics(&self) -> HttpResponse {
         use std::fmt::Write;
         let lifecycle = self.runtime.lifecycle();
@@ -121,11 +107,6 @@ impl RedDBServer {
         );
         let _ = writeln!(body, "# TYPE reddb_replication_role gauge");
         let _ = writeln!(body, "reddb_replication_role{{role=\"{}\"}} 1", role);
-
-        // PLAN.md Phase 5 / W6 — serverless writer lease state.
-        // `not_required` for instances that opted out of lease fencing;
-        // `held` / `not_held` for instances behind the fence so dashboards
-        // can alert on lease loss without scraping logs.
         let lease_state = self.runtime.write_gate().lease_state();
         let _ = writeln!(
             body,
@@ -137,11 +118,6 @@ impl RedDBServer {
             "reddb_writer_lease_state{{state=\"{}\"}} 1",
             lease_state.label()
         );
-
-        // PLAN.md Phase 5.1 — backup + WAL archive lag.
-        // These are the SRE signals an orchestrator alerts on when a
-        // serverless instance is healthy on the surface but its DR
-        // posture has degraded silently.
         let backup_status = self.runtime.backup_status();
         if let Some(last) = backup_status.last_backup.as_ref() {
             let last_ts_secs = (last.timestamp as f64) / 1000.0;
@@ -196,11 +172,6 @@ impl RedDBServer {
             "reddb_backup_total_total {}",
             backup_status.total_backups
         );
-
-        // WAL archive lag — distance between the engine's current LSN
-        // and the last archived LSN. Operators alert when this grows
-        // unbounded; it means archive uploads are failing or paused
-        // (e.g. backend unreachable, lease lost).
         let (current_lsn, last_archived_lsn) = self.runtime.wal_archive_progress();
         let lag = current_lsn.saturating_sub(last_archived_lsn);
         let _ = writeln!(
@@ -221,8 +192,6 @@ impl RedDBServer {
         );
         let _ = writeln!(body, "# TYPE reddb_wal_archive_lag_records gauge");
         let _ = writeln!(body, "reddb_wal_archive_lag_records {}", lag);
-        // Checkpoints that left a large table a scan held unpublished keep
-        // the WAL for it instead of copying the table with writers waiting.
         let deferrals = self.runtime.db().store().checkpoint_deferral_stats();
         for (name, kind, help, value) in [
             (
@@ -341,7 +310,6 @@ impl RedDBServer {
             "reddb_primary_replica_wal_retention_error {}",
             primary_replica_retention_error
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_metrics_remote_write_samples_accepted_total Metrics remote-write samples accepted since process start."
@@ -422,11 +390,6 @@ impl RedDBServer {
                 activity.count
             );
         }
-
-        // PLAN.md Phase 11.4 — per-replica lag visibility. Emitted
-        // when this primary has registered replicas; replicas that
-        // haven't ack'd anything yet (`last_acked_lsn == 0`) still
-        // show up so dashboards can detect "registered but stuck".
         let replicas = self.runtime.primary_replica_snapshots();
         let _ = writeln!(
             body,
@@ -532,12 +495,6 @@ impl RedDBServer {
                 );
             }
         }
-
-        // Issue #826 — write-admission flow control on in-quorum replica
-        // lag. Refresh from the live registry so the scrape reflects the
-        // current throttle decision, then export the gate state, the soft
-        // target, and the observed in-quorum lag. Emitted on every primary
-        // scrape (even when disabled) so dashboards can chart engage/release.
         self.runtime.refresh_replication_flow_control();
         let flow = self.runtime.write_gate().flow_control();
         let _ = writeln!(
@@ -579,13 +536,6 @@ impl RedDBServer {
             "reddb_replication_flow_control_in_quorum_lag_lsn {}",
             flow.observed_lag_lsn()
         );
-
-        // Issue #839 — full-resync / re-bootstrap counter is the primary
-        // operator alert signal. A healthy cluster re-bootstraps rarely;
-        // any sustained rise means slots are invalidated faster than
-        // replicas keep up. The partial-resync counter is emitted beside
-        // it so an alert can distinguish a benign reconnect storm (partial
-        // climbing, full flat) from genuine slot loss.
         let _ = writeln!(
             body,
             "# HELP reddb_replication_full_resync_total Pulls that forced a replica full re-bootstrap since process start."
@@ -609,13 +559,6 @@ impl RedDBServer {
             "reddb_replication_partial_resync_total {}",
             self.runtime.replication_partial_resync_count()
         );
-
-        // Issue #1243 (PRD #1237 Phase B) — primary↔replica reconnect
-        // counter. A reconnect is a link that was healthy, dropped, and
-        // recovered; the initial connect is not counted. The series is
-        // dimensioned by this node's own stable `replica_id` (a bounded
-        // identity, ADR 0060 §4) and never carries the primary's address,
-        // URL, or any credential (ADR 0060 §5). Resets to 0 on restart.
         let replica_id = self.runtime.replication_replica_id();
         let _ = writeln!(
             body,
@@ -636,12 +579,6 @@ impl RedDBServer {
                 self.runtime.replication_reconnects_count()
             );
         }
-
-        // PLAN.md Phase 11.5 — replica apply error counters and
-        // current health label. Counters are global across the
-        // instance lifetime; the health label reflects whatever the
-        // replica loop last persisted (`ok`, `connecting`, `gap`,
-        // `divergence`, `apply_error`, `stalled_gap`).
         let _ = writeln!(
             body,
             "# HELP reddb_replica_apply_errors_total Replica WAL apply errors since process start, by replica or local error kind."
@@ -675,11 +612,6 @@ impl RedDBServer {
                 sanitize_label(&health)
             );
         }
-        // Issue #1242 — WAL apply throughput counters. Both are monotonic
-        // within one process lifetime and reset to 0 on restart; readers
-        // that track rate must detect a reset (new < prior) as a restart.
-        // Bounded by replica/node identity per the Phase 0 cardinality
-        // contract (ADR 0060): single-instance counters, no per-label fan-out.
         let (apply_bytes, apply_records) = self.runtime.replica_apply_throughput_counts();
         let _ = writeln!(
             body,
@@ -696,11 +628,6 @@ impl RedDBServer {
             body,
             "reddb_replication_apply_records_total {apply_records}"
         );
-
-        // PLAN.md Phase 4.4 — per-caller quota rejections. Empty
-        // when the quota is unconfigured or no caller has been
-        // throttled yet. Opportunistic eviction here keeps the
-        // rejection map bounded on long-lived processes.
         self.runtime.quota_bucket().evict_idle();
         let rejections = self.runtime.quota_bucket().rejection_snapshot();
         if !rejections.is_empty() {
@@ -718,9 +645,6 @@ impl RedDBServer {
                 );
             }
         }
-
-        // Password logins refused by the login token buckets, before any
-        // Argon2 verification or ledger append.
         if let Some(auth_store) = self.auth_store.as_ref() {
             use crate::auth::login_rate_limit::LoginRateScope;
             let limiter = auth_store.login_rate_limiter();
@@ -737,9 +661,6 @@ impl RedDBServer {
                     limiter.rejected_total(scope)
                 );
             }
-
-            // Failed-login guard: refusals, failures, bans started and
-            // in force. See `crate::auth::login_guard`.
             use crate::auth::login_guard::LoginGuardCounter as C;
             let guard = auth_store.login_guard();
             let _ = writeln!(
@@ -826,10 +747,6 @@ impl RedDBServer {
                 body,
                 "reddb_auth_login_guard_tracked_keys{{scope=\"account\"}} {tracked_accounts}"
             );
-
-            // Login-protection environment variables set to an invalid
-            // value: the key is locked at its default, and an operator
-            // should know their lock is not what they wrote.
             let _ = writeln!(
                 body,
                 "# HELP reddb_auth_login_settings_invalid_env Login-protection environment variables with an invalid value (key locked at its default), by key."
@@ -845,10 +762,6 @@ impl RedDBServer {
                 }
             }
         }
-
-        // A physical collection under a retired spelling (e.g. `red_config`
-        // from before the red.config rename) is no longer migrated. Boot logs
-        // an error; this gauge lets an operator alert on it.
         let _ = writeln!(
             body,
             "# HELP reddb_storage_retired_collection_present Physical collections under a retired name that this release no longer migrates (1 = present; upgrade through the last migrating release)."
@@ -866,11 +779,6 @@ impl RedDBServer {
                 u8::from(present.contains(&retired))
             );
         }
-
-        // PLAN.md Phase 11.4 — commit waiter outcome counters and
-        // last-wait gauge. Operators alert when `timed_out` rises
-        // (policy too tight or replicas stalled) and watch the
-        // last-wait gauge for p95 trends.
         let (reached, timed_out, not_required, last_micros) =
             self.runtime.commit_waiter_metrics_snapshot();
         let _ = writeln!(
@@ -913,11 +821,6 @@ impl RedDBServer {
             "reddb_commit_watermark_lsn {}",
             self.runtime.commit_watermark()
         );
-
-        // PLAN.md Phase 11.4 — declared commit policy as a labeled
-        // gauge so dashboards can confirm what the operator pinned.
-        // The default `local` is emitted even when no replication is
-        // configured, so the metric is always present.
         let policy = self.runtime.commit_policy();
         let _ = writeln!(
             body,
@@ -929,10 +832,6 @@ impl RedDBServer {
             "reddb_primary_commit_policy{{policy=\"{}\"}} 1",
             policy.label()
         );
-
-        // BlobCacheStats is process-wide. Use an explicit aggregate label
-        // instead of attributing application-cache traffic to the internal
-        // SQL result-cache namespace.
         let blob_ns = "__all__";
         let _ = writeln!(
             body,
@@ -1115,7 +1014,6 @@ impl RedDBServer {
             blob_ns,
             result_blob_stats.version_mismatches()
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_kv_ops_total Normal-KV operations since process start."
@@ -1259,12 +1157,6 @@ impl RedDBServer {
             let _ = writeln!(body, "# TYPE reddb_cold_start_duration_seconds gauge");
             let _ = writeln!(body, "reddb_cold_start_duration_seconds {}", secs);
         }
-
-        // PLAN.md Phase 9.1 — per-phase cold-start breakdown.
-        // Operators use this to identify which phase dominates the
-        // cold-start budget (restore, WAL replay, index warmup).
-        // Phases that haven't fired yet are simply absent — no zero
-        // entries to confuse alert rules.
         let phases = lifecycle.cold_start_phases().durations_ms();
         if !phases.is_empty() {
             let _ = writeln!(
@@ -1281,11 +1173,6 @@ impl RedDBServer {
                 );
             }
         }
-
-        // Operator-imposed limits (PLAN.md Phase 4.1). Emitted as
-        // gauges so external dashboards can graph headroom against
-        // current usage. `0` means "no cap pinned at boot"; we
-        // still emit it so absence vs presence is unambiguous.
         let limits = self.runtime.resource_limits();
         if let Some(v) = limits.max_db_size_bytes {
             let _ = writeln!(
@@ -1311,13 +1198,6 @@ impl RedDBServer {
             let _ = writeln!(body, "# TYPE reddb_limit_memory_bytes gauge");
             let _ = writeln!(body, "reddb_limit_memory_bytes {}", v);
         }
-
-        // Queue lifecycle counters — slice 10 of issue #527 / ADR-0017.
-        // Process-local counters per (queue, group, mode); the
-        // pending gauge is scraped live from `red.queue.meta` so it
-        // cannot drift from the source of truth. Cardinality is
-        // bounded by the catalog: only queues/groups the operator
-        // already created appear here.
         {
             let queue_telemetry = self.runtime.queue_telemetry_snapshot();
             let _ = writeln!(
@@ -1381,12 +1261,6 @@ impl RedDBServer {
                     n
                 );
             }
-
-            // QUEUE READ … WAIT telemetry — slice D of PRD #718 (#729).
-            // One started increment per park lifecycle; exactly one
-            // terminal outcome (woken/timed_out/cancelled) per started.
-            // Labels are (queue, scope) where scope is the registry
-            // scope key — today the tenant id, empty in single-tenant.
             let render_wait_counter =
                 |body: &mut String, name: &str, help: &str, samples: &[((String, String), u64)]| {
                     let _ = writeln!(body, "# HELP {} {}", name, help);
@@ -1426,7 +1300,6 @@ impl RedDBServer {
                 "QUEUE READ ... WAIT lifecycles that resolved by registry cancellation.",
                 &queue_telemetry.wait_cancelled,
             );
-
             let _ = writeln!(
                 body,
                 "# HELP queue_wait_duration_ms Wall-clock duration of QUEUE READ ... WAIT park lifecycles, milliseconds."
@@ -1470,8 +1343,6 @@ impl RedDBServer {
                 );
             }
         }
-
-        // Durable streams telemetry & per-consumer-group lag (ADR 0090 / issue #2344).
         {
             let stream_stats = self.runtime.stream_coordinator().telemetry.snapshot();
             let _ = writeln!(
@@ -1577,10 +1448,6 @@ impl RedDBServer {
                 );
             }
         }
-
-        // Concurrent claim counters — issue #1457. Labels are bounded to
-        // collection + model; no predicate values, ids, or query text enter
-        // metric cardinality.
         {
             let claim_telemetry = self.runtime.claim_telemetry_snapshot();
             let render_claim_counter =
@@ -1623,10 +1490,6 @@ impl RedDBServer {
                 &claim_telemetry.skipped_locked,
             );
         }
-
-        // Query latency histogram — issue #1241. Bounded to the `kind`
-        // dimension (ADR 0060 §4); no SQL/collection/tenant/user labels.
-        // Only kinds with a real sample are emitted (honesty rule §6).
         {
             let latency = self.runtime.query_latency_snapshot();
             if !latency.is_empty() {
@@ -1671,11 +1534,6 @@ impl RedDBServer {
                 }
             }
         }
-
-        // Per-node load telemetry — issue #1245 (ADR 0060 §2 "node samples").
-        // `node_id` = hostname; budget = cluster member count (one per process).
-        // Gauge and counters only — no per-client, per-query, or per-collection
-        // labels (ADR 0060 §4 cardinality rule).
         {
             let load = self.runtime.node_load_snapshot();
             let node_id = &runtime_stats.system.hostname;
@@ -1718,8 +1576,6 @@ impl RedDBServer {
         self.runtime
             .node_load_telemetry()
             .render_ingress_metrics(&mut body);
-
-        // Events outbox metrics — issue #299
         {
             use crate::runtime::impl_queue::{
                 EVENTS_DLQ_TOTAL, EVENTS_DRAIN_RETRIES_TOTAL, EVENTS_ENQUEUED_TOTAL,
@@ -1744,7 +1600,6 @@ impl RedDBServer {
                 body,
                 "reddb_events_drain_retries_total{{reason=\"queue_full\"}} {retries}"
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_events_dlq_total Total events routed to dead-letter queues."
@@ -1754,12 +1609,7 @@ impl RedDBServer {
         }
 
         crate::runtime::insert_table_lock::render(&mut body);
-
-        // AI provider and embedding metrics — issue #280.
         crate::runtime::ai::metrics::render_ai_metrics(&mut body);
-
-        // Result / graph-analytics cache counters — issue #802. Stable
-        // names match the METRIC_RESULT_CACHE_* constants in `runtime`.
         {
             let (hits, misses, evicts) = self.runtime.result_cache_metrics();
             let _ = writeln!(
@@ -1781,24 +1631,13 @@ impl RedDBServer {
             let _ = writeln!(body, "# TYPE reddb_result_cache_evict_total counter");
             let _ = writeln!(body, "reddb_result_cache_evict_total {evicts}");
         }
-
-        // HTTP admission and synchronous-execution metrics.
         self.http_metrics().render_with_execution(
             &mut body,
             self.http_limiter(),
             self.execution_admission(),
         );
-
-        // Issue #1239 — HTTP request/error volume by method, matched route
-        // template, and status class. Read from the operational telemetry
-        // substrate; this surface only shapes it (ADR 0017 boundary).
         self.http_request_metrics().render(&mut body);
-
-        // Live hardware resource-saturation and primary projection efficiency.
         crate::server::resource_metrics::render_resource_metrics(&mut body, &self.runtime);
-
-        // Cluster routing, direct document partial-agg, hypertable block pruning /
-        // projection cache, and covering B-Tree subtree summary telemetry (`B-113`).
         {
             let (local_handled, forwarded_requests, doc_direct_partial_agg_legs) = self
                 .runtime
@@ -1831,7 +1670,6 @@ impl RedDBServer {
                 body,
                 "reddb_cluster_forwarded_requests_total {forwarded_requests}"
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_document_direct_partial_agg_legs_total Local/owner document partial-aggregation legs served via zero-copy borrowed RDOC fast path."
@@ -1860,7 +1698,6 @@ impl RedDBServer {
                 body,
                 "reddb_hypertable_zone_blocks_total {ht_zone_blocks_total}"
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_hypertable_zone_blocks_candidate_total Surviving candidate physical blocks scanned after hypertable zone-map pruning."
@@ -1873,7 +1710,6 @@ impl RedDBServer {
                 body,
                 "reddb_hypertable_zone_blocks_candidate_total {ht_zone_blocks_candidate_total}"
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_hypertable_projection_hits_total Hypertable SQL projection and block-fence cache hits."
@@ -1886,7 +1722,6 @@ impl RedDBServer {
                 body,
                 "reddb_hypertable_projection_hits_total {ht_projection_hits}"
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_hypertable_projection_rebuilds_total Hypertable SQL projection and block-fence builds/rebuilds."
@@ -1914,7 +1749,6 @@ impl RedDBServer {
                 "reddb_btree_subtree_summary_hits_total {}",
                 subtree.hits
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_btree_subtree_summary_grouped_hits_total Grouped covering B-Tree subtree summary hits."
@@ -1928,7 +1762,6 @@ impl RedDBServer {
                 "reddb_btree_subtree_summary_grouped_hits_total {}",
                 subtree.grouped_hits
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_btree_subtree_summary_prefix_range_hits_total Prefix-range covering B-Tree subtree summary hits."
@@ -1942,7 +1775,6 @@ impl RedDBServer {
                 "reddb_btree_subtree_summary_prefix_range_hits_total {}",
                 subtree.prefix_range_hits
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_btree_subtree_summary_interior_leaves_skipped_total Interior B-Tree leaves bypassed via subtree summaries."
@@ -1956,7 +1788,6 @@ impl RedDBServer {
                 "reddb_btree_subtree_summary_interior_leaves_skipped_total {}",
                 subtree.interior_leaves_skipped
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_btree_subtree_summary_boundary_leaves_visited_total Boundary B-Tree leaves scanned during subtree summary evaluation."
@@ -1970,7 +1801,6 @@ impl RedDBServer {
                 "reddb_btree_subtree_summary_boundary_leaves_visited_total {}",
                 subtree.boundary_leaves_visited
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_btree_subtree_summary_repaired_rows_total Overlay rows repaired on top of B-Tree subtree summaries."
@@ -1984,7 +1814,6 @@ impl RedDBServer {
                 "reddb_btree_subtree_summary_repaired_rows_total {}",
                 subtree.repaired_rows
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_btree_subtree_summary_fallbacks_total Total covering B-Tree subtree summary fallbacks across all reasons."
@@ -2009,7 +1838,6 @@ impl RedDBServer {
     }
 }
 
-/// Serverless generation + WAL archive metrics (RPO ≤ archive window).
 fn write_serverless_archive_metrics(
     body: &mut String,
     archive: &crate::runtime::serverless_wal_archive::ServerlessWalArchive,

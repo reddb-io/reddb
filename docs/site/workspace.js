@@ -1,5 +1,3 @@
-// Refresh previously installed labs from ordinary reader pages too. An older
-// worker may still control the next Algorithms visit while another tab is open.
 if (navigator.onLine && navigator.serviceWorker) {
   const root = new URL(document.body.dataset.root, document.baseURI)
   const labs = ['algorithms/', 'types/flight-fares/', 'lab/rest/'].map(path => new URL(path + 'fare-api-worker.js', root).href)
@@ -11,7 +9,6 @@ if (navigator.onLine && navigator.serviceWorker) {
 }
 
 const mobile = matchMedia('(max-width: 48rem)')
-// Preserve section bookmarks when an example moves to a different guide.
 function followMovedSection() {
   const link = document.getElementById(location.hash.slice(1))
   if (link?.matches('a.moved-section')) {
@@ -38,7 +35,6 @@ function syncPanels() {
   const showMenu = mobile.matches ? mobileMenu : desktopMenu
   if (sidebar) {
     document.body.classList.toggle('menu-closed', !showMenu)
-    // SidebarPanel owns its disclosure. Restore it through the same action as a click.
     const toggle = disclosure()
     if (!mobile.matches && toggle && toggle.getAttribute('aria-expanded') !== String(showMenu)) toggle.click()
   }
@@ -83,7 +79,6 @@ document.addEventListener('click', event => {
       event.preventDefault()
       setMenu(true)
     } else {
-      // Let the link navigate; open the destination's menu once, including on mobile.
       try { sessionStorage.setItem('reddb-docs-open-section', link.pathname) } catch {}
     }
   } else if (mobileMenu && link.pathname === location.pathname && link.hash) {

@@ -1,8 +1,3 @@
-//! Every way of writing rows must refuse a caller who lacks the permission and
-//! a server that does not accept writes. One row and several rows take
-//! different code, and so do tables with and without a primary key, so each
-//! case runs for all of them.
-
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -139,7 +134,6 @@ fn insert(runtime: &RedDBRuntime, road: Road, table: &str, rows: usize) -> Resul
     }
 }
 
-/// Rows and the sum of `n`, read below the permission checks.
 fn contents(runtime: &RedDBRuntime, table: &str) -> (usize, i64) {
     let mut rows = 0;
     let mut sum = 0;
@@ -175,27 +169,19 @@ fn runtime_with_tables() -> (tempfile::TempDir, RedDBRuntime) {
 
 fn caller(name: &str, role: Role) -> SnapshotBundle {
     SnapshotBundle {
-        anonymous: false,
-        peer: Default::default(),
-        snapshot: None,
         auth: Some((name.to_string(), role)),
         auth_principal: Some(UserId::platform(name)),
-        tenant: None,
+        ..Default::default()
     }
 }
 
 fn no_caller(tenant: Option<&str>) -> SnapshotBundle {
     SnapshotBundle {
-        anonymous: false,
-        peer: Default::default(),
-        snapshot: None,
-        auth: None,
-        auth_principal: None,
         tenant: tenant.map(str::to_string),
+        ..Default::default()
     }
 }
 
-/// A store as a new server has it: without a policy, the role allows nothing.
 fn policy_only_store() -> Arc<AuthStore> {
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
@@ -206,7 +192,6 @@ fn policy_only_store() -> Arc<AuthStore> {
     store
 }
 
-/// Four users: only `inserter` may insert.
 fn install_users(runtime: &RedDBRuntime) -> Vec<(SnapshotBundle, bool)> {
     let store = policy_only_store();
     for (id, action) in [("may_select", "select"), ("may_insert", "insert")] {
@@ -267,7 +252,6 @@ fn every_insert_road_needs_the_insert_permission() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// `(statement, parameters)`. The first three take the fast UPDATE path.
 fn updates() -> Vec<(&'static str, Vec<Value>)> {
     vec![
         ("UPDATE keyed SET n = n + 1 WHERE id = 1", Vec::new()),
@@ -285,8 +269,6 @@ fn updates() -> Vec<(&'static str, Vec<Value>)> {
     ]
 }
 
-/// The statements the fast UPDATE path is meant for, sent straight to it.
-/// `None` means that it left the statement to the normal path.
 fn fast_updates(runtime: &RedDBRuntime) -> Vec<Option<bool>> {
     updates()
         .into_iter()
@@ -314,9 +296,6 @@ fn run_update(runtime: &RedDBRuntime, statement: &str, params: &[Value]) -> bool
 #[test]
 fn a_server_that_refuses_writes_refuses_them_on_every_road() {
     let (_dir, runtime) = runtime_with_tables();
-
-    // While writable, everything works, and the fast UPDATE path takes the
-    // statements it is meant for. Otherwise the checks below prove nothing.
     for table in TABLES {
         for road in ROADS {
             for rows in [1, 2, 3] {
@@ -388,19 +367,15 @@ fn a_server_that_refuses_writes_refuses_them_on_every_road() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The prevalidated writer checks the tenant of each row, with and without a
-/// caller identity.
 #[test]
 fn columnar_writers_keep_rows_in_the_active_tenant() {
     let (_dir, runtime) = runtime_with_tables();
     let active = no_caller(Some("acme"));
     let columns = Arc::new(vec!["id".to_string(), "org".to_string()]);
     for (table, id) in [("keyed_t", "INTEGER PRIMARY KEY"), ("plain_t", "INTEGER")] {
-        runtime
-            .execute_query(&format!(
-                "CREATE TABLE {table} (id {id}, org TEXT) TENANT BY (org)"
-            ))
-            .expect("tenant table");
+        runtime.exec(&format!(
+            "CREATE TABLE {table} (id {id}, org TEXT) TENANT BY (org)"
+        ));
         for prevalidated in [false, true] {
             for (org, allowed) in [("other", false), ("acme", true)] {
                 for count in [1, 2] {
@@ -434,9 +409,6 @@ fn columnar_writers_keep_rows_in_the_active_tenant() {
     }
 }
 
-/// The fast UPDATE path asks for the rights of the caller at every execution
-/// and leaves the refusal to the normal path. Every caller must still be refused
-/// by a server that does not accept writes.
 #[test]
 fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
     let (_dir, runtime) = runtime_with_tables();
@@ -449,8 +421,6 @@ fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
         }
         runtime.write_gate().set_read_only(false);
     };
-
-    // Without a login: the fast path.
     assert_eq!(fast_updates(&runtime), vec![Some(true); 3]);
     refused_when_read_only("no login", &|statement, params| {
         run_update(&runtime, statement, params)
@@ -464,7 +434,6 @@ fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
         .create_user("updater", "password", Role::Write)
         .expect("user");
     runtime.set_auth_store(Arc::clone(&store));
-    // The role decides before the first grant or policy exists.
     let updater = caller("updater", Role::Write);
     let no_grant = caller("no_grant", Role::Write);
     for user in [&updater, &no_grant] {
@@ -511,14 +480,10 @@ fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
     });
 }
 
-/// SQL `INSERT` refuses a column that a policy denies the caller. The rule is
-/// about the data, so every other road must apply it too.
 #[test]
 fn a_denied_column_is_denied_on_every_road() {
     let (_dir, runtime) = runtime_with_tables();
-    runtime
-        .execute_query("CREATE TABLE defaulted (id INTEGER, n INTEGER DEFAULT 5)")
-        .expect("table");
+    runtime.exec("CREATE TABLE defaulted (id INTEGER, n INTEGER DEFAULT 5)");
     let store = policy_only_store();
     for (id, statements) in [
         (
@@ -568,32 +533,24 @@ fn a_denied_column_is_denied_on_every_road() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-
-    // The rule covers what the caller sends, not what the server fills in.
     let not_n = caller("not_n", Role::Write);
     with_snapshot_bundle(&not_n, || {
         runtime.create_row(crate::application::CreateRowInput {
             collection: "defaulted".to_string(),
             fields: vec![("id".to_string(), Value::Integer(1))],
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         })
     })
     .expect("the denied column has a default");
     assert_eq!(contents(&runtime, "defaulted"), (1, 5));
 }
 
-/// The refusal of a caller who may not insert is the same for a key that is
-/// there and one that isn't.
 #[test]
 fn a_refused_insert_does_not_tell_whether_the_key_exists() {
     use crate::application::{CreateRowInput, CreateRowsBatchInput};
 
     let (_dir, runtime) = runtime_with_tables();
-    runtime
-        .execute_query("INSERT INTO keyed (id, n) VALUES (700, 1)")
-        .expect("row");
+    runtime.exec("INSERT INTO keyed (id, n) VALUES (700, 1)");
     install_users(&runtime);
     let user = caller("no_grant", Role::Write);
     let row = |id: i64| CreateRowInput {
@@ -602,9 +559,7 @@ fn a_refused_insert_does_not_tell_whether_the_key_exists() {
             ("id".to_string(), Value::Integer(id)),
             ("n".to_string(), Value::Integer(2)),
         ],
-        metadata: Vec::new(),
-        node_links: Vec::new(),
-        vector_links: Vec::new(),
+        ..Default::default()
     };
     let answers = |id: i64| {
         with_snapshot_bundle(&user, || {
@@ -638,20 +593,14 @@ fn a_refused_insert_does_not_tell_whether_the_key_exists() {
     assert_eq!(contents(&runtime, "keyed"), before);
 }
 
-/// Only SQL `INSERT` seals ledger rows and verifies signatures. A row that
-/// arrives another way would break the chain or be stored without a signature.
 #[test]
 fn a_ledger_only_takes_rows_from_sql() {
     let (_dir, runtime) = runtime_with_tables();
     let signer = "ab".repeat(32);
-    runtime
-        .execute_query("CREATE COLLECTION chain KIND blockchain")
-        .expect("ledger");
-    runtime
-        .execute_query(&format!(
-            "CREATE COLLECTION signed KIND blockchain SIGNED_BY ('{signer}')"
-        ))
-        .expect("signed ledger");
+    runtime.exec("CREATE COLLECTION chain KIND blockchain");
+    runtime.exec(&format!(
+        "CREATE COLLECTION signed KIND blockchain SIGNED_BY ('{signer}')"
+    ));
     let rows_in = |table: &str| {
         runtime
             .db()
@@ -687,12 +636,7 @@ fn a_ledger_only_takes_rows_from_sql() {
     );
 }
 
-/// Functions that write to the store below the insert checks. Each one that
-/// stores rows for a client must call `admit_row_insert`, or be reached only
-/// from a function that does. Check that before you add a line here.
 const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
-    // Client rows. These call `admit_row_insert`, or `apply_inner` and
-    // `apply_columnar_inner` do before them.
     (
         "application/ports_impls_entity.rs",
         "create_rows_batch_prevalidated_columnar_with_outputs",
@@ -704,7 +648,6 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ("runtime/mutation.rs", "append_one"),
     ("runtime/mutation.rs", "apply_columnar_with_topology"),
     ("runtime/mutation.rs", "store_batch"),
-    // Other models, with their own permission and write checks.
     ("runtime/impl_kv/transactions.rs", "store_vault_write"),
     ("runtime/impl_queue.rs", "enqueue_event_payload_raw"),
     ("runtime/impl_queue.rs", "execute_queue_command_inner"),
@@ -718,7 +661,6 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
         "server/handlers_metrics.rs",
         "insert_prepared_metrics_samples",
     ),
-    // Rows that the server writes for itself.
     ("application/topology_collections.rs", "refresh"),
     ("application/topology_collections.rs", "write_meta"),
     ("cli/bootstrap_manifest.rs", "insert_config_value"),
@@ -775,8 +717,6 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ("runtime/stream_storage_index.rs", "meta_upsert_offset"),
 ];
 
-/// A fast path once wrote rows straight to the store and skipped every check.
-/// This finds the next one: a function that is not listed above.
 #[test]
 fn every_direct_store_writer_is_known() {
     const CALLS: [&str; 6] = [
@@ -797,7 +737,6 @@ fn every_direct_store_writer_is_known() {
             }
         }
     }
-    /// The name in a line such as `pub(crate) fn name<T>(`.
     fn function_name(line: &str) -> Option<&str> {
         let line = line.trim_start();
         if line.starts_with("//") {
@@ -820,7 +759,6 @@ fn every_direct_store_writer_is_known() {
             .expect("below src")
             .to_string_lossy()
             .replace('\\', "/");
-        // The store itself, and files that hold only tests.
         if !name.ends_with(".rs")
             || name.starts_with("storage/")
             || name.contains("test")
@@ -830,8 +768,6 @@ fn every_direct_store_writer_is_known() {
             continue;
         }
         let source = std::fs::read_to_string(&path).expect("source file");
-        // Functions by indentation, so a nested helper does not hide the
-        // function around it.
         let mut open: Vec<(usize, String)> = Vec::new();
         let mut lines = source.lines().peekable();
         while let Some(line) = lines.next() {

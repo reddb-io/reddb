@@ -79,7 +79,6 @@ pub fn btree_bounds_and_corruption() {
         Some(b"v".to_vec())
     );
     assert!(!tree.delete(b"missing").expect("delete absent key"));
-    // A checksummed but wrong page type is rejected by the cursor.
     let wrong = reddb_engine::storage::page::Page::new(PageType::Header, tree.root_page_id());
     pager
         .write_page(tree.root_page_id(), wrong)

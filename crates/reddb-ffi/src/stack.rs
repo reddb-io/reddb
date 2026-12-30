@@ -1,12 +1,3 @@
-//! Zero-hop stack headroom guard and lazy concurrent 8 MiB worker pool.
-//!
-//! Normal OS threads (e.g. Linux default 8 MiB pthreads) execute directly on
-//! the caller thread with zero thread spawn, zero channel hop, and zero lock
-//! contention. Foreign callers with tiny stacks (such as 256 KiB Go goroutines
-//! or small JVM threads) transparently dispatch onto a lazy per-handle pool of
-//! reusable 8 MiB worker threads so concurrent small-stack callers still scale
-//! across cores without risking stack overflow.
-
 #[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc::{sync_channel, SyncSender};
 #[cfg(not(target_family = "wasm"))]
@@ -17,30 +8,19 @@ use std::thread::{self, JoinHandle};
 #[cfg(not(target_family = "wasm"))]
 const EMBEDDED_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Minimum remaining stack headroom to execute hot query/prepared calls inline
-/// on the caller thread. Debug frames in Rust are substantially larger than
-/// release frames, so debug builds require a wider safety margin.
 #[cfg(all(not(target_family = "wasm"), debug_assertions))]
 pub(crate) const MIN_QUERY_INLINE_STACK_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(all(not(target_family = "wasm"), not(debug_assertions)))]
 pub(crate) const MIN_QUERY_INLINE_STACK_BYTES: usize = 512 * 1024;
 
-/// Minimum remaining stack headroom to execute heavy lifecycle operations
-/// (`reddb_open`, `reddb_close` checkpoint) inline on the caller thread.
 #[cfg(all(not(target_family = "wasm"), debug_assertions))]
 pub(crate) const MIN_LIFECYCLE_INLINE_STACK_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(all(not(target_family = "wasm"), not(debug_assertions)))]
 pub(crate) const MIN_LIFECYCLE_INLINE_STACK_BYTES: usize = 1536 * 1024;
 
-/// Remaining stack that is enough for any statement the engine accepts. Its
-/// limits on joins and nesting keep a statement below this in a release build.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) const MAX_STATEMENT_STACK_BYTES: usize = 5 * 1024 * 1024;
 
-/// Stack that a statement of this text may need when it reads no view.
-///
-/// Every join, set operation and nested SELECT makes the calls that run the
-/// statement deeper, by about 14, 27 and 21 KiB in a release build.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn statement_stack_bytes(text: &str) -> usize {
     let count = |word: &[u8]| {
@@ -89,11 +69,6 @@ impl PoolWorker {
     }
 }
 
-/// Lazy per-handle pool of reusable 8 MiB stack workers.
-///
-/// Normal-stack threads never touch this pool (zero threads spawned, zero locks
-/// taken). Small-stack callers borrow a worker for the duration of one call and
-/// return it to the idle pool on completion.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct SmallStackPool {
     idle: Mutex<Vec<PoolWorker>>,
@@ -112,8 +87,6 @@ impl SmallStackPool {
         }
     }
 
-    /// Execute `operation` inline if the caller has at least `min_stack_bytes`
-    /// of remaining stack headroom; otherwise run it on a pooled 8 MiB worker.
     pub(crate) fn run<R: Send + 'static>(
         &self,
         min_stack_bytes: usize,
@@ -145,8 +118,6 @@ impl SmallStackPool {
                 Ok(value)
             }
             Err(_) => {
-                // Worker survived catch_unwind, still retire it conservatively
-                // after a caught panic so no thread-local state lingers.
                 worker.shutdown();
                 Err("panic inside the embedded RedDB worker".to_string())
             }
@@ -193,9 +164,6 @@ impl Drop for SmallStackPool {
     }
 }
 
-/// Run a one-shot lifecycle operation (such as `reddb_open` before a handle
-/// exists) inline when stack headroom is sufficient, or on a temporary 8 MiB
-/// thread otherwise.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn run_with_lifecycle_stack<R: Send + 'static>(
     operation: impl FnOnce() -> R + Send + 'static,
@@ -227,7 +195,6 @@ fn remaining_stack_bytes() -> Option<usize> {
     }
     let mut low: usize = 0;
     let mut high: usize = 0;
-    // SAFETY: `low` and `high` are valid writable stack locations.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
     let sp = (&low as *const usize) as usize;
     (low != 0 && sp >= low && sp <= high).then(|| sp - low)
@@ -238,10 +205,6 @@ fn remaining_stack_bytes() -> Option<usize> {
 fn remaining_stack_bytes() -> Option<usize> {
     use std::cell::Cell;
     use std::ffi::{c_int, c_void};
-
-    // Reserve an oversized, pointer-aligned buffer for `pthread_attr_t` so the
-    // declaration works across glibc and musl on both 32-bit and 64-bit Linux
-    // without taking an extra `libc` dependency in `reddb-ffi`.
     #[repr(C)]
     struct RawPthreadAttr {
         words: [usize; 16],
@@ -259,7 +222,6 @@ fn remaining_stack_bytes() -> Option<usize> {
     }
 
     thread_local! {
-        // Cached (low, high) stack bounds; (0, 0) means uninitialized, (1, 0) means unavailable.
         static STACK_BOUNDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     }
 
@@ -271,7 +233,6 @@ fn remaining_stack_bytes() -> Option<usize> {
         let mut attr = RawPthreadAttr { words: [0; 16] };
         let mut stack_addr: *mut c_void = std::ptr::null_mut();
         let mut stack_size: usize = 0;
-        // SAFETY: `attr`, `stack_addr`, and `stack_size` are valid stack slots.
         let computed = unsafe {
             if pthread_getattr_np(pthread_self(), &mut attr) == 0 {
                 let rc = pthread_attr_getstack(&attr, &mut stack_addr, &mut stack_size);
@@ -319,7 +280,6 @@ fn remaining_stack_bytes() -> Option<usize> {
         if bounds != (0, 0) {
             return bounds;
         }
-        // SAFETY: `pthread_self()` returns a valid handle for the current thread.
         let computed = unsafe {
             let thread = pthread_self();
             let top = pthread_get_stackaddr_np(thread) as usize;

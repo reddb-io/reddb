@@ -9,19 +9,15 @@ import (
 
 const typedInsertVersion byte = 1
 
-// Field is one named typed value in a TypedInsert request.
 type Field struct {
 	Name  string
 	Value any
 }
 
-// ErrTypedMutationsUnsupported is returned before any frame is written when
-// the server did not advertise FeatureTypedMutations.
 var ErrTypedMutationsUnsupported = errors.New(
 	"redwire: server did not advertise FEATURE_TYPED_MUTATIONS — upgrade the server",
 )
 
-// EncodeTypedInsert serialises a single row without SQL or a JSON request body.
 func EncodeTypedInsert(collection string, fields []Field) ([]byte, error) {
 	if len(collection) == 0 {
 		return nil, errors.New("redwire: typed insert: collection cannot be empty")

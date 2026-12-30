@@ -1,10 +1,5 @@
-//! DevX Error Types
-//!
-//! Error handling for DevX operations.
-
 use std::fmt;
 
-/// Error type for DevX operations
 #[derive(Debug)]
 pub enum DevXError {
     Validation(String),

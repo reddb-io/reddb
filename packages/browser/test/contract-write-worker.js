@@ -1,4 +1,3 @@
-// Test-only admission/publication fixture; the public SQL runtime is still pending.
 import init, { runContractWriteFixture } from './wasm/pager.js'
 
 self.onmessage = async ({ data: { phase } }) => {

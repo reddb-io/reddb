@@ -1,6 +1,3 @@
-//! Lightweight JSON-RPC classification, SQL intent detection, and tagged
-//! JSON-RPC result encoding matching `reddb_server::rpc_stdio` byte-for-byte.
-
 use reddb_server::json::{self, Map as JsonMap, Value as JsonValue};
 use reddb_server::runtime::RuntimeQueryResult;
 use reddb_server::storage::query::unified::UnifiedRecord;
@@ -10,8 +7,6 @@ use reddb_types::Value;
 const MAX_JSON_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 const MAX_JSON_SAFE_UNSIGNED: u64 = 9_007_199_254_740_991;
 
-/// Returns `true` when `sql` contains an unquoted positional bind placeholder
-/// (`$1..$N`, `?`, or `?1..`).
 pub(crate) fn sql_has_user_placeholder(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let mut i = 0;
@@ -66,8 +61,6 @@ pub(crate) fn sql_has_user_placeholder(sql: &str) -> bool {
     false
 }
 
-/// Extract the leading SQL keyword after skipping whitespace and `--` / `/* */`
-/// comments, uppercased into a stack buffer (zero allocations).
 pub(crate) fn leading_sql_keyword(sql: &str) -> ([u8; 16], usize) {
     let bytes = sql.as_bytes();
     let mut i = 0;
@@ -104,9 +97,6 @@ pub(crate) fn leading_sql_keyword(sql: &str) -> ([u8; 16], usize) {
     (buf, len)
 }
 
-/// Returns `true` for SQL statements that open, modify, or end a session-scoped
-/// transaction or connection setting (`BEGIN`, `START`, `COMMIT`, `END`,
-/// `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `SET`, `USE`, `RESET`).
 pub(crate) fn sql_is_session_scoped(sql: &str) -> bool {
     let (buf, len) = leading_sql_keyword(sql);
     matches!(
@@ -125,14 +115,10 @@ pub(crate) fn sql_is_session_scoped(sql: &str) -> bool {
     )
 }
 
-/// Returns `true` only when `sql` is provably read-only (cannot mutate storage).
-/// Used conservatively to skip redundant `checkpoint()` on clean read-only close.
 pub(crate) fn sql_is_definitely_read_only(sql: &str) -> bool {
     let (buf, len) = leading_sql_keyword(sql);
     match &buf[..len] {
         b"SELECT" | b"SHOW" | b"DESCRIBE" | b"DESC" | b"EXPLAIN" | b"VALUES" => {
-            // `EXPLAIN ANALYZE INSERT ...` can mutate; treat EXPLAIN conservatively
-            // if it mentions ANALYZE.
             if &buf[..len] == b"EXPLAIN" {
                 !sql.to_ascii_uppercase().contains("ANALYZE")
             } else {
@@ -143,8 +129,6 @@ pub(crate) fn sql_is_definitely_read_only(sql: &str) -> bool {
     }
 }
 
-/// Returns `true` when `statement_type` on a completed `RuntimeQueryResult`
-/// could have mutated persistent storage.
 pub(crate) fn statement_type_may_mutate(statement_type: &str) -> bool {
     !matches!(
         statement_type,
@@ -161,7 +145,6 @@ pub(crate) fn statement_type_may_mutate(statement_type: &str) -> bool {
     )
 }
 
-/// Format a JSON-RPC 2.0 success response line.
 pub(crate) fn ok_rpc_response(id: &JsonValue, result: JsonValue) -> String {
     let mut envelope = JsonMap::new();
     envelope.insert("jsonrpc".to_string(), JsonValue::String("2.0".to_string()));
@@ -170,7 +153,6 @@ pub(crate) fn ok_rpc_response(id: &JsonValue, result: JsonValue) -> String {
     JsonValue::Object(envelope).to_string_compact()
 }
 
-/// Format a JSON-RPC 2.0 error response line matching `rpc_stdio::error_response`.
 pub(crate) fn error_rpc_response(id: &JsonValue, code: &str, message: &str) -> String {
     let mut err = JsonMap::new();
     err.insert("code".to_string(), JsonValue::String(code.to_string()));
@@ -185,8 +167,6 @@ pub(crate) fn error_rpc_response(id: &JsonValue, code: &str, message: &str) -> S
     JsonValue::Object(envelope).to_string_compact()
 }
 
-/// Format a `RuntimeQueryResult` into the canonical stdio tagged summary JSON
-/// object (`statement`, `affected`, sorted `columns`, `rows`).
 pub(crate) fn tagged_summary_json(result: &RuntimeQueryResult) -> JsonValue {
     let mut envelope = JsonMap::new();
     envelope.insert(

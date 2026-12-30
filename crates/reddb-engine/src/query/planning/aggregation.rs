@@ -1,5 +1,3 @@
-//! Canonical native aggregate reference planning over an admitted query AST.
-//! This plans output references; it does not admit reads or execute expressions.
 use crate::query::runtime::aggregation::{
     aggregate_argument_key, aggregate_output_name, base_function_name,
     computed_aggregate_projection, has_aggregate_projections, is_aggregate_function,
@@ -33,7 +31,6 @@ struct HiddenAggregateRegistry {
     reserved_outputs: std::collections::HashSet<String>,
     projections: Vec<Projection>,
     outputs_by_signature: std::collections::HashMap<String, String>,
-    /// Names of the grouped expressions in the result, such as `UPPER(name)`.
     group_outputs: std::collections::HashSet<String>,
 }
 
@@ -246,8 +243,6 @@ fn rewrite_aggregate_expr_refs(
     visible_outputs: &std::collections::HashMap<String, String>,
     hidden: &mut HiddenAggregateRegistry,
 ) -> Expr {
-    // HAVING and ORDER BY read a group, which has the grouped expression but
-    // no longer the columns that it was computed from.
     if !hidden.group_outputs.is_empty()
         && !matches!(expr, Expr::Column { .. } | Expr::Literal { .. })
     {
@@ -674,8 +669,6 @@ fn render_value_signature(value: &Value) -> String {
     }
 }
 
-/// Same legacy rendering used by native GROUP BY labels. Literal containers
-/// and subquery bodies retain the host's parser/admitted-value depth bounds.
 pub fn render_projection_signature(projection: &Projection) -> Option<String> {
     validate_nodes([Node::Projection(projection)]).ok()?;
     Some(render_projection_signature_unchecked(projection))
@@ -691,14 +684,10 @@ pub fn visible_aggregate_output_name(projection: &Projection) -> Option<(String,
 
 const DEPTH_ERROR: &str = "aggregate query exceeds maximum nesting depth";
 
-/// Bound a source expression before a local mutation clones or evaluates it.
 pub fn validate_expression_depth(expression: &Expr) -> Result<(), &'static str> {
     validate_nodes([Node::Expr(expression)])
 }
 
-/// Bound the AST paths this planner and native admission recursively lower,
-/// render or clone. Opaque subquery bodies and nested literal containers retain
-/// the existing host parser/value admission limits, as does source resolution.
 pub fn validate_aggregate_planning_depth(query: &TableQuery) -> Result<(), &'static str> {
     let mut roots = Vec::new();
     if query.select_items.is_empty() {
@@ -851,8 +840,6 @@ fn inspect_nodes<'a>(
     Ok(())
 }
 
-/// Canonical group binding, compiled after resolving SELECT aliases.
-/// `key` retains the native raw record binding; `output_label` is the visible name.
 #[derive(Debug, Clone)]
 pub struct AggregateGroupBinding {
     pub expression: Expr,
@@ -860,8 +847,6 @@ pub struct AggregateGroupBinding {
     pub output_label: String,
 }
 
-/// Backend-specific expression admission (for example native H3 resolution checks).
-/// Structural GROUP BY rules and their diagnostics remain canonical.
 pub trait AggregateShapeHost {
     type Error;
     fn validate_projection(&self, projection: &Projection) -> Result<(), Self::Error>;
@@ -977,8 +962,6 @@ pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
     Ok(())
 }
 
-/// Rows can't be grouped by an aggregate, so `MIN(id) AS id … GROUP BY id`
-/// means the column.
 fn resolve_group_by_aliases(projections: &[Projection], group_by: Vec<Expr>) -> Vec<Expr> {
     group_by
         .into_iter()

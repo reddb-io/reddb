@@ -1,4 +1,3 @@
-//! Recovery must retain its evidence across a second storage failure and process death.
 use super::*;
 use crate::storage::engine::{pager, Page, PAGE_SIZE};
 use std::path::Path;
@@ -31,7 +30,6 @@ fn open(path: &Path) -> RedDBResult<RedDBRuntime> {
 }
 
 fn assert_rows(runtime: &RedDBRuntime, retry: bool) {
-    // Cold HASH lookups and a BTREE range precede the authoritative full scan.
     for (id, expected) in [(1, "committed"), (2, "keep"), (3, "new")] {
         let result = runtime
             .execute_query(&format!(
@@ -126,11 +124,9 @@ fn child(path: &Path, stage: &str, fault: &str) {
             match fault {
                 "home-empty" => faults.fail_next_write(home, 0),
                 "home-partial" => faults.fail_next_write(home, 17),
-                // Recovery fences Ready in both superblocks before homes.
                 "home-sync" => faults.fail_sync_after(reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT),
                 "clear-empty" => faults.fail_next_write(clear, 0),
                 "clear-partial" => faults.fail_next_write(clear, 17),
-                // Ready headers, home barrier, then Consumed headers precede clear.
                 "clear-sync" => {
                     faults.fail_sync_after(2 * reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT + 1)
                 }
@@ -167,7 +163,6 @@ fn child(path: &Path, stage: &str, fault: &str) {
         }
         _ => panic!("unknown child stage {stage}"),
     }
-    // No graceful shutdown may hide the second failure by completing publication.
     std::process::exit(199);
 }
 

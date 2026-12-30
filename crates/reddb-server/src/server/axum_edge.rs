@@ -1,28 +1,3 @@
-//! Async HTTP edge on axum/hyper (issue #931, PRD #930, ADR 0036).
-//!
-//! Replaces the thread-per-connection HTTP backend with an async
-//! axum/hyper service running on a tokio runtime. The execution engine
-//! stays 100% synchronous and disk-backed; the transport edge bridges to
-//! it via `spawn_blocking`, exactly as the RedWire session bridges
-//! async-transport ↔ sync-engine.
-//!
-//! What is re-homed here, unchanged in behaviour:
-//!   * Routing and handlers — reached through the existing
-//!     [`RedDBServer::route`] (buffered) and
-//!     [`RedDBServer::try_route_streaming`] (NDJSON/SSE) entry points.
-//!   * The single CORS choke point — buffered responses get the
-//!     [`super::transport::cors_header_pairs`] set applied here; streaming
-//!     heads carry it inline (written by the sync emitters) and are
-//!     forwarded verbatim.
-//!   * The `HeaderEscapeGuard` — guard-validated `extra_headers` ride
-//!     through onto the hyper response.
-//!
-//! What is retired: the `serve_on` accept loop that spawned one OS thread
-//! per connection and the `(2*num_cpus).clamp(8,256)` thread cap. Idle
-//! keep-alive connections are now cheap tokio tasks that hold neither a
-//! thread nor an admission slot — the connection limiter is applied per
-//! in-flight request, not per connection.
-
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -56,14 +31,8 @@ use crate::transport::overload::{
     OverloadReason, OverloadSnapshot,
 };
 
-/// Bounded buffer between the sync streaming producer (running on the
-/// `spawn_blocking` pool) and the async hyper body. Small enough to apply
-/// backpressure to a slow producer, large enough to avoid ping-ponging
-/// the blocking thread on every frame.
 const STREAM_CHANNEL_DEPTH: usize = 16;
 
-// Enter on the blocking thread, so the executor event inherits the two
-// preceding waits without carrying request text or holding a span across await.
 fn query_worker_span(wait: Duration, dispatch: Duration) -> tracing::span::EnteredSpan {
     tracing::trace_span!(
         target: "reddb::http::query",
@@ -74,20 +43,11 @@ fn query_worker_span(wait: Duration, dispatch: Duration) -> tracing::span::Enter
     .entered()
 }
 
-/// The admission gate limits running calls, but a blocking worker can hand its
-/// permit to another request before Tokio counts that thread as idle. Bursts of
-/// short calls can therefore grow the default pool to hundreds of threads.
-///
-/// Use only the blocking pool of a driverless runtime. Threads start on demand.
-/// Streams can outlive their execution permits and health checks bypass the
-/// gate entirely, so neither can take a thread reserved for buffered calls.
 #[derive(Default)]
 pub(super) struct BufferedPool(std::sync::OnceLock<io::Result<tokio::runtime::Runtime>>);
 
 impl BufferedPool {
     fn runtime(&self, workers: usize) -> &io::Result<tokio::runtime::Runtime> {
-        // Direct pulls run on the same worker until the queue drains.
-        // No spare handoff thread is needed per execution slot.
         const TOKIO_BLOCKING_CEILING: usize = 512;
         self.0.get_or_init(|| {
             let limit = workers.min(TOKIO_BLOCKING_CEILING);
@@ -102,30 +62,14 @@ impl BufferedPool {
 
 impl Drop for BufferedPool {
     fn drop(&mut self) {
-        // The last server clone can be dropped by an async connection task.
         if let Some(Ok(runtime)) = self.0.take() {
             runtime.shutdown_background();
         }
     }
 }
 
-/// Build the per-connection hyper server with HTTP/1 half-close support.
-///
-/// Many RedDB HTTP clients (and the e2e tests) send a request, then
-/// `shutdown(Write)` their socket while waiting for the response — the
-/// classic `Connection: close` request/response pattern the retired
-/// thread-per-connection loop served fine. hyper defaults to aborting a
-/// connection with "closed before message completed" the moment it sees
-/// EOF on the read half, so `half_close(true)` is required to let the
-/// server finish writing the response after the client closes its write
-/// side.
 fn connection_builder() -> AutoConnBuilder<TokioExecutor> {
     let mut builder = AutoConnBuilder::new(TokioExecutor::new());
-    // hyper's own timeouts are inert unless a timer is installed, so
-    // `header_read_timeout` below only takes effect with this line present.
-    // Without it a client could open a connection and never send a request
-    // line, holding the socket (and, on the TLS listener, a handshake slot)
-    // for as long as it liked.
     builder.http1().half_close(true).timer(TokioTimer::new());
     builder
         .http1()
@@ -139,27 +83,15 @@ fn connection_builder() -> AutoConnBuilder<TokioExecutor> {
     builder
 }
 
-/// How long a connection may take to send its complete request head.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long the TLS handshake may take before the connection is dropped.
-/// The handshake runs before any request exists, so it is not covered by the
-/// per-request handler deadline or by the in-flight caps.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// HTTP/2 keepalive ping cadence and the grace period for a reply. Without
-/// these a half-open connection is only reclaimed by the OS.
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Per-connection HTTP/2 stream ceiling. Bounds how much concurrent work a
-/// single connection can open before the in-flight caps see it.
 const MAX_CONCURRENT_HTTP2_STREAMS: u32 = 256;
 
-/// Cancels a buffered engine call if its async request future disappears before
-/// observing the blocking worker's completion. Hyper may drop that future when
-/// the client disconnects, so relying only on the handler timeout would strand
-/// the worker and its admission permits without degrading readiness.
 struct BufferedExecutionCancellation {
     cancellation: crate::runtime::query_budget::RequestCancellation,
     ticket: Option<Arc<crate::runtime::execution_watchdog::ExecutionTicket>>,
@@ -216,19 +148,12 @@ impl Drop for BufferedExecutionCancellation {
     }
 }
 
-/// State threaded into the axum fallback handler. Carries a cheap clone of
-/// the server plus which transport this listener represents (so reject /
-/// duration metrics land in the right bucket).
 #[derive(Clone)]
 pub(super) struct EdgeState {
     pub(super) server: Arc<RedDBServer>,
     pub(super) transport: HttpTransport,
 }
 
-/// axum catch-all: every method + path funnels through the existing
-/// router. We deliberately do not declare per-route handlers — the
-/// canonical routing table lives in [`RedDBServer::route`] and must stay
-/// the single source of truth.
 async fn edge_fallback(State(state): State<EdgeState>, req: axum::extract::Request) -> Response {
     let response = state.server.handle_edge_request(req, state.transport).await;
     state
@@ -239,13 +164,6 @@ async fn edge_fallback(State(state): State<EdgeState>, req: axum::extract::Reque
 }
 
 impl RedDBServer {
-    /// Build the axum router for one listener surface.
-    ///
-    /// The RedWire-over-WSS upgrade route (`/redwire`, issue #935, ADR
-    /// 0036) is mounted **only** when an `Origin` allowlist is configured
-    /// — default-deny. The handler itself additionally rejects the
-    /// upgrade on a non-TLS edge, so even if mounted on the clear-text
-    /// listener it will not run a session over `ws://`.
     fn build_edge_router(&self, transport: HttpTransport) -> axum::Router {
         let mut router = axum::Router::new().fallback(edge_fallback);
         if !self.websocket_allowed_origins().is_empty() {
@@ -260,17 +178,10 @@ impl RedDBServer {
         })
     }
 
-    /// Disable Nagle's algorithm on accepted HTTP/HTTPS sockets so small
-    /// responses never stall behind Linux's 40 ms delayed-ACK floor (matching
-    /// gRPC, RedWire, and Postgres listeners).
     fn configure_edge_tcp_stream(stream: &tokio::net::TcpStream) {
         let _ = stream.set_nodelay(true);
     }
 
-    /// Serve the async HTTP edge on an already-bound tokio listener until
-    /// the listener errors fatally. One cheap tokio task per accepted
-    /// connection; hyper owns keep-alive so an idle connection is a parked
-    /// future, not a thread.
     pub(crate) async fn serve_edge(
         self,
         listener: tokio::net::TcpListener,
@@ -283,8 +194,6 @@ impl RedDBServer {
             let (stream, peer) = match listener.accept().await {
                 Ok(pair) => pair,
                 Err(err) => {
-                    // Transient per-accept errors (e.g. EMFILE) should not
-                    // tear the whole listener down; log and keep serving.
                     tracing::warn!(target: "reddb::http", error = %err, "accept failed");
                     continue;
                 }
@@ -303,8 +212,6 @@ impl RedDBServer {
         }
     }
 
-    /// TLS variant of [`Self::serve_edge`]. Terminates rustls per
-    /// connection on the tokio runtime, then serves the same router.
     pub(crate) async fn serve_edge_tls(
         self,
         listener: tokio::net::TcpListener,
@@ -359,19 +266,12 @@ impl RedDBServer {
                         return;
                     }
                 };
-                // A peer that opens a socket and then stalls mid-handshake
-                // used to pin this task forever: `accept` has no deadline of
-                // its own, and nothing downstream had started yet, so no
-                // request timeout or in-flight cap applied.
                 let accepted =
                     tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
-                // Release pre-auth slot immediately after handshake completes;
-                // never hold it across keep-alive requests on the TLS stream.
                 drop(pre_auth_permit);
                 match accepted {
                     Ok(Ok(tls_stream)) => {
                         let io = TokioIo::new(tls_stream);
-                        // Hand the live TLS stream to axum after a successful /redwire upgrade.
                         if let Err(err) = connection_builder()
                             .serve_connection_with_upgrades(io, service)
                             .await
@@ -396,8 +296,6 @@ impl RedDBServer {
         }
     }
 
-    /// Adapt a std listener (as the CLI and tests hand us) into a tokio
-    /// listener and serve the clear-text edge.
     pub(crate) async fn serve_edge_on_std(
         self,
         listener: std::net::TcpListener,
@@ -408,7 +306,6 @@ impl RedDBServer {
         self.serve_edge(listener, transport).await
     }
 
-    /// Adapt a std listener and serve the TLS edge.
     pub(crate) async fn serve_edge_tls_on_std(
         self,
         listener: std::net::TcpListener,
@@ -420,9 +317,6 @@ impl RedDBServer {
         self.serve_edge_tls(listener, acceptor, transport).await
     }
 
-    /// Serve a single accepted connection to completion (used by
-    /// `serve_one_on`). The connection may carry multiple keep-alive
-    /// requests; it returns when the peer closes.
     pub(crate) async fn serve_edge_one(self, stream: tokio::net::TcpStream) {
         Self::configure_edge_tcp_stream(&stream);
         let _connection = self
@@ -441,10 +335,6 @@ impl RedDBServer {
         }
     }
 
-    /// Per-request entry: parse → admit → dispatch (buffered or
-    /// streaming) → record duration. Mirrors the cross-cutting concerns
-    /// the old `handle_connection` thread carried (limiter, handler
-    /// deadline, metrics), minus the per-connection OS thread.
     async fn handle_edge_request(
         self: &Arc<Self>,
         req: axum::extract::Request,
@@ -458,24 +348,6 @@ impl RedDBServer {
         };
 
         let is_health_request = uses_health_capacity(&request);
-
-        // Admission control is now per in-flight request, not per
-        // connection: an idle keep-alive connection holds no slot, so the
-        // cap no longer bounds connection count (issue #931 / AC #4).
-        //
-        // Exact GET health probes use a separate bounded reserve so query
-        // saturation cannot evict a healthy process from its EndpointSlice.
-        // Every other request passes through two gates, in order:
-        //   1. Global query cap — bounds normal in-flight work (async
-        //      backpressure). Exhaustion is a server-wide 503 for normal
-        //      callers.
-        //   2. Per-principal cap (issue #934) — bounds any *single*
-        //      caller's share so one abusive principal can't drain the
-        //      global cap and starve the rest. Over-cap is a structured
-        //      429 carrying the principal's limit/current so it can back
-        //      off precisely. Checked second: there is no point telling a
-        //      caller "you're over your share" when the server has no room
-        //      for anyone.
         let limiter = if is_health_request {
             &self.health_limiter
         } else {
@@ -502,8 +374,6 @@ impl RedDBServer {
             match self.principal_limiter.try_acquire(&principal) {
                 Ok(principal_permit) => Some(principal_permit),
                 Err(err) => {
-                    // Drop the global permit before returning so the slot this
-                    // refused caller briefly held is freed immediately.
                     drop(permit);
                     self.http_metrics
                         .record_reject(transport, HttpRejectReason::PrincipalCapExhausted);
@@ -541,8 +411,6 @@ impl RedDBServer {
         response
     }
 
-    /// Buffered (non-streaming) path: run the synchronous router on the
-    /// blocking pool, bounded by the per-handler deadline.
     async fn serve_buffered_request(
         self: &Arc<Self>,
         request: HttpRequest,
@@ -558,15 +426,9 @@ impl RedDBServer {
             || request.path.starts_with("/admin/")
             || request.path.starts_with("/v1/_admin/");
         let is_login_request = super::handlers_auth::is_password_login_path(&request.path);
-
-        // Acquire pre-auth or transaction-grain admission permits *before*
-        // taking a blocking execution slot so queued callers wait cheaply on
-        // the async FIFO gate instead of pinning engine worker threads.
         let mut pre_auth_permit: Option<PreAuthPermit> = None;
         let mut txn_permit: Option<TransactionPermit> = None;
         if is_admin_bypass_request {
-            // Health probes and `/metrics` use the reserved admin bypass pool
-            // so saturated tenant queues never starve liveness or scraping.
             txn_permit = self
                 .execution_admission
                 .transaction_gate()
@@ -623,8 +485,6 @@ impl RedDBServer {
             ));
         }
         let worker_ticket = execution_ticket.clone();
-        // Also settle the ticket when the queued closure is discarded before
-        // entering the router (disconnect or an elapsed queue deadline).
         let completion = worker_ticket.as_ref().map(|ticket| ticket.completion());
         let cancellation = crate::runtime::query_budget::RequestCancellation::new();
         let worker_cancellation = cancellation.clone();
@@ -667,24 +527,11 @@ impl RedDBServer {
             let _execution_completion = completion;
             let _label_scope = worker_ticket.as_ref().map(|ticket| ticket.label_scope());
             let _cancellation_scope = worker_cancellation.install();
-            // Both the global and per-principal permits are held for the
-            // duration of the engine call and released when this closure
-            // returns — so the per-principal slot is occupied for exactly
-            // as long as the request is in flight.
             let _permit = permit;
             let _principal_permit = principal_permit;
             let _txn_permit = txn_permit;
             let _pre_auth_permit = pre_auth_permit;
             let _execution_permit = execution_permit;
-            // Test-only hook (shared with the retired sync path): a slow
-            // injection keeps the request in flight while it sleeps, so an
-            // integration test can saturate the per-principal cap with a
-            // handful of concurrent requests instead of racing real load.
-            // The atomic is 0 in production, so this is a single relaxed
-            // load on the hot path.
-            // Finite delays retain the legacy health-deadline test contract.
-            // Only the deterministic blocking gate stays query-scoped so a
-            // readiness probe can observe the stalled worker.
             if !is_health_request || !server.test_slow_inject_is_blocking_gate() {
                 server.apply_test_slow_inject();
             }
@@ -716,7 +563,6 @@ impl RedDBServer {
         };
         let (reply, join) = oneshot::channel();
         if let Some(pool) = pool {
-            // Keep nested async operations on the listener's I/O and timer drivers.
             let listener = tokio::runtime::Handle::current();
             let timeout = self.handler_timeout;
             let queued =
@@ -794,10 +640,6 @@ impl RedDBServer {
                     execution_cancellation.disarm();
                     return self.reject_buffered_queue(transport, true);
                 }
-                // Dropping the reply receiver does not stop running work.
-                // Signal the transport-neutral query budget so cooperative
-                // engine checkpoints unwind the worker and release both
-                // admission permits instead of leaving capacity stranded.
                 execution_cancellation.cancel_if_running();
                 self.http_metrics
                     .record_reject(transport, HttpRejectReason::HandlerTimeout);
@@ -870,13 +712,6 @@ impl RedDBServer {
         )
     }
 
-    /// Streaming path (NDJSON / SSE): the synchronous streaming handler
-    /// writes a complete raw HTTP/1.1 response into a [`StreamSink`] on
-    /// the blocking pool; the sink parses the head and de-frames the body
-    /// into an async stream that hyper re-frames onto the wire. A buffered
-    /// refusal (auth/quota/capacity/unsupported-statement) is detected by
-    /// its `Content-Length` framing and served as a non-streamed response,
-    /// preserving the existing wire contract.
     async fn serve_streaming_request(
         &self,
         request: HttpRequest,
@@ -959,16 +794,11 @@ impl RedDBServer {
         let (head_tx, head_rx) = oneshot::channel::<EdgeStreamResponse>();
         let server = self.clone();
         tokio::task::spawn_blocking(move || {
-            // Connection/principal permits cover the whole stream. The
-            // execution and transaction permits are released once engine work
-            // finishes, never across idle keep-alive sockets.
             let _permit = permit;
             let _principal_permit = principal_permit;
             let _txn_permit = txn_permit;
             let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
             let mut sink = StreamSink::new(head_tx);
-            // Errors here are connection-level (client gone / broken
-            // pipe); the sync handler already wrote what it could.
             let _ = server.try_route_streaming_with_execution_permit(
                 &request,
                 &mut sink,
@@ -978,26 +808,16 @@ impl RedDBServer {
         });
         match head_rx.await {
             Ok(response) => stream_response_to_axum(response),
-            // The producer dropped the head sender without emitting a
-            // complete response head — surface a 500 rather than hang.
             Err(_) => internal_error_response(),
         }
     }
 
-    /// Structured 429 emitted when a principal is over its per-principal
-    /// concurrent in-flight cap (issue #934). The body shape is built by
-    /// [`super::routing::principal_inflight_refusal_response`] — shared with
-    /// the stream-capacity refusal so clients branch on `error.code` — and
-    /// converted here, which applies the canonical CORS posture and any
-    /// guard-validated headers (the `Retry-After`).
     fn reject_principal_response(&self, err: &PrincipalCapExceeded) -> Response {
         let response =
             super::routing::principal_inflight_refusal_response(err, self.retry_after_secs);
         buffered_response_to_axum(response)
     }
 
-    /// Machine-actionable 503 emitted when a bounded request or execution
-    /// resource is exhausted. The legacy `error` string remains present.
     fn reject_capacity_response(
         &self,
         reason: OverloadReason,
@@ -1031,9 +851,6 @@ impl RedDBServer {
     }
 }
 
-/// Health capacity is intentionally narrow: only the exact, read-only
-/// endpoints used by process and Kubernetes probes bypass normal query
-/// admission. Prefix matches or write methods must never enter the reserve.
 fn uses_health_capacity(request: &HttpRequest) -> bool {
     request.method == "GET"
         && matches!(
@@ -1042,10 +859,6 @@ fn uses_health_capacity(request: &HttpRequest) -> bool {
         )
 }
 
-/// Convert an incoming axum request into the internal [`HttpRequest`] the
-/// router understands, enforcing the configured body cap (413 on
-/// overflow). Header names are lower-cased and values decoded lossily to
-/// match the legacy `HttpRequest::read_from` parser.
 async fn read_edge_request(
     req: axum::extract::Request,
     max_body_bytes: usize,
@@ -1178,8 +991,6 @@ fn ask_event_stream(
     response
 }
 
-/// Build a hyper response from a buffered [`HttpResponse`], applying the
-/// single CORS choke point plus any guard-validated `extra_headers`.
 pub(super) fn buffered_response_to_axum(response: HttpResponse) -> Response {
     let mut builder = Response::builder()
         .status(response.status)
@@ -1195,7 +1006,6 @@ pub(super) fn buffered_response_to_axum(response: HttpResponse) -> Response {
         .unwrap_or_else(|_| internal_error_response())
 }
 
-/// Build a hyper response from a parsed streaming/buffered edge response.
 fn stream_response_to_axum(response: EdgeStreamResponse) -> Response {
     match response {
         EdgeStreamResponse::Buffered {
@@ -1215,9 +1025,6 @@ fn stream_response_to_axum(response: EdgeStreamResponse) -> Response {
     }
 }
 
-/// Assemble a response from a status, a forwarded header set, and a body.
-/// The header set already excludes hop-by-hop headers (Connection,
-/// Transfer-Encoding, Content-Length) so hyper re-derives framing itself.
 fn build_response(status: u16, headers: Vec<(String, String)>, body: Body) -> Response {
     let mut builder = Response::builder().status(status);
     for (name, value) in headers {
@@ -1228,8 +1035,6 @@ fn build_response(status: u16, headers: Vec<(String, String)>, body: Body) -> Re
         .unwrap_or_else(|_| internal_error_response())
 }
 
-/// The request path as it may appear in logs: an API key being revoked is
-/// part of its path.
 fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
     const API_KEYS: &str = "/auth/api-keys/";
     match path.find(API_KEYS) {
@@ -1246,19 +1051,12 @@ fn internal_error_response() -> Response {
         .expect("static 500 response is well-formed")
 }
 
-/// Outcome the [`StreamSink`] hands back to the async edge once it has
-/// parsed the response head produced by the synchronous streaming handler.
 enum EdgeStreamResponse {
-    /// A `Content-Length`-framed response (refusal / error) collected in
-    /// full — served without chunking so a refusal stays a non-streaming
-    /// response.
     Buffered {
         status: u16,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     },
-    /// A chunked or close-delimited (SSE) response — head parsed, body
-    /// payloads streamed through the channel.
     Streaming {
         status: u16,
         headers: Vec<(String, String)>,
@@ -1266,40 +1064,26 @@ enum EdgeStreamResponse {
     },
 }
 
-/// How the synchronous handler framed its response body.
 enum BodyFraming {
-    /// `Transfer-Encoding: chunked` — de-chunk payloads and stream them.
     Chunked(ChunkDecoder),
-    /// No length framing (SSE, `Connection: close` delimited) — forward
-    /// raw bytes until the producer finishes.
     CloseDelimited,
 }
 
-/// Sink state machine. The synchronous streaming handlers write a complete
-/// raw HTTP/1.1 response (status line, headers, body) into this `Write`;
-/// the sink parses the head once, then routes the body either into a
-/// collected buffer (Content-Length) or an async stream (chunked / SSE).
 enum SinkState {
-    /// Accumulating the response head until `\r\n\r\n`.
     Head(Vec<u8>),
-    /// A `Content-Length` body being collected in full.
     Buffering {
         status: u16,
         headers: Vec<(String, String)>,
         remaining: usize,
         body: Vec<u8>,
     },
-    /// A streaming body being forwarded frame-by-frame.
     Streaming {
         sender: mpsc::Sender<Result<Bytes, io::Error>>,
         framing: BodyFraming,
     },
-    /// Terminal: response already dispatched, further writes ignored.
     Done,
 }
 
-/// A `std::io::Write` bridge from the synchronous streaming engine to the
-/// async hyper body. See [`SinkState`] for the protocol.
 struct StreamSink {
     head: Option<oneshot::Sender<EdgeStreamResponse>>,
     state: SinkState,
@@ -1313,10 +1097,7 @@ impl StreamSink {
         }
     }
 
-    /// Drive the state machine with a fresh slice of producer bytes.
     fn consume(&mut self, data: &[u8]) -> io::Result<()> {
-        // Head phase is handled first so the borrow of `self.state` is
-        // released before we transition and recurse into the body phase.
         let (head_bytes, leftover) = match &mut self.state {
             SinkState::Head(buffer) => {
                 buffer.extend_from_slice(data);
@@ -1331,7 +1112,6 @@ impl StreamSink {
         self.consume_body(&leftover)
     }
 
-    /// Parse the response head and pick the body strategy.
     fn begin_body(&mut self, head_bytes: &[u8]) -> io::Result<()> {
         let (status, headers, framing) = parse_response_head(head_bytes)?;
         match framing {
@@ -1385,7 +1165,6 @@ impl StreamSink {
         Ok(())
     }
 
-    /// Feed body bytes according to the active state.
     fn consume_body(&mut self, data: &[u8]) -> io::Result<()> {
         match std::mem::replace(&mut self.state, SinkState::Done) {
             SinkState::Buffering {
@@ -1405,7 +1184,6 @@ impl StreamSink {
                             body,
                         });
                     }
-                    // state remains Done
                 } else {
                     self.state = SinkState::Buffering {
                         status,
@@ -1424,14 +1202,9 @@ impl StreamSink {
                 if result.is_ok() {
                     self.state = SinkState::Streaming { sender, framing };
                 }
-                // On error the state stays Done so subsequent writes are
-                // dropped; the broken-pipe error returned here unwinds the
-                // synchronous handler.
                 result
             }
             SinkState::Head(buffer) => {
-                // Reached only if begin_body left us in Head (it never
-                // does); restore and wait for more bytes.
                 self.state = SinkState::Head(buffer);
                 Ok(())
             }
@@ -1439,9 +1212,6 @@ impl StreamSink {
         }
     }
 
-    /// Called once the synchronous handler returns. Flushes a partially
-    /// collected Content-Length body and drops the streaming sender so the
-    /// async body terminates cleanly.
     fn finish(mut self) {
         if let SinkState::Buffering {
             status,
@@ -1458,9 +1228,6 @@ impl StreamSink {
                 });
             }
         }
-        // Any remaining streaming sender / unsent head drops here: the
-        // receiver observes end-of-stream, or (for an unsent head) the
-        // oneshot resolves to Err → the edge returns a 500.
     }
 }
 
@@ -1475,7 +1242,6 @@ impl Write for StreamSink {
     }
 }
 
-/// Forward body bytes for a streaming response.
 fn forward_stream(
     sender: &mpsc::Sender<Result<Bytes, io::Error>>,
     framing: &mut BodyFraming,
@@ -1505,18 +1271,12 @@ fn send_frame(sender: &mpsc::Sender<Result<Bytes, io::Error>>, frame: Bytes) -> 
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "streaming client disconnected"))
 }
 
-/// Framing of a parsed response head.
 enum HeadFraming {
     ContentLength(usize),
     Chunked,
     CloseDelimited,
 }
 
-/// Parse a raw HTTP/1.1 response head (status line + headers, without the
-/// trailing `\r\n\r\n`). Hop-by-hop headers (`Connection`,
-/// `Transfer-Encoding`, `Content-Length`) are stripped from the forwarded
-/// set — hyper re-derives framing — while their values drive the framing
-/// decision returned alongside.
 fn parse_response_head(head: &[u8]) -> io::Result<(u16, Vec<(String, String)>, HeadFraming)> {
     let text = String::from_utf8_lossy(head);
     let mut lines = text.split("\r\n");
@@ -1563,12 +1323,6 @@ fn parse_response_head(head: &[u8]) -> io::Result<(u16, Vec<(String, String)>, H
     Ok((status, headers, framing))
 }
 
-/// Incremental HTTP/1.1 chunked-transfer decoder. The producer writes
-/// well-formed chunks (`<hex>\r\n<payload>\r\n` … `0\r\n\r\n`) but
-/// `Write` boundaries are arbitrary, so the decoder tolerates a chunk
-/// split across any number of `write` calls. Each complete chunk payload
-/// is emitted as one [`Bytes`] frame, preserving the producer's flush
-/// boundaries (one engine flush → one wire chunk downstream).
 struct ChunkDecoder {
     state: ChunkState,
     size_line: Vec<u8>,
@@ -1643,9 +1397,6 @@ impl ChunkDecoder {
     }
 }
 
-/// Build a multi-threaded tokio runtime for the primary HTTP listener.
-/// The engine work runs on the shared `spawn_blocking` pool, so the edge
-/// itself wants only enough workers to drive I/O.
 pub(crate) fn build_edge_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(STATEMENT_STACK_BYTES)
@@ -1653,26 +1404,16 @@ pub(crate) fn build_edge_runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-/// Build a lighter runtime for background / secondary listeners (admin /
-/// metrics ports, the dual-server HTTP side, and test servers). A bounded
-/// worker count keeps the thread footprint small when many listeners run
-/// in one process; the synchronous engine still parallelises through
-/// `spawn_blocking`.
 pub(crate) fn build_background_edge_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(STATEMENT_STACK_BYTES)
         .worker_threads(2)
-        // Buffered workers wake response tasks through the global queue.
-        // Check it regularly even when both local queues stay busy, and
-        // service sockets and deadlines between bursts of replies.
         .global_queue_interval(8)
         .event_interval(32)
         .enable_all()
         .build()
 }
 
-/// Convenience: convert an `Arc<rustls::ServerConfig>` into the tokio-rustls
-/// acceptor the edge serves with.
 pub(crate) fn tls_acceptor(config: Arc<rustls::ServerConfig>) -> tokio_rustls::TlsAcceptor {
     tokio_rustls::TlsAcceptor::from(config)
 }
@@ -1699,7 +1440,6 @@ mod tests {
         use std::sync::mpsc;
 
         let runtime = build_background_edge_runtime().unwrap();
-        // Keep one of the two I/O workers occupied so it cannot steal local work.
         let (started, occupied) = mpsc::channel();
         let (release, hold) = mpsc::channel::<()>();
         runtime.spawn(async move {
@@ -1718,9 +1458,6 @@ mod tests {
             seen.load(Ordering::Relaxed)
         });
         listening.recv().unwrap();
-
-        // The only free worker has now polled the receiver. Fill its local queue
-        // before notifying it from outside the runtime, as a buffered worker does.
         let (filled, queued) = mpsc::channel();
         let (resume, paused) = mpsc::channel::<()>();
         runtime.spawn(async move {
@@ -1738,7 +1475,6 @@ mod tests {
         resume.send(()).unwrap();
         let ahead = runtime.block_on(receiver).unwrap();
         release.send(()).unwrap();
-        // Allow two global checks, independent of the worker's starting tick.
         assert!(ahead < 16, "{ahead} local tasks ran before the reply");
     }
 
@@ -1800,8 +1536,6 @@ mod tests {
         let mut first = std::pin::pin!(server.handle_edge_request(request, HttpTransport::Http));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(first.as_mut().poll(&mut cx).is_pending());
-        // PostgreSQL tries immediate admission. RedWire and gRPC wait on
-        // this same runtime gate. Neither may bypass the buffered request.
         let peer = server.runtime.execution_admission();
         assert_eq!((peer.active(), peer.queued()), (0, 1));
         assert!(peer.try_acquire_classified(false).is_none());
@@ -1871,7 +1605,6 @@ mod tests {
         for task in burst {
             assert!(ids.contains(&task.await.expect("burst reply")));
         }
-        // The last owner can also be an async connection task.
         drop(pool);
     }
 
@@ -1974,7 +1707,6 @@ mod tests {
                     .method("POST")
                     .uri(path)
                     .header("content-type", "application/json")
-                    // A client-supplied claim must not stand in for the socket peer.
                     .header("login-peer", "127.0.0.1");
                 if forwarded {
                     request = request.header("x-forwarded-for", "203.0.113.9");
@@ -2008,12 +1740,8 @@ mod tests {
             ..crate::auth::AuthConfig::default()
         }));
         let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE b172 (id INT, note TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO b172 (id, note) VALUES (1, 'canary')")
-            .expect("row");
+        runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
+        runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
         auth.create_user("alice", "secret", crate::auth::Role::Write)
             .expect("user");
         auth.put_policy(
@@ -2034,8 +1762,6 @@ mod tests {
         runtime.set_auth_store(Arc::clone(&auth));
         let token = auth.authenticate("alice", "secret").expect("login").token;
         let server = Arc::new(RedDBServer::new(runtime).with_auth(auth));
-        // The allowed address reads first, so a shared cached result would
-        // reach the refused one.
         for accept in ["application/json", "application/x-ndjson"] {
             for (peer, forged, allowed) in [
                 (Some("127.0.0.1"), "127.0.0.2", true),
@@ -2297,7 +2023,6 @@ mod tests {
     fn chunk_decoder_emits_one_frame_per_chunk() {
         let mut decoder = ChunkDecoder::new();
         let mut frames = Vec::new();
-        // "a\r\n{\"row\":1}\n\r\n" = 0xa (10) byte payload.
         decoder.feed(b"a\r\n{\"row\":1}\n\r\n", &mut frames);
         decoder.feed(b"3\r\nend\r\n0\r\n\r\n", &mut frames);
         let decoded: Vec<String> = frames
@@ -2314,7 +2039,6 @@ mod tests {
     fn chunk_decoder_tolerates_split_writes() {
         let mut decoder = ChunkDecoder::new();
         let mut frames = Vec::new();
-        // Same two chunks as above, but fed one byte at a time.
         let raw = b"a\r\n{\"row\":1}\n\r\n3\r\nend\r\n0\r\n\r\n";
         for byte in raw {
             decoder.feed(&[*byte], &mut frames);
@@ -2335,7 +2059,6 @@ mod tests {
         let (status, headers, framing) = parse_response_head(head).expect("parse");
         assert_eq!(status, 200);
         assert!(matches!(framing, HeadFraming::Chunked));
-        // Connection + Transfer-Encoding stripped; CORS + Content-Type kept.
         assert!(headers
             .iter()
             .any(|(n, v)| n == "Content-Type" && v == "application/x-ndjson"));
@@ -2354,7 +2077,6 @@ mod tests {
     async fn sink_routes_content_length_refusal_as_buffered() {
         let (tx, rx) = oneshot::channel();
         let mut sink = StreamSink::new(tx);
-        // A typical refusal: HttpResponse::to_http_bytes output shape.
         let body = b"{\"ok\":false,\"code\":\"x\"}";
         let head = format!(
             "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2381,9 +2103,6 @@ mod tests {
     #[tokio::test]
     async fn sink_streams_chunked_body_frames() {
         let (tx, rx) = oneshot::channel();
-        // The sink uses `blocking_send`, which panics inside a tokio
-        // worker — in production it runs on the `spawn_blocking` pool, so
-        // drive it from a plain std thread here.
         let writer = std::thread::spawn(move || {
             let mut sink = StreamSink::new(tx);
             let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
@@ -2467,7 +2186,6 @@ mod tests {
         let server = Arc::new(RedDBServer::new(
             crate::runtime::RedDBRuntime::in_memory().unwrap(),
         ));
-        // Ensure clean enabled state even if caller shell had env set.
         server.runtime.set_execution_admission_gate_disabled(false);
 
         let query_req = || {
@@ -2485,9 +2203,6 @@ mod tests {
                 .body(Body::empty())
                 .unwrap()
         };
-
-        // 1. Live HTTP POST /query passes through TransactionAdmissionGate and
-        //    releases its permit immediately upon completion (zero idle leak).
         let resp = server
             .handle_edge_request(query_req(), HttpTransport::Http)
             .await;
@@ -2513,7 +2228,6 @@ mod tests {
             parse_prom_u64(&metrics_text, "reddb_admission_txn_admitted_total") >= 1,
             "live HTTP /query must increment reddb_admission_txn_admitted_total"
         );
-        // Zero permit held once request finishes.
         assert_eq!(
             server
                 .execution_admission
@@ -2522,11 +2236,6 @@ mod tests {
                 .active,
             0
         );
-
-        // 2. Low cap saturation (active_max=1, queued_max=0, admin_reserve=2):
-        //    hold the single tenant permit -> POST /query sheds with 503
-        //    `transaction_queue_full`, while GET /health and GET /metrics still
-        //    succeed via reserved admin bypass!
         server.runtime.configure_transaction_admission(1, 0, 2);
         let held_tenant = server
             .execution_admission
@@ -2588,10 +2297,6 @@ mod tests {
             parse_prom_u64(&sat_metrics_text, "reddb_admission_txn_rejected_total") >= 1,
             "saturated POST /query must increment reddb_admission_txn_rejected_total"
         );
-
-        // 3. Rollback switch bypass (`REDDB_DISABLE_EXECUTION_ADMISSION_GATE=1`):
-        //    even while the single tenant permit is still held, POST /query
-        //    bypasses the gate cleanly and `/metrics` reports gate_enabled=0.
         let before_admitted = server
             .execution_admission
             .transaction_gate()

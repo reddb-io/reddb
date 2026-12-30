@@ -12,8 +12,6 @@ pub(super) fn declared_type_oid(name: &str) -> Option<u32> {
     }
 }
 
-/// Describe untyped placeholders only where the parsed statement determines a
-/// type. Client-supplied OIDs and explicit casts take precedence.
 pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: &mut [u32]) {
     if let QueryExpr::Join(join) = shape {
         for index in [join.limit_param, join.offset_param].into_iter().flatten() {
@@ -25,8 +23,6 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
         }
         return;
     }
-    // CAST($1 AS type) still has its SQL type after parsing, including in
-    // VALUES relations underneath INSERT SELECT.
     reddb_engine::query::parameters::visit_query_expr(shape, &mut |expr| {
         if let Expr::Cast { inner, target, .. } = expr {
             if let Expr::Parameter { index, .. } = inner.as_ref() {
@@ -66,11 +62,9 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
         ),
         _ => return,
     };
-    // Metadata is obtained under the same identity as statement execution.
     if runtime.check_query_privilege(shape).is_err() {
         return;
     }
-    // The prepared registry sized the slots from this same AST.
     reddb_engine::query::parameters::visit_query_expr(shape, &mut |expr| {
         if let Expr::Subquery { query, .. } = expr {
             infer_param_oids(runtime, &query.query, oids);
@@ -109,7 +103,6 @@ pub(super) fn infer_param_oids(runtime: &RedDBRuntime, shape: &QueryExpr, oids: 
                 return;
             };
             if array {
-                // PostgreSQL resolves varchar equality through its text operator.
                 if oid == PgOid::Varchar.as_u32() {
                     oid = PgOid::Text.as_u32();
                 }
@@ -301,15 +294,12 @@ fn infer_comparisons(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RedDBOptions;
     use reddb_rql::modes::parse_multi;
 
     #[test]
     fn describe_single_table_parameters_preserves_declared_types() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        runtime
-            .execute_query("CREATE TABLE p (id INT, label TEXT)")
-            .unwrap();
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        runtime.exec("CREATE TABLE p (id INT, label TEXT)");
         let shape = parse_multi("UPDATE p SET label = $1 WHERE id = $2").unwrap();
         let mut oids = [0, 0];
         infer_param_oids(&runtime, &shape, &mut oids);

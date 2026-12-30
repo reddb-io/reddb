@@ -1,8 +1,3 @@
-//! Deterministic orthogonal rotation for TurboQuant.
-//!
-//! MIT notice: clean-room RedDB implementation for the turbovec-compatible
-//! TurboQuant surface; no upstream turbovec source is copied.
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct RotationMatrix {
     dim: usize,

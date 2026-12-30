@@ -1,29 +1,3 @@
-//! Offline, reversible migration between the sidecar-backed pager layout and
-//! the zoned `.rdb` (ADR 0038 §4 phase 1).
-//!
-//! A legacy store keeps its page-0 database header in a `rdb-hdr` sidecar and
-//! its manifest page in a `rdb-meta` sidecar, each a whole-page shadow written
-//! before the in-file copy. The zoned form retires both: page 0 becomes a
-//! superblock ping-pong pair, and page 1 plus its overflow chain is the
-//! internal manifest, rooted by the superblock.
-//!
-//! Per the house no-backcompat posture the engine never reads the old form —
-//! [`crate::storage::engine::pager::Pager::open`] refuses it and names this
-//! module. Conversion is an explicit, offline step, modelled on the reversible
-//! document-body migration ([`crate::document_migration`]):
-//!
-//! 1. Copy the data file to a retained `<data>.pre-migration` rollback point.
-//! 2. Rebuild page 0's two superblock slots from the authoritative header —
-//!    preferring the in-file page 0 and falling back to the `rdb-hdr` shadow
-//!    when page 0 is the torn one (that is what the shadow was for).
-//! 3. Restore page 1 from the `rdb-meta` shadow if the in-file copy fails its
-//!    checksum, then fsync.
-//! 4. Only once the file is durable, unlink the sidecars.
-//!
-//! Every step before the unlink leaves the source readable by the *old* engine,
-//! and [`revert_to_sidecars`] walks it back. Nothing here touches the live
-//! filename contract: the retired names come from `reddb_file::layout::retired`.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -35,41 +9,24 @@ const SLOT_SIZE: usize = reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE;
 const ZONE_SIZE: usize = reddb_file::PAGED_SUPERBLOCK_ZONE_SIZE;
 const SUPERBLOCK_TRAILER_OFFSET: usize = reddb_file::PAGED_SUPERBLOCK_TRAILER_OFFSET;
 
-/// Suffix for the retained pre-migration data file (the rollback point).
 const BACKUP_SUFFIX: &str = "pre-migration";
 
-/// What a migration did, so the caller can log or assert it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoneMigrationReport {
-    /// The data file that now carries the zoned layout.
     pub data_path: PathBuf,
-    /// Retained copy of the pre-migration data file.
     pub backup_path: PathBuf,
-    /// Retired sidecars removed by the migration, in the order they were found.
     pub removed_sidecars: Vec<PathBuf>,
-    /// `true` when page 0 was torn and the `rdb-hdr` shadow supplied the header.
     pub header_recovered_from_shadow: bool,
-    /// `true` when page 1 was torn and the `rdb-meta` shadow supplied the
-    /// manifest page.
     pub manifest_recovered_from_shadow: bool,
 }
 
 #[derive(Debug)]
 pub enum ZoneMigrationError {
-    /// The data file does not exist.
     MissingStore(PathBuf),
-    /// No retired sidecar is present, so there is nothing to migrate.
     NotALegacyStore(PathBuf),
-    /// The store is already zoned (a valid superblock zone is present).
     AlreadyZoned(PathBuf),
-    /// No usable database header survives in page 0 or the `rdb-hdr` shadow.
     HeaderUnrecoverable(PathBuf),
-    /// This tool cannot relocate pages from the pre-phase-3 layout.
-    PrePhase3Unsupported {
-        path: PathBuf,
-        version: u32,
-    },
-    /// A legacy DWB sidecar needs recovery before the layout can be changed.
+    PrePhase3Unsupported { path: PathBuf, version: u32 },
     LegacyDwbUnsupported(PathBuf),
     Io(std::io::Error),
 }
@@ -126,7 +83,6 @@ impl From<std::io::Error> for ZoneMigrationError {
 
 type Result<T> = std::result::Result<T, ZoneMigrationError>;
 
-/// The retained rollback point for `data_path`.
 pub fn backup_path_for(data_path: &Path) -> PathBuf {
     let mut path = data_path.as_os_str().to_os_string();
     path.push(".");
@@ -134,12 +90,6 @@ pub fn backup_path_for(data_path: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Convert a legacy sidecar-backed store at `data_path` into the zoned form.
-///
-/// The store must be closed. On success the data file carries a superblock
-/// ping-pong pair, the retired sidecars are gone, and the pre-migration file is
-/// retained at [`ZoneMigrationReport::backup_path`]. On any failure before the
-/// sidecars are unlinked the source store is left exactly as it was.
 pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
     if !data_path.exists() {
         return Err(ZoneMigrationError::MissingStore(data_path.to_path_buf()));
@@ -147,8 +97,6 @@ pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
     let dwb = retired::first_present_phase3_dwb_sidecar(data_path);
     let sidecars = present_sidecars(data_path);
     if sidecars.is_empty() {
-        // A partial earlier migration may have removed the phase-1
-        // sidecars while leaving the DWB behind.
         if let Some(sidecar) = dwb {
             return Err(ZoneMigrationError::LegacyDwbUnsupported(sidecar));
         }
@@ -159,8 +107,6 @@ pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
     }
 
     let page_zero = read_page(data_path, 0)?;
-    // Page 0 is authoritative unless it is the torn one — which is exactly the
-    // case the `rdb-hdr` shadow existed to cover.
     let (header_image, header_recovered_from_shadow) =
         if reddb_file::database_header_magic_matches(&page_zero) {
             (page_zero, false)
@@ -170,11 +116,6 @@ pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
                 .ok_or_else(|| ZoneMigrationError::HeaderUnrecoverable(data_path.to_path_buf()))?;
             (shadow, true)
         };
-
-    // Phase 1 only moves header/manifest shadows. A pre-phase-3 file can
-    // contain live pages in the future DWB zone, and a sidecar may contain
-    // recovery state. Neither can safely be retired by this conversion.
-    // Check before creating a backup or mutating any source file.
     let header = reddb_file::decode_database_header(&header_image)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     if header.version < reddb_file::PAGE_DWB_ZONE_FILE_VERSION {
@@ -190,9 +131,6 @@ pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
     create_rollback_copy(data_path, &backup_path)?;
 
     let manifest_recovered_from_shadow = restore_manifest_page_if_torn(data_path)?;
-
-    // Seed both superblock copies so the ping-pong invariant holds from the
-    // migrated store's very first update.
     let mut slot = [0u8; SLOT_SIZE];
     slot.copy_from_slice(&header_image[..SLOT_SIZE]);
     let mut file = OpenOptions::new().read(true).write(true).open(data_path)?;
@@ -203,9 +141,6 @@ pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
     }
     file.sync_all()?;
     drop(file);
-
-    // The file is durable in its zoned form; only now is it safe to drop the
-    // sidecars. A crash before this point leaves a store the old engine reads.
     for sidecar in &sidecars {
         fs::remove_file(sidecar)?;
     }
@@ -219,8 +154,6 @@ pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
     })
 }
 
-/// Create a durable rollback point without replacing an earlier attempt.
-/// A failed copy is retained so a retry cannot silently overwrite it.
 fn create_rollback_copy(data_path: &Path, backup_path: &Path) -> std::io::Result<()> {
     let mut source = File::open(data_path)?;
     let mut options = OpenOptions::new();
@@ -244,15 +177,6 @@ fn create_rollback_copy(data_path: &Path, backup_path: &Path) -> std::io::Result
     Ok(())
 }
 
-/// Walk a migration back: rebuild page 0 as a plain checksummed header page and
-/// re-create the retired sidecars beside it.
-///
-/// This is a true inverse of [`migrate_to_zoned`], not a backup restore, so a
-/// store that still uses legacy reader capabilities reverts to a coherent
-/// legacy store after writes. New publication capabilities are refused before
-/// any source or rollback file is changed. The retained `.pre-migration` file is
-/// dropped last: once the legacy shape is durable it has nothing left to roll
-/// back to.
 pub fn revert_to_sidecars(data_path: &Path) -> Result<ZoneMigrationReport> {
     if !data_path.exists() {
         return Err(ZoneMigrationError::MissingStore(data_path.to_path_buf()));
@@ -260,14 +184,8 @@ pub fn revert_to_sidecars(data_path: &Path) -> Result<ZoneMigrationReport> {
 
     let image = newest_superblock_image(data_path)?
         .ok_or_else(|| ZoneMigrationError::HeaderUnrecoverable(data_path.to_path_buf()))?;
-
-    // This inverse restores the legacy fixed manifest and recovery protocol.
-    // Validate that contract before stripping either independently sealed slot.
     reddb_file::decode_database_header(&image)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-
-    // Strip the slot trailer and restore the whole-page checksum: this is
-    // byte-for-byte the page 0 the sidecar-era pager wrote.
     let mut header_page = [0u8; PAGE_SIZE];
     header_page[..SLOT_SIZE].copy_from_slice(&image);
     header_page[SUPERBLOCK_TRAILER_OFFSET..SLOT_SIZE].fill(0);
@@ -305,8 +223,6 @@ pub fn revert_to_sidecars(data_path: &Path) -> Result<ZoneMigrationReport> {
     })
 }
 
-/// The newest valid superblock slot image, or `None` when the zone is absent
-/// or unrecoverable.
 fn newest_superblock_image(data_path: &Path) -> Result<Option<[u8; SLOT_SIZE]>> {
     let zone = read_superblock_zone(data_path)?;
     let Some(selection) = reddb_file::select_paged_superblock(&zone) else {
@@ -343,8 +259,6 @@ fn has_valid_superblock_zone(data_path: &Path) -> Result<bool> {
     Ok(reddb_file::select_paged_superblock(&zone).is_some())
 }
 
-/// Overwrite page 1 from the `rdb-meta` shadow when the in-file page fails its
-/// checksum. Returns whether the shadow was used.
 fn restore_manifest_page_if_torn(data_path: &Path) -> Result<bool> {
     let page_one = read_page(data_path, 1)?;
     if page_checksum_valid(&page_one) {
@@ -362,9 +276,6 @@ fn restore_manifest_page_if_torn(data_path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Verify a page's own CRC the way the pager's `Page::verify_checksum` does:
-/// CRC over the page with the checksum field zeroed (streaming without cloning
-/// the full 16 KiB page).
 fn page_checksum_valid(page: &[u8; PAGE_SIZE]) -> bool {
     let stored = reddb_file::paged_page_checksum(page);
     let (header, tail) = reddb_file::paged_page_checksum_parts(page);
@@ -394,7 +305,6 @@ fn read_sidecar_page(path: &Path) -> Result<Option<[u8; PAGE_SIZE]>> {
     let mut page = [0u8; PAGE_SIZE];
     match file.read_exact(&mut page) {
         Ok(()) => Ok(Some(page)),
-        // A shadow shorter than a page is itself torn: it recovers nothing.
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
         Err(err) => Err(err.into()),
     }

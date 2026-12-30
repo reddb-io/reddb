@@ -31,7 +31,6 @@ pub fn lex_borrowed(sql: &str) {
 type Measure = fn(&str, &str, &str, &mut dyn FnMut(&str));
 
 pub fn for_each(measure: Measure) {
-    // The Windows main stack is too small for the debug INSERT parser.
     if cfg!(all(windows, debug_assertions)) {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
@@ -79,7 +78,6 @@ fn run_cases(measure: Measure) {
         ("wide32", wide.as_str()),
         ("insert100", batch.as_str()),
     ] {
-        // Validate the route and AST before measuring either binary.
         assert_eq!(detect_mode(sql), QueryMode::Sql, "{name}");
         let parsed = parse(sql).expect(name);
         assert_eq!(parsed.with_clause.is_some(), name == "cte", "{name}");
@@ -105,7 +103,6 @@ fn run_cases(measure: Measure) {
         measure(name, sql, "parse_multi", &mut |s| {
             black_box(parse_multi(s).expect("parse_multi"));
         });
-        // WITH is handled by parse. parse_frontend has no CTE prelude.
         if name != "cte" {
             assert!(
                 matches!(parse_frontend(sql), Ok(FrontendStatement::Sql(_))),

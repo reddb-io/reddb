@@ -1,4 +1,3 @@
-//! Native legacy scalar dispatch shared by server and WASM hosts.
 use super::geographic::resolve_two_geo_points;
 use super::numeric::{arith_binop, cast_value_to};
 use super::temporal::*;
@@ -8,9 +7,6 @@ use crate::query::unified::UnifiedRecord;
 use reddb_rql::ast::{Filter, Projection};
 use reddb_types::Value;
 
-/// Hosts supply Unix milliseconds, resolve arguments with their input policy, evaluate CASE conditions
-/// without database context, and retain scalar effects not owned by this module.
-/// Resolution stays lazy; None is distinct from an admitted SQL NULL.
 pub trait ScalarFunctionHost {
     fn current_unix_ms(&self) -> i64;
     fn resolve_argument(&self, argument: &Projection, source: &UnifiedRecord) -> Option<Value>;
@@ -29,7 +25,6 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
     args: &[Projection],
     source: &UnifiedRecord,
 ) -> Option<Value> {
-    // Preserve legacy case sensitivity and strip only the output alias suffix.
     let func_name = name.split(':').next().unwrap_or(name);
     let resolve_scalar_arg = |args: &[Projection], index: usize, source: &UnifiedRecord| {
         host.resolve_argument(args.get(index)?, source)
@@ -55,14 +50,6 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
             Some(Value::text(out))
         }
         "CASE" => {
-            // CASE WHEN cond THEN val ... ELSE val END is encoded as
-            //   Function("CASE", [Expression(cond1), val1,
-            //                      Expression(cond2), val2,
-            //                      ..., else_val?])
-            // Even-length args => no ELSE; odd-length => last arg is ELSE.
-            // Walk WHEN/THEN pairs left-to-right, short-circuit on first
-            // matching predicate. Fall through to ELSE (or Null) when no
-            // branch matches.
             let mut i = 0;
             while i + 1 < args.len() {
                 if let Projection::Expression(filter, _) = &args[i] {
@@ -81,11 +68,6 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
             Some(Value::Null)
         }
         "CAST" => {
-            // CAST(expr AS type) is parsed into Function("CAST", [inner, Column("TYPE:<name>")]).
-            // Resolve the source value, look up the target type by SQL name,
-            // and reuse the existing string→Value coerce path. On any
-            // failure (unknown type, coerce error) we emit Null so queries
-            // keep running — CAST is advisory, not a hard assertion.
             let src = resolve_scalar_arg(args, 0, source)?;
             let Some(Projection::Column(col)) = args.get(1) else {
                 return Some(Value::Null);
@@ -190,7 +172,6 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
                 .iter()
                 .map(|arg| {
                     host.resolve_argument(arg, source).or_else(|| match arg {
-                        // An outer join can leave a column absent from the runtime row.
                         Projection::Field(_, _) => Some(Value::Null),
                         Projection::Column(column) | Projection::Alias(column, _)
                             if !column.starts_with("LIT:") =>

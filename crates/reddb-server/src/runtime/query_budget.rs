@@ -1,6 +1,3 @@
-//! Cooperative query budgets and transport cancellation checkpoints. Blocking
-//! work without checkpoints is not preempted. DML observes cancellation while
-//! scanning and preparing, then defers it after durable publication begins.
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -27,10 +24,6 @@ thread_local! {
 }
 thread_local! { static DURABLE_PUBLICATION_DEPTH: Cell<u32> = const { Cell::new(0) }; }
 
-/// Cancellation shared by an asynchronous transport deadline and the
-/// synchronous query worker it spawned. The worker installs a scope before
-/// dispatch; materialized-read checkpoints then observe cancellation even
-/// when no operator duration limit was configured.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RequestCancellation {
     cancelled: Arc<AtomicBool>,
@@ -55,16 +48,11 @@ impl RequestCancellation {
     }
 }
 
-/// Thread-affine guard keeping the shared cancellation allocation installed in
-/// the worker's request context and restoring any enclosing context on drop.
 pub(crate) struct RequestCancellationScope {
     previous: Option<Arc<AtomicBool>>,
     _thread: PhantomData<Rc<()>>,
 }
 
-/// Defers cooperative cancellation after a mutation crosses its final durable
-/// publication boundary. Returning a timeout from inside a multi-chunk publish
-/// could otherwise expose only a prefix of the statement.
 pub(crate) struct DurablePublicationScope {
     _thread: PhantomData<Rc<()>>,
 }
@@ -82,9 +70,6 @@ impl Drop for DurablePublicationScope {
     }
 }
 
-/// Establish the last cancellation checkpoint before durable mutation work.
-/// Once this succeeds, callers must finish publication atomically even if the
-/// transport deadline fires while storage or index maintenance is in flight.
 pub(crate) fn begin_durable_publication() -> RedDBResult<DurablePublicationScope> {
     charge(0)?;
     DURABLE_PUBLICATION_DEPTH.with(|depth| {
@@ -189,12 +174,6 @@ pub(crate) fn active() -> bool {
     CURRENT.with(|slot| slot.get().is_some())
 }
 
-/// Lightweight, thread-safe snapshot of the active request cancellation flag
-/// and query duration deadline. Fast-path executors (parallel scans, radix
-/// aggregations, direct table joins) capture this once on entry and poll it
-/// periodically inside worker threads so transport cancellation (`CancelRequest`,
-/// HTTP disconnects) and `max_query_duration` are honored without disabling
-/// multi-core / cache-resident execution in server mode.
 #[derive(Clone)]
 pub(crate) struct QueryCancellationHandle {
     cancelled: Option<Arc<AtomicBool>>,
@@ -316,8 +295,6 @@ fn result_limit_error(maximum: u64) -> RedDBError {
     ))
 }
 
-/// Account rows individually before constructing a complete JSON envelope.
-/// This bounds serialization buffers, not every executor's intermediate heap.
 pub(super) fn check_result(
     limits: &ResourceLimits,
     result: &RuntimeQueryResult,
@@ -358,7 +335,6 @@ pub(super) fn check_result(
     Ok(())
 }
 
-// Transport-neutral core: presentation adds its own bounded descriptor/envelope.
 fn empty_payload(result: &RuntimeQueryResult) -> crate::json::Value {
     crate::json!({
         "query": result.query.clone(),
@@ -383,12 +359,8 @@ mod tests {
             },
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE budget_reads (id INTEGER)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO budget_reads (id) VALUES (1)")
-            .expect("row");
+        runtime.exec("CREATE TABLE budget_reads (id INTEGER)");
+        runtime.exec("INSERT INTO budget_reads (id) VALUES (1)");
         runtime.inner.query_budget_slots.store(1, Ordering::Relaxed);
         let sql = "SELECT id FROM budget_reads";
         assert!(matches!(
@@ -585,14 +557,10 @@ mod tests {
         use std::sync::mpsc;
 
         let runtime = super::super::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE cancellation_rows (id INTEGER, state TEXT)")
-            .expect("table");
-        runtime
-            .execute_query(
-                "INSERT INTO cancellation_rows (id, state) VALUES (1, 'original'), (2, 'original')",
-            )
-            .expect("rows");
+        runtime.exec("CREATE TABLE cancellation_rows (id INTEGER, state TEXT)");
+        runtime.exec(
+            "INSERT INTO cancellation_rows (id, state) VALUES (1, 'original'), (2, 'original')",
+        );
 
         let (candidate_send, candidate_receive) = mpsc::channel();
         let (resume_send, resume_receive) = mpsc::channel();
@@ -638,9 +606,7 @@ mod tests {
             );
         });
 
-        let result = runtime
-            .execute_query("SELECT state FROM cancellation_rows ORDER BY id")
-            .expect("read unchanged rows");
+        let result = runtime.exec("SELECT state FROM cancellation_rows ORDER BY id");
         assert_eq!(result.result.records.len(), 2);
         assert!(result
             .result
@@ -679,9 +645,7 @@ mod tests {
             crate::RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024),
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE cancellation_rows (id INTEGER)")
-            .expect("table");
+        runtime.exec("CREATE TABLE cancellation_rows (id INTEGER)");
         let count = super::super::impl_dml::UPDATE_APPLY_CHUNK_SIZE + 16;
         for batch in (0..count).collect::<Vec<_>>().chunks(512) {
             let values = batch
@@ -689,11 +653,9 @@ mod tests {
                 .map(|id| format!("({id})"))
                 .collect::<Vec<_>>()
                 .join(",");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO cancellation_rows (id) VALUES {values}"
-                ))
-                .expect("seed rows");
+            runtime.exec(&format!(
+                "INSERT INTO cancellation_rows (id) VALUES {values}"
+            ));
         }
 
         let cancellation = RequestCancellation::new();
@@ -712,9 +674,7 @@ mod tests {
 
         let result = {
             let _request = cancellation.install();
-            let result = runtime
-                .execute_query("DELETE FROM cancellation_rows")
-                .expect("durable publication must finish");
+            let result = runtime.exec("DELETE FROM cancellation_rows");
             assert!(
                 charge(0).is_err(),
                 "cancellation must resume after durable publication"
@@ -727,8 +687,7 @@ mod tests {
         );
         assert!(
             runtime
-                .execute_query("SELECT id FROM cancellation_rows")
-                .expect("read deleted rows")
+                .exec("SELECT id FROM cancellation_rows")
                 .result
                 .records
                 .is_empty(),
@@ -739,12 +698,8 @@ mod tests {
     #[test]
     fn request_deadline_after_durable_update_publication_finishes_maintenance() {
         let runtime = super::super::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE cancellation_rows (id INTEGER, state TEXT)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO cancellation_rows (id, state) VALUES (1, 'original')")
-            .expect("row");
+        runtime.exec("CREATE TABLE cancellation_rows (id INTEGER, state TEXT)");
+        runtime.exec("INSERT INTO cancellation_rows (id, state) VALUES (1, 'original')");
 
         let cancellation = RequestCancellation::new();
         let hook_cancellation = cancellation.clone();
@@ -766,18 +721,14 @@ mod tests {
 
         {
             let _request = cancellation.install();
-            let result = runtime
-                .execute_query("UPDATE cancellation_rows SET state = 'changed'")
-                .expect("durable publication must finish maintenance");
+            let result = runtime.exec("UPDATE cancellation_rows SET state = 'changed'");
             assert_eq!(result.affected_rows, 1);
             assert!(
                 charge(0).is_err(),
                 "cancellation must resume after durable publication"
             );
         }
-        let result = runtime
-            .execute_query("SELECT state FROM cancellation_rows")
-            .expect("read updated row");
+        let result = runtime.exec("SELECT state FROM cancellation_rows");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("state"),
@@ -789,37 +740,26 @@ mod tests {
     fn direct_join_aggregate_and_parallel_group_by_honor_request_cancellation() {
         let runtime = super::super::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
             .expect("runtime");
+        runtime.exec("CREATE TABLE j_orgs (id BIGINT PRIMARY KEY, plan TEXT NOT NULL)");
         runtime
-            .execute_query("CREATE TABLE j_orgs (id BIGINT PRIMARY KEY, plan TEXT NOT NULL)")
-            .expect("create orgs");
-        runtime
-            .execute_query(
+            .exec(
                 "CREATE TABLE j_items (id BIGINT PRIMARY KEY, org_id BIGINT, score DOUBLE PRECISION NOT NULL)",
-            )
-            .expect("create items");
-        runtime
-            .execute_query(
-                "INSERT INTO j_orgs (id, plan) VALUES (1, 'free'), (2, 'pro'), (3, 'team')",
-            )
-            .expect("seed orgs");
-        runtime
-            .execute_query(
-                "INSERT INTO j_items (id, org_id, score) VALUES \
+            );
+        runtime.exec("INSERT INTO j_orgs (id, plan) VALUES (1, 'free'), (2, 'pro'), (3, 'team')");
+        runtime.exec(
+            "INSERT INTO j_items (id, org_id, score) VALUES \
                  (1, 1, 20.0), (2, 1, 80.0), (3, 1, 100.0), \
                  (4, 2, 60.0), (5, 2, 90.0), (6, NULL, 99.0)",
-            )
-            .expect("seed items");
+        );
 
         let join_sql = "SELECT o.plan, COUNT(*) AS cnt, AVG(i.score) AS avg_score, \
                         SUM(i.org_id) AS org_sum, MIN(i.score) AS min_s, MAX(i.score) AS max_s \
                         FROM j_items i INNER JOIN j_orgs o ON i.org_id = o.id \
                         WHERE i.score > 50.0 GROUP BY o.plan ORDER BY o.plan";
-
-        // Active uncancelled RequestCancellation must allow the fast path and match exact SQL results.
         let cancellation = RequestCancellation::new();
         {
             let _scope = cancellation.install();
-            let res = runtime.execute_query(join_sql).expect("join agg");
+            let res = runtime.exec(join_sql);
             assert_eq!(res.result.records.len(), 2);
             assert_eq!(
                 res.result.records[0].get("o.plan"),
@@ -857,22 +797,16 @@ mod tests {
                 res.result.records[1].get("avg_score"),
                 Some(&reddb_types::Value::Float(75.0))
             );
-
-            // Empty-match grouped returns 0 rows; empty-match scalar aggregate returns 1 zero/NULL row.
-            let empty_grouped = runtime
-                .execute_query(
-                    "SELECT o.plan, COUNT(*) AS cnt FROM j_items i INNER JOIN j_orgs o \
+            let empty_grouped = runtime.exec(
+                "SELECT o.plan, COUNT(*) AS cnt FROM j_items i INNER JOIN j_orgs o \
                      ON i.org_id = o.id WHERE i.score > 9999.0 GROUP BY o.plan",
-                )
-                .expect("empty grouped");
+            );
             assert!(empty_grouped.result.records.is_empty());
 
-            let empty_scalar = runtime
-                .execute_query(
-                    "SELECT COUNT(*) AS cnt, AVG(i.score) AS avg_score FROM j_items i \
+            let empty_scalar = runtime.exec(
+                "SELECT COUNT(*) AS cnt, AVG(i.score) AS avg_score FROM j_items i \
                      INNER JOIN j_orgs o ON i.org_id = o.id WHERE i.score > 9999.0",
-                )
-                .expect("empty scalar");
+            );
             assert_eq!(empty_scalar.result.records.len(), 1);
             assert_eq!(
                 empty_scalar.result.records[0].get("cnt"),
@@ -883,25 +817,19 @@ mod tests {
                 Some(&reddb_types::Value::Null)
             );
         }
-
-        // Cancelled RequestCancellation must abort both direct join agg and parallel GROUP BY
-        // (use distinct predicates so in-memory result_blob_cache cannot short-circuit execution).
         cancellation.cancel();
         {
             let _scope = cancellation.install();
             let cancelled_join_sql = "SELECT o.plan, COUNT(*) AS cnt, AVG(i.score) AS avg_score \
                                       FROM j_items i INNER JOIN j_orgs o ON i.org_id = o.id \
                                       WHERE i.score > 49.0 GROUP BY o.plan ORDER BY o.plan";
-            let join_err = runtime
-                .execute_query(cancelled_join_sql)
-                .expect_err("cancelled join aggregate must fail");
+            let join_err = runtime.exec_err(cancelled_join_sql);
             assert!(
                 matches!(join_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled")),
                 "unexpected join error: {join_err}"
             );
             let gb_err = runtime
-                .execute_query("SELECT org_id, COUNT(*), AVG(score) FROM j_items GROUP BY org_id")
-                .expect_err("cancelled group by must fail");
+                .exec_err("SELECT org_id, COUNT(*), AVG(score) FROM j_items GROUP BY org_id");
             assert!(
                 matches!(gb_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled")),
                 "unexpected group by error: {gb_err}"

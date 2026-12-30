@@ -1,9 +1,3 @@
-//! Protocol-neutral RedDB tools shared by ASK, MCP, and ACP adapters.
-//!
-//! This module owns the canonical definitions, argument validation, and query
-//! execution for the common read/discovery surface. Protocol adapters decide
-//! which profile to expose and how to serialize [`RuntimeQueryResult`].
-
 use crate::api::{RedDBError, RedDBResult};
 use crate::json::{Map, Value as JsonValue};
 use crate::runtime::ai::ask_rql_planner::{validate_candidate, CandidateDisposition};
@@ -251,7 +245,6 @@ fn query_schema(require_agent_fields: bool) -> JsonValue {
     }
 }
 
-/// Canonical tool registry projected for one protocol/runtime surface.
 pub fn definitions(surface: ToolSurface) -> Vec<RedToolDefinition> {
     let agent_surface = matches!(surface, ToolSurface::Ask | ToolSurface::Acp);
     let (
@@ -341,7 +334,6 @@ pub fn definition(surface: ToolSurface, name: &str) -> Option<RedToolDefinition>
         .find(|definition| definition.name == name)
 }
 
-/// Parse and bound one call from any adapter into the common representation.
 pub fn parse_call(
     name: &str,
     arguments: &JsonValue,
@@ -479,8 +471,6 @@ fn params_to_values(params: &[JsonValue]) -> RedDBResult<Vec<Value>> {
         .map_err(RedDBError::Query)
 }
 
-/// Common execution authority. The captured scope is always reinstalled, so
-/// adapters cannot accidentally execute under a later ambient identity.
 pub struct RedToolExecutor<'a> {
     runtime: &'a RedDBRuntime,
     scope: &'a EffectiveScope,

@@ -1,5 +1,7 @@
-//! Vacuum must not forget transaction outcomes still referenced by row versions.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 
 fn fixture() -> RedDBRuntime {
     fixture_with_options(RedDBOptions::in_memory())
@@ -16,16 +18,14 @@ fn fixture_with_options(options: RedDBOptions) -> RedDBRuntime {
         "INSERT INTO other_rows (id, n) VALUES ('aborted', 3)",
         "ROLLBACK",
     ] {
-        runtime.execute_query(sql).unwrap();
+        runtime.exec(sql);
     }
     assert_visible(&runtime);
     runtime
 }
 
 fn assert_visible(runtime: &RedDBRuntime) {
-    let target = runtime
-        .execute_query("SELECT id, n FROM target_rows")
-        .unwrap();
+    let target = runtime.exec("SELECT id, n FROM target_rows");
     assert_eq!(
         target.result.records.len(),
         1,
@@ -33,8 +33,7 @@ fn assert_visible(runtime: &RedDBRuntime) {
     );
     assert!(
         runtime
-            .execute_query("SELECT id, n FROM other_rows")
-            .unwrap()
+            .exec("SELECT id, n FROM other_rows")
             .result
             .records
             .is_empty(),
@@ -45,17 +44,15 @@ fn assert_visible(runtime: &RedDBRuntime) {
 #[test]
 fn targeted_vacuum_preserves_rollback_visibility() {
     let runtime = fixture();
-    runtime.execute_query("VACUUM target_rows").unwrap();
+    runtime.exec("VACUUM target_rows");
     assert_visible(&runtime);
 }
 
 #[test]
 fn vacuum_of_an_unrelated_table_preserves_rollback_visibility() {
     let runtime = fixture();
-    runtime
-        .execute_query("CREATE TABLE unrelated_rows (id TEXT)")
-        .unwrap();
-    runtime.execute_query("VACUUM unrelated_rows").unwrap();
+    runtime.exec("CREATE TABLE unrelated_rows (id TEXT)");
+    runtime.exec("VACUUM unrelated_rows");
     assert_visible(&runtime);
 }
 
@@ -63,7 +60,7 @@ fn vacuum_of_an_unrelated_table_preserves_rollback_visibility() {
 fn repeated_full_vacuum_preserves_rollback_visibility() {
     let runtime = fixture();
     for _ in 0..3 {
-        runtime.execute_query("VACUUM").unwrap();
+        runtime.exec("VACUUM");
         assert_visible(&runtime);
     }
 }
@@ -72,11 +69,10 @@ fn repeated_full_vacuum_preserves_rollback_visibility() {
 fn vacuum_checkpoint_and_reopen_do_not_publish_aborted_inserts() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("fixture.rdb");
-    // Exercise the legacy paged-file boundary as well as in-memory visibility.
     drop(reddb_server::storage::UnifiedStore::open(&path).unwrap());
     {
         let runtime = fixture_with_options(RedDBOptions::persistent(&path));
-        runtime.execute_query("VACUUM target_rows").unwrap();
+        runtime.exec("VACUUM target_rows");
         assert_visible(&runtime);
         runtime.checkpoint().unwrap();
         assert_visible(&runtime);

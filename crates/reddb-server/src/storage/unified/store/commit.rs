@@ -3,17 +3,9 @@ use crate::api::DurabilityMode;
 use crate::storage::wal::{WalReader, WalRecord, WalWriter};
 use reddb_engine::storage::resident_file::EMBEDDED_WAL_HEADROOM_LIMIT;
 
-/// Soft dynamic WAL reservation ceiling for sustained embedded multi-row
-/// transaction bursts (`B-72b`). Keeps crash recovery replay bounded while
-/// amortizing full-database snapshots across hundreds of transactions.
 const EMBEDDED_WAL_DYNAMIC_MAX_BYTES: u64 = 8 * 1024 * 1024;
-/// Back-to-back overflow burst window for stepping up embedded WAL capacity.
 const EMBEDDED_WAL_BURST_WINDOW: Duration = Duration::from_secs(5);
-/// Minimum single-commit WAL size eligible for batch-amortized growth past the
-/// 1 MiB small-write headroom limit (e.g. multi-row transactions / bulk ops).
 const EMBEDDED_WAL_BATCH_GROWTH_MIN_BYTES: u64 = 8 * 1024;
-/// Minimum multi-row batch size eligible to avoid getting trapped below 1 MiB
-/// when a ZSTD-compressed snapshot is much smaller than uncompressed WAL rows.
 const EMBEDDED_WAL_SMALL_DB_BATCH_MIN_BYTES: u64 = 2 * 1024;
 
 fn compute_embedded_wal_growth_capacity(
@@ -34,21 +26,13 @@ fn compute_embedded_wal_growth_capacity(
     let headroom = snapshot_bytes.min(EMBEDDED_WAL_HEADROOM_LIMIT);
     let batch_amortized = if encoded_len >= EMBEDDED_WAL_BATCH_GROWTH_MIN_BYTES {
         if recent_overflow_streak >= 2 {
-            // Sustained rapid burst of multi-row/large transactions: grow
-            // dynamically (up to `dynamic_cap`, 8 MiB default) so hundreds of
-            // commits amortize across ~2 overflow checkpoints instead of dozens.
             let by_batch = encoded_len.saturating_mul(128);
             let by_prev = previous_wal_region_bytes.saturating_mul(4);
             by_batch.max(by_prev).min(dynamic_cap)
         } else if resident_covers_actions && snapshot_bytes >= 2 * EMBEDDED_WAL_HEADROOM_LIMIT {
-            // Large existing store on its first wide overflow: preserve the
-            // half-snapshot amortization bound so initial growth stays proportional.
             let target = encoded_len.saturating_mul(16).min(16 * 1024 * 1024);
             target.min(snapshot_bytes / 2)
         } else {
-            // Compressed snapshot is small (< 2 MiB) relative to uncompressed
-            // WAL batches: amortize ~32 similar batches (up to 2 MiB on first
-            // overflow) instead of clamping down to compressed `snapshot_bytes / 2`.
             encoded_len
                 .saturating_mul(32)
                 .min(2 * EMBEDDED_WAL_HEADROOM_LIMIT)
@@ -67,7 +51,6 @@ fn compute_embedded_wal_growth_capacity(
     if resident_covers_actions {
         headroom.max(batch_amortized)
     } else {
-        // This batch still has to fit in the WAL after snapshot publication.
         headroom.max(batch_amortized).max(encoded_len)
     }
 }
@@ -80,10 +63,6 @@ use std::sync::{Arc, Condvar, Mutex};
 #[path = "checkpoint_undo.rs"]
 mod checkpoint_undo;
 
-/// Write the WAL header and every archived (logical) frame in
-/// `[header, end)` of `source` to `destination`. Refuses a WAL that still
-/// holds page ownership records: those belong to an in-flight epoch whose
-/// pages a generation must not capture half-published.
 fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::Result<()> {
     use std::io::{Read, Write};
     let mut file = std::fs::File::open(source)?;
@@ -102,9 +81,6 @@ fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::R
         .write(true)
         .create_new(true)
         .open(destination)?;
-    // Logical prefix copies are compact (EOF-terminated) and share identical
-    // record framing between V3 and V4; normalize V4 header to V3 for archive
-    // readers expecting EOF-bounded WAL files.
     let out_header = if version == reddb_file::WAL_FILE_VERSION_V4 {
         reddb_file::encode_wal_file_header()
     } else {
@@ -138,13 +114,6 @@ fn validate_incomplete_wal_tail(
     if ownership_journal.is_empty() {
         return Ok(());
     }
-    // The file ends inside this frame: the process stopped while writing it.
-    // Nothing waits on a frame before it is durable. A commit batch is
-    // acknowledged only then, and the page images and ownership records a
-    // checkpoint queues are made durable (`flush_page_ownership`) before the
-    // pages they describe are written, so a torn one describes no write the
-    // file holds. Recovery then sees the WAL as it was just before this frame
-    // was written, pending epoch included, which it already recovers.
     if records.incomplete_frame_is_written_before_its_effects()? {
         return Ok(());
     }
@@ -208,44 +177,14 @@ impl reddb_engine::storage::store_wal::StoreReplayTarget for NativeReplayTarget<
     }
 }
 
-/// Adaptive group-commit window applied when the configured
-/// `GroupCommitOptions::window_ms` is 0 (the historical default).
-///
-/// Sub-millisecond so individual single-writer commits don't see a
-/// visible latency penalty (a 200 µs floor sits below typical NVMe
-/// fsync latency of 50–150 µs by ~one fsync), while still giving a
-/// pipelined writer a chance to drop a second statement into the
-/// same drain cycle. A lone synchronous `insert_one` still pays one
-/// fsync per row in the worst case, but two back-to-back inserts on
-/// the same connection now coalesce into one drain. See P1 in
-/// `docs/perf/insert_sequential-2026-05-05.md`.
-///
-/// Override via `REDDB_GROUP_COMMIT_WINDOW_US` (microseconds). Set
-/// to `0` to disable the floor entirely (legacy behaviour). Set
-/// `REDDB_GROUP_COMMIT_WINDOW_MS` to any non-zero value to bypass
-/// this floor — explicit ms config wins.
 const DEFAULT_ADAPTIVE_WINDOW_US: u64 = 200;
 
-/// Shorthand — `Arc<parking_lot::Mutex<WalWriter>>` avoids poisoning
-/// (one writer panicking mid-append used to taint every subsequent
-/// lock acquisition) and shaves a few syscalls off the fast path.
-/// The group-commit coordinator + writer threads all acquire this
-/// mutex in the hot insert path, so the unpoison/fast-park win
-/// compounds under 16-way concurrency.
 type WalMutex = parking_lot::Mutex<WalWriter>;
 
-/// Shorthand for the group-commit coordinator's state pair. Same
-/// non-poisoning + lighter-park motivation as `WalMutex`; writer
-/// threads `wait` on this condvar until the coordinator publishes a
-/// new `durable_lsn`, so the park cost shows up on every
-/// WalDurableGrouped transaction.
 type CommitStateMutex = parking_lot::Mutex<CommitState>;
 type CommitStateCondvar = parking_lot::Condvar;
 use std::time::{Duration, Instant};
 
-/// 128-byte cache-line-pair padded `AtomicU64` (`#[repr(align(128))]`)
-/// eliminating x86 adjacent-line prefetcher and ARM64 128B L2 MESI false
-/// sharing on hot WAL lane counters and the global monotonic `commit_seq`.
 #[repr(align(128))]
 #[derive(Debug, Default)]
 pub(crate) struct CachePaddedAtomicU64(AtomicU64);
@@ -286,15 +225,10 @@ impl CachePaddedAtomicU64 {
     }
 }
 
-/// Global monotonic commit sequence stamped into every `TxCommitBatch` across
-/// all `K` striped WAL lanes so crash recovery and replication tail readers
-/// merge lanes in exact linearizable commit order.
 static NEXT_STORE_TX_ID: CachePaddedAtomicU64 = CachePaddedAtomicU64::new(1);
 
 pub(crate) use reddb_engine::storage::store_wal::StoreWalAction;
 
-/// The rows of one collection. After `DROP` or `TRUNCATE` the rows with that
-/// name are others, also in a new collection.
 #[derive(Clone, Debug)]
 pub(crate) struct TheseRows {
     collection: String,
@@ -303,7 +237,6 @@ pub(crate) struct TheseRows {
 }
 
 impl TheseRows {
-    /// The rows that `collection` has now, if it exists.
     pub(crate) fn now(store: &UnifiedStore, collection: &str) -> Option<Self> {
         let rows = store.get_collection(collection)?;
         Some(Self {
@@ -317,8 +250,6 @@ impl TheseRows {
         self.truncations == rows.truncations() && Arc::ptr_eq(&self.of, &rows.row_constraint_lock())
     }
 
-    /// Whether nobody has dropped or emptied the collection since. `DROP` and
-    /// `TRUNCATE` hold the store lock, so with it the answer stays true.
     pub(crate) fn are_still_there(&self, store: &UnifiedStore) -> bool {
         store
             .get_collection(&self.collection)
@@ -326,7 +257,6 @@ impl TheseRows {
     }
 }
 
-/// The collection whose rows `action` changes.
 fn collection_of_rows(action: &StoreWalAction) -> Option<&str> {
     match action {
         StoreWalAction::UpsertEntityRecord { collection, .. }
@@ -338,9 +268,6 @@ fn collection_of_rows(action: &StoreWalAction) -> Option<&str> {
     }
 }
 
-/// Returns `true` when any WAL action touches `red.cluster.op_dedup`.
-/// Op-dedup state MUST always remain strictly synchronous and never inherit
-/// per-collection `ASYNC_WINDOW` overrides (ADR 0089 Step 4).
 fn actions_touch_op_dedup(actions: &[StoreWalAction]) -> bool {
     actions.iter().any(|action| {
         collection_of_rows(action).is_some_and(|collection| {
@@ -353,15 +280,11 @@ fn actions_touch_op_dedup(actions: &[StoreWalAction]) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct DeferredStoreWalActions {
     pub(super) actions: Vec<StoreWalAction>,
-    /// Rows that `actions` adds. They already stand in memory, so they must
-    /// go again if the log refuses the actions.
     inserted: Vec<(String, Vec<EntityId>)>,
-    /// The rows that `actions` changes, each collection once.
     changed: Vec<TheseRows>,
 }
 
 impl DeferredStoreWalActions {
-    /// The first collection for which `wanted` holds and whose rows change.
     pub(crate) fn changed_collection(&self, wanted: impl Fn(&str) -> bool) -> Option<&str> {
         self.actions
             .iter()
@@ -421,8 +344,6 @@ impl DeferredStoreWalActions {
         std::mem::take(&mut self.inserted)
     }
 
-    /// Leave out the rows that a failed statement added and return them. The
-    /// rows of `keep` stay.
     pub(crate) fn leave_out_inserted(&mut self, keep: &str) -> Vec<(String, Vec<EntityId>)> {
         let mut inserted = self.take_inserted();
         inserted.retain(|(collection, _)| collection != keep);
@@ -461,8 +382,6 @@ impl DeferredStoreWalActions {
         self.actions.extend(other.actions);
     }
 
-    /// The next actions change `rows`. What is here for earlier rows of the
-    /// collection goes: those rows are gone.
     fn changes(&mut self, rows: TheseRows) {
         let known = self
             .changed
@@ -479,10 +398,6 @@ impl DeferredStoreWalActions {
         }
     }
 
-    /// Leave out the changes of rows that are gone, and return the names of
-    /// their collections. In the log they would stand after the `DROP` or the
-    /// `TRUNCATE`, and the next start would bring the rows back. The caller
-    /// holds the store lock until the actions are in the log.
     pub(crate) fn leave_out_rows_that_are_gone(&mut self, store: &UnifiedStore) -> Vec<String> {
         let mut gone = Vec::new();
         self.changed.retain(|rows| {
@@ -514,7 +429,6 @@ fn begin_deferred_store_wal_capture() {
     });
 }
 
-/// Remember rows that were added to memory while their log record waits.
 pub(super) fn note_deferred_insert(collection: &str, ids: &[EntityId]) {
     DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -577,24 +491,12 @@ struct CommitState {
     first_pending_at: Option<Instant>,
     next_pending_at: Option<Instant>,
     flushing: bool,
-    /// End LSN absorbed into the currently in-flight `fdatasync` wave (`0` when
-    /// idle). Used by `XLogFlushPipelined` (`handoff` + `absorb`) so covered
-    /// followers (`target_lsn <= flushing_target_lsn`) park on `cond` while the
-    /// lowest uncovered waiter (`target_lsn > flushing_target_lsn`) claims the
-    /// single-leader `next_leader_cond` baton.
     flushing_target_lsn: u64,
-    /// True while a caller-thread leader is inside its bounded EWMA
-    /// micro-linger waiting for returning peers to fill `linger_target_*`.
     lingering: bool,
     linger_target_stmts: usize,
     linger_target_bytes: u64,
-    /// Lowest `tx_id` currently in flight inside the active flush wave on this
-    /// lane (`0` when idle). Combined with `queue.min_pending_tx_id` to compute
-    /// a 100% gap-free global `durable_commit_seq` across `K` striped lanes.
     flushing_min_tx_id: u64,
     waiters: usize,
-    /// Number of uncovered direct-leader-eligible threads parked on
-    /// `next_leader_cond` waiting to receive the wave `N+1` flush baton.
     handoff_waiters: usize,
     shutdown: bool,
     last_error: Option<String>,
@@ -626,29 +528,11 @@ impl CommitState {
 const PING_PONG_INITIAL_CAPACITY: usize = 64 * 1024;
 const PING_PONG_MAX_RETAINED_CAPACITY: usize = 4 * 1024 * 1024;
 
-/// Ping-pong (even/odd) double-buffered contiguous append queue sitting in
-/// front of each `WalLane`'s `WalWriter`.
-///
-/// Writers append encoded frames directly into a contiguous `staging_buf` under
-/// a ~30ns `parking_lot::Mutex` hold (assigning LSN and `tx_id` atomically so
-/// every lane is strictly monotonic in both byte offset and `tx_id`). When the
-/// leader drains a wave, it swaps `staging_buf` in O(1) with a pre-allocated
-/// partner buffer (`ping_pong_spare`) and releases the queue lock immediately:
-/// incoming writers stage the next wave in parallel with disk `pwrite`/`fdatasync`,
-/// and the leader writes the entire coalesced wave in ONE contiguous
-/// `WalWriter::append_bytes` call with zero steady-state heap allocations.
 pub(crate) struct WalAppendQueue {
-    /// Keep reserved offsets valid until their callers observe durability.
-    /// Reset also excludes an old flusher publishing state into the new WAL.
     epoch: Arc<parking_lot::RwLock<()>>,
     pending: parking_lot::Mutex<WalQueueState>,
-    /// Pre-allocated partner buffer for O(1) ping-pong double buffering.
     ping_pong_spare: parking_lot::Mutex<Vec<u8>>,
-    /// Bytes of encoded records sitting in `pending.staging_buf` (ADR 0073 §2,
-    /// the `wal_buffers` pool). Cache-line padded so readers sampling memory
-    /// accounting never contend or false-share with enqueuers.
     queued_bytes: CachePaddedAtomicU64,
-    /// Every wave begins with a mark, see `reddb_file::wal_waves`.
     marks: bool,
 }
 
@@ -672,9 +556,7 @@ impl DrainedWalWave {
 
 struct WalQueueState {
     next_lsn: u64,
-    /// Bytes of all marks since the log was opened.
     mark_bytes: u64,
-    /// Empty, or a wave with the space for its mark in front.
     staging_buf: Vec<u8>,
     batch_count: usize,
     min_tx_id: u64,
@@ -682,7 +564,6 @@ struct WalQueueState {
 }
 
 impl WalQueueState {
-    /// Leave space for the mark if the next record is the first of its wave.
     fn begin_wave(&mut self, marks: bool) -> u64 {
         if !marks || !self.staging_buf.is_empty() {
             return 0;
@@ -694,8 +575,6 @@ impl WalQueueState {
         length
     }
 
-    /// Take back a record that could not be encoded, and the space for the
-    /// mark if it was the first of its wave.
     fn undo_record(&mut self, before_len: usize, mark_len: u64) {
         self.staging_buf.truncate(before_len - mark_len as usize);
         self.next_lsn -= mark_len;
@@ -723,8 +602,6 @@ impl WalAppendQueue {
         }
     }
 
-    /// Append pre-encoded bytes into the contiguous ping-pong staging buffer,
-    /// reserving `[start_lsn, start_lsn + len)` atomically.
     fn enqueue_bytes(&self, bytes: &[u8], tx_id: u64) -> u64 {
         let len = bytes.len() as u64;
         let mut state = self.pending.lock();
@@ -745,12 +622,6 @@ impl WalAppendQueue {
         start_lsn + len
     }
 
-    /// Allocate a globally monotonic `tx_id` and frame `encoded_actions`
-    /// directly into the lane's contiguous ping-pong staging buffer under one
-    /// short lock hold. Guarantees strictly increasing `tx_id` within every
-    /// lane (enabling O(K) streaming K-way merge in crash recovery and
-    /// replication tail readers) while eliminating intermediate `Vec<u8>`
-    /// allocations on the non-retained path.
     fn enqueue_commit_actions(
         &self,
         encoded_actions: &[Vec<u8>],
@@ -764,9 +635,6 @@ impl WalAppendQueue {
         let mark_len = state.begin_wave(self.marks);
         let start_lsn = state.next_lsn;
         let before_len = state.staging_buf.len();
-        // Frame directly into the contiguous ping-pong staging buffer even when
-        // `retain == true` (`M-15` Slice 2), eliminating an intermediate frame
-        // allocation + copy and moving checkpoint proof hashing outside the lock.
         if let Err(err) = reddb_file::encode_main_wal_record_frame_into(
             reddb_file::MainWalRecordFrameRef::TxCommitBatch {
                 tx_id,
@@ -801,10 +669,6 @@ impl WalAppendQueue {
         references.relocate_on_lane(start_lsn, lane_id)?;
         Ok((tx_id, start_lsn, end_lsn, references))
     }
-
-    /// Enqueue a pre-serialized, pre-hashed bulk-insert action directly into
-    /// the lane's ping-pong staging buffer using O(1) `Hasher::combine` and
-    /// precomputed per-row proofs (`M-15` Slice 2).
     #[allow(clippy::too_many_arguments)]
     fn enqueue_preframed_commit_batch(
         &self,
@@ -864,9 +728,6 @@ impl WalAppendQueue {
         Ok((tx_id, start_lsn, end_lsn, references))
     }
 
-    /// Ping-pong O(1) swap of the contiguous staging buffer so incoming writers
-    /// immediately stage the next wave in parallel while the leader flushes
-    /// this wave in one contiguous write + sync.
     fn drain_ping_pong(&self) -> DrainedWalWave {
         let mut swap_buf = {
             let mut spare = self.ping_pong_spare.lock();
@@ -916,8 +777,6 @@ impl WalAppendQueue {
         }
     }
 
-    /// Return a flushed ping-pong buffer to the spare slot without dropping its
-    /// backing allocation (bounded so rare huge bulk loads don't pin excess RAM).
     fn recycle_ping_pong_buf(&self, mut buf: Vec<u8>) {
         if buf.capacity() == 0 {
             return;
@@ -936,22 +795,14 @@ impl WalAppendQueue {
         self.pending.lock().min_tx_id
     }
 
-    /// Whether any entry is queued. Leader uses this to decide
-    /// whether to spin once more or go back to the condvar.
     fn has_pending(&self) -> bool {
         !self.pending.lock().staging_buf.is_empty()
     }
 
-    /// Encoded record bytes currently buffered in memory.
     fn queued_bytes(&self) -> u64 {
         self.queued_bytes.load(Ordering::Relaxed)
     }
 
-    /// Reset the LSN cursor and discard any queued entries. Used
-    /// after `wal.truncate()` — the wal-side byte counter goes back
-    /// to the header size, so the queue (which tracks LSNs in the
-    /// same byte space) must follow or every subsequent enqueue
-    /// returns a target the drain loop can never reach.
     fn reset(&self, next_lsn: u64) {
         let mut state = self.pending.lock();
         state.next_lsn = next_lsn;
@@ -980,10 +831,6 @@ const fn decode_durability_mode(code: u8) -> DurabilityMode {
     }
 }
 
-/// One independent 128-byte cache-line-pair padded WAL stripe (`wal_0 .. wal_{K-1}`).
-///
-/// Aligning each lane to 128 bytes eliminates both x86 adjacent-line prefetcher
-/// and ARM64 128B L2 MESI false sharing between concurrent writers on different cores.
 #[repr(align(128))]
 struct WalLane {
     lane_id: usize,
@@ -991,32 +838,16 @@ struct WalLane {
     wal: Arc<WalMutex>,
     queue: Arc<WalAppendQueue>,
     state: Arc<(CommitStateMutex, CommitStateCondvar)>,
-    /// Dedicated condvar for waking only the lingering caller-thread leader
-    /// once `linger_target_*` is reached, avoiding thundering-herd wakeups on
-    /// sleeping durability waiters.
     linger_cond: Arc<CommitStateCondvar>,
-    /// Dedicated single-leader handoff baton condvar (pgRust `flushpipe`
-    /// pattern): woken FIRST with `notify_one()` when wave N finishes while
-    /// wave N+1 is already pending, starting the next `fdatasync` immediately
-    /// before waking wave N's completed followers.
     next_leader_cond: Arc<CommitStateCondvar>,
-    /// Lock-free, cache-padded EWMA burst predictor driving adaptive sub-ms
-    /// coalescing (`0 µs` for lone writers; bounded sector/width target for bursts).
     predictor: Arc<reddb_file::BurstLingerPredictor>,
     fsync_count: Arc<CachePaddedAtomicU64>,
-    /// Highest `tx_id` (`commit_seq`) confirmed durable on this lane.
     durable_commit_seq: Arc<CachePaddedAtomicU64>,
-    /// True once this lane's background flusher thread has been spawned.
     background_flusher_started: std::sync::atomic::AtomicBool,
-    /// True while store-wide `DurabilityMode::Async` is active.
     async_mode_flag: Arc<std::sync::atomic::AtomicBool>,
-    /// Active `ASYNC_WINDOW(ms)` flush interval (`0` = fall back to base `window`).
     async_window_ms: Arc<AtomicU64>,
 }
 
-/// Ordered durable `TxCommitBatch` record returned by
-/// [`StoreCommitCoordinator::read_committed_batches_after`] for single-copy
-/// Primary replication (`M-07`) and K-lane log tail consumers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableWalCommitBatch {
     pub tx_id: u64,
@@ -1025,14 +856,11 @@ pub struct DurableWalCommitBatch {
     pub actions: Vec<Vec<u8>>,
 }
 
-/// An end-of-frame position captured across all active WAL lanes while the
-/// checkpoint owns publication.
 pub(super) struct CheckpointWalBoundary {
     generation: u64,
     lane_count: usize,
     lane_ends: [u64; reddb_file::MAX_WAL_LANES],
     ownership_bytes: u64,
-    /// Bytes of the marks of lane 0 up to its end.
     mark_bytes: u64,
 }
 
@@ -1045,66 +873,32 @@ impl CheckpointWalBoundary {
 
 pub(crate) struct StoreCommitCoordinator {
     mode: AtomicU8,
-    // A hint only. Count overlapping document statements before they queue,
-    // so the first leader can distinguish a burst from a lone writer.
     document_writers: AtomicU64,
     config: crate::api::GroupCommitOptions,
     window: Duration,
     has_background_flusher: std::sync::atomic::AtomicBool,
-    /// Fast-path guard: `false` when no collection has opted into per-collection
-    /// `ASYNC_WINDOW(ms)`, keeping the strict-ACID write path at 1 relaxed atomic load.
     has_collection_async_overrides: std::sync::atomic::AtomicBool,
-    /// Per-collection `ASYNC_WINDOW(ms)` overrides installed by
-    /// `CREATE TABLE ... WITH (durability = 'async_window(ms)')`.
     collection_async_windows: parking_lot::RwLock<std::collections::HashMap<String, u64>>,
     prealloc_target_bytes: Option<u64>,
-    /// Lane-0 primary WAL path, retained for checkpoint undo and archive tap
-    /// compatibility.
     wal_path: PathBuf,
-    /// Cache-line padded striped WAL lanes (`1..=MAX_WAL_LANES`). Lane `0`
-    /// owns control/DDL/ownership records and serves as the sole lane when
-    /// `K == 1`. Lanes `1..K` absorb concurrent single-collection row mutations
-    /// hashed by `(collection, entity_id) % K`.
     lanes: Vec<WalLane>,
     wal_generation: AtomicU64,
-    /// WAL generation and end LSN of reservations and page images queued
-    /// without waiting for durability. The pager flushes them before any page
-    /// or allocator state reaches the file.
     deferred_ownership: parking_lot::Mutex<Option<(u64, u64)>>,
-    /// Bytes admitted by the ownership recorder. Lets a quiet checkpoint
-    /// truncate directly even though it appended its own page journal.
     ownership_bytes: AtomicU64,
-    /// Includes recovered epochs that were never published in the catalog.
     ownership_last_epoch: AtomicU64,
-    // 0: existing WAL not scanned; 1: no ownership records; 2: protected.
     ownership_wal_state: AtomicU8,
-    /// How far the ownership journal in the WAL of a generation has been
-    /// found complete, and the last epoch it finished: (generation, offset,
-    /// epoch). The next validation reads only what was appended since. Each
-    /// checkpoint validates before it cuts the WAL, and while a deferral
-    /// keeps the WAL uncut, reading all of it every time held the writers
-    /// for as long as reading the whole retained WAL takes.
     ownership_validated: parking_lot::Mutex<Option<(u64, u64, u64)>>,
-    // 0: existing WAL not scanned; 1: no runtime records; 2: retained.
     runtime_wal_state: AtomicU8,
-    /// Serverless remote WAL archive. Captures frames before a checkpoint
-    /// discards them; commits never touch it.
     archive_tap: parking_lot::Mutex<Option<Arc<super::wal_archive_tap::WalArchiveTap>>>,
-    /// Incremental mid-replay checkpoints executed to keep WAL recovery memory
-    /// bounded under `resident_memory_bytes_max`.
     replay_checkpoint_flushes: AtomicU64,
-    /// Peak resident segment bytes observed during WAL replay.
     replay_peak_segment_bytes: AtomicU64,
 }
 
-/// Connects a fenced pager ownership epoch to the store's durable WAL.
-#[allow(dead_code)] // Installed once recovery and format fencing are active.
+#[allow(dead_code)]
 struct StoreOwnershipRecorder {
     coordinator: Arc<StoreCommitCoordinator>,
     epoch: u64,
     images: parking_lot::Mutex<CheckpointPageImages>,
-    /// The manifest reference of this epoch's generation has been, or is
-    /// being, written: recovery now acts on the epoch's retirements.
     published: std::sync::atomic::AtomicBool,
 }
 
@@ -1136,14 +930,9 @@ impl StoreOwnershipRecorder {
         if pages.is_empty() {
             return Ok(());
         }
-        // Encode all records into one contiguous WAL payload and commit behind
-        // ONE durability barrier across Strict, WalDurableGrouped, and Async
-        // modes, avoiding both O(pages / 256) per-chunk fsyncs and background
-        // async-flusher wakeups between intermediate chunks.
         let mut bytes = Vec::with_capacity(pages.len().saturating_mul(36));
         for &id in pages {
             let record = make_record(self.epoch, id);
-            // Validate before WalRecord::encode, which expects a valid frame.
             reddb_file::page_ownership_journal::encode(record)?;
             WalRecord::PageOwnership { record }.encode_into(&mut bytes);
         }
@@ -1156,8 +945,6 @@ impl StoreOwnershipRecorder {
 
 impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipRecorder {
     fn needs_page_image(&self, page_id: u32) -> io::Result<bool> {
-        // The manifest is the commit boundary, never an undo target. Its
-        // private overflow replacement is already covered by reservations.
         if page_id < reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE {
             return Ok(false);
         }
@@ -1182,9 +969,6 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
             crate::storage::wal::record::WAL_DEFAULT_TERM,
             &mut bytes,
         )?;
-        // The old image only has to be durable before the page is overwritten
-        // in the file, and `flush_page_ownership` precedes every such write.
-        // Waiting here cost one sync per page a checkpoint touched.
         self.coordinator.append_deferred_ownership_bytes(bytes)?;
         images.captured.insert(page_id);
         Ok(())
@@ -1204,9 +988,6 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
                     page_id,
                 })
                 .collect();
-            // Queued, not awaited: a tree build reserves a page per leaf and
-            // waiting for each one made the reservation the cost of the build.
-            // `flush_page_ownership` is the durability point.
             self.coordinator
                 .append_deferred_page_ownership_batch(&records)?;
             self.images.lock().reserved.insert_range(next..chunk_end);
@@ -1233,14 +1014,8 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
 
     fn retire_deferred_page(&self, page_id: u32) -> io::Result<()> {
         if self.published.load(Ordering::Acquire) {
-            // A crash from here on finds the generation published and frees
-            // exactly the retirements it can read.
             return self.retire_pages(&[page_id]);
         }
-        // An unpublished generation's retirements are not acted on, and the
-        // manifest is not written before `flush_page_ownership`. A checkpoint
-        // frees a page for every node it replaces; waiting for each record
-        // was 284 of the 407 syncs of one that changed 20 small tables.
         self.coordinator.append_deferred_page_ownership_batch(&[
             reddb_file::page_ownership_journal::PageOwnershipRecord::Retire {
                 epoch: self.epoch,
@@ -1273,8 +1048,6 @@ impl StoreCommitCoordinator {
         count
     }
 
-    // With a millisecond window, ordinary grouped writers wait for a
-    // background flush instead of electing a leader on the calling thread.
     fn needs_background_flusher(mode: DurabilityMode, window: Duration) -> bool {
         matches!(mode, DurabilityMode::Async)
             || (matches!(mode, DurabilityMode::WalDurableGrouped)
@@ -1320,12 +1093,6 @@ impl StoreCommitCoordinator {
             }
         }
         let window = Self::resolve_window(&effective_config);
-        // Sub-ms `WalDurableGrouped` uses PostgreSQL-style caller-thread
-        // `XLogFlush` leader election directly inside `wait_until_durable_on_lane`
-        // guided by `BurstLingerPredictor`: zero background thread hops for lone
-        // writers and adaptive sub-ms coalescing during bursts. Spawn the
-        // timer-driven background flusher immediately only for `Async` mode or
-        // explicit millisecond group-commit windows (e.g. microSD/NFS).
         let has_background_flusher = Self::needs_background_flusher(mode, window);
 
         let lane = WalLane {
@@ -1402,11 +1169,6 @@ impl StoreCommitCoordinator {
         decode_durability_mode(self.mode.load(Ordering::Acquire))
     }
 
-    /// Update the live store durability mode (e.g. via `SET CONFIG durability.mode`).
-    ///
-    /// Switching from `Async` to a stricter mode (`WalDurableGrouped` / `Strict`)
-    /// first flushes every buffered async record durably so no prior write can
-    /// escape un-synced after the mode tightens.
     pub(crate) fn set_live_durability(
         &self,
         mode: DurabilityMode,
@@ -1450,11 +1212,8 @@ impl StoreCommitCoordinator {
             .unwrap_or(0)
     }
 
-    /// Register or clear a per-collection opt-in `ASYNC_WINDOW(ms)` override.
     pub(crate) fn set_collection_async_window_ms(&self, collection: &str, window_ms: Option<u64>) {
         let canonical = UnifiedStore::canonical_collection(collection).to_string();
-        // ADR 0089 Step 4: `red.cluster.op_dedup` must never opt into async
-        // durability; keep it strictly synchronous with user rows & cursors.
         let window_ms = if canonical == super::op_dedup_store::OP_DEDUP_COLLECTION {
             None
         } else {
@@ -1494,15 +1253,6 @@ impl StoreCommitCoordinator {
         self.collection_async_windows.read().get(canonical).copied()
     }
 
-    /// Resolve per-collection `ASYNC_WINDOW(ms)` when EVERY data action in
-    /// `actions` targets a collection that explicitly opted in (`B-54`).
-    /// Accompanying `red.cluster.range_cursor` advances written in the same
-    /// atomic hot-mirror WAL batch inherit the data batch's async window so
-    /// mirror data and its range cursor commit together without forcing a
-    /// synchronous `fdatasync` per mirror frame. Standalone cursor updates
-    /// (reset/rollback), `red.cluster.op_dedup` records/floors (ADR 0089
-    /// Step 4), other system (`red.*`) writes, and DDL always stay strictly
-    /// synchronous.
     fn collection_async_window_for_actions(&self, actions: &[StoreWalAction]) -> Option<u64> {
         if !self.has_collection_async_overrides.load(Ordering::Relaxed)
             || actions.is_empty()
@@ -1689,10 +1439,6 @@ impl StoreCommitCoordinator {
         })
     }
 
-    /// Route independent single-collection row mutations across even/odd
-    /// striped WAL lanes `0..K` by `hash(collection, entity_id) % K`.
-    /// DDL, system (`red.*`), bulk multi-row, Strict, and archived-WAL batches
-    /// remain anchored on lane `0`.
     fn select_lane_for_actions(&self, actions: &[StoreWalAction]) -> usize {
         let lane_count = self.lanes.len();
         if lane_count <= 1
@@ -1707,9 +1453,6 @@ impl StoreCommitCoordinator {
             return 0;
         };
         if actions.len() > 1 {
-            // Allow 2-action MVCC updates targeting the same non-system
-            // collection (e.g. old xmax stamp + replacement row) to stripe
-            // cleanly while keeping multi-collection batches on lane 0.
             for action in &actions[1..] {
                 let Some((coll, _)) = Self::action_routing_key(action) else {
                     return 0;
@@ -1722,10 +1465,6 @@ impl StoreCommitCoordinator {
         Self::hash_lane_key(first_collection, first_entity_id, lane_count)
     }
 
-    /// Highest global `tx_id` (`commit_seq`) such that every commit `<= seq`
-    /// across all `K` WAL lanes is durable on stable storage. Gap-free even
-    /// when faster lanes commit ahead of slower lanes — ready for `M-07`
-    /// single-copy Primary replication.
     pub(crate) fn durable_commit_seq(&self) -> u64 {
         let mut max_durable = 0u64;
         let mut min_inflight = 0u64;
@@ -1746,9 +1485,6 @@ impl StoreCommitCoordinator {
         }
     }
 
-    /// Stream durable `TxCommitBatch` frames across all `K` WAL lanes strictly
-    /// after `after_tx_id`, K-way merged in exact global `tx_id` order up to
-    /// the gap-free [`Self::durable_commit_seq`] watermark.
     pub(crate) fn read_committed_batches_after(
         &self,
         after_tx_id: u64,
@@ -1757,8 +1493,6 @@ impl StoreCommitCoordinator {
         if max_batches == 0 {
             return Ok(Vec::new());
         }
-        // Acquire shared epoch leases in ascending lane order `0..K` so a
-        // concurrent checkpoint cannot truncate any lane mid-read.
         let mut _epochs = Vec::with_capacity(self.lanes.len());
         for lane in &self.lanes {
             _epochs.push(lane.queue.epoch.read());
@@ -1855,8 +1589,6 @@ impl StoreCommitCoordinator {
         Ok(out)
     }
 
-    /// Start archiving frames written after the current durable end. Frames
-    /// already in the local WAL belong to the restored or published state.
     pub(crate) fn attach_archive_tap(
         &self,
         tap: Arc<super::wal_archive_tap::WalArchiveTap>,
@@ -1877,8 +1609,6 @@ impl StoreCommitCoordinator {
         self.archive_tap.lock().clone()
     }
 
-    /// Copy durable logical frames into the archive tap. Runs off the commit
-    /// path; the shared epoch lease only excludes a concurrent WAL rewrite.
     pub(crate) fn capture_archive_frames(&self) -> io::Result<()> {
         let Some(tap) = self.archive_tap() else {
             return Ok(());
@@ -1892,10 +1622,6 @@ impl StoreCommitCoordinator {
         )
     }
 
-    /// Cut a physical generation: make queued frames durable, capture them,
-    /// seal the archive batch, and copy the logical frames of the local WAL up
-    /// to the same boundary into `destination`. The generation's files then
-    /// contain exactly the stream through the returned LSN.
     pub(crate) fn cut_archive_generation(
         &self,
         destination: &Path,
@@ -1939,9 +1665,6 @@ impl StoreCommitCoordinator {
         Ok(reddb_file::decode_wal_file_header(&header)?.version)
     }
 
-    /// The options for commits that wait for the disk. After a start with
-    /// `Async`, `window_ms` says how long rows may stay in memory. A commit that
-    /// waits, after `SET CONFIG durability.mode = 'sync'`, must not wait that long.
     fn synced_options(
         start: DurabilityMode,
         mut options: crate::api::GroupCommitOptions,
@@ -1952,14 +1675,6 @@ impl StoreCommitCoordinator {
         options
     }
 
-    /// Resolve the effective group-commit window from the configured
-    /// options + the `REDDB_GROUP_COMMIT_WINDOW_US` env override.
-    ///
-    /// Precedence (highest first):
-    ///   1. `REDDB_GROUP_COMMIT_WINDOW_US=N` — N µs (0 disables).
-    ///   2. `config.window_ms != 0` — explicit ms config wins.
-    ///   3. `DEFAULT_ADAPTIVE_WINDOW_US` — adaptive floor for the
-    ///      historical zero-default. Set the env var to 0 to opt out.
     pub(super) fn resolve_window(config: &crate::api::GroupCommitOptions) -> Duration {
         #[cfg(test)]
         let env_override = std::env::var("REDDB_GROUP_COMMIT_WINDOW_US")
@@ -1986,9 +1701,6 @@ impl StoreCommitCoordinator {
         Duration::from_micros(DEFAULT_ADAPTIVE_WINDOW_US)
     }
 
-    /// Total `wal.sync()` calls issued across all lanes since this coordinator
-    /// opened. Public for tests that want to observe fsync coalescing under
-    /// concurrent autocommits.
     #[cfg(test)]
     pub(crate) fn fsync_count(&self) -> u64 {
         self.lanes
@@ -2005,9 +1717,6 @@ impl StoreCommitCoordinator {
             .collect()
     }
 
-    /// WAL buffer memory held right now across all active lanes: encoded
-    /// records waiting in each group-commit queue plus each writer's fixed
-    /// append buffer (ADR 0073 §2, the `wal_buffers` pool).
     pub(crate) fn buffered_bytes(&self) -> u64 {
         self.lanes
             .iter()
@@ -2026,8 +1735,6 @@ impl StoreCommitCoordinator {
         self.append_actions_impl(actions, true, false)
     }
 
-    /// A publication already gathered callers before taking the store fence.
-    /// Flush it without charging a second group-formation window.
     pub(super) fn append_ready_actions(
         &self,
         actions: &[StoreWalAction],
@@ -2044,12 +1751,6 @@ impl StoreCommitCoordinator {
         (encoded, wal_bytes)
     }
 
-    /// Enqueue a batch into the selected striped paged WAL lane without
-    /// blocking on `fsync` yet. The caller holds `vault_publication_lock` while
-    /// calling this, receives a `'static` epoch read lease + lane id + target
-    /// LSN, drops `vault_publication_lock`, and then awaits
-    /// `wait_until_durable_on_lane` so concurrent writers run in parallel
-    /// across even/odd lanes and coalesce on each lane.
     pub(super) fn enqueue_paged_actions(
         &self,
         actions: &[StoreWalAction],
@@ -2118,7 +1819,6 @@ impl StoreCommitCoordinator {
         ))
     }
 
-    /// Preframed counterpart to [`Self::enqueue_paged_actions`] (`M-15` Slice 2).
     pub(super) fn enqueue_preframed_paged_action(
         &self,
         prepared: &super::checkpoint_wal::PreparedBulkWalAction,
@@ -2143,7 +1843,6 @@ impl StoreCommitCoordinator {
             let canonical = UnifiedStore::canonical_collection(&prepared.collection);
             self.collection_async_windows.read().get(canonical).copied()
         };
-        // Bulk multi-row batches route to lane 0 identically to `select_lane_for_actions`.
         let lane_id = 0usize;
         let lane = &self.lanes[lane_id];
         let epoch = Arc::clone(&lane.queue.epoch).read_arc();
@@ -2170,7 +1869,6 @@ impl StoreCommitCoordinator {
         ))
     }
 
-    /// Synchronous append for a preframed bulk action (`M-15` Slice 2).
     pub(super) fn append_preframed_action(
         &self,
         prepared: &super::checkpoint_wal::PreparedBulkWalAction,
@@ -2245,8 +1943,6 @@ impl StoreCommitCoordinator {
             (end, wal_bytes, references)
         };
         self.wait_until_durable_on_lane(lane_id, end, wal_bytes, ready, async_override_ms)?;
-        // In multi-lane Async mode, fence DDL on lane 0 so secondary lanes can
-        // never survive a crash ahead of collection creation or drop.
         if self.lanes.len() > 1
             && matches!(mode, DurabilityMode::Async)
             && Self::actions_include_ddl(actions)
@@ -2256,8 +1952,6 @@ impl StoreCommitCoordinator {
         Ok(references)
     }
 
-    /// Compare exact durable bytes in bounded chunks. A proof from an older
-    /// truncated WAL generation cannot prove a row in the current file.
     pub(super) fn checkpoint_row_matches(
         &self,
         reference: super::checkpoint_wal::WalRowReference,
@@ -2275,7 +1969,6 @@ impl StoreCommitCoordinator {
         Ok(present && matches)
     }
 
-    /// Materialize only one already-validated durable row for a projection batch.
     pub(super) fn checkpoint_row_bytes(
         &self,
         reference: super::checkpoint_wal::WalRowReference,
@@ -2341,10 +2034,6 @@ impl StoreCommitCoordinator {
         Ok(true)
     }
 
-    /// Encode + enqueue a single, non-batched [`WalRecord`] (issue
-    /// #693). Honours the same Strict / Grouped / Async branching as
-    /// [`Self::append_actions`] so durability semantics are uniform
-    /// across record kinds.
     pub(crate) fn append_single_record(&self, record: WalRecord) -> io::Result<()> {
         self.check_write_error()?;
         if matches!(
@@ -2367,19 +2056,14 @@ impl StoreCommitCoordinator {
         self.wait_until_durable_on_lane(0, commit_lsn, wal_bytes, false, None)?;
         Ok(())
     }
-
-    /// Ownership intents must reach stable storage before the pager consumes
-    /// or changes a page, even when user transactions use async durability.
-    #[allow(dead_code)] // Activated with the pager recovery and format fence.
+    #[allow(dead_code)]
     pub(super) fn append_durable_page_ownership(
         &self,
         record: reddb_file::page_ownership_journal::PageOwnershipRecord,
     ) -> io::Result<()> {
         self.append_durable_page_ownership_batch(&[record])
     }
-
-    /// Append a bounded set of ownership intents behind one durability fence.
-    #[allow(dead_code)] // Activated with the pager recovery and format fence.
+    #[allow(dead_code)]
     pub(super) fn append_durable_page_ownership_batch(
         &self,
         records: &[reddb_file::page_ownership_journal::PageOwnershipRecord],
@@ -2389,7 +2073,6 @@ impl StoreCommitCoordinator {
         }
         let mut bytes = Vec::new();
         for &record in records {
-            // Validate before WalRecord::encode, which expects a valid frame.
             reddb_file::page_ownership_journal::encode(record)?;
             WalRecord::PageOwnership { record }.encode_into(&mut bytes);
         }
@@ -2400,9 +2083,6 @@ impl StoreCommitCoordinator {
         self.append_durable_ownership_bytes(bytes)
     }
 
-    /// Queue reservations behind the same ordered log without waiting for
-    /// them. Anything that is appended durably afterwards, and
-    /// `flush_deferred_page_ownership`, makes them durable first.
     pub(super) fn append_deferred_page_ownership_batch(
         &self,
         records: &[reddb_file::page_ownership_journal::PageOwnershipRecord],
@@ -2422,7 +2102,6 @@ impl StoreCommitCoordinator {
         self.append_deferred_ownership_bytes(bytes)
     }
 
-    /// Queue ownership bytes, in log order, without waiting for them.
     fn append_deferred_ownership_bytes(&self, bytes: Vec<u8>) -> io::Result<()> {
         self.check_write_error()?;
         let lane = self.primary();
@@ -2449,10 +2128,6 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
-    /// Drain and fsync the append queue directly on the calling thread when no
-    /// background flush is active, avoiding OS thread wakeups and group-commit
-    /// window delays on checkpoint / ownership barriers. Caller must hold a
-    /// read lease on `lane.queue.epoch`.
     fn flush_lane_queue_inline(
         &self,
         lane: &WalLane,
@@ -2537,9 +2212,6 @@ impl StoreCommitCoordinator {
         }
     }
 
-    /// Make every queued reservation and page image durable. A WAL that was
-    /// reset since they were queued had already made them durable: an epoch is
-    /// finished, durably, before its log can be released.
     pub(super) fn flush_deferred_page_ownership(&self) -> io::Result<()> {
         let Some((generation, target)) = *self.deferred_ownership.lock() else {
             return Ok(());
@@ -2561,8 +2233,6 @@ impl StoreCommitCoordinator {
         self.check_write_error()?;
         let lane = self.primary();
         let _epoch = lane.queue.epoch.read_recursive();
-        // Set before writing: a failed or uncertain append must never allow
-        // checkpoint truncation to discard the ownership journal.
         let prev_ownership_state = self.ownership_wal_state.swap(2, Ordering::AcqRel);
         let length = bytes.len() as u64;
         let generation = self.wal_generation.load(Ordering::Acquire);
@@ -2593,15 +2263,11 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
-    /// Make the next checkpoint read the whole WAL to validate its ownership
-    /// journal, as every checkpoint did before validation became incremental.
     #[cfg(test)]
     pub(crate) fn forget_ownership_validation_for_test(&self) {
         *self.ownership_validated.lock() = None;
     }
 
-    /// Total bytes written across all active WAL lanes since the last cut
-    /// (lane 0 header included, plus active payload bytes on secondary lanes).
     pub(super) fn wal_len(&self) -> u64 {
         let header = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         let mut total = self.primary().wal.lock().current_lsn();
@@ -2611,7 +2277,6 @@ impl StoreCommitCoordinator {
         total
     }
 
-    /// The same without waiting: `None` while a lane writes or syncs.
     pub(super) fn wal_len_now(&self) -> Option<u64> {
         let header = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         let mut total = self.primary().wal.try_lock()?.current_lsn();
@@ -2626,8 +2291,6 @@ impl StoreCommitCoordinator {
         self.lanes.len()
     }
 
-    // A forced barrier also covers file metadata and must always reach the OS.
-    // It leaves the records that are still queued where they are.
     fn sync_wal_lane(&self, lane: &WalLane) -> io::Result<()> {
         self.check_write_error()?;
         let _epoch = lane.queue.epoch.read_recursive();
@@ -2639,13 +2302,11 @@ impl StoreCommitCoordinator {
             drop(wal);
             let (state_lock, cond) = &*lane.state;
             let mut state = state_lock.lock();
-            // Concurrent writers may publish their completed syncs out of order.
             state.durable_lsn = state.durable_lsn.max(durable);
             state.pending_target_lsn = durable.max(state.pending_target_lsn);
             state.pending_statements = 0;
             state.pending_wal_bytes = 0;
             state.first_pending_at = None;
-            // `last_error` stays: another write can have failed since the sync.
             cond.notify_all();
         }
         Ok(())
@@ -2679,7 +2340,6 @@ impl StoreCommitCoordinator {
             byte = valid_lsn,
             "the last write to the log never finished; the log was cut in front of it"
         );
-        // The next write must not be judged by the mark of the one that was cut.
         wal.mark_end(true).map_err(refused)?;
         let durable = wal.durable_lsn();
         let current = wal.current_lsn();
@@ -2699,9 +2359,6 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
-    /// Control records need a durable boundary even when user DML is async.
-    /// Observe each lane's queue end under its epoch lease: syncing only
-    /// WalWriter would miss records that have been accepted but not drained yet.
     pub(super) fn sync_pending(&self) -> io::Result<()> {
         self.check_write_error()?;
         let generation = self.wal_generation.load(Ordering::Acquire);
@@ -2714,7 +2371,6 @@ impl StoreCommitCoordinator {
     }
 
     pub(super) fn checkpoint_boundary(&self) -> CheckpointWalBoundary {
-        // Lock all lanes in strict ascending order `0..K` (deadlock-free).
         let mut _epochs = Vec::with_capacity(self.lanes.len());
         for lane in &self.lanes {
             _epochs.push(lane.queue.epoch.write());
@@ -2748,21 +2404,16 @@ impl StoreCommitCoordinator {
         runtime_snapshots_durable: bool,
     ) -> io::Result<()> {
         self.check_write_error()?;
-        // Exclusive epoch write locks in strict ascending lane order `0..K`.
         let mut _epochs = Vec::with_capacity(self.lanes.len());
         for lane in &self.lanes {
             _epochs.push(lane.queue.epoch.write());
         }
-        // A flush that held one of the locks until now can have failed. A new
-        // generation would tell its callers that their records are safe.
         self.check_write_error()?;
         if self.wal_generation.load(Ordering::Acquire) != boundary.generation {
             return Err(io::Error::other(
                 "checkpoint belongs to a previous WAL generation",
             ));
         }
-        // Async appenders may have returned while their entries remain queued.
-        // Drain every lane before deciding what the checkpoint may discard.
         let mut synced_ends = [0u64; reddb_file::MAX_WAL_LANES];
         for (idx, lane) in self.lanes.iter().enumerate() {
             let mut wal = lane.wal.lock();
@@ -2782,13 +2433,10 @@ impl StoreCommitCoordinator {
                 }
                 lane.queue.recycle_ping_pong_buf(wave.bytes);
             }
-            // With nothing to sync this still hears of an earlier failure.
             wal.sync()?;
             synced_ends[idx] = wal.current_lsn();
         }
         let synced_end = synced_ends[0];
-        // The remote archive must see every frame before the checkpoint can
-        // discard it; otherwise the archived stream would have a hole.
         let archive_tap = self.archive_tap();
         if let Some(tap) = &archive_tap {
             tap.capture(
@@ -2815,8 +2463,6 @@ impl StoreCommitCoordinator {
                 .store(if protected { 2 } else { 1 }, Ordering::Release);
         }
         if self.ownership_wal_state.load(Ordering::Acquire) == 2 {
-            // A Finish record alone cannot prove that both superblock copies
-            // are fenced; only recovery may eventually authorize truncation.
             return Err(io::Error::other(
                 "cannot truncate WAL while page ownership records require recovery",
             ));
@@ -2839,9 +2485,6 @@ impl StoreCommitCoordinator {
         let mut wal = primary.wal.lock();
         let retain_runtime =
             !runtime_snapshots_durable && self.runtime_wal_state.load(Ordering::Acquire) == 2;
-        // Only completed ownership records can be discarded past the boundary.
-        // They were validated above. Every other frame belongs to a later write,
-        // apart from the marks of the waves.
         let marks = primary.queue.pending.lock().mark_bytes - boundary.mark_bytes;
         let ownership_end = self
             .ownership_bytes
@@ -2857,8 +2500,6 @@ impl StoreCommitCoordinator {
                 .store(if has_runtime { 2 } else { 1 }, Ordering::Release);
         } else {
             if let Err(err) = wal.truncate() {
-                // Async writers acknowledge at enqueue. Fence them before
-                // releasing the epoch if the WAL can no longer be appended.
                 drop(wal);
                 let (state_lock, cond) = &*primary.state;
                 state_lock.lock().last_error = Some(format!("WAL failed; reopen required: {err}"));
@@ -2873,18 +2514,12 @@ impl StoreCommitCoordinator {
         let current = wal.current_lsn();
         drop(wal);
         if let Some(tap) = &archive_tap {
-            // Retained frames were captured above; continue after them.
             tap.reset_cursor(
                 self.wal_generation.load(Ordering::Acquire),
                 current,
                 self.wal_format_version()?,
             );
         }
-
-        // Queue's next_lsn tracks byte offsets in the same space as
-        // wal.current_lsn. After truncate both must be reset together
-        // — otherwise enqueue returns a target_lsn in the old range
-        // that drain can never reach, and wait_until_durable hangs.
         primary.queue.reset(current);
         {
             let (state_lock, cond) = &*primary.state;
@@ -2898,8 +2533,6 @@ impl StoreCommitCoordinator {
             state.last_error = None;
             cond.notify_all();
         }
-
-        // Truncate or retain post-boundary tail frames on all secondary lanes `1..K`.
         let header_len = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         for (idx, lane) in self.lanes.iter().enumerate().skip(1) {
             let lane_boundary = if idx < boundary.lane_count {
@@ -2949,8 +2582,6 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
-    /// Retain frames appended to a secondary WAL lane (`lane >= 1`) strictly at
-    /// or after `boundary` via atomic temp-file swap.
     fn retain_secondary_lane_wal(
         &self,
         lane_path: &Path,
@@ -3002,7 +2633,6 @@ impl StoreCommitCoordinator {
                 }
             }
             drop(source);
-            // The marks that were copied do not count at another place.
             retained.mark_end(true)?;
             retained.sync()?;
             retained.rename_to(lane_path)?;
@@ -3015,9 +2645,6 @@ impl StoreCommitCoordinator {
         result
     }
 
-    /// Keep later logical writes and any runtime frames absent from the snapshot. The
-    /// temporary file is synced before atomic publication, so interruption
-    /// leaves either the original WAL or a complete retained journal.
     fn retain_checkpoint_wal(
         &self,
         wal: &mut WalWriter,
@@ -3071,7 +2698,6 @@ impl StoreCommitCoordinator {
                 }
                 Ok(())
             };
-            // This leaves the marks out: they do not count at another place.
             let mut records = WalReader::open(&self.wal_path)?.iter();
             while let Some(item) = records.next() {
                 let (offset, record) = item?;
@@ -3115,9 +2741,6 @@ impl StoreCommitCoordinator {
         use reddb_file::page_ownership_journal::{encode, pending_epoch, PageOwnershipRecord};
         let _epoch = self.primary().queue.epoch.write();
         let generation = self.wal_generation.load(Ordering::Acquire);
-        // Resume after the part of this generation's WAL already found
-        // complete. Its last finished epoch stands in for it, so that the
-        // journal read now must still begin a later one.
         let (start, finished) = match *self.ownership_validated.lock() {
             Some((validated, offset, epoch)) if validated == generation => (offset, epoch),
             _ => (0, 0),
@@ -3188,9 +2811,6 @@ impl StoreCommitCoordinator {
             let (_, retained_pages) = pager
                 .deferred_reclamation_pages()
                 .map_err(|error| io::Error::other(error.to_string()))?;
-            // A retirement intent precedes the catalog's deferred-free ledger.
-            // Publication does not release pages that this ledger still owns,
-            // including pages allocated and retired within the same epoch.
             if catalog_epoch == pending.epoch {
                 for page in &retained_pages {
                     pending.retired_pages.remove(page);
@@ -3217,16 +2837,12 @@ impl StoreCommitCoordinator {
                 .validate_owned_pages(&plan.preserve)
                 .map_err(|error| io::Error::other(error.to_string()))?;
             let Some(coordinator) = coordinator else {
-                // Readers validate ownership but never reclaim or finish an epoch.
                 return Ok(());
             };
             let manifest_reference = pager
                 .manifest_reference()
                 .map_err(|error| io::Error::other(error.to_string()))?;
             if !plan.release.is_empty() && manifest_reference.page_id != 0 {
-                // A crash can leave only one header naming the selected catalog.
-                // Retiring its predecessor must first fence that same authority
-                // into both fallback copies, before any allocator writeback.
                 pager
                     .publish_manifest_reference(manifest_reference)
                     .map_err(|error| io::Error::other(error.to_string()))?;
@@ -3264,7 +2880,6 @@ impl StoreCommitCoordinator {
             .ok_or_else(|| io::Error::other("page ownership epoch exhausted"))
     }
 
-    /// Begin an epoch only when the caller has excluded all other pager mutators.
     pub(super) fn begin_page_ownership_epoch(
         &self,
         store: &UnifiedStore,
@@ -3287,8 +2902,6 @@ impl StoreCommitCoordinator {
         } else {
             reddb_file::file_format::PAGE_CHECKPOINT_UNDO_FILE_VERSION
         };
-        // Dropping the final secondary tree never permits an old writer to
-        // reopen the file; its retired pages may still be reader-pinned.
         let format_version = format_version.max(
             pager
                 .header()
@@ -3310,7 +2923,6 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
-    /// Complete the epoch only while the same exclusion remains in force.
     pub(super) fn finish_page_ownership_epoch(
         &self,
         store: &UnifiedStore,
@@ -3319,9 +2931,6 @@ impl StoreCommitCoordinator {
         self.finish_page_ownership_epoch_inner(store, epoch, true)
     }
 
-    /// A batch may leave completed ownership records protected in the WAL.
-    /// The next ordinary checkpoint (or recovery) validates the complete
-    /// journal before truncation; no user WAL is discarded here.
     pub(super) fn finish_count_batch_ownership_epoch(
         &self,
         store: &UnifiedStore,
@@ -3369,12 +2978,6 @@ impl StoreCommitCoordinator {
         Self::replay_from_wal(store, wal_path, None)
     }
 
-    /// Before the first mid-replay incremental checkpoint appends new
-    /// `PageOwnership` records and allocates/retires pager pages, scan the
-    /// remainder of the original WAL to collect any later ownership records,
-    /// validate and truncate any incomplete torn tail at EOF, and recover any
-    /// unfinished prior ownership epoch. Returns the exclusive end LSN of the
-    /// original WAL stream.
     fn prepare_wal_for_mid_replay_flush(
         coordinator: &Self,
         store: &UnifiedStore,
@@ -3605,7 +3208,6 @@ impl StoreCommitCoordinator {
                     max_replayed_tx_id = max_replayed_tx_id.max(tx_id);
                     let next_lsn = records.next_record_lsn();
                     if let Some(coordinator) = replay_coordinator {
-                        // The iterator advances only after a complete frame passes its CRC.
                         let references = super::checkpoint_wal::CheckpointWalBatch::replayed(
                             lsn..next_lsn,
                             &actions,
@@ -3669,9 +3271,6 @@ impl StoreCommitCoordinator {
                                         "failed to replay store wal action: {err}"
                                     ))
                                 })?;
-                                // Retain only the existing bounded exact-row proof.
-                                // These images came from a complete committed WAL batch;
-                                // replay need not rebuild a whole tree for a sparse edit.
                                 store.remember_checkpoint_rows(vec![other], Default::default());
                                 flush_state.note_action(payload_bytes);
                                 let (_, prepared_now) = flush_state.maybe_flush(
@@ -3712,11 +3311,6 @@ impl StoreCommitCoordinator {
                     if let Some(coordinator) = coordinator {
                         coordinator.runtime_wal_state.store(2, Ordering::Release);
                     }
-                    // Issue #694 — capture `vector.turbo` WAL inserts so the
-                    // boot-time TurboQuant index rebuild can drain them in
-                    // WAL order (deterministic against the pre-restart
-                    // state under a fixed codec seed). The legacy `vector`
-                    // path doesn't read this map.
                     let mut map = store.replayed_turbo_inserts.lock();
                     map.entry(
                         reddb_engine::storage::system_collection_names::canonical_owned(collection),
@@ -3736,9 +3330,7 @@ impl StoreCommitCoordinator {
                     let mut deltas = store.replayed_probabilistic_deltas.lock();
                     deltas.push((kind, operation, name, operands));
                 }
-                WalRecord::FullPageImage { .. } => {
-                    // Pager-level FPI (gh-478); store replay ignores.
-                }
+                WalRecord::FullPageImage { .. } => {}
             }
         }
 
@@ -3757,9 +3349,6 @@ impl StoreCommitCoordinator {
         }
 
         if has_page_writes {
-            // Do not retain every transaction's page payload while scanning a
-            // large WAL. The writer remains open and ownership recovery may
-            // append a Finish record, but it does not truncate the journal.
             for item in WalReader::open(wal_path)?.iter() {
                 let (lsn, record) = match item {
                     Ok(record) => record,
@@ -3812,14 +3401,9 @@ impl StoreCommitCoordinator {
             return Ok(());
         };
         if applied && store.config.resident_memory_bytes_max.is_some() {
-            // The immutable base plus committed WAL overlay is authoritative.
-            // Keep the WAL until a paced checkpoint publishes the replacement;
-            // boot must not copy every cold payload for a few replayed rows.
             return Ok(());
         }
         if applied {
-            // Opening is exclusive: no client can mutate published trees
-            // while replay constructs replacement generations.
             #[cfg(test)]
             if let Ok(fault) = std::env::var("REDDB_TEST_PAGE_REPLAY_IO") {
                 let pager = store.pager.as_ref().expect("pager");
@@ -3835,8 +3419,6 @@ impl StoreCommitCoordinator {
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("page ownership epoch exhausted"))?;
             coordinator.begin_page_ownership_epoch(store, epoch)?;
-            // Even when the replayed actions leave all B-trees unchanged, the
-            // epoch must be in the catalog before its journal can finish.
             store.mark_paged_registry_dirty();
             store
                 .reconcile_replayed_btrees()
@@ -3846,12 +3428,6 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
-    /// Streaming O(K)-memory K-way crash recovery across striped WAL lanes
-    /// `0..K`. Non-`TxCommitBatch` records (`PageOwnership`, `FullPageImage`,
-    /// `VectorInsert`, `ProbabilisticDelta`, legacy `Begin`/`Commit`/`PageWrite`)
-    /// live exclusively on lane 0; `TxCommitBatch` records across all lanes are
-    /// merged in strictly increasing global `tx_id` order so crash recovery is
-    /// 100% linearizable even across container resize (`K=4 -> K=1`).
     fn replay_multi_lane_wal(
         store: &UnifiedStore,
         primary_wal_path: &Path,
@@ -3935,8 +3511,6 @@ impl StoreCommitCoordinator {
             coordinator.filter(|_| store.config.resident_memory_bytes_max.is_some());
 
         loop {
-            // Drain any non-TxCommitBatch control/ownership/legacy record at the
-            // head of lane 0 immediately before comparing TxCommitBatch tx_ids.
             if let Some(lane0) = cursors.first_mut().filter(|c| c.lane_id == 0) {
                 let is_non_commit = lane0
                     .peeked
@@ -4004,8 +3578,6 @@ impl StoreCommitCoordinator {
                     continue;
                 }
             }
-
-            // Pick the active lane whose head TxCommitBatch has the smallest global tx_id.
             let mut chosen: Option<usize> = None;
             let mut min_tx_id = u64::MAX;
             for (idx, cursor) in cursors.iter().enumerate() {
@@ -4065,7 +3637,6 @@ impl StoreCommitCoordinator {
         }
 
         store.check_collection_models()?;
-        // Truncate any incomplete torn tail frame on every lane independently.
         let mut primary_final_lsn = None;
         for cursor in &cursors {
             if let Some(coordinator) = coordinator {
@@ -4146,8 +3717,6 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
-    /// The failed write that refuses every later one. Doesn't wait: a lane
-    /// that is busy right now can still write.
     fn write_failure(&self) -> Option<String> {
         self.lanes
             .iter()
@@ -4176,8 +3745,6 @@ impl StoreCommitCoordinator {
             let unsynced = wal.durable_lsn() < wal.current_lsn();
             #[cfg(test)]
             let started = probe.map(|_| Instant::now());
-            // Also with nothing to sync: after a failed write this is the only
-            // place where a caller whose record it had hears of the error.
             wal.sync()?;
             if unsynced {
                 #[cfg(test)]
@@ -4257,9 +3824,6 @@ impl StoreCommitCoordinator {
         )
     }
 
-    // With a zero window a leader can drain before siblings finish enqueue.
-    // Only count overlapping inserts on one lane. Aim for a small group so a
-    // slow writer cannot hold up the whole burst until the linger deadline.
     fn document_coalesce_target(&self) -> usize {
         if self.lanes.len() != 1 {
             return 0;
@@ -4283,18 +3847,11 @@ impl StoreCommitCoordinator {
     ) -> io::Result<()> {
         let lane = &self.lanes[lane_id];
         match effective_mode {
-            // Through the same queue as the other modes: its offsets have to
-            // follow the log when the mode changes while the server runs.
             DurabilityMode::Strict => self.flush_lane_queue_inline(
                 lane,
                 target_lsn,
                 self.wal_generation.load(Ordering::Acquire),
             ),
-            // Opt-in delayed durability (`DurabilityMode::Async` / `ASYNC_WINDOW(ms)` /
-            // Redis `everysec` parity): ACK immediately after staging into the bounded
-            // RAM accumulation ring, wake the background flusher on idle->active
-            // transition or flush watermark, and apply explicit backpressure when
-            // queued bytes reach `async_ring_max_bytes`.
             DurabilityMode::Async => {
                 self.ensure_background_flusher(lane_id);
                 let ring_limit = self
@@ -4323,8 +3880,6 @@ impl StoreCommitCoordinator {
                 {
                     cond.notify_all();
                 }
-                // Explicit backpressure: keep ring RAM strictly bounded when
-                // writers outpace disk flush speed.
                 while lane.queue.queued_bytes() >= ring_limit
                     && !state.shutdown
                     && state.durable_lsn < target_lsn
@@ -4364,8 +3919,6 @@ impl StoreCommitCoordinator {
                 state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(wal_bytes);
                 if state.flushing {
                     state.next_pending_at.get_or_insert_with(Instant::now);
-                    // Wake ONLY the lingering leader via its dedicated condvar
-                    // as soon as predicted burst width or 4 KiB sector is full.
                     if state.lingering
                         && (state.pending_statements >= state.linger_target_stmts
                             || state.pending_wal_bytes >= state.linger_target_bytes)
@@ -4391,14 +3944,6 @@ impl StoreCommitCoordinator {
                         }
                         return Ok(());
                     }
-
-                    // PostgreSQL-style caller-thread `XLogFlush` leader election
-                    // per WAL lane guided by `BurstLingerPredictor`:
-                    // - Lone writers / idle lanes pay 0 µs linger.
-                    // - Active concurrent bursts linger at most ~ewma_fsync_us/3
-                    //   (60–250 µs on NVMe, capped by `self.window`) and wake
-                    //   immediately on `lane.linger_cond` once `target_statements`
-                    //   or 4 KiB (`target_bytes`) is staged.
                     if direct_leader_eligible && !state.flushing && !state.shutdown {
                         state.flushing = true;
                         if !ready && (!self.window.is_zero() || sync_coalesce_target >= 2) {
@@ -4415,16 +3960,6 @@ impl StoreCommitCoordinator {
                             } else {
                                 reddb_file::LingerDecision::immediate()
                             };
-                            // B-39: Under `1P+2R` synchronous replication (`ack_n >= 1`),
-                            // `AutoTuningPlan` sets `self.window = 0` on NVMe (ideal for
-                            // Standalone), and sibling writers spend most of their cycle
-                            // parked in `CommitWaiter::await_acks` rather than inside
-                            // `WalLaneQueue`. When `sync_coalesce_target >= 2`, coalesce
-                            // up to `target` concurrent writers (or one 4 KiB sector)
-                            // with a bounded `300–600 µs` ceiling on `lane.linger_cond`
-                            // (Linux nanosecond futex), exiting immediately once target
-                            // hits and adding `0 µs` for Cluster, 1w serial
-                            // (`<= 1`), or batches (`>= 4 KiB`).
                             if sync_coalesce_target >= 2 {
                                 let target_statements = sync_coalesce_target
                                     .min(self.config.max_statements.max(1))
@@ -4538,9 +4073,6 @@ impl StoreCommitCoordinator {
                                     Instant::now(),
                                 );
                                 state.last_error = None;
-                                // Handoff baton: if wave N+1 is already pending, wake
-                                // the dedicated next-leader waiter FIRST so it starts
-                                // the next fdatasync immediately before waking followers.
                                 if state.handoff_waiters > 0 {
                                     if remaining_pending > 0 {
                                         lane.next_leader_cond.notify_one();
@@ -4574,15 +4106,6 @@ impl StoreCommitCoordinator {
                             "WAL coordinator shut down before commit became durable",
                         ));
                     }
-                    // parking_lot::Condvar mutates the guard in place —
-                    // no LockResult to unwrap, no poisoning to fold.
-                    // `XLogFlushPipelined` handoff + absorb: waiters already
-                    // covered by the in-flight wave (`target_lsn <= flushing_target_lsn`)
-                    // park on `cond` to be absorbed on completion. Only the
-                    // first UNCOVERED waiter (`target_lsn > flushing_target_lsn`)
-                    // claims the single-leader `next_leader_cond` baton so wave
-                    // `N+1` starts `fdatasync` immediately before waking wave
-                    // `N`'s followers.
                     let uncovered = target_lsn > state.flushing_target_lsn;
                     if direct_leader_eligible && uncovered && state.handoff_waiters == 0 {
                         state.handoff_waiters = state.handoff_waiters.saturating_add(1);
@@ -4604,7 +4127,6 @@ impl StoreCommitCoordinator {
             }
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     fn run_group_commit_loop(
         wal: Arc<WalMutex>,
@@ -4687,10 +4209,6 @@ impl StoreCommitCoordinator {
                         }
                     }
                 } else if window > Duration::from_millis(3) {
-                    // Explicit multi-millisecond operator group-commit window
-                    // (`AutoTuningPlan` caps adaptive windows at `<= 2 ms`).
-                    // Honor the configured coalescing deadline up to
-                    // `max_statements` / `max_wal_bytes` even on fast NVMe.
                     let immediate = guard.pending_statements >= max_statements.max(1)
                         || guard.pending_wal_bytes >= max_wal_bytes.max(1);
                     if !immediate {
@@ -4778,16 +4296,7 @@ impl StoreCommitCoordinator {
                 let drained_bytes = guard.pending_wal_bytes;
                 (guard.pending_target_lsn, drained_stmts, drained_bytes)
             };
-
-            // Drain the current epoch even when reset is waiting: outstanding
-            // append leases cannot finish until this flusher acknowledges them.
-            // Retain the lease through state publication to exclude stale ACKs
-            // after a checkpoint resets offsets back to the WAL header.
             let _epoch = queue.epoch.read_recursive();
-
-            // Ping-pong O(1) swap of the contiguous staging buffer so incoming
-            // writers immediately fill the partner buffer while this thread
-            // writes and syncs the entire coalesced wave in one contiguous I/O.
             let flush_started = Instant::now();
             let wave = queue.drain_ping_pong();
             let drained_count = wave.len().max(drained_stmts).max(1);
@@ -4810,11 +4319,6 @@ impl StoreCommitCoordinator {
                 super::commit_bench::probe(),
             );
             let flush_elapsed = flush_started.elapsed();
-
-            // Late enqueuers that arrived after our drain stay in the
-            // queue — don't clear the `pending_*` counters yet and
-            // don't claim we reached `target_lsn` unless the fsync
-            // actually covers it.
             let more_pending = queue.has_pending();
 
             let mut guard = state_lock.lock();
@@ -4849,10 +4353,6 @@ impl StoreCommitCoordinator {
                     predictor.record_flush(drained_count, remaining_pending, flush_elapsed, now);
                     guard.last_error = None;
                     let _ = target_lsn;
-                    // Wake any foreground `XLogFlushPipelined` handoff leader parked
-                    // on `next_leader_cond` while this background flush ran (e.g. a
-                    // synchronous write arriving concurrently with an async-window
-                    // background flusher).
                     if guard.handoff_waiters > 0 {
                         if remaining_pending > 0 {
                             next_leader_cond.notify_one();
@@ -4864,8 +4364,6 @@ impl StoreCommitCoordinator {
                 Err(err) => {
                     predictor.reset();
                     guard.last_error = Some(format!("WAL failed; reopen required: {err}"));
-                    // A failed write may have left a partial batch. Do not
-                    // retry it in a busy loop or later acknowledge its LSN.
                     next_leader_cond.notify_all();
                     cond.notify_all();
                     return;
@@ -4878,14 +4376,11 @@ impl StoreCommitCoordinator {
 
 impl Drop for StoreCommitCoordinator {
     fn drop(&mut self) {
-        // Flush any buffered async-window writes cleanly on graceful shutdown
-        // (zero cost when idle; SIGKILL still exercises WAL crash recovery).
         if self.lanes.iter().any(|lane| lane.queue.has_pending()) {
             let _ = self.sync_pending();
         }
         for lane in &self.lanes {
             let (state_lock, cond) = &*lane.state;
-            // parking_lot::Mutex::lock is infallible (no poisoning).
             let mut state = state_lock.lock();
             state.shutdown = true;
             lane.linger_cond.notify_all();
@@ -4912,17 +4407,12 @@ enum PendingGroupedBackend {
 }
 
 pub(crate) struct PendingResultCacheAppend {
-    /// Held until the bytes are in the file.
     _room: Option<super::disk_room::RoomTaken>,
     backend: PendingGroupedBackend,
     epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
 }
 
 impl PendingResultCacheAppend {
-    /// A checkpoint takes each lane's exclusive epoch before it snapshots MVCC
-    /// visibility. Publish the XID under the shared epoch so a cut cannot drop
-    /// this WAL frame while still excluding its row. The callback must only
-    /// commit the XID and must never reacquire the store publication fence.
     pub(crate) fn complete_document_insert(
         self,
         publish_xid: impl FnOnce(),
@@ -4932,8 +4422,6 @@ impl PendingResultCacheAppend {
                 "expected a paged document commit",
             )));
         };
-        // Pin the enqueue-time guarantee even if live durability changes now.
-        // Do not use the thread-local deferred fsync queue for an MVCC commit.
         let target = paged.commit.document_coalesce_target();
         paged
             .commit
@@ -4954,9 +4442,6 @@ impl PendingResultCacheAppend {
         Ok(())
     }
 
-    /// Returns `(lane_id, wal_generation, target_lsn)` when backed by a paged
-    /// WAL lane so synchronous Primary replication can fuse sibling outboxes
-    /// that completed in the same coalesced `.rdb` WAL `fdatasync` wave (`B-39`).
     pub(crate) fn paged_wal_coords(&self) -> Option<(usize, u64, u64)> {
         match &self.backend {
             PendingGroupedBackend::Paged(Some(paged)) => {
@@ -4988,9 +4473,6 @@ struct DeferredGroupedFsync {
     epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
 }
 
-/// Enqueued grouped-WAL commits deferred past a short-lived serialization lock
-/// (such as a cluster range write lock) so local `fdatasync` overlaps in
-/// parallel with outbound mirror replication RPCs.
 #[derive(Default)]
 pub(crate) struct PendingDeferredFsyncs {
     items: Vec<DeferredGroupedFsync>,
@@ -5007,14 +4489,6 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Thread-local guard that stashes `WalDurableGrouped` `fdatasync` waits until
-/// `finish()` + [`UnifiedStore::complete_deferred_fsyncs`].
-///
-/// Crucially, stashed paged commits drop their `queue.epoch` read guard
-/// immediately and record `wal_generation`, preventing any lock-order inversion
-/// with `vault_publication_lock`. If dropped early (error or panic), `Drop`
-/// drains the thread-local slot and synchronously completes every stashed
-/// `fdatasync` so no state leaks across requests and no write escapes un-fsynced.
 pub(crate) struct DeferredFsyncScope<'a> {
     store: &'a UnifiedStore,
     owned: bool,
@@ -5051,14 +4525,10 @@ impl Drop for DeferredFsyncScope<'_> {
 }
 
 impl UnifiedStore {
-    /// Active striped main-WAL lane count (`1..=MAX_WAL_LANES`, `0` when
-    /// running without an external paged WAL coordinator).
     pub fn wal_lane_count(&self) -> usize {
         self.commit.as_ref().map_or(0, |c| c.wal_lane_count())
     }
 
-    /// Why writes are refused until the database is opened again. Takes no
-    /// lock that a statement or a checkpoint holds for long.
     pub(crate) fn write_failure(&self) -> Option<String> {
         let pages = self.ensure_pager_writeback_available().err();
         pages.map(|error| error.to_string()).or_else(|| {
@@ -5074,8 +4544,6 @@ impl UnifiedStore {
         commit.primary().state.0.lock().last_error = Some(error.into());
     }
 
-    /// Active durability mode for this store (reflects live `SET CONFIG durability.mode`
-    /// updates on paged stores, falling back to boot config for embedded/in-memory stores).
     pub fn effective_durability_mode(&self) -> DurabilityMode {
         if let Some(commit) = &self.commit {
             return commit.effective_mode();
@@ -5113,9 +4581,6 @@ impl UnifiedStore {
         target
     }
 
-    /// True when single-collection writes to `collection` can run under a
-    /// shared global barrier + per-collection stripe fence (`B-106`) instead
-    /// of serializing behind the global exclusive publication lock.
     pub(crate) fn can_use_collection_publication_fence(&self, collection: &str) -> bool {
         let collection = Self::canonical_collection(collection);
         if self.commit.is_none()
@@ -5141,8 +4606,6 @@ impl UnifiedStore {
         true
     }
 
-    /// Acquire either the per-collection shared publication fence (when eligible
-    /// for concurrent multi-collection writes) or the global exclusive barrier.
     pub(crate) fn lock_publication_for_collection(
         &self,
         collection: &str,
@@ -5164,10 +4627,6 @@ impl UnifiedStore {
             return self.vault_publication_lock.lock();
         }
         let guard = self.vault_publication_lock.lock_collection(collection);
-        // Re-check dynamic conditions under the shared global barrier: both
-        // `ensure_result_cache_epoch()` and `set_live_durability()` acquire the
-        // exclusive global barrier, so if the predicate holds here it remains
-        // invariant for the full lifetime of `guard`.
         if guard.is_exclusive() || self.can_use_collection_publication_fence(collection) {
             return guard;
         }
@@ -5186,15 +4645,11 @@ impl UnifiedStore {
         }
     }
 
-    /// Update the live store durability mode without restarting the store.
     pub fn set_live_durability(
         &self,
         mode: DurabilityMode,
         window_ms: Option<u64>,
     ) -> Result<(), StoreError> {
-        // Hold the global exclusive publication fence across live durability
-        // mode transitions so no in-flight shared per-collection writer can
-        // observe a mid-operation switch to `DurabilityMode::Strict`.
         let _publication = self.vault_publication_lock.lock();
         if let Some(commit) = &self.commit {
             commit
@@ -5212,11 +4667,8 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Register or clear an opt-in per-collection `ASYNC_WINDOW(ms)` override.
     pub fn set_collection_async_window_ms(&self, collection: &str, window_ms: Option<u64>) {
         let canonical = Self::canonical_collection(collection);
-        // ADR 0089 Step 4: `red.cluster.op_dedup` must never inherit or accept
-        // an `ASYNC_WINDOW` override.
         let window_ms = if canonical == super::op_dedup_store::OP_DEDUP_COLLECTION {
             None
         } else {
@@ -5232,7 +4684,6 @@ impl UnifiedStore {
         }
     }
 
-    /// Read a collection's active opt-in `ASYNC_WINDOW(ms)` override, if any.
     pub fn collection_async_window_ms(&self, collection: &str) -> Option<u64> {
         if let Some(commit) = &self.commit {
             return commit.collection_async_window_ms(collection);
@@ -5242,14 +4693,10 @@ impl UnifiedStore {
             .and_then(|s| s.collection_async_window_ms(Self::canonical_collection(collection)))
     }
 
-    /// Highest global `tx_id` (`commit_seq`) confirmed durable and gap-free
-    /// across all active WAL lanes (`0` when no paged WAL commits exist yet).
     pub fn durable_commit_seq(&self) -> u64 {
         self.commit.as_ref().map_or(0, |c| c.durable_commit_seq())
     }
 
-    /// Stream durable `TxCommitBatch` records across all active WAL lanes in
-    /// strictly increasing global `tx_id` order after `after_tx_id`.
     pub fn read_committed_batches_after(
         &self,
         after_tx_id: u64,
@@ -5271,7 +4718,6 @@ impl UnifiedStore {
             .map_or(0, |s| s.wal_flush_count())
     }
 
-    /// Nothing reaches the disk while the returned value lives.
     #[cfg(test)]
     pub(crate) fn test_hold_wal(&self) -> impl Sized + '_ {
         let commit = self.commit.as_ref();
@@ -5396,12 +4842,6 @@ impl UnifiedStore {
         deferred_store_wal_capture_active()
     }
 
-    /// Runs `f` without the unit of the open transaction or statement: what it
-    /// writes is in the log when it returns, and stays after a `ROLLBACK`.
-    ///
-    /// For a record that is one for all sessions, like the definitions. Kept
-    /// in the unit until the `COMMIT`, an old one lands after a newer one of
-    /// another session and takes back what that session has confirmed.
     pub(crate) fn outside_deferred_capture<T>(f: impl FnOnce() -> T) -> T {
         struct Unit(Option<DeferredStoreWalActions>);
         impl Drop for Unit {
@@ -5421,8 +4861,6 @@ impl UnifiedStore {
         take_deferred_store_wal_capture()
     }
 
-    /// Current durable LSN on a paged WAL lane when `expected_generation` still
-    /// matches the coordinator's active WAL generation (`B-39`).
     pub(crate) fn paged_wal_durable_lsn(
         &self,
         lane_id: usize,
@@ -5452,8 +4890,6 @@ impl UnifiedStore {
         }))
     }
 
-    /// Check the actual captured write set and live settings under the same
-    /// publication fence as enqueue. Complex statements keep the usual path.
     pub(crate) fn can_group_document_insert(
         &self,
         table: &str,
@@ -5474,12 +4910,6 @@ impl UnifiedStore {
             && !DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_some())
     }
 
-    /// Split-phase variant of [`Self::append_deferred_store_wal_actions`]:
-    /// checks fences and enqueues WAL bytes under `vault_publication_lock`,
-    /// returning a pending group-commit handle when `WalDurableGrouped` mode
-    /// is active (both paged external WAL and embedded single-file WAL) so
-    /// callers (e.g. concurrent hot-mirror range streams) can drop
-    /// `vault_publication_lock` before awaiting `fsync`.
     pub(crate) fn enqueue_deferred_store_wal_actions(
         &self,
         actions: DeferredStoreWalActions,
@@ -5487,10 +4917,6 @@ impl UnifiedStore {
         self.enqueue_deferred_store_wal_actions_with_sync_target(actions, 0)
     }
 
-    /// Enqueue deferred WAL actions for a cluster owner range-cursor update
-    /// associated with `owner_collection`, coalescing onto the same WAL lane
-    /// and inheriting any per-collection `async_window` override so durable
-    /// owner cursor staging pays zero extra fsyncs (`B-96`).
     pub(crate) fn enqueue_deferred_store_wal_actions_for_collection(
         &self,
         actions: DeferredStoreWalActions,
@@ -5657,11 +5083,6 @@ impl UnifiedStore {
                 ) = commit
                     .enqueue_paged_actions(&actions_vec, true)
                     .map_err(StoreError::Io)?;
-                // Record checkpoint WAL proofs immediately under
-                // `vault_publication_lock` in exact enqueue order so neither
-                // concurrent writers nor an overlapping checkpoint (which
-                // always calls `force_sync()` before reading proofs) can see
-                // stale references for an updated row (B-33).
                 self.remember_checkpoint_rows(actions_vec, references);
                 return Ok(Some((
                     PendingResultCacheAppend {
@@ -5726,8 +5147,6 @@ impl UnifiedStore {
         }
         let mut actions = actions.actions;
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
-        // Deferred transactions need a committed WAL batch even in Strict
-        // mode. WAL-only versions have no pager pages to flush yet.
         if let Some(commit) = &self.commit {
             let references = commit
                 .append_checkpoint_actions(&actions)
@@ -5765,10 +5184,6 @@ impl UnifiedStore {
         &self,
         actions: impl IntoIterator<Item = StoreWalAction>,
     ) -> Result<(), StoreError> {
-        // A store whose published trees are immutable between checkpoints
-        // (bounded residency, or a file with tree proofs) applies a row to
-        // its tree only at a checkpoint, from the WAL image kept here. Without
-        // it every checkpoint after a single insert copied the collection.
         let track =
             self.config.resident_memory_bytes_max.is_some() || self.immutable_paged_base()?;
         self.finish_paged_write_for_projection(actions, track)
@@ -5800,11 +5215,6 @@ impl UnifiedStore {
                 || (self.config.embedded_wal_path.is_some()
                     && matches!(effective_mode, DurabilityMode::WalDurableGrouped)))
         {
-            // Split-phase durable commit: hold `vault_publication_lock` only
-            // for the ~300ns WAL enqueue, then drop the publication lock BEFORE
-            // awaiting `fdatasync`. Concurrent writers across KV, Queue,
-            // TimeSeries, and SQL now coalesce into shared group-commit waves
-            // and fan out across all `K` striped paged WAL lanes in parallel.
             if let Some(mut pending) =
                 self.enqueue_grouped_actions_with_projection(&actions, track)?
             {
@@ -5847,11 +5257,6 @@ impl UnifiedStore {
             }
             DurabilityMode::WalDurableGrouped | DurabilityMode::Async => {
                 if let Some(commit) = &self.commit {
-                    // `_publication` (`vault_publication_lock`) is already held
-                    // here, so no sibling writer can enter the queue to coalesce
-                    // during a group-commit window. Pass `ready = true` so
-                    // `WalDurableGrouped` flushes directly on the caller thread
-                    // without two OS thread wakeups (`Async` ignores `ready`).
                     references = commit
                         .append_ready_actions(&actions, track)
                         .map_err(StoreError::Io)?;
@@ -5871,10 +5276,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Pack an embedded transaction's logical WAL actions into a single WAL
-    /// payload so a multi-action commit occupies ONE V3 `RDBEWAL1` frame
-    /// (all-or-nothing under torn writes), while single-action commits retain
-    /// their exact legacy zero-overhead encoding.
     fn encode_embedded_wal_transaction_payload(
         actions: &[StoreWalAction],
         extra_actions: &[StoreWalAction],
@@ -5928,8 +5329,6 @@ impl UnifiedStore {
             for slice in slices {
                 decoded.push(StoreWalAction::decode(slice).map_err(StoreError::Io)?);
             }
-            // Apply only after the entire transaction envelope (magic, version,
-            // CRC32, exact framing, and every sub-action) has decoded cleanly.
             for action in &decoded {
                 self.apply_replayed_action(action, true)?;
             }
@@ -6024,8 +5423,6 @@ impl UnifiedStore {
         retry_before_checkpoint: bool,
     ) -> Result<(), StoreError> {
         let _vault_guard = self.vault_publication_lock.lock();
-        // When invoked outside the caller's publication lock, another writer
-        // may already have reclaimed space; retry before checkpointing.
         if retry_before_checkpoint {
             match self.append_embedded_payloads(path, payloads) {
                 Ok(_) => return Ok(()),
@@ -6034,9 +5431,6 @@ impl UnifiedStore {
                 Err(error) => return Err(StoreError::Io(std::io::Error::other(error.to_string()))),
             }
         }
-        // A checkpoint can fail after publishing its image. Preserve the
-        // session failure fence through errors and unwinding, just as append's
-        // FlushBatch guard does; in-memory rollback alone cannot resolve disk.
         struct CheckpointFence<'a>(Option<&'a crate::storage::embedded::EmbeddedCommitSession>);
         impl Drop for CheckpointFence<'_> {
             fn drop(&mut self) {
@@ -6209,11 +5603,6 @@ impl UnifiedStore {
             commit
                 .enqueue_paged_actions(&actions_vec, track)
                 .map_err(StoreError::Io)?;
-        // Record checkpoint WAL proofs immediately under `vault_publication_lock`
-        // in strict publication order before releasing the lock to wait on
-        // `fdatasync`. Any checkpoint runs `force_sync()` before inspecting
-        // proofs, and this prevents out-of-order overwrites or checkpoint-before-
-        // wakeup races from causing sparse checkpoint fallbacks (B-33).
         if track {
             self.remember_checkpoint_rows(actions_vec, references);
         }
@@ -6233,9 +5622,6 @@ impl UnifiedStore {
         }))
     }
 
-    /// Preframed counterpart to [`Self::enqueue_grouped_actions_with_projection`]
-    /// (`M-15` Slice 2): avoids cloning `StoreWalAction` and encodes directly
-    /// from the off-lock [`PreparedBulkWalAction`].
     pub(super) fn enqueue_preframed_grouped_action(
         &self,
         prepared: &super::checkpoint_wal::PreparedBulkWalAction,
@@ -6340,15 +5726,12 @@ impl UnifiedStore {
         }))
     }
 
-    /// Synchronous/fallback write completion for a preframed bulk action (`M-15` Slice 2).
     pub(super) fn finish_preframed_paged_write(
         &self,
         prepared: &super::checkpoint_wal::PreparedBulkWalAction,
         track: bool,
     ) -> Result<(), StoreError> {
         if deferred_store_wal_capture_active() {
-            // Reconstruct StoreWalAction only when an explicit deferred WAL
-            // capture (transaction) is active.
             let action = StoreWalAction::decode(prepared.action_bytes()).map_err(StoreError::Io)?;
             return self.finish_paged_write_for_projection(vec![action], track);
         }
@@ -6467,15 +5850,11 @@ impl UnifiedStore {
         result
     }
 
-    /// Complete a preframed grouped append outside `vault_publication_lock` (`M-15` Slice 2).
     pub(crate) fn complete_preframed_grouped_action(
         &self,
         pending: &mut PendingResultCacheAppend,
         prepared: Option<&super::checkpoint_wal::PreparedBulkWalAction>,
     ) -> Result<(), StoreError> {
-        // On the paged path, `complete_grouped_actions_with_resident` never
-        // inspects `actions`; on Embedded WAL overflow, recover directly from
-        // the already-encoded `prepared` bytes.
         if matches!(pending.backend, PendingGroupedBackend::Paged(_)) {
             return self.complete_grouped_actions_with_resident(pending, &[], true);
         }
@@ -6531,9 +5910,6 @@ impl UnifiedStore {
         DeferredFsyncScope { store: self, owned }
     }
 
-    /// Runs `f` outside the [`DeferredFsyncScope`] of this thread, so what it
-    /// logs is on disk when it returns. The leader of a group needs this: it
-    /// answers for the writes of other threads.
     pub(crate) fn without_deferred_fsyncs<T>(f: impl FnOnce() -> T) -> T {
         struct Restore(Option<Vec<DeferredGroupedFsync>>);
         impl Drop for Restore {
@@ -6579,8 +5955,6 @@ impl UnifiedStore {
                     let lane = &commit.lanes[lane_id];
                     let _epoch = lane.queue.epoch.read();
                     if commit.wal_generation.load(Ordering::Acquire) != wal_generation {
-                        // A full checkpoint already synced and retired this WAL
-                        // generation into the main database file.
                         drop(_epoch);
                         Ok(())
                     } else {
@@ -6659,9 +6033,6 @@ impl UnifiedStore {
                         async_override_ms,
                         sync_coalesce_target: _,
                     } = paged;
-                    // Release `_epoch` immediately so subsequent code inside
-                    // the caller's critical section can never invert
-                    // `vault_publication_lock -> queue.epoch`.
                     drop(_epoch);
                     DeferredGroupedFsyncBackend::Paged {
                         commit,
@@ -6702,10 +6073,6 @@ impl UnifiedStore {
                 }
             }
             PendingGroupedBackend::Paged(slot) => {
-                // Take ownership so `paged._epoch` is ALWAYS released before
-                // returning (including on error), preserving strict canonical
-                // lock order (`vault_publication_lock` -> `queue.epoch`) on
-                // any caller rollback path.
                 let Some(paged) = slot.take() else {
                     return Ok(());
                 };
@@ -6753,36 +6120,18 @@ impl UnifiedStore {
         )
     }
 
-    /// Number of incremental mid-replay checkpoints executed during WAL replay.
     pub fn replay_checkpoint_flushes(&self) -> u64 {
         self.commit.as_ref().map_or(0, |commit| {
             commit.replay_checkpoint_flushes.load(Ordering::Relaxed)
         })
     }
 
-    /// Peak resident segment memory sampled during WAL replay.
     pub fn replay_peak_segment_bytes(&self) -> u64 {
         self.commit.as_ref().map_or(0, |commit| {
             commit.replay_peak_segment_bytes.load(Ordering::Relaxed)
         })
     }
 
-    /// Atomic full-collection replace — issue #595 slice 9c.
-    ///
-    /// Builds a fresh `SegmentManager` populated with `entities`,
-    /// atomically swaps it into the collections map, rebuilds the
-    /// paged B-tree from the same records, and emits a single
-    /// `RefreshCollection` WAL action.
-    ///
-    /// Concurrent readers that resolved an `Arc<SegmentManager>` for
-    /// this collection before the swap continue reading the prior
-    /// contents; readers after the swap see the new contents. The
-    /// transition is single-pointer so partial state is unobservable.
-    ///
-    /// A crash between in-memory mutation and WAL fsync leaves the
-    /// previous WAL stream intact — on recovery the prior
-    /// `RefreshCollection` (or whatever last bulk-applied to the
-    /// collection) is replayed, so the prior contents are observed.
     pub fn refresh_collection(
         &self,
         name: &str,
@@ -6790,9 +6139,6 @@ impl UnifiedStore {
     ) -> Result<Vec<Vec<u8>>, StoreError> {
         let name = Self::canonical_collection(name);
         let fv = self.format_version();
-
-        // Build a fresh manager. Done outside the collections lock so
-        // the critical section is just the pointer swap below.
         let previous = self.get_collection(name);
         let new_manager = Arc::new(
             SegmentManager::with_config(name, self.config.manager_config.clone())
@@ -6838,11 +6184,6 @@ impl UnifiedStore {
         Ok(serialized)
     }
 
-    /// Atomic swap of the in-memory collection state. Used by both
-    /// the live `refresh_collection` path and WAL replay. The new
-    /// manager is already populated; this fn replaces the live Arc,
-    /// purges side-state pointing at the previous contents, and
-    /// rebuilds the paged B-tree from the supplied records.
     fn swap_collection_state(
         &self,
         name: &str,
@@ -6893,19 +6234,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Replica-side analogue of [`Self::refresh_collection`] — issue
-    /// #596 slice 9d. Takes pre-serialized record bytes from the
-    /// primary's CDC stream (the same bytes the primary wrote into the
-    /// `RefreshCollection` WAL action), applies the atomic swap, and
-    /// emits the same `RefreshCollection` WAL action against the
-    /// replica's local store WAL so the post-swap state survives a
-    /// replica restart through the normal recovery path.
-    ///
-    /// Idempotency: re-applying the same records bytes is a full
-    /// rebuild from the same payload, so the resulting backing-
-    /// collection contents are equal to the prior call's result.
-    /// The primary-side `LogicalChangeApplier` short-circuits exact
-    /// duplicate LSN+payload combinations before reaching here.
     pub fn refresh_collection_from_records(
         &self,
         name: &str,
@@ -7099,13 +6427,11 @@ mod tests {
             None,
         )
         .expect("open strict WAL");
-        // Fix the resolved window locally, independent of the host and env.
         coordinator.window = Duration::from_millis(1);
         coordinator
             .set_live_durability(DurabilityMode::WalDurableGrouped, None)
             .expect("switch to grouped");
         for (id, lane) in coordinator.lanes.iter().enumerate() {
-            // Fail immediately if the writer would have nobody to wake it.
             assert!(lane.background_flusher_started.load(Ordering::Acquire));
             let _epoch = lane.queue.epoch.read();
             let record = WalRecord::Commit {
@@ -7139,8 +6465,6 @@ mod tests {
             coordinator.primary().queue.enqueue_bytes(&record, 0)
         };
         let wait = |end| coordinator.wait_until_durable_on_lane(0, end, 0, false, None);
-
-        // Both callers append before either of them syncs.
         let first = append(1);
         let second = append(2);
         wait(first).expect("first sync");
@@ -7182,8 +6506,6 @@ mod tests {
     fn failed_checkpoint_truncate_blocks_async_acknowledgements() {
         let directory = tempfile::tempdir().expect("temporary WAL directory");
         let path = directory.path().join("data.wal");
-        // The legacy header rewrite lets us inject a failure inside truncate
-        // itself, after the coordinator's pre-checkpoint sync succeeded.
         std::fs::write(&path, reddb_file::encode_wal_file_header()).expect("legacy WAL");
         let coordinator = StoreCommitCoordinator::open(
             &path,
@@ -7220,13 +6542,9 @@ mod tests {
             .collect()
     }
 
-    /// A checkpoint waits for the lock of a flush, and the flush fails. The
-    /// disk has room again right after it. No caller may hear that the lost
-    /// record is safe, not by the new generation either.
     #[test]
     fn a_checkpoint_behind_a_failed_flush_confirms_no_lost_record() {
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
-            // A log with a record that a checkpoint keeps is written anew.
             for keeps_a_record in [false, true] {
                 let directory = tempfile::tempdir().expect("temporary WAL directory");
                 let coordinator = coordinator_in(directory.path(), mode);
@@ -7253,7 +6571,6 @@ mod tests {
                     let coordinator = Arc::clone(&coordinator);
                     std::thread::spawn(move || coordinator.truncate_through(boundary, false))
                 };
-                // Once it waits for the lock, nobody else gets a new lease.
                 let end = Instant::now() + Duration::from_secs(30);
                 while lane.queue.epoch.try_read().is_some() {
                     assert!(Instant::now() < end, "the checkpoint does not come");
@@ -7270,11 +6587,9 @@ mod tests {
                     coordinator.wal_generation.load(Ordering::Acquire),
                     generation
                 );
-                // One that comes back for its record late.
                 coordinator
                     .flush_lane_queue_inline(lane, lost, generation)
                     .expect_err("a lost record");
-                // There is room again. The log still takes nothing.
                 coordinator
                     .append_single_record(WalRecord::Commit { tx_id: 3 })
                     .expect_err("a write behind a lost record");
@@ -7291,9 +6606,6 @@ mod tests {
         }
     }
 
-    /// The error of the lane can be missing: a sync that ended before the write
-    /// failed cleared it. Only the log itself knows it then, and a caller must
-    /// not ask it in a circle for good.
     #[test]
     fn a_waiter_hears_of_a_failed_write_when_the_lane_forgot_it() {
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
@@ -7608,9 +6920,6 @@ mod tests {
         let first = delta(16);
         coordinator.append_single_record(first.clone()).unwrap();
         coordinator.truncate().expect("publish retained WAL");
-
-        // Crossing the V4 reserve reopens a buffered handle on write-through
-        // filesystems. A subsequent small frame uses the original handle.
         let large = delta(300 * 1024);
         let last = delta(32);
         coordinator.append_single_record(large.clone()).unwrap();
@@ -7725,10 +7034,6 @@ mod tests {
         assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
     }
 
-    /// A published page a checkpoint rewrites has its first image in the WAL
-    /// before the file is touched, and recovery restores it for a generation
-    /// that was not published: until then its home write needs no
-    /// double-write frame. Once the generation is published nothing undoes it.
     #[test]
     fn a_rewritten_page_is_undoable_until_its_generation_is_published() {
         use crate::storage::engine::pager::PageOwnershipRecorder;
@@ -7770,9 +7075,6 @@ mod tests {
         );
     }
 
-    /// A checkpoint frees a page for every node it replaces. Recovery acts on
-    /// a retirement only once its generation is published, so until then the
-    /// record is queued; after that it is awaited again.
     #[test]
     fn a_deferred_retirement_waits_only_once_the_generation_is_published() {
         use crate::storage::engine::pager::PageOwnershipRecorder;
@@ -7790,8 +7092,6 @@ mod tests {
         );
         let recorder =
             StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch");
-        // A page reserved for the unpublished generation is nobody's to read:
-        // its home write needs no double-write frame.
         recorder.reserve_pages(90, 2).expect("reserve");
         recorder.flush_page_ownership().expect("flush reservations");
         assert!(recorder.unpublished_reservation(90));
@@ -7824,7 +7124,6 @@ mod tests {
             begun + 2,
             "a retirement of a published generation was not awaited"
         );
-
         let records: Vec<_> = WalReader::open(&wal_path)
             .expect("read WAL")
             .iter()
@@ -7937,7 +7236,6 @@ mod tests {
                 StoreCommitCoordinator::open(&wal_path, mode, GroupCommitOptions::default())
                     .expect("open WAL"),
             );
-            // Pages of an earlier generation: overwriting one needs its image.
             let published: Vec<_> = (0..8)
                 .map(|_| {
                     pager
@@ -7977,8 +7275,6 @@ mod tests {
                     "a reservation or a page image waited for its own sync"
                 );
             }
-
-            // The first page to reach the file takes every reservation with it.
             pager.flush().expect("flush");
             assert!(
                 coordinator.deferred_ownership.lock().is_none(),
@@ -8157,10 +7453,6 @@ mod tests {
                         PageOwnershipRecord::Reserve { epoch: 2, page_id }
                     }
                 };
-                // The pages the allocator hands out: the file's next two,
-                // unless publishing the epoch left a free page it reuses
-                // first. Intents naming pages past the end of the file are
-                // rejected by recovery, as they should be.
                 let allocate = || {
                     pager
                         .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
@@ -8168,7 +7460,6 @@ mod tests {
                         .page_id()
                 };
                 if published {
-                    // A retirement is recorded for pages the epoch owns.
                     ids = [allocate(), allocate()];
                     coordinator
                         .append_durable_page_ownership_batch(&[
@@ -8178,7 +7469,6 @@ mod tests {
                         ])
                         .expect("retire");
                 } else {
-                    // A reservation is durable before its page is allocated.
                     coordinator
                         .append_durable_page_ownership_batch(&[
                             PageOwnershipRecord::Begin { epoch: 2 },
@@ -8326,8 +7616,6 @@ mod tests {
             let before = std::fs::read(&path).expect("baseline data");
             let opened = UnifiedStore::open(&path);
             if truncated {
-                // The pager writes no page before its ownership is durable: a
-                // record the file ends inside was never acted on.
                 let store = opened.expect("a torn ownership record has no effect to recover");
                 assert!(store.get_collection("rows").is_some());
             } else {
@@ -8417,8 +7705,6 @@ mod tests {
         let mut store =
             UnifiedStore::with_config(UnifiedStoreConfig::default().with_durability_mode(mode));
         store.create_collection("keys").expect("collection");
-        // Use deterministic incompressible bytes so Zstd snapshot compression
-        // preserves the intended populated-store size (> 1 MiB WAL headroom).
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let aux: Vec<u8> = (0..background_bytes)
             .map(|_| {
@@ -8454,7 +7740,6 @@ mod tests {
             .encode()];
             let length = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
                 .expect("encoded length");
-            // Model a full result obtained before that other writer's checkpoint.
             store
                 .recover_full_embedded_wal(&path, &payloads, length)
                 .expect("revalidate after acquiring publication");
@@ -8545,9 +7830,6 @@ mod tests {
             let first = manifest();
             assert_eq!(first.wal_live_bytes, 0);
             assert_eq!(first.wal_region_bytes, 2 * 1024 * 1024);
-
-            // The next image must follow more than the old 1 MiB of WAL.
-            // Leave a committed tail after that second publication.
             let mut previous = first;
             let mut id = 1;
             loop {
@@ -8625,9 +7907,6 @@ mod tests {
         let mut previous_snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&initial)
             .expect("initial snapshot")
             .expect("image");
-        // Each wave writes over 2 MiB through the same 1 MiB reservation.
-        // Checking image changes after each wave prevents a larger WAL from
-        // merely postponing every checkpoint beyond the test's duration.
         for wave in 0..3 {
             let barrier = Barrier::new(ids.len());
             ids = std::thread::scope(|scope| {
@@ -8710,7 +7989,6 @@ mod tests {
         };
         let valid_1 = make_row(1);
         let valid_2 = make_row(2);
-        // Valid outer envelope CRC, but the 3rd action has an unsupported tag.
         let corrupt_3 = vec![reddb_file::STORE_WAL_ACTION_VERSION, 99u8];
         let bad_envelope =
             reddb_file::encode_store_wal_tx_batch(&[valid_1.clone(), valid_2.clone(), corrupt_3])
@@ -8738,17 +8016,14 @@ mod tests {
 
     #[test]
     fn b72b_embedded_wal_growth_policy_unit_controls() {
-        // Negative control 1: tiny single-row database stays compact (no bloat).
         assert_eq!(
             compute_embedded_wal_growth_capacity(8 * 1024, 250, true, 1, 64 * 1024, None),
             8 * 1024
         );
-        // Negative control 2: populated store with tiny single write keeps 1 MiB headroom.
         assert_eq!(
             compute_embedded_wal_growth_capacity(2 * 1024 * 1024, 56, false, 1, 64 * 1024, None,),
             EMBEDDED_WAL_HEADROOM_LIMIT
         );
-        // Negative control 3: small 4 KiB overwrites on a 2 MiB store stay at 1 MiB.
         assert_eq!(
             compute_embedded_wal_growth_capacity(
                 2 * 1024 * 1024,
@@ -8760,7 +8035,6 @@ mod tests {
             ),
             EMBEDDED_WAL_HEADROOM_LIMIT
         );
-        // Existing wide autocommit on a 3 MiB store keeps proportional 1.5 MiB -> 2 MiB initial step.
         assert_eq!(
             compute_embedded_wal_growth_capacity(
                 3 * 1024 * 1024,
@@ -8772,9 +8046,6 @@ mod tests {
             ),
             3 * 1024 * 1024 / 2
         );
-        // B-72b multi-row burst (35 KiB/txn, compressed 200 KiB snapshot):
-        // Overflow #1 jumps past compressed snapshot/2 to > 1 MiB (rounds to 2 MiB);
-        // Overflow #2 in rapid burst jumps to 8 MiB and caps cleanly at 8 MiB.
         let first =
             compute_embedded_wal_growth_capacity(200 * 1024, 35 * 1024, true, 1, 64 * 1024, None);
         assert!(
@@ -8799,8 +8070,6 @@ mod tests {
             None,
         );
         assert_eq!(capped, EMBEDDED_WAL_DYNAMIC_MAX_BYTES);
-
-        // Tight memory budgets clamp dynamic growth proportionally (edge safety).
         assert_eq!(
             compute_embedded_wal_growth_capacity(
                 400 * 1024,
@@ -8823,7 +8092,6 @@ mod tests {
             ),
             4 * 1024 * 1024
         );
-        // Oversized single batch still reserves at least its own encoded length.
         assert_eq!(
             compute_embedded_wal_growth_capacity(
                 512 * 1024,
@@ -8855,7 +8123,7 @@ mod tests {
             );
             let recorder =
                 StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 11).expect("begin epoch");
-            let pages: Vec<u32> = (100..1124).collect(); // 1,024 pages = 4 x 256-page chunks
+            let pages: Vec<u32> = (100..1124).collect();
 
             let before_retire = coordinator.fsync_count();
             recorder.retire_pages(&pages).expect("retire 1024 pages");
@@ -8874,8 +8142,6 @@ mod tests {
                 before_detach + 1,
                 "detaching 4x256 chunks must issue ONE durability sync ({mode:?})"
             );
-
-            // Every single Retire and DetachFree record must already be durable on disk in FIFO order.
             let records: Vec<_> = WalReader::open(&wal_path)
                 .expect("read WAL")
                 .iter()
@@ -8917,14 +8183,12 @@ mod tests {
             None,
         )
         .expect("open 4-lane WAL");
-        // Write 1 durable action on lane 0 while lanes 1..3 remain untouched and clean.
         coordinator
             .append_actions(&[StoreWalAction::CreateCollection {
                 name: "striped_test".into(),
             }])
             .expect("append lane 0");
         let boundary = coordinator.checkpoint_boundary();
-        // Verify lanes 1..3 are already empty and synced before truncate_through.
         for lane in &coordinator.lanes[1..] {
             let wal = lane.wal.lock();
             assert_eq!(wal.current_lsn(), reddb_file::WAL_FILE_HEADER_BYTES as u64);
@@ -8933,7 +8197,6 @@ mod tests {
         coordinator
             .truncate_through(boundary, true)
             .expect("truncate across striped lanes");
-        // Verify lane 0 truncated cleanly and follow-up writes succeed across lanes.
         assert_eq!(
             coordinator.primary().wal.lock().current_lsn(),
             reddb_file::WAL_FILE_HEADER_BYTES as u64
@@ -8951,10 +8214,6 @@ mod tests {
         assert!(!records.is_empty());
     }
 
-    /// Serialise tests that mutate `REDDB_GROUP_COMMIT_WINDOW_US`.
-    /// The env table is process-global, so two parallel test threads
-    /// flipping it would race the assertions in the test that
-    /// happens to read it last.
     fn env_lock() -> &'static StdMutex<()> {
         static LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| StdMutex::new(()))
@@ -9014,8 +8273,6 @@ mod tests {
         };
         if let Some(path) = std::env::var_os(CHILD_PATH) {
             let store = UnifiedStore::open_with_config(path, config()).unwrap();
-            // Inject resident changes without a WAL record: after the aborted
-            // checkpoint the old durable rows must remain authoritative.
             for id in 1..=200 {
                 let entity = UnifiedEntity::table_row(
                     EntityId::new(id),
@@ -9137,8 +8394,6 @@ mod tests {
             for action in &actions {
                 store.apply_replayed_action(action, false).unwrap();
             }
-            // Use the actual strict WAL coordinator. No checkpoint proof is
-            // installed, so the replacement-tree path must still be taken.
             store
                 .commit
                 .as_ref()
@@ -9591,9 +8846,6 @@ mod tests {
             );
         }
         eprintln!("replay_rebuild baseline={baseline:?} after_12={previous:?} after_recovery_checkpoint={final_sizes:?} pages={pages} free={free}");
-        // Probe actual allocation rather than the cached free-page counter:
-        // newly allocated IDs reveal whether interrupted generations returned
-        // to the allocator after recovery and a completed checkpoint.
         let pager = reopened.pager.as_ref().unwrap();
         let before_probe = pager.page_count().unwrap();
         let mut ids = std::collections::HashSet::new();
@@ -9639,7 +8891,6 @@ mod tests {
         if let Some(path) = std::env::var_os(CHILD_PATH) {
             let store = UnifiedStore::open_with_config(path, config()).expect("replay child");
             assert_eq!(store.get_collection("rows").unwrap().count(), 400);
-            // No Rust destructors or graceful checkpoint may repair the image.
             std::process::exit(0);
         }
         let directory = tempfile::tempdir().unwrap();
@@ -9724,9 +8975,6 @@ mod tests {
             )
             .unwrap(),
         );
-        // Pause the writer after enqueue, before it can register/wait for its
-        // acknowledgement. The write-error preflight now takes the state lock,
-        // so the fixture must let that preflight finish before holding it.
         let (written_tx, written_rx) = std::sync::mpsc::channel();
         let (enqueued_tx, enqueued_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
@@ -9770,8 +9018,6 @@ mod tests {
         drop(state);
         let acknowledged = written_rx.recv_timeout(Duration::from_secs(2));
         if acknowledged.is_err() {
-            // Release an old implementation's stranded waiter before failing
-            // the assertion, so the regression itself cannot leak a worker.
             let mut state = coordinator.primary().state.0.lock();
             state.shutdown = true;
             state.last_error = Some("checkpoint acknowledgement regression cleanup".into());
@@ -9871,7 +9117,6 @@ mod tests {
             .unwrap()
             .unwrap();
         let (lane, generation, target) = pending.paged_wal_coords().unwrap();
-        // A mode change after enqueue must not convert this wait to an async ACK.
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 store
@@ -9890,21 +9135,9 @@ mod tests {
         assert_eq!(commit.document_writers.load(Ordering::Relaxed), 0);
     }
 
-    /// Concurrent autocommits MUST coalesce into far fewer fsyncs
-    /// than the number of callers when the adaptive group-commit
-    /// window is active. Without the 200µs floor, every caller
-    /// would race the drain loop and pay an independent fsync.
-    ///
-    /// The test fires 32 concurrent `append_actions` calls and asserts
-    /// the coordinator issued strictly fewer fsyncs than callers.
-    /// (We don't pin to "one fsync" because timing on loaded CI hosts
-    /// can split the burst across a couple of drain cycles — the win
-    /// is the ratio, not the absolute count.)
     #[test]
     fn group_commit_coalesces_concurrent_autocommits() {
         let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
-        // Make sure no stale env var skews this run — the test
-        // exercises the default 200µs floor.
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
 
         let path = temp_wal("coalesce");
@@ -9924,9 +9157,6 @@ mod tests {
             let coord_c = Arc::clone(&coord);
             let barrier_c = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
-                // Synchronise the start so every writer races the
-                // drain loop together — this is the workload shape
-                // the adaptive window is supposed to coalesce.
                 barrier_c.wait();
                 let action = StoreWalAction::CreateCollection {
                     name: format!("c{tx}"),
@@ -9939,7 +9169,6 @@ mod tests {
         for h in handles {
             h.join().expect("writer thread");
         }
-
         let fsyncs = coord.fsync_count();
         assert!(fsyncs > 0, "expected at least one fsync, got {fsyncs}");
         assert!(
@@ -9952,11 +9181,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Sanity check: with the env override forcing a zero window,
-    /// fsync coalescing degrades — callers race and we approach
-    /// one fsync per caller. This proves the window is the actual
-    /// knob doing the work above (i.e. the test isn't passing for
-    /// some unrelated reason like buffered-IO coalescing).
     #[test]
     fn zero_window_disables_coalescing_floor() {
         let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -9991,12 +9215,6 @@ mod tests {
         for h in handles {
             h.join().expect("writer thread");
         }
-
-        // With zero window, fsync count is bounded above by WRITERS
-        // (every caller might trigger its own drain) and below by 1
-        // (the queue may still naturally batch under contention).
-        // The point of the assertion is to confirm the env override
-        // is wired through — the open() above used the env knob.
         let fsyncs = coord.fsync_count();
         assert!(fsyncs >= 1, "expected at least one fsync, got {fsyncs}");
 
@@ -10005,19 +9223,15 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// `resolve_window` precedence: env > config.window_ms > default.
     #[test]
     fn resolve_window_precedence() {
         let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
-        // Default: window_ms=0 → adaptive 200µs floor.
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
         let cfg = GroupCommitOptions::default();
         assert_eq!(
             StoreCommitCoordinator::resolve_window(&cfg),
             Duration::from_micros(DEFAULT_ADAPTIVE_WINDOW_US)
         );
-
-        // Explicit ms config wins over the default floor and sub-ms override.
         let cfg_ms = GroupCommitOptions {
             window_ms: 5,
             window_us_override: Some(0),
@@ -10027,9 +9241,6 @@ mod tests {
             StoreCommitCoordinator::resolve_window(&cfg_ms),
             Duration::from_millis(5)
         );
-
-        // Hardware auto-tuning override (`window_us_override: Some(0)` on NVMe)
-        // overrides the 200 µs fallback floor when `window_ms == 0`.
         let cfg_nvme = GroupCommitOptions {
             window_us_override: Some(0),
             ..GroupCommitOptions::default()
@@ -10038,8 +9249,6 @@ mod tests {
             StoreCommitCoordinator::resolve_window(&cfg_nvme),
             Duration::ZERO
         );
-
-        // Env override wins over both.
         std::env::set_var("REDDB_GROUP_COMMIT_WINDOW_US", "750");
         assert_eq!(
             StoreCommitCoordinator::resolve_window(&cfg),
@@ -10049,8 +9258,6 @@ mod tests {
             StoreCommitCoordinator::resolve_window(&cfg_ms),
             Duration::from_micros(750)
         );
-
-        // Env=0 explicitly disables the floor.
         std::env::set_var("REDDB_GROUP_COMMIT_WINDOW_US", "0");
         assert_eq!(
             StoreCommitCoordinator::resolve_window(&cfg),
@@ -10060,10 +9267,6 @@ mod tests {
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
     }
 
-    /// Regression test: sustained overlapping bursts where new writers arrive
-    /// during `wal.sync()` (`more_pending == true`) must reset batch formation
-    /// counters (`pending_statements`, `pending_wal_bytes`, `first_pending_at`)
-    /// at drain handoff so they never monotonically inflate across cycles.
     #[test]
     fn overlapping_group_commit_cycles_reset_pending_counters_and_coalesce() {
         let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -10143,8 +9346,6 @@ mod tests {
             wal_prealloc_bytes: Some(4 * 1024 * 1024),
             ..UnifiedStoreConfig::default()
         };
-
-        // 1. Open with 4 striped WAL lanes and write 64 rows concurrently from 8 threads.
         let store = Arc::new(UnifiedStore::open_with_config(&path, config_4).expect("open 4-lane"));
         assert_eq!(
             store.commit.as_ref().expect("commit").wal_lane_count(),
@@ -10179,8 +9380,6 @@ mod tests {
         for h in handles {
             h.join().expect("writer thread");
         }
-
-        // Update odd rows sequentially so later global tx_ids overwrite earlier rows.
         let orders_mgr = store.get_collection("orders").expect("orders manager");
         for id in (1..=(THREADS as u64 * PER_THREAD)).step_by(2) {
             let mut entity = UnifiedEntity::table_row(EntityId::new(id), "orders", id, vec![]);
@@ -10201,8 +9400,6 @@ mod tests {
             active_lanes >= 2,
             "expected concurrent inserts to distribute across multiple WAL lanes, got {lane_fsyncs:?}"
         );
-
-        // 2. Verify M-07 ordered durable tail stream merges all 4 lanes in strict tx_id order.
         let watermark = commit.durable_commit_seq();
         assert!(watermark > 0, "durable_commit_seq must advance");
         let batches = commit
@@ -10227,10 +9424,6 @@ mod tests {
             distinct_tail_lanes.len() >= 2,
             "tail stream must merge batches from multiple lanes, saw {distinct_tail_lanes:?}"
         );
-
-        // 3. Drop WITHOUT checkpointing (crash simulation) and reopen with `wal_lanes = 1`
-        // (simulating container downsize 4 vCPU -> 1 vCPU). K-way recovery must restore
-        // every row and every v2 update cleanly!
         drop(store);
         let config_1 = UnifiedStoreConfig {
             durability_mode: DurabilityMode::WalDurableGrouped,
@@ -10252,8 +9445,6 @@ mod tests {
             };
             assert_eq!(row.columns[1], Value::text(expected_tag));
         }
-
-        // 4. Checkpoint must truncate all 4 lanes cleanly and survive another restart.
         recovered.persist().expect("checkpoint after recovery");
         drop(recovered);
         let final_store =
@@ -10289,7 +9480,6 @@ mod tests {
                 store.insert("items", entity).expect("insert");
             }
         }
-        // Append an incomplete torn TxCommitBatch frame to lane 1 past its last valid frame.
         let primary_wal = reddb_file::unified_wal_path(&path);
         let lane1_path = reddb_file::unified_wal_lane_path(&primary_wal, 1);
         assert!(lane1_path.exists(), "lane 1 file must exist");
@@ -10306,7 +9496,7 @@ mod tests {
             actions: vec![b"partial-torn-action-payload".to_vec()],
         }
         .encode();
-        torn_frame.truncate(12); // torn mid-header/payload
+        torn_frame.truncate(12);
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .open(&lane1_path)
@@ -10370,16 +9560,13 @@ mod bounded_wal_replay_tests {
     fn bounded_streaming_wal_replay_evicts_stays_under_budget_and_is_idempotent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("bounded_replay.rdb");
-        let budget: u64 = 4 * 1024 * 1024; // 4 MiB tight cap -> 2 MiB replay watermark
+        let budget: u64 = 4 * 1024 * 1024;
         let config = UnifiedStoreConfig {
             resident_memory_bytes_max: Some(budget),
             page_cache_slots: Some(64),
             durability_mode: DurabilityMode::WalDurableGrouped,
             ..UnifiedStoreConfig::default()
         };
-
-        // Baseline persisted state (G0) so replay exercises both existing backing
-        // collections and brand-new collections.
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open G0");
             store
@@ -10395,10 +9582,6 @@ mod bounded_wal_replay_tests {
             }
             store.persist().expect("persist G0");
         }
-
-        // Write a multi-megabyte uncheckpointed WAL (~12+ MiB resident footprint)
-        // across multiple collections with inserts, updates, deletes, MVCC xmin/xmax,
-        // and a large bulk upsert batch — then drop WITHOUT persist().
         let unbounded_resident_bytes: u64;
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open writer");
@@ -10406,8 +9589,6 @@ mod bounded_wal_replay_tests {
             store
                 .create_collection("documents")
                 .expect("create documents");
-
-            // 1,200 x 8 KiB = ~9.6+ MiB raw payload in `events` (individual batches)
             for id in 1..=1200u64 {
                 let xmax = if id % 10 == 0 { 5000 + id } else { 0 };
                 store
@@ -10417,16 +9598,12 @@ mod bounded_wal_replay_tests {
                     )
                     .expect("insert event");
             }
-
-            // Large single BulkUpsertEntityRecords batch (400 x 8 KiB = ~3.2+ MiB)
             let bulk_docs: Vec<UnifiedEntity> = (1..=400u64)
                 .map(|id| make_named_row("documents", id, "bulk", 8 * 1024, 2000 + id, 0))
                 .collect();
             store
                 .bulk_insert("documents", bulk_docs)
                 .expect("bulk insert documents");
-
-            // Cross-flush-boundary updates and deletes on `events` and `seed_col`
             let events_mgr = store.get_collection("events").expect("events manager");
             for id in 1..=50u64 {
                 let updated = make_named_row("events", id, "updated_v2", 8 * 1024, 3000 + id, 0);
@@ -10465,9 +9642,7 @@ mod bounded_wal_replay_tests {
                 unbounded_resident_bytes > budget * 2,
                 "fixture must exceed 2x budget ({budget}); got {unbounded_resident_bytes}"
             );
-            // Intentionally drop WITHOUT persist() to leave the full WAL on disk.
         }
-
         let wal_path = reddb_file::layout::unified_wal_path(&path);
         let wal_size_before = std::fs::metadata(&wal_path).expect("wal exists").len();
         assert!(wal_size_before > budget, "WAL should be multi-MB");
@@ -10491,8 +9666,6 @@ mod bounded_wal_replay_tests {
                 15,
                 "{label}: seed_col count"
             );
-
-            // Updated events (1..=50)
             for id in [1u64, 25, 50] {
                 let e = store
                     .get("events", EntityId::new(id))
@@ -10505,14 +9678,12 @@ mod bounded_wal_replay_tests {
                     "{label}: event {id} tag"
                 );
             }
-            // Deleted events (51..=100)
             for id in [51u64, 75, 100] {
                 assert!(
                     store.get("events", EntityId::new(id)).is_none(),
                     "{label}: event {id} should be deleted"
                 );
             }
-            // Intact & MVCC-stamped events (101..=1200)
             for id in [101u64, 110, 600, 1200] {
                 let e = store
                     .get("events", EntityId::new(id))
@@ -10526,7 +9697,6 @@ mod bounded_wal_replay_tests {
                     "{label}: event {id} tag"
                 );
             }
-            // Bulk-inserted documents
             for id in [1u64, 200, 400] {
                 let d = store.get("documents", EntityId::new(id)).expect("document");
                 assert_eq!(d.xmin, 2000 + id, "{label}: doc {id} xmin");
@@ -10536,7 +9706,6 @@ mod bounded_wal_replay_tests {
                     "{label}: doc {id} tag"
                 );
             }
-            // seed_col updates, deletes, and untouched G0 rows
             for id in [1u64, 10] {
                 let s = store
                     .get("seed_col", EntityId::new(id))
@@ -10566,8 +9735,6 @@ mod bounded_wal_replay_tests {
                 );
             }
         };
-
-        // Pass 1: Cold recovery from uncut multi-MB WAL under tight 4 MiB cap.
         let (pass1_flushes, pass1_peak) = {
             let reopened =
                 UnifiedStore::open_with_config(&path, config.clone()).expect("recovery pass 1");
@@ -10589,7 +9756,6 @@ mod bounded_wal_replay_tests {
                 post_open < budget,
                 "post-open resident bytes ({post_open}) must stay below budget ({budget})"
             );
-            // WAL must NOT have been truncated mid-replay!
             let wal_size_after_p1 = std::fs::metadata(&wal_path)
                 .expect("wal still exists")
                 .len();
@@ -10598,12 +9764,8 @@ mod bounded_wal_replay_tests {
                 "mid-replay flush must never truncate the WAL (before={wal_size_before}, after={wal_size_after_p1})"
             );
             verify_all(&reopened, "pass1");
-            // Drop WITHOUT persist() to simulate a crash right after mid-replay flushes!
             (flushes, peak)
         };
-
-        // Pass 2: Crash-after-mid-replay-flush idempotency check!
-        // Replays the ENTIRE uncut WAL from LSN 0 over the already-flushed B-trees.
         {
             let reopened2 =
                 UnifiedStore::open_with_config(&path, config.clone()).expect("recovery pass 2");
@@ -10617,12 +9779,8 @@ mod bounded_wal_replay_tests {
                 "re-replay peak resident bytes ({peak2}) must stay below budget ({budget})"
             );
             verify_all(&reopened2, "pass2");
-
-            // Now cleanly checkpoint and truncate the WAL.
             reopened2.persist().expect("final persist after recovery");
         }
-
-        // Offline scrub must report 0 unclassified pages and 0 integrity findings!
         let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub_paged");
         assert!(
             scrub.trees.findings.is_empty(),
@@ -10633,8 +9791,6 @@ mod bounded_wal_replay_tests {
             scrub.unclassified_pages, 0,
             "scrub reported unclassified pages after bounded replay + idempotent re-replay"
         );
-
-        // Pass 3: Clean reopen after persist().
         {
             let clean =
                 UnifiedStore::open_with_config(&path, config).expect("clean reopen after persist");
@@ -10643,8 +9799,6 @@ mod bounded_wal_replay_tests {
         }
     }
 
-    /// The rows need more memory than there is, so the start saves in between
-    /// (B-1151). Without a start nobody could delete anything.
     #[test]
     fn a_start_that_saves_in_the_middle_works_on_a_full_disk() {
         use crate::storage::unified::store::disk_room::FREE_AT_START;
@@ -10663,7 +9817,6 @@ mod bounded_wal_replay_tests {
             let row = make_named_row("logs", id, "ok", 8 * 1024, 50 + id, 0);
             store.insert("logs", row).expect("row");
         }
-        // Without a save, so all rows are only in the log.
         drop(store);
 
         let before = FREE_AT_START.replace(1 << 20);
@@ -10684,14 +9837,13 @@ mod bounded_wal_replay_tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("torn_tail_bounded_replay.rdb");
-        let budget: u64 = 2 * 1024 * 1024; // 2 MiB -> 1 MiB watermark
+        let budget: u64 = 2 * 1024 * 1024;
         let config = UnifiedStoreConfig {
             resident_memory_bytes_max: Some(budget),
             page_cache_slots: Some(32),
             durability_mode: DurabilityMode::Strict,
             ..UnifiedStoreConfig::default()
         };
-
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
             store.create_collection("logs").expect("create logs");
@@ -10703,11 +9855,7 @@ mod bounded_wal_replay_tests {
                     )
                     .expect("insert log");
             }
-            // Drop without persist() so ~3.6+ MiB sits in the WAL.
         }
-
-        // Append a torn/incomplete TxCommitBatch frame right at the WAL append offset
-        // (before any V4 zero padding).
         let wal_path = reddb_file::layout::unified_wal_path(&path);
         let append_offset = WalReader::open(&wal_path)
             .expect("wal reader")
@@ -10720,7 +9868,6 @@ mod bounded_wal_replay_tests {
                 .open(&wal_path)
                 .expect("open wal for torn tail");
             file.seek(SeekFrom::Start(append_offset)).expect("seek");
-            // Write just the MainWalRecordType::TxCommitBatch tag + partial header bytes.
             file.write_all(&[
                 reddb_file::MainWalRecordType::TxCommitBatch as u8,
                 0x10,
@@ -10730,9 +9877,6 @@ mod bounded_wal_replay_tests {
             .expect("write torn frame");
             file.sync_all().expect("sync torn tail");
         }
-
-        // Reopen: mid-replay flush must pre-scan & truncate the torn tail BEFORE
-        // appending PageOwnership records, then recover all 450 complete rows.
         {
             let reopened =
                 UnifiedStore::open_with_config(&path, config.clone()).expect("recover torn tail");
@@ -10754,7 +9898,6 @@ mod bounded_wal_replay_tests {
                 .persist()
                 .expect("persist after torn tail recovery");
         }
-
         let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub torn tail");
         assert!(
             scrub.trees.findings.is_empty(),
@@ -10781,8 +9924,6 @@ mod bounded_wal_replay_tests {
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
             store.create_collection("items").expect("create");
-
-            // Explicit finish + complete_deferred_fsyncs persists row 1.
             let scope = store.begin_deferred_fsync_scope();
             let row1 = UnifiedEntity::new(
                 EntityId::new(1),
@@ -10798,9 +9939,6 @@ mod bounded_wal_replay_tests {
             store
                 .complete_deferred_fsyncs(pending)
                 .expect("complete deferred fsync");
-
-            // Early drop (simulating error/panic exit) must automatically flush
-            // row 2 and clear the thread-local slot cleanly.
             {
                 let _early_drop_scope = store.begin_deferred_fsync_scope();
                 let row2 = UnifiedEntity::new(
@@ -10815,8 +9953,6 @@ mod bounded_wal_replay_tests {
             }
             assert!(DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_none()));
         }
-
-        // Reopen and verify BOTH rows survived durably in the WAL.
         let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen");
         assert_eq!(reopened.get_collection("items").expect("items").count(), 2);
         assert!(reopened.get("items", EntityId::new(1)).is_some());
@@ -10833,7 +9969,6 @@ mod bounded_wal_replay_tests {
         };
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
-            // Seed initial cursor (inserts first row for users/0).
             {
                 let _pub_lock = store.vault_publication_lock.lock();
                 let capture = StoreWalCaptureGuard::begin(None);
@@ -10855,9 +9990,6 @@ mod bounded_wal_replay_tests {
                     .expect("flush seed");
             }
             let next_id_after_seed = store.next_entity_id_snapshot();
-
-            // Subsequent cursor updates inside WAL capture must update in place
-            // (1 WAL upsert, 0 EntityId churn, 0 delete tombstones).
             for lsn in 2..=10u64 {
                 let _pub_lock = store.vault_publication_lock.lock();
                 let capture = StoreWalCaptureGuard::begin(None);
@@ -10897,7 +10029,6 @@ mod bounded_wal_replay_tests {
                 10
             );
         }
-
         let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen");
         assert_eq!(
             reopened
@@ -10947,7 +10078,6 @@ mod bounded_wal_replay_tests {
             DurabilityMode::parse_spec("async_window:75"),
             Some((DurabilityMode::Async, Some(75)))
         );
-        // Reject zero, out-of-range, and unknown modes.
         assert_eq!(DurabilityMode::parse_spec("async_window(0)"), None);
         assert_eq!(DurabilityMode::parse_spec("async_window(61s)"), None);
         assert_eq!(DurabilityMode::parse_spec("nonsense"), None);
@@ -10967,12 +10097,9 @@ mod bounded_wal_replay_tests {
             group_commit: group,
             ..UnifiedStoreConfig::default()
         };
-
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open async");
             store.create_collection("telemetry").expect("create");
-            // 1. Burst 200 small rows (~60 KiB) — should coalesce into far fewer
-            //    fsyncs than 200 writes while staying bounded by the 64 KiB ring.
             for id in 1..=200u64 {
                 store
                     .insert(
@@ -10986,9 +10113,6 @@ mod bounded_wal_replay_tests {
                 fsyncs_small < 50,
                 "async_window should coalesce 200 small writes into far fewer fsyncs, got {fsyncs_small}"
             );
-
-            // 2. Push 40 × 8 KiB (~320 KiB >> 64 KiB ring_limit) to exercise
-            //    explicit backpressure + watermark flushes without unbounded RAM.
             for id in 201..=240u64 {
                 store
                     .insert(
@@ -11008,9 +10132,7 @@ mod bounded_wal_replay_tests {
                     "bounded async ring backpressure must cap queued bytes, saw {queued}"
                 );
             }
-            // Drop cleanly (flushes any remaining buffered tail).
         }
-
         let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen async");
         assert_eq!(
             reopened
@@ -11035,8 +10157,6 @@ mod bounded_wal_replay_tests {
                 rt.db().store().effective_durability_mode(),
                 DurabilityMode::WalDurableGrouped
             );
-
-            // Reject invalid durability policies cleanly.
             assert!(rt
                 .execute_query(
                     "CREATE TABLE bad_dur (id INT PRIMARY KEY) WITH (durability = 'async_window(0)')"
@@ -11045,14 +10165,10 @@ mod bounded_wal_replay_tests {
             assert!(rt
                 .execute_query("SET CONFIG durability.mode = 'not_a_mode'")
                 .is_err());
-
-            // Create one opt-in ASYNC_WINDOW(50) collection and one default strict ACID table.
-            rt.execute_query(
+            rt.exec(
                 "CREATE TABLE fast_events (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(50)')",
-            )
-            .expect("create async_window table");
-            rt.execute_query("CREATE TABLE strict_orders (id INT PRIMARY KEY, body TEXT)")
-                .expect("create strict table");
+            );
+            rt.exec("CREATE TABLE strict_orders (id INT PRIMARY KEY, body TEXT)");
             assert_eq!(
                 rt.db().store().collection_async_window_ms("fast_events"),
                 Some(50)
@@ -11061,8 +10177,6 @@ mod bounded_wal_replay_tests {
                 rt.db().store().collection_async_window_ms("strict_orders"),
                 None
             );
-
-            // Insert 40 rows into fast_events: per-collection async ring coalesces fsyncs.
             let commit = rt
                 .db()
                 .store()
@@ -11072,49 +10186,38 @@ mod bounded_wal_replay_tests {
                 .clone();
             let before_fast = commit.fsync_count();
             for i in 1..=40 {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO fast_events (id, body) VALUES ({i}, 'ev-{i}')"
-                ))
-                .expect("insert fast event");
+                ));
             }
             let fast_fsyncs = commit.fsync_count().saturating_sub(before_fast);
             assert!(
                 fast_fsyncs < 20,
                 "per-collection async_window(50) should batch 40 inserts into far fewer fsyncs, got {fast_fsyncs}"
             );
-
-            // Strict table commits still pay synchronous durability immediately.
             let before_strict = commit.fsync_count();
             for i in 1..=3 {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO strict_orders (id, body) VALUES ({i}, 'ord-{i}')"
-                ))
-                .expect("insert strict order");
+                ));
             }
             let strict_fsyncs = commit.fsync_count().saturating_sub(before_strict);
             assert!(
                 strict_fsyncs >= 3,
                 "strict ACID table must remain synchronously durable alongside async_window table, got {strict_fsyncs}"
             );
-
-            // Live SET CONFIG durability.mode switches cleanly and tightens with flush.
-            rt.execute_query("SET CONFIG durability.mode = 'async_window(100)'")
-                .expect("switch to live async_window");
+            rt.exec("SET CONFIG durability.mode = 'async_window(100)'");
             assert_eq!(
                 rt.db().store().effective_durability_mode(),
                 DurabilityMode::Async
             );
-            rt.execute_query("INSERT INTO strict_orders (id, body) VALUES (4, 'ord-4')")
-                .expect("insert under live async");
-            rt.execute_query("SET CONFIG durability.mode = 'sync'")
-                .expect("switch back to sync");
+            rt.exec("INSERT INTO strict_orders (id, body) VALUES (4, 'ord-4')");
+            rt.exec("SET CONFIG durability.mode = 'sync'");
             assert_eq!(
                 rt.db().store().effective_durability_mode(),
                 DurabilityMode::WalDurableGrouped
             );
         }
-
-        // Reopen: per-collection async_window override must rehydrate and all rows must survive.
         {
             let rt = crate::runtime::RedDBRuntime::with_options(options).expect("reopen");
             assert_eq!(
@@ -11126,17 +10229,12 @@ mod bounded_wal_replay_tests {
                 rt.db().store().collection_async_window_ms("strict_orders"),
                 None
             );
-            let fast_cnt = rt
-                .execute_query("SELECT COUNT(*) FROM fast_events")
-                .expect("count fast_events");
-            let strict_cnt = rt
-                .execute_query("SELECT COUNT(*) FROM strict_orders")
-                .expect("count strict_orders");
+            let fast_cnt = rt.exec("SELECT COUNT(*) FROM fast_events");
+            let strict_cnt = rt.exec("SELECT COUNT(*) FROM strict_orders");
             assert!(format!("{fast_cnt:?}").contains("40"), "{fast_cnt:?}");
             assert!(format!("{strict_cnt:?}").contains('4'), "{strict_cnt:?}");
 
-            rt.execute_query("DROP TABLE fast_events")
-                .expect("drop fast_events");
+            rt.exec("DROP TABLE fast_events");
             assert_eq!(
                 rt.db().store().collection_async_window_ms("fast_events"),
                 None,
@@ -11157,8 +10255,6 @@ mod bounded_wal_replay_tests {
             )
             .expect("open commit coordinator"),
         );
-
-        // 1. Solitary sequential writes keep predicted_writers == 1 (0 µs linger).
         for i in 0..4 {
             let action = StoreWalAction::CreateCollection {
                 name: format!("solo_{i}"),
@@ -11169,8 +10265,6 @@ mod bounded_wal_replay_tests {
         }
         assert_eq!(coord.primary().predictor.predicted_writers(), 1);
         assert!(coord.primary().predictor.ewma_fsync_us() > 0);
-
-        // 2. Concurrent 8-thread burst engages BurstLingerPredictor and coalesces fsyncs.
         let before_burst = coord.fsync_count();
         const WRITERS: usize = 8;
         const ROUNDS: usize = 16;
@@ -11247,8 +10341,6 @@ mod bounded_wal_replay_tests {
             fsyncs < total / 2,
             "expected pipelined handoff+absorb to coalesce 32t writers ({fsyncs} fsyncs for {total} commits)"
         );
-        // Re-open and replay the WAL from disk to verify 100% strict ACID
-        // durability of every single acknowledged write (zero lost commits).
         let mut replayed = 0usize;
         for item in WalReader::open(&path).expect("open wal reader").iter() {
             let _record = item.expect("valid wal record");
@@ -11271,17 +10363,12 @@ mod bounded_wal_replay_tests {
                 .with_durability_mode(DurabilityMode::WalDurableGrouped),
         )
         .expect("open persistent runtime");
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE fast_tbl (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(1000)')",
-        )
-        .expect("create fast_tbl");
-        rt.execute_query("CREATE TABLE strict_tbl (id INT PRIMARY KEY, body TEXT)")
-            .expect("create strict_tbl");
+        );
+        rt.exec("CREATE TABLE strict_tbl (id INT PRIMARY KEY, body TEXT)");
         let store = rt.db().store();
         let baseline = store.wal_fsync_count();
-
-        // 1. Hot-mirror batch combining async-window user rows + accompanying
-        //    `red.cluster.range_cursor` advance must NOT force per-batch fsyncs.
         for seq in 1u64..=24 {
             let entity = UnifiedEntity::new(
                 EntityId::new(10_000 + seq),
@@ -11330,9 +10417,6 @@ mod bounded_wal_replay_tests {
             "async-window hot-mirror batches with range cursor must not fsync per batch (got {} fsyncs for 24 batches)",
             after_fast.saturating_sub(baseline)
         );
-
-        // 2. Standalone cursor invalidation (no user data action) must stay
-        //    strictly synchronous!
         let before_reset = store.wal_fsync_count();
         {
             let pending = {
@@ -11356,9 +10440,6 @@ mod bounded_wal_replay_tests {
             store.wal_fsync_count() > before_reset,
             "standalone range cursor reset must remain synchronously durable"
         );
-
-        // 3. Hot-mirror batch for a strict/sync collection + cursor must still
-        //    fsync synchronously on every batch.
         let before_strict = store.wal_fsync_count();
         for seq in 1u64..=3 {
             let entity = UnifiedEntity::new(
@@ -11429,8 +10510,6 @@ mod bounded_wal_replay_tests {
         )
         .expect("create fast_tbl");
         let store = rt.db().store();
-
-        // Direct override registration on red.cluster.op_dedup must be ignored.
         store.set_collection_async_window_ms(
             super::super::op_dedup_store::OP_DEDUP_COLLECTION,
             Some(500),
@@ -11519,12 +10598,10 @@ mod bounded_wal_replay_tests {
                 .with_group_commit_window_ms(0),
         )
         .expect("open persistent runtime");
-        rt.execute_query(
+        rt.exec(
             "CREATE TABLE async_tbl (id INT PRIMARY KEY) WITH (durability = 'async_window(1)')",
-        )
-        .expect("create async_tbl");
-        rt.execute_query("CREATE TABLE sync_tbl (id INT PRIMARY KEY)")
-            .expect("create sync_tbl");
+        );
+        rt.exec("CREATE TABLE sync_tbl (id INT PRIMARY KEY)");
         let store = rt.db().store();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -11575,20 +10652,15 @@ mod bounded_wal_replay_tests {
         let db_path = dir.path().join("b59_kv_batch.rdb");
         let opts = crate::RedDBOptions::embedded_single_file(&db_path).expect("embedded options");
         let rt = crate::RedDBRuntime::with_options(opts.clone()).expect("open embedded runtime");
-        rt.execute_query("CREATE KV bench_kv").expect("create kv");
-
-        // 1. Plain 50-row INSERT INTO bench_kv KV (key, value) VALUES (...) must
-        //    execute in 1 WAL flush instead of 50 per-row fsyncs.
+        rt.exec("CREATE KV bench_kv");
         let vals_plain: String = (0..50)
             .map(|i| format!("('k_{i:03}', 'val_{i:03}')"))
             .collect::<Vec<_>>()
             .join(", ");
         let before_plain = rt.db().store().wal_fsync_count();
-        let res = rt
-            .execute_query(&format!(
-                "INSERT INTO bench_kv KV (key, value) VALUES {vals_plain}"
-            ))
-            .expect("batch insert plain");
+        let res = rt.exec(&format!(
+            "INSERT INTO bench_kv KV (key, value) VALUES {vals_plain}"
+        ));
         assert_eq!(res.affected_rows, 50);
         let delta_plain = rt
             .db()
@@ -11599,19 +10671,15 @@ mod bounded_wal_replay_tests {
             delta_plain <= 2,
             "50-row KV INSERT must commit in 1 WAL flush (or 1 overflow snapshot), got {delta_plain}"
         );
-
-        // 2. 50-row KV INSERT WITH TTL + RETURNING must also commit in 1 WAL flush
-        //    and preserve every key, value, and returned row.
         let vals_ttl: String = (0..50)
             .map(|i| format!("('ttl_{i:03}', 'tval_{i:03}')"))
             .collect::<Vec<_>>()
             .join(", ");
         let before_ttl = rt.db().store().wal_fsync_count();
         let res_ttl = rt
-            .execute_query(&format!(
+            .exec(&format!(
                 "INSERT INTO bench_kv KV (key, value) VALUES {vals_ttl} WITH TTL 60000 RETURNING key, value"
-            ))
-            .expect("batch insert ttl");
+            ));
         assert_eq!(res_ttl.affected_rows, 50);
         assert_eq!(res_ttl.result.records.len(), 50);
         let delta_ttl = rt.db().store().wal_fsync_count().saturating_sub(before_ttl);
@@ -11619,8 +10687,6 @@ mod bounded_wal_replay_tests {
             delta_ttl <= 2,
             "50-row KV INSERT WITH TTL must commit in 1 WAL flush, got {delta_ttl}"
         );
-
-        // 3. Reopen from disk without explicit checkpoint and verify all 100 keys survive.
         drop(rt);
         let reopened = crate::RedDBRuntime::with_options(
             crate::RedDBOptions::embedded_single_file(&db_path).expect("reopen options"),
@@ -11649,40 +10715,26 @@ mod bounded_wal_replay_tests {
             crate::RedDBOptions::embedded_single_file(&db_path).expect("embedded options"),
         )
         .expect("open embedded runtime");
-        rt.execute_query("CREATE KV bench_kv").expect("create kv");
-        rt.execute_query("CREATE TABLE bench_tbl (id INT PRIMARY KEY, body TEXT)")
-            .expect("create table");
-
-        // 1. Live `SET CONFIG durability.mode = 'async_window(1000)'` must flip
-        //    effective_durability_mode() on an embedded single-file store.
-        rt.execute_query("SET CONFIG durability.mode = 'async_window(1000)'")
-            .expect("set async_window");
+        rt.exec("CREATE KV bench_kv");
+        rt.exec("CREATE TABLE bench_tbl (id INT PRIMARY KEY, body TEXT)");
+        rt.exec("SET CONFIG durability.mode = 'async_window(1000)'");
         assert_eq!(
             rt.db().store().effective_durability_mode(),
             DurabilityMode::Async
         );
-
-        // 2. 100 single KV PUTs + 100 single table INSERTs inside the 1000ms
-        //    window must perform zero per-op WAL flushes.
         let before = rt.db().store().wal_fsync_count();
         for i in 0..100 {
-            rt.execute_query(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"))
-                .expect("async kv put");
-            rt.execute_query(&format!(
+            rt.exec(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"));
+            rt.exec(&format!(
                 "INSERT INTO bench_tbl (id, body) VALUES ({i}, 'row_{i:03}')"
-            ))
-            .expect("async table insert");
+            ));
         }
         let during_window = rt.db().store().wal_fsync_count().saturating_sub(before);
         assert!(
             during_window <= 2,
             "200 embedded async_window(1000) writes must not fsync per op (got {during_window})"
         );
-
-        // 3. Tightening back to `sync` must flush every buffered write durably
-        //    before returning and restore WalDurableGrouped.
-        rt.execute_query("SET CONFIG durability.mode = 'sync'")
-            .expect("set sync");
+        rt.exec("SET CONFIG durability.mode = 'sync'");
         assert_eq!(
             rt.db().store().effective_durability_mode(),
             DurabilityMode::WalDurableGrouped
@@ -11691,16 +10743,10 @@ mod bounded_wal_replay_tests {
             rt.db().store().wal_fsync_count() > before,
             "tightening from async_window to sync must flush buffered writes durably"
         );
-
-        // 4. Switch to short `async_window(40)`, write 20 more KV keys, and
-        //    verify the background timer flushes them durably within 500ms even
-        //    without any further writes or explicit checkpoint.
-        rt.execute_query("SET CONFIG durability.mode = 'async_window(40)'")
-            .expect("set short async_window");
+        rt.exec("SET CONFIG durability.mode = 'async_window(40)'");
         let before_timer = rt.db().store().wal_fsync_count();
         for i in 100..120 {
-            rt.execute_query(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"))
-                .expect("timer kv put");
+            rt.exec(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"));
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         while rt.db().store().wal_fsync_count() == before_timer && Instant::now() < deadline {
@@ -11710,9 +10756,6 @@ mod bounded_wal_replay_tests {
             rt.db().store().wal_fsync_count() > before_timer,
             "embedded async_window(40) timer must flush idle buffered writes"
         );
-
-        // 5. Reopen from disk and verify every single KV key (120/120) and
-        //    table row (100/100) survived cleanly.
         drop(rt);
         let reopened = crate::RedDBRuntime::with_options(
             crate::RedDBOptions::embedded_single_file(&db_path).expect("reopen options"),
@@ -11725,9 +10768,7 @@ mod bounded_wal_replay_tests {
                 .expect("kv key survived reopen");
             assert_eq!(v, reddb_types::Value::text(format!("av_{i:03}")));
         }
-        let cnt = reopened
-            .execute_query("SELECT COUNT(*) AS c FROM bench_tbl")
-            .expect("count table");
+        let cnt = reopened.exec("SELECT COUNT(*) AS c FROM bench_tbl");
         assert_eq!(
             cnt.result.records[0].get("c"),
             Some(&reddb_types::Value::Integer(100))
@@ -11743,8 +10784,6 @@ mod bounded_wal_replay_tests {
         config.wal_lanes = Some(4);
         let store =
             Arc::new(UnifiedStore::open_with_config(&db_path, config.clone()).expect("open"));
-
-        // Pick 4 collections that map to distinct collection stripes on 64-bit.
         let mut cols = Vec::new();
         let mut stripes = std::collections::HashSet::new();
         for idx in 0..10_000 {
@@ -11759,8 +10798,6 @@ mod bounded_wal_replay_tests {
             }
         }
         assert_eq!(cols.len(), 4);
-
-        // Eligibility checks: user collections use shared fence, system collections stay exclusive.
         assert!(store.can_use_collection_publication_fence(&cols[0]));
         assert!(!store.can_use_collection_publication_fence("red.system.config"));
         {
@@ -11778,8 +10815,6 @@ mod bounded_wal_replay_tests {
                 .vault_publication_lock
                 .is_exclusively_owned_by_current_thread());
         }
-
-        // Strict durability flips eligibility off under exclusive barrier and back on cleanly.
         store
             .set_live_durability(DurabilityMode::Strict, None)
             .expect("switch to strict");
@@ -11788,9 +10823,6 @@ mod bounded_wal_replay_tests {
             .set_live_durability(DurabilityMode::WalDurableGrouped, None)
             .expect("switch back to grouped");
         assert!(store.can_use_collection_publication_fence(&cols[0]));
-
-        // Parallel writers across 4 collections (2 threads per collection) using
-        // insert_auto, bulk_insert, and delete concurrently.
         const THREADS_PER_COL: usize = 2;
         const SINGLE_ROWS: usize = 25;
         const BULK_ROWS: usize = 20;
@@ -11853,8 +10885,6 @@ mod bounded_wal_replay_tests {
                 "live row count mismatch before reopen for {col}"
             );
         }
-
-        // Activating result-cache epoch tracking must flip eligibility to exclusive cleanly.
         assert_eq!(
             store.ensure_result_cache_epoch().expect("activate epoch"),
             1
@@ -11899,15 +10929,13 @@ mod bounded_wal_replay_tests {
         const INSERTS_PER_TABLE: i64 = 20;
 
         for tbl in &tables {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "CREATE TABLE {tbl} (id INTEGER PRIMARY KEY, val INTEGER, note TEXT)"
-            ))
-            .expect("create table");
+            ));
             for id in 1..=SEED_ROWS {
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO {tbl} (id, val, note) VALUES ({id}, 0, 'seed')"
-                ))
-                .expect("seed insert");
+                ));
             }
         }
         rt.flush().expect("initial checkpoint");
@@ -11945,20 +10973,16 @@ mod bounded_wal_replay_tests {
                     let update_sql = format!("UPDATE {tbl} SET val = $1 WHERE id = $2");
                     for step in 1..=UPDATES_PER_TABLE {
                         let target_id = ((step - 1) % SEED_ROWS) + 1;
-                        let _res = worker_rt
-                            .execute_query_with_params(
-                                &update_sql,
-                                &[Value::Integer(step * 10), Value::Integer(target_id)],
-                            )
-                            .expect("fast param update under concurrent checkpoint");
+                        let _res = worker_rt.exec_params(
+                            &update_sql,
+                            &[Value::Integer(step * 10), Value::Integer(target_id)],
+                        );
                     }
                     for extra in 1..=INSERTS_PER_TABLE {
                         let new_id = SEED_ROWS + extra;
-                        worker_rt
-                            .execute_query(&format!(
-                                "INSERT INTO {tbl} (id, val, note) VALUES ({new_id}, {extra}, 'new')"
-                            ))
-                            .expect("insert under concurrent checkpoint");
+                        worker_rt.exec(&format!(
+                            "INSERT INTO {tbl} (id, val, note) VALUES ({new_id}, {extra}, 'new')"
+                        ));
                     }
                 }));
             }
@@ -11974,15 +10998,11 @@ mod bounded_wal_replay_tests {
             ckpt_runs.load(Ordering::Relaxed) >= 1,
             "expected at least one concurrent checkpoint during multi-collection writes"
         );
-        // The background cleanup of old versions writes to the WAL as well, also
-        // between the last checkpoint and the drop.
         Arc::get_mut(&mut rt)
             .expect("no thread uses the runtime any more")
             .stop_background_tasks_for_test();
         rt.flush().expect("final checkpoint");
         drop(rt);
-
-        // Verify page integrity and exact recovered row counts/values across all 4 tables.
         let report = crate::storage::compact::scrub_paged(&db_path).expect("scrub_paged");
         assert!(
             report.trees.findings.is_empty(),
@@ -12002,18 +11022,13 @@ mod bounded_wal_replay_tests {
 
         let reopened = crate::RedDBRuntime::with_options(opts).expect("reopen runtime");
         for tbl in &tables {
-            let cnt = reopened
-                .execute_query(&format!("SELECT COUNT(*) AS c FROM {tbl}"))
-                .expect("count reopened table");
+            let cnt = reopened.exec(&format!("SELECT COUNT(*) AS c FROM {tbl}"));
             assert_eq!(
                 cnt.result.records[0].get("c"),
                 Some(&Value::Integer(SEED_ROWS + INSERTS_PER_TABLE)),
                 "row count mismatch after reopen for {tbl}"
             );
-            // Verify last updated value on id=1 (updated at step=1 and step=17 -> 170).
-            let row = reopened
-                .execute_query(&format!("SELECT val FROM {tbl} WHERE id = 1"))
-                .expect("select updated row");
+            let row = reopened.exec(&format!("SELECT val FROM {tbl} WHERE id = 1"));
             assert_eq!(
                 row.result.records[0].get("val"),
                 Some(&Value::Integer(170)),

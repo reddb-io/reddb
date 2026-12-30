@@ -1,5 +1,3 @@
-//! strsim 0.11.1, src/lib.rs. The integration test in tests/lib.rs
-//! repeats the kitten/sitting case. Only the import changes.
 use primitive_compat::text::levenshtein;
 
 #[test]

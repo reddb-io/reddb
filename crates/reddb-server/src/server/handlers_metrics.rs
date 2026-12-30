@@ -11,7 +11,6 @@ use prost::Message;
 use reddb_types::encoding::hex;
 use std::collections::{HashMap, HashSet};
 
-// Prometheus Remote Write uses this exact NaN payload as a staleness marker.
 const PROMETHEUS_STALE_MARKER_BITS: u64 = 0x7ff0_0000_0000_0002;
 
 fn is_prometheus_stale_marker(value: f64) -> bool {
@@ -2800,8 +2799,6 @@ fn decode_metric_batch(
             "gauge"
         };
         tags.insert("__reddb_kind".to_string(), kind.to_string());
-
-        // Sorting and formatting the label set is only needed for admission control.
         let candidate = series_budget.map(|limit| (limit, metrics_series_key(&metric, &tags)));
         if let Some((budget, series_key)) = candidate.filter(|(_, key)| !known_series.contains(key))
         {
@@ -2862,16 +2859,14 @@ fn decode_metric_batch(
                 })),
                 EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
                     metric: metric.clone(),
-                    series_id: None,
                     timestamp_ns,
                     value: sample.value,
-                    // A typical scrape has just one sample per label set.
                     tags: if index + 1 == sample_count {
                         std::mem::take(&mut tags)
                     } else {
                         tags.clone()
                     },
-                    fields: HashMap::new(),
+                    ..Default::default()
                 })),
             );
             entities.push(entity);
@@ -3480,9 +3475,7 @@ mod tenant_scope_tests {
         enforcement_mode: crate::auth::enforcement_mode::PolicyEnforcementMode,
     ) -> (RedDBServer, Arc<AuthStore>, String) {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE METRICS m RETENTION 7 d")
-            .expect("create metrics m");
+        runtime.exec("CREATE METRICS m RETENTION 7 d");
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -3523,8 +3516,6 @@ mod tenant_scope_tests {
         let (server, store, admin_key) = server_with_metrics_and_auth(
             crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac,
         );
-
-        // Seed metrics in tenant A, tenant B, and default tenant as admin.
         for (tenant, val) in [(Some("A"), 11.0), (Some("B"), 22.0), (None, 33.0)] {
             let res = server.route(remote_write_request(
                 "m",
@@ -3536,9 +3527,6 @@ mod tenant_scope_tests {
             ));
             assert_eq!(res.status, 204, "admin seed write failed: {:?}", res.body);
         }
-
-        // Exact #3286 principal: role=write, tenant=None, allow metrics:cross-tenant + insert,
-        // explicit deny select/update/delete on table:* and metrics:*.
         store
             .create_user_in_tenant(None, "w", "pw", Role::Write)
             .expect("writer user");
@@ -3575,8 +3563,6 @@ mod tenant_scope_tests {
                 "write-only-ingestor",
             )
             .expect("attach policy");
-
-        // 1. remote_write MUST still succeed (204) for tenant A and default.
         let write_a = server.route(remote_write_request(
             "m",
             &w_key,
@@ -3601,8 +3587,6 @@ mod tenant_scope_tests {
             write_default.status, 204,
             "write-only key must still write to default"
         );
-
-        // 2. SQL SELECT MUST be denied (403).
         let sql_res = server.route(HttpRequest {
             method: "POST".to_string(),
             path: "/query".to_string(),
@@ -3615,9 +3599,6 @@ mod tenant_scope_tests {
             body: br#"{"query":"SELECT metric FROM m LIMIT 1"}"#.to_vec(),
         });
         assert_eq!(sql_res.status, 403, "SQL SELECT must be denied");
-
-        // 3. EVERY PromQL instant & range query (GET/POST, /api/v1 & /prometheus/api/v1,
-        // with x-reddb-tenant: A, with x-reddb-tenant: B, and without header) MUST return 403.
         let instant_query = BTreeMap::from([("query".to_string(), "up".to_string())]);
         let range_query = BTreeMap::from([
             ("query".to_string(), "up".to_string()),
@@ -3685,7 +3666,6 @@ mod tenant_scope_tests {
                     "POST {path} tenant={tenant:?} must be denied"
                 );
             }
-            // Even scalar PromQL queries must be blocked when select on metrics is denied.
             let scalar_res = server.route(promql_request(
                 "GET",
                 "/api/v1/query",
@@ -3712,8 +3692,6 @@ mod tenant_scope_tests {
             1_700_000_060_000,
         ));
         assert_eq!(seed.status, 204);
-
-        // Policy grants ONLY metrics:cross-tenant + insert, NO explicit deny statement.
         store
             .create_user_in_tenant(None, "ingestor", "pw", Role::Write)
             .expect("ingestor");
@@ -3797,10 +3775,7 @@ mod tenant_scope_tests {
         let (server, store, admin_key) = server_with_metrics_and_auth(
             crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly,
         );
-        server
-            .runtime
-            .execute_query("CREATE METRICS m_secret RETENTION 7 d")
-            .expect("create m_secret");
+        server.runtime.exec("CREATE METRICS m_secret RETENTION 7 d");
 
         assert_eq!(
             server
@@ -3828,8 +3803,6 @@ mod tenant_scope_tests {
                 .status,
             204
         );
-
-        // User 1: denies select on table:* (without naming metrics:* in the deny).
         store
             .create_user_in_tenant(None, "deny_tables", "pw", Role::Write)
             .expect("user");
@@ -3872,8 +3845,6 @@ mod tenant_scope_tests {
             res.status, 403,
             "deny select on table:* must block PromQL even when metrics:* is allowed"
         );
-
-        // User 2: allowed to read m, explicitly denied on m_secret.
         store
             .create_user_in_tenant(None, "partial_reader", "pw", Role::Read)
             .expect("partial");
@@ -3986,8 +3957,6 @@ mod tenant_scope_tests {
                 .status,
             204
         );
-
-        // Tenant-scoped Read user in A: GET & POST PromQL succeed for A only; B denied; write denied.
         store
             .create_user_in_tenant(Some("A"), "alice", "pw", Role::Read)
             .expect("alice");
@@ -4021,8 +3990,6 @@ mod tenant_scope_tests {
             body_a.contains("\"101\"") && !body_a.contains("\"202\""),
             "{body_a}"
         );
-
-        // Form POST /api/v1/query and /api/v1/query_range must work for Role::Read callers.
         let post_a = server.route(promql_request(
             "POST",
             "/api/v1/query",
@@ -4047,8 +4014,6 @@ mod tenant_scope_tests {
             post_range.status, 200,
             "POST /api/v1/query_range must work for Role::Read"
         );
-
-        // Tenant A credential trying to read tenant B is rejected (403).
         let cross_b = server.route(promql_request(
             "GET",
             "/api/v1/query",
@@ -4058,8 +4023,6 @@ mod tenant_scope_tests {
             Vec::new(),
         ));
         assert_eq!(cross_b.status, 403);
-
-        // Read role cannot remote_write via HTTP (401) or direct handler (403).
         let write_http = server.route(remote_write_request(
             "m",
             &alice_key,
@@ -4086,8 +4049,6 @@ mod tenant_scope_tests {
             remote_write_payload("up", 303.0, 1_700_000_120_000),
         );
         assert_eq!(direct_write.status, 403);
-
-        // Write role with explicit IAM deny on insert MUST get 403 on remote_write.
         store
             .create_user_in_tenant(Some("A"), "blocked_writer", "pw", Role::Write)
             .expect("blocked_writer");
@@ -4130,8 +4091,6 @@ mod tenant_scope_tests {
             denied_write.status, 403,
             "IAM deny insert on table:m must block remote_write"
         );
-
-        // Platform cross-tenant reader with metrics:cross-tenant + select reads A and B separately.
         store
             .create_user_in_tenant(None, "cross_reader", "pw", Role::Read)
             .expect("cross_reader");

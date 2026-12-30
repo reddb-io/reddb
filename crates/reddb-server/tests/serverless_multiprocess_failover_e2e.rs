@@ -1,9 +1,6 @@
-//! Process-level serverless writer and failover drills.
-//!
-//! Each contender owns an independent runtime and local database. They share
-//! only the remote snapshot and the filesystem-backed CAS lease store, matching
-//! separate serverless instances on a shared object backend.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode};
@@ -143,10 +140,9 @@ fn wait_for_children(children: Vec<Child>) {
 
 fn row_exists(runtime: &RedDBRuntime, id: u64) -> bool {
     runtime
-        .execute_query(&format!(
+        .exec(&format!(
             "SELECT id FROM serverless_process_writes WHERE id = {id}"
         ))
-        .expect("query serverless process row")
         .result
         .len()
         == 1
@@ -217,8 +213,7 @@ fn independent_processes_elect_one_writer_and_fence_loser_flushes() {
     );
     assert_eq!(
         observer
-            .execute_query("SELECT * FROM serverless_process_writes")
-            .expect("read elected writer snapshot")
+            .exec("SELECT * FROM serverless_process_writes")
             .result
             .len(),
         1,
@@ -249,10 +244,9 @@ fn serverless_multiprocess_contender_child() -> ExitCode {
 
     if lease.try_acquire().is_ok() {
         runtime
-            .execute_query(&format!(
+            .exec(&format!(
                 "INSERT INTO serverless_process_writes (id, holder) VALUES ({contender}, 'writer-{contender}')"
-            ))
-            .expect("lease winner writes");
+            ));
         runtime.flush().expect("lease winner publishes snapshot");
         fs::write(root.join("winner-published"), b"published").expect("publish winner marker");
         fs::write(root.join(format!("result-{contender}")), b"winner")
@@ -261,10 +255,9 @@ fn serverless_multiprocess_contender_child() -> ExitCode {
         lease.release().expect("winner releases lease");
     } else {
         let error = runtime
-            .execute_query(&format!(
+            .exec_err(&format!(
                 "INSERT INTO serverless_process_writes (id, holder) VALUES ({contender}, 'writer-{contender}')"
             ))
-            .expect_err("lease loser write must be fenced")
             .to_string();
         assert!(
             error.contains("writer lease not held"),
@@ -436,9 +429,7 @@ fn successor_epoch_fences_an_old_upload_that_resumes_after_takeover() {
         "stale child handles fencing without crashing"
     );
 
-    successor
-        .execute_query("INSERT INTO serverless_process_writes (id, holder) VALUES (2, 'successor')")
-        .expect("successor writes after claiming the head");
+    successor.exec("INSERT INTO serverless_process_writes (id, holder) VALUES (2, 'successor')");
     successor
         .checkpoint()
         .expect("successor advances the canonical head");
@@ -578,8 +569,6 @@ fn operational_serverless_boot_child() -> ExitCode {
             .with_remote_backend(Arc::new(LocalBackend), remote_key)
             .with_atomic_remote_backend(Arc::new(LocalBackend));
         let boot = prepare_lease_loop_if_required(&mut options).expect("prepare production boot");
-        // The files of this server are kept: no other server has claimed the
-        // store in between.
         assert_eq!(options.data_path.as_ref(), Some(&base_path));
         assert!(options.remote_bootstrap_key.is_none());
         let runtime = RedDBRuntime::with_options(options).expect("open native serverless cache");
@@ -593,15 +582,11 @@ fn operational_serverless_boot_child() -> ExitCode {
             runtime.graceful_shutdown(false).expect("close observer");
             break;
         }
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO serverless_process_writes (id, holder) VALUES ({id}, 'operational')"
-            ))
-            .expect("native writer commits");
+        runtime.exec(&format!(
+            "INSERT INTO serverless_process_writes (id, holder) VALUES ({id}, 'operational')"
+        ));
         assert!(row_exists(&runtime, id));
         runtime.lifecycle().mark_draining();
-        // The renewal thread must retain ownership while requests drain.
-        // Crossing its ttl/3 refresh boundary used to release the lease here.
         std::thread::sleep(Duration::from_secs(3));
         runtime
             .graceful_shutdown(false)
@@ -641,11 +626,9 @@ fn clean_restarts_preserve_snapshots_and_shutdown_publication() {
         for previous in 1..id {
             assert!(row_exists(&runtime, previous));
         }
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO serverless_process_writes (id, holder) VALUES ({id}, 'restart')"
-            ))
-            .expect("write in each boot");
+        runtime.exec(&format!(
+            "INSERT INTO serverless_process_writes (id, holder) VALUES ({id}, 'restart')"
+        ));
         match id {
             1 => runtime.flush().expect("flush publishes"),
             2 => runtime.checkpoint().expect("checkpoint publishes"),
@@ -696,9 +679,7 @@ fn hydration_cannot_overwrite_a_live_local_writer() {
         Arc::new(LocalBackend),
     );
     lease.try_acquire().expect("first writer acquires");
-    runtime
-        .execute_query("INSERT INTO serverless_process_writes (id, holder) VALUES (1, 'local')")
-        .expect("local write newer than remote snapshot");
+    runtime.exec("INSERT INTO serverless_process_writes (id, holder) VALUES (1, 'local')");
     let before = fs::read(&local).expect("local artifact before hydration attempt");
     let remote_key = root.path().join("remote").join("main.rdb");
     let publication =
@@ -739,9 +720,7 @@ fn serverless_delayed_stale_publication_child() -> ExitCode {
     lease
         .try_acquire()
         .expect("stale writer acquires first epoch");
-    runtime
-        .execute_query("INSERT INTO serverless_process_writes (id, holder) VALUES (1, 'stale')")
-        .expect("stale writer mutates locally");
+    runtime.exec("INSERT INTO serverless_process_writes (id, holder) VALUES (1, 'stale')");
     let result = runtime.checkpoint();
     let outcome = match result {
         Err(err) if err.to_string().contains("publication") => "fenced",
@@ -769,8 +748,7 @@ fn killed_checkpoint_recovers_at_atomic_upload_boundaries_after_lease_expiry() {
             Arc::new(LocalBackend),
             &remote_key,
         );
-        seed.execute_query("INSERT INTO serverless_process_writes (id, holder) VALUES (0, 'seed')")
-            .expect("seed remote snapshot");
+        seed.exec("INSERT INTO serverless_process_writes (id, holder) VALUES (0, 'seed')");
         seed.checkpoint().expect("publish seed snapshot");
         drop(seed);
 
@@ -827,10 +805,7 @@ fn killed_checkpoint_recovers_at_atomic_upload_boundaries_after_lease_expiry() {
             "remote snapshot must be all-old or all-new at {phase} boundary"
         );
         successor
-            .execute_query(
-                "INSERT INTO serverless_process_writes (id, holder) VALUES (2, 'successor')",
-            )
-            .expect("successor writes after takeover");
+            .exec("INSERT INTO serverless_process_writes (id, holder) VALUES (2, 'successor')");
         successor
             .checkpoint()
             .expect("successor publishes snapshot");
@@ -872,9 +847,7 @@ fn serverless_checkpoint_crash_child() -> ExitCode {
     );
     let lease = attach_lease(&runtime, &root, "writer-crashed", CRASHED_WRITER_TTL_MS);
     lease.try_acquire().expect("crashed writer acquires lease");
-    runtime
-        .execute_query("INSERT INTO serverless_process_writes (id, holder) VALUES (1, 'crashed')")
-        .expect("crashed writer mutates locally");
+    runtime.exec("INSERT INTO serverless_process_writes (id, holder) VALUES (1, 'crashed')");
     runtime
         .checkpoint()
         .expect("parent kills process before checkpoint returns");

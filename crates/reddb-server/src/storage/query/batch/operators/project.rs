@@ -1,8 +1,3 @@
-//! `BatchProject` — thin wrapper around [`ColumnBatch::project`].
-//!
-//! Kept as a dedicated operator so the planner can pick projection
-//! as a first-class plan node when wiring the batch path later.
-
 use super::super::column_batch::ColumnBatch;
 
 pub fn batch_project(batch: &ColumnBatch, column_indices: &[usize]) -> ColumnBatch {
@@ -66,7 +61,6 @@ mod tests {
     fn projection_drops_out_of_range_indices() {
         let b = wide_batch();
         let p = batch_project(&b, &[0, 99, 1]);
-        // out-of-range indices are filtered (they produce no column)
         assert_eq!(p.schema.len(), 2);
     }
 }

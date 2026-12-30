@@ -16,11 +16,9 @@ fn open(dir: &tempfile::TempDir) -> RedDBRuntime {
 }
 
 fn create(runtime: &RedDBRuntime, aggregation: &str) {
-    runtime
-        .execute_query(&format!(
-            "CREATE METRICS sre RETENTION 3 h DOWNSAMPLE 1h:raw:{aggregation}"
-        ))
-        .expect("create");
+    runtime.exec(&format!(
+        "CREATE METRICS sre RETENTION 3 h DOWNSAMPLE 1h:raw:{aggregation}"
+    ));
 }
 
 fn write(runtime: &RedDBRuntime, host: &str, points: &[(i64, f64)]) {
@@ -335,11 +333,9 @@ fn replay_of_an_unswept_hour_does_not_close_it() {
 fn an_empty_metrics_reset_is_durable_and_never_reuses_a_generation() {
     let dir = tempfile::tempdir().expect("dir");
     let rt = open(&dir);
-    rt.execute_query("CREATE METRICS sre")
-        .expect("create without tiers");
+    rt.exec("CREATE METRICS sre");
     for expected in [1, 2] {
-        rt.execute_query("TRUNCATE METRICS sre")
-            .expect("empty reset");
+        rt.exec("TRUNCATE METRICS sre");
         assert_eq!(
             crate::runtime::metrics_sums::generation(&rt.db().store(), "sre").unwrap(),
             expected,
@@ -362,7 +358,7 @@ fn truncate_metrics_invalidates_the_prometheus_remote_write_receipt() {
             .with_replication(crate::replication::ReplicationConfig::primary()),
     )
     .expect("primary");
-    rt.execute_query("CREATE METRICS sre").expect("create");
+    rt.exec("CREATE METRICS sre");
     let server = RedDBServer::new(rt.clone());
     let request = PromWriteRequest {
         timeseries: vec![PromTimeSeries {
@@ -407,7 +403,7 @@ fn truncate_metrics_invalidates_the_prometheus_remote_write_receipt() {
     assert!(original > created);
     assert_eq!(send(), original);
 
-    rt.execute_query("TRUNCATE METRICS sre").expect("truncate");
+    rt.exec("TRUNCATE METRICS sre");
     assert!(rows(&rt, "sre").is_empty());
     let truncated = rt.primary_logical_head_lsn();
     let rewritten = send();
@@ -429,7 +425,7 @@ fn recreating_or_truncating_metrics_does_not_inherit_an_old_series() {
         write(&rt, "a", &[(start, 3.0)]);
         rt.apply_retention_policy().expect("expire original");
         rt.checkpoint().expect("save old sums");
-        rt.execute_query(ddl).expect("remove old data");
+        rt.exec(ddl);
         if ddl.starts_with("DROP") {
             create(&rt, "sum");
         }
@@ -538,13 +534,11 @@ fn a_write_rebuilds_other_series_if_the_derived_collection_was_reset() {
     for ddl in ["DROP COLLECTION", "TRUNCATE COLLECTION"] {
         let dir = tempfile::tempdir().expect("dir");
         let rt = open(&dir);
-        rt.execute_query("CREATE METRICS sre DOWNSAMPLE 1h:raw:sum")
-            .expect("create");
+        rt.exec("CREATE METRICS sre DOWNSAMPLE 1h:raw:sum");
         let start = hour(1);
         write(&rt, "a", &[(start, 3.0)]);
         rt.checkpoint().expect("save");
-        rt.execute_query(&format!("{ddl} {SUMS}"))
-            .expect("reset tier");
+        rt.exec(&format!("{ddl} {SUMS}"));
         write(&rt, "b", &[(start, 4.0)]);
         assert_eq!(
             values(&rt, SUMS),
@@ -599,9 +593,7 @@ fn assert_rejected_reset(options: RedDBOptions, primary: bool) {
         .store()
         .test_fail_deferred_wal_append
         .store(true, std::sync::atomic::Ordering::Release);
-    let error = rt
-        .execute_query("TRUNCATE METRICS sre")
-        .expect_err("injected publication failure");
+    let error = rt.exec_err("TRUNCATE METRICS sre");
     assert_original(&rt);
     assert_eq!(rt.primary_logical_head_lsn(), head);
     assert!(
@@ -619,8 +611,7 @@ fn assert_rejected_reset(options: RedDBOptions, primary: bool) {
 fn a_write_after_restart_repairs_an_interrupted_unrelated_series_without_ttl() {
     let dir = tempfile::tempdir().expect("dir");
     let rt = open(&dir);
-    rt.execute_query("CREATE METRICS sre DOWNSAMPLE 1h:raw:sum")
-        .expect("create");
+    rt.exec("CREATE METRICS sre DOWNSAMPLE 1h:raw:sum");
     let start = hour(1);
     write(&rt, "a", &[(start, 3.0)]);
     let mut raw = rows(&rt, "sre").pop().expect("sample");

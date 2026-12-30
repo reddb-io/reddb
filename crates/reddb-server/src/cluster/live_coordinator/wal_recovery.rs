@@ -1,7 +1,3 @@
-//! Resume a returning hot mirror from the owner's bounded logical WAL.
-//! A durable mirror cursor can resume only from a matching retained record.
-//! Without that proof a row count only selects a candidate suffix. Both the
-//! base and final images must match.
 use super::*;
 use prost::Message;
 use reddb_grpc_proto::supervisor::{ClusterRangeWalReply, ClusterRangeWalRequest};
@@ -13,8 +9,6 @@ pub(super) use mirror_digest::MirrorBase;
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_BATCHES: usize = 16_384;
-// Protect a bounded tail per active range so hot ranges in a multi-collection
-// cluster cannot evict quiet ranges' position anchors during partitions.
 const MIN_PROTECTED_BATCHES_PER_RANGE: usize = 8;
 const MAX_SUFFIX: usize = 16 * 1024 * 1024;
 const MAX_RECORDS: u64 = 16_384;
@@ -24,9 +18,6 @@ pub(super) enum WalBase<'a> {
     Verified(&'a RangeOwnership, BTreeMap<u64, blake3::Hash>),
 }
 
-// A concurrent write is not a gap in the retained WAL. The fallback
-// snapshot would wait for this same lock. Let the writer finish, then
-// check placement and LSN under the lock before choosing either path.
 fn position_guard(lock: &Mutex<RangeWriteState>) -> parking_lot::MutexGuard<'_, RangeWriteState> {
     if let Some(guard) = lock.try_lock() {
         return guard;
@@ -50,8 +41,6 @@ struct Batch {
     records: u64,
     inserts: u64,
     has_delete: bool,
-    // Payload hash of the record at `last`. A mirror stores the same hash
-    // with its position, which ties that position to this retained record.
     tail: [u8; 32],
     fragments: Arc<Vec<u8>>,
     from_replica: bool,
@@ -95,9 +84,6 @@ impl RecoveryWal {
     }
 
     fn evict_one(&mut self) -> bool {
-        // Prefer evicting the globally oldest batch from a range that holds
-        // more than `MIN_PROTECTED_BATCHES_PER_RANGE` batches, so quiet ranges
-        // retain their position anchors under heavy load on unrelated ranges.
         let victim = self
             .ranges
             .iter()
@@ -170,8 +156,6 @@ impl RecoveryWal {
         }
     }
 
-    // Only clone references under the lock. Concurrent writes beyond the
-    // captured watermark are handled by the normal live replication queue.
     fn suffix(&self, req: &mut ClusterRangeWalRequest, missing: u64) -> Option<Suffix> {
         let mut suffix = Suffix::default();
         let mut bytes = 0;
@@ -200,8 +184,6 @@ impl RecoveryWal {
                 return None;
             }
             needed = needed.checked_sub(b.inserts)?;
-            // The predecessor may only contribute a prefix we applied
-            // durably as a mirror. Never splice in an older local owner.
             if b.from_replica {
                 suffix.predecessor_lsn = suffix.predecessor_lsn.max(b.last);
             } else if suffix.predecessor_lsn != 0 {
@@ -212,9 +194,6 @@ impl RecoveryWal {
         (needed == 0).then_some(suffix)
     }
 
-    // The batches of one range after the record at `from`, newest first.
-    // `None` unless this owner still retains that exact record and every
-    // batch between it and the target.
     fn since(&self, req: &ClusterRangeWalRequest, from: u64, tail: &[u8]) -> Option<Suffix> {
         if req.target_lsn.checked_sub(from)? > MAX_RECORDS {
             return None;
@@ -230,8 +209,6 @@ impl RecoveryWal {
             if b.last != next || b.term == 0 || b.term > req.term || b.epoch == 0 {
                 return None;
             }
-            // Walk backwards through this owner's local writes, then at
-            // most one prefix applied as a mirror of its direct predecessor.
             if b.from_replica {
                 if b.epoch.checked_add(1) != Some(req.ownership_epoch) {
                     return None;
@@ -254,10 +231,6 @@ impl RecoveryWal {
         None
     }
 
-    /// Return the exact contiguous local owner batches `(record_count, fragments)`
-    /// for `(collection, range_id)` in `(from_lsn..=target_lsn]` written in the
-    /// exact `(epoch, term)` so a newly-snapshotted mirror can catch up live
-    /// concurrent writes atomically at cutover without livelocking on busy ranges.
     pub(super) fn delta_after(
         &self,
         collection: &str,
@@ -305,16 +278,6 @@ impl RecoveryWal {
         None
     }
 
-    /// Extract the exact contiguous WAL batches `(record_count, fragments)` and
-    /// final record BLAKE3 position hash for `(collection, range_id)` in
-    /// `(from_lsn..=target_lsn]` for pre-promotion sibling tail-fetch (ADR 0089
-    /// Step 5).
-    ///
-    /// Reuses the bounded contiguous-batch walk of [`Self::delta_after`], while
-    /// accepting replica-retained batches (`from_replica == true`) from a
-    /// surviving mirror sibling and slicing a coalesced boundary batch that
-    /// straddles `from_lsn`. Fails closed on any gap, epoch mismatch, term
-    /// regression, missing range, or size/record-count overflow.
     pub(super) fn sibling_delta_after(
         &self,
         donor_node_id: &str,
@@ -442,8 +405,6 @@ impl RecoveryWal {
         Err(unavailable())
     }
 
-    /// Frame a [`SiblingTailDelta`] for `plan` using the existing `RDCB`
-    /// binary batch framing and BLAKE3 checksum verification.
     pub(super) fn frame_sibling_tail_delta(
         &self,
         plan: &SiblingTailFetchPlan,
@@ -532,9 +493,6 @@ impl RecoveryWal {
     }
 }
 
-/// Observed applied cursor state of one reachable surviving replica for a
-/// `(collection, range_id)` during pre-promotion sibling tail-fetch planning
-/// (ADR 0089 Step 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SiblingReplicaState {
     pub node_id: String,
@@ -545,11 +503,8 @@ pub(crate) struct SiblingReplicaState {
     pub tail_hash_blake3: Option<[u8; 32]>,
 }
 
-/// Pure pre-promotion sibling tail-fetch plan for one `(collection, range_id)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SiblingTailFetchPlan {
-    /// Candidate already matches the highest reachable gap-free sibling
-    /// `(applied_term, applied_lsn)` — zero-op fast path before promotion.
     UpToDate {
         collection: String,
         range_id: u64,
@@ -558,9 +513,6 @@ pub(crate) enum SiblingTailFetchPlan {
         applied_term: u64,
         applied_lsn: u64,
     },
-    /// Candidate trails a gap-free surviving sibling and MUST fetch and
-    /// atomically apply `(from_lsn + 1)..=through_lsn` from `donor_node_id`
-    /// before promotion activates.
     FetchRequired {
         collection: String,
         range_id: u64,
@@ -575,8 +527,6 @@ pub(crate) enum SiblingTailFetchPlan {
     },
 }
 
-/// Framed, BLAKE3-verified WAL tail transfer bundle extracted from a surviving
-/// sibling's [`RecoveryWal`] for `(from_lsn + 1)..=through_lsn`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SiblingTailDelta {
     pub collection: String,
@@ -591,8 +541,6 @@ pub(crate) struct SiblingTailDelta {
     pub tail_hash_blake3: [u8; 32],
 }
 
-/// Verified outcome of executing a [`SiblingTailFetchPlan`] against a
-/// promotion candidate's storage and logical applier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SiblingTailFetchOutcome {
     pub candidate_node_id: String,
@@ -603,8 +551,6 @@ pub(crate) struct SiblingTailFetchOutcome {
     pub tail_hash_blake3: Option<[u8; 32]>,
 }
 
-/// Fail-closed reason why pre-promotion sibling tail-fetch planning or
-/// execution refused to advance the promotion candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SiblingTailFetchError {
     InvalidInput {
@@ -742,17 +688,6 @@ impl std::fmt::Display for SiblingTailFetchError {
 
 impl std::error::Error for SiblingTailFetchError {}
 
-/// Pure pre-promotion sibling tail-fetch planner (ADR 0089 Step 5).
-///
-/// Inspects `(node_id, applied_term, applied_lsn, gap_free)` across all
-/// reachable surviving replicas for `(collection, range_id)`, selects the
-/// highest `(applied_term, applied_lsn)` gap-free donor sibling, and either
-/// returns [`SiblingTailFetchPlan::UpToDate`] (zero-op fast path) or emits
-/// [`SiblingTailFetchPlan::FetchRequired`] for `(candidate_lsn + 1)..=donor_lsn`.
-///
-/// Fails closed if any reachable replica reports `!gap_free`, conflicting
-/// BLAKE3 tail hashes at the same `(term, lsn)`, epoch mismatch, term
-/// regression, or a delta exceeding [`MAX_RECORDS`].
 pub(crate) fn plan_sibling_tail_fetch(
     collection: &str,
     range_id: u64,
@@ -1072,9 +1007,6 @@ fn validate_sibling_rdcb_envelope(
     Ok(())
 }
 
-/// Validate framing bounds, BLAKE3 payload checksum, RDCB decode, exact range
-/// authority, monotonic terms, contiguous LSNs `(from_lsn + 1)..=through_lsn`,
-/// and final-record BLAKE3 position hash before mutating candidate storage.
 pub(crate) fn decode_and_verify_sibling_tail_delta(
     plan: &SiblingTailFetchPlan,
     delta: &SiblingTailDelta,
@@ -1362,8 +1294,6 @@ fn apply_sibling_tail_delta_with_records(
     }
 }
 
-/// Atomically verify and apply a pre-framed [`SiblingTailDelta`] onto a
-/// promotion candidate's storage and logical applier before promotion activates.
 pub(crate) fn apply_sibling_tail_delta(
     plan: &SiblingTailFetchPlan,
     delta: Option<&SiblingTailDelta>,
@@ -1375,10 +1305,6 @@ pub(crate) fn apply_sibling_tail_delta(
     Ok(outcome)
 }
 
-/// Bounded end-to-end pre-promotion sibling tail-fetch (ADR 0089 Step 5):
-/// extracts the contiguous missing tail `(from_lsn + 1)..=through_lsn` from
-/// `donor_wal` via the `RecoveryWal::delta_after` framing & BLAKE3 checksum
-/// path and applies it atomically to `candidate_db` / `candidate_applier`.
 pub(super) fn fetch_and_apply_sibling_tail(
     plan: &SiblingTailFetchPlan,
     donor_wal: &RecoveryWal,
@@ -1414,21 +1340,6 @@ fn entity_kind_matches_data(entity: &crate::storage::UnifiedEntity) -> bool {
     )
 }
 
-/// Admissible live, unbranched entities for WAL-delta recovery and digest
-/// verification across all 6 `EntityKind` variants (backing all 11 RedDB data
-/// models: SQL Table, Hypertable, Document, KV, Config, Probabilistic,
-/// TimeSeries, Vector, Graph Node/Edge, and Queue).
-///
-/// Soundness invariants enforced for every allowed kind:
-/// - `entity.kind.collection() == collection` pins the entity to this collection.
-/// - `entity_kind_matches_data` ensures kind/data variant consistency.
-/// - `entity.logical_id() == entity.id` excludes MVCC versioned successors whose
-///   supersession could touch a different physical ID (admitted separately on
-///   exact-authority position-anchored WAL resume).
-/// - `entity.xmax == 0` excludes tombstones and deleted versions.
-/// - `entity.branch_version().is_none()` excludes branched V14 provenance rows.
-/// - Prometheus remote-write metrics (`__reddb_kind`) use the legacy V10 codec
-///   and remain excluded from V11..V14 digest recovery.
 fn plain_entity(entity: &crate::storage::UnifiedEntity, collection: &str) -> bool {
     if entity.kind.collection() != collection
         || !entity_kind_matches_data(entity)
@@ -1451,8 +1362,6 @@ fn plain_row(row: &ChangeRecord, version: u32) -> Option<crate::storage::Unified
     if entity.id.raw() != row.entity_id || !plain_entity(&entity, &row.collection) {
         return None;
     }
-    // Cross-node TimeSeries WAL payloads must carry inline tags (series_id == None)
-    // because series IDs are node-local dictionary indices.
     if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
         if point.series_id.is_some() {
             return None;
@@ -1472,9 +1381,6 @@ fn digests(
     rows: &[ChangeRecord],
     inserted: &BTreeSet<u64>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    // Decode rows using the local store format version they were serialized
-    // with (e.g. V11 vs V14 differ in TimeSeries fields layout), then normalize
-    // and hash every entity in canonical `STORE_VERSION_CURRENT` inside `row_hash`.
     let version = runtime.db().store().format_version();
     let entities = rows
         .iter()
@@ -1482,9 +1388,6 @@ fn digests(
     digest_entities(runtime, entities, inserted)
 }
 
-// Replay assigns a local xmin and each segment assigns its own sequence
-// number on insertion. Normalize only these two fields of a committed image
-// on a disposable copy. Neither the WAL nor the stored row is modified.
 fn digest_entities<M: std::borrow::Borrow<Option<ChangeRecordJsonValue>>>(
     runtime: &RedDBRuntime,
     rows: impl Iterator<Item = Option<(crate::storage::UnifiedEntity, M)>>,
@@ -1513,9 +1416,6 @@ fn row_hash(
     if manager.is_active(entity.xmin) || manager.is_aborted(entity.xmin) {
         return None;
     }
-    // Callers must resolve interned TimeSeries series IDs to inline tags before
-    // hashing so independent nodes with different local series dictionaries
-    // compute identical BLAKE3 digests.
     if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
         if point.series_id.is_some() {
             return None;
@@ -1529,7 +1429,6 @@ fn row_hash(
     hash.update(&(bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
     bytes.clear();
-    // The paged record codec omits an empty metadata map.
     serde_json::to_writer(&mut *bytes, &meaningful_metadata(metadata)).ok()?;
     hash.update(bytes);
     Some(hash.finalize())
@@ -1563,9 +1462,6 @@ fn decode_suffix(req: &ClusterRangeWalRequest) -> Option<(Vec<ChangeRecord>, BTr
         .then_some((rows, ids))
 }
 
-// Only the current owner can reissue its *local* retained inserts after a
-// control election. A promoted mirror may also supply its applied prefix
-// from the immediately preceding epoch. Incoming RPCs remain strict.
 fn owner_suffix(
     req: &mut ClusterRangeWalRequest,
     snapshot: &[ChangeRecord],
@@ -1586,8 +1482,6 @@ fn finish_owner_suffix(
     if predecessor_lsn == 0 && rows.iter().all(|r| r.term == req.term) {
         return Some(ids);
     }
-    // checked_suffix only admits updates after an insert in this suffix.
-    // Require both the insert and every replay to match the captured image.
     let images: BTreeMap<_, _> = snapshot
         .iter()
         .filter(|r| ids.contains(&r.entity_id))
@@ -1605,8 +1499,6 @@ fn finish_owner_suffix(
             return None;
         }
         if row.lsn <= predecessor_lsn {
-            // The promoted copy assigned local MVCC and sequence numbers.
-            // Compare every other field, then ship the current owner's image.
             let mut old = plain_row(row, version)?;
             let current = plain_row(image, version)?;
             old.set_xmin(current.xmin);
@@ -1634,7 +1526,6 @@ fn checked_suffix(
     predecessor_lsn: u64,
 ) -> Option<(Vec<ChangeRecord>, BTreeSet<u64>)> {
     let count = req.target_lsn.checked_sub(req.base_lsn)?;
-    // Check the RDCB envelope before allowing allocation/decompression.
     if count > MAX_RECORDS
         || req.wal.len() > MAX_SUFFIX + 14
         || u32::from_le_bytes(req.wal.get(6..10)?.try_into().ok()?) as u64 != count
@@ -1669,7 +1560,6 @@ fn checked_suffix(
         }
         match r.operation {
             ChangeOperation::Insert if inserted.insert(r.entity_id) => (),
-            // A replay of an insert may re-publish its image as an update.
             ChangeOperation::Update if inserted.contains(&r.entity_id) => (),
             _ => return None,
         }
@@ -1677,17 +1567,6 @@ fn checked_suffix(
     Some((rows, inserted))
 }
 
-/// Decode and validate a position-anchored WAL suffix for an exact-authority
-/// (`held.epoch == req.ownership_epoch && held.term == req.term`) resume.
-///
-/// Soundness: unlike digest-only `try_range_wal`, the receiver already proved
-/// via its atomically-committed `RangeCursor` (`held.lsn == req.base_lsn`,
-/// `held.tail == req.base_digest`) that its storage through `base_lsn` is
-/// bit-for-bit identical to the owner's WAL prefix, and the owner proved every
-/// batch in `(base_lsn..=target_lsn]` is contiguous in the exact same
-/// `(epoch, term)`. Replaying `Insert`, `Update` (including MVCC table-row
-/// updates), and `Delete` through `apply_range_batch` therefore executes the
-/// exact same state transitions as uninterrupted live replication.
 fn decode_position_suffix(req: &ClusterRangeWalRequest) -> Option<Vec<ChangeRecord>> {
     let count = req.target_lsn.checked_sub(req.base_lsn)?;
     if count > MAX_RECORDS
@@ -1728,11 +1607,6 @@ fn decode_position_suffix(req: &ClusterRangeWalRequest) -> Option<Vec<ChangeReco
 }
 
 impl LiveClusterCoordinator {
-    // When RF equals the admitted data member count, this former owner is the
-    // only candidate to fill the open vacancy (in both managed and dynamic
-    // clusters). Keep its rows fenced and outside placement until the owner
-    // verifies and admits the copy, or until another newly joined member fills
-    // the vacancy and triggers fence release + eviction.
     pub(super) fn retain_displaced_base(&self, wire: &WireRangeOwnership) -> bool {
         if wire.hot_mirror_replicas.len() + 2 != usize::from(wire.replication_factor)
             || self
@@ -1743,8 +1617,6 @@ impl LiveClusterCoordinator {
             return false;
         }
         {
-            // A configured but not yet admitted node could fill the vacancy
-            // instead, leaving this non-holder fenced indefinitely.
             let admitted = self.peers.read();
             if admitted.values().filter(|p| !p.is_witness).count()
                 != usize::from(wire.replication_factor)
@@ -1772,8 +1644,6 @@ impl LiveClusterCoordinator {
         }
         let retained = !self.range_install_incomplete(&wire.collection, wire.range_id);
         if retained {
-            // A fresh state cannot acknowledge a live batch against the old
-            // owner cursor. Do not arm an interrupted durable snapshot.
             let mut state = RangeMirrorState::new();
             state.resume_epoch = Some(wire.ownership_epoch);
             state.snapshot = SnapshotInstall::NeedsReset;
@@ -1820,8 +1690,6 @@ impl LiveClusterCoordinator {
         new_records: usize,
     ) -> Arc<Vec<u8>> {
         let fragments = Arc::new(encode_change_record_fragments(records));
-        // Promotion prepends already-applied history for live shippers.
-        // Keep the first new batch independently replayable for the old owner.
         let fresh = &records[records.len() - new_records..];
         let retained = if new_records == records.len() {
             Arc::clone(&fragments)
@@ -1851,8 +1719,6 @@ impl LiveClusterCoordinator {
             target_lsn,
             ..Default::default()
         };
-        // The receiver may need a full cold scan. A short foreground
-        // timeout would leave it running alongside a replacement snapshot.
         let timeout = if self.paged_proof(&wire.collection) {
             BACKFILL_TIMEOUT
         } else {
@@ -1929,9 +1795,6 @@ impl LiveClusterCoordinator {
         (reply.applied && reply.digest == expected && reply.rows == count).then_some(missing)
     }
 
-    /// Resume a restarted mirror from the position it recorded with its last
-    /// batch. A change of authority requires fresh point reads of the suffix.
-    /// A missing proof falls back to comparing the complete range.
     pub(super) async fn try_range_position(
         &self,
         range: &RangeOwnership,
@@ -1961,8 +1824,6 @@ impl LiveClusterCoordinator {
             return None;
         }
         let suffix = {
-            // Fix the target under the range write lock, as a capture does.
-            // Later writes reach the mirror through the live shippers.
             let lock = self.range_write_lock(&wire.collection, wire.range_id);
             let _guard = position_guard(&lock);
             if self
@@ -2018,9 +1879,6 @@ impl LiveClusterCoordinator {
         (reply.applied && reply.rows == sent).then_some((sent, target))
     }
 
-    // The anchor identifies a common retained record, not the contents of
-    // later writes. Before re-stamping an older term, prove every touched
-    // row against the live owner at the same cut used to select the WAL.
     fn prove_position_suffix(
         &self,
         range: &RangeOwnership,
@@ -2082,11 +1940,7 @@ impl LiveClusterCoordinator {
                 entity_bytes: Some(bytes),
                 metadata: Self::snapshot_metadata(&coll, entity.id).ok()?,
                 operation: ChangeOperation::Insert,
-                lsn: 0,
-                timestamp: 0,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
+                ..Default::default()
             });
         }
         let version = store.format_version();
@@ -2095,10 +1949,6 @@ impl LiveClusterCoordinator {
         finish_owner_suffix(req, &images, predecessor_lsn, version, (rows, ids))
     }
 
-    // Validate every record of an exact-authority position-anchored WAL suffix
-    // before mutating storage: all 6 `EntityKind` variants plus `Insert`,
-    // `Update` (including MVCC table-row successors), and `Delete` are admitted
-    // only when every touched entity belongs strictly to this range's slots.
     fn validate_position_rows(
         &self,
         store: &UnifiedStore,
@@ -2149,10 +1999,6 @@ impl LiveClusterCoordinator {
                         return None;
                     }
                     if entity.logical_id() != entity.id {
-                        // MVCC TableRow successor: the new physical version ID
-                        // must not collide with an existing entity, and any
-                        // prior version sharing `logical_id` must belong to
-                        // this same range so supersession cannot cross ranges.
                         if !matches!(&entity.kind, crate::storage::EntityKind::TableRow { .. })
                             || store
                                 .try_get(&wire.collection, entity.id, usize::MAX)
@@ -2212,7 +2058,6 @@ impl LiveClusterCoordinator {
         Some(())
     }
 
-    // Only fresh plain rows of this range may enter through a WAL suffix.
     fn fresh_range_rows(
         &self,
         store: &UnifiedStore,
@@ -2224,8 +2069,6 @@ impl LiveClusterCoordinator {
         let version = store.format_version();
         for r in records {
             let entity = plain_row(r, version)?;
-            // An update can supersede an older physical version with the
-            // same logical ID. Do not touch any pre-existing version here.
             if r.operation == ChangeOperation::Update {
                 let mut exists = false;
                 store
@@ -2252,8 +2095,6 @@ impl LiveClusterCoordinator {
         Some(())
     }
 
-    // The mirror now holds the range through `req.target_lsn`. Lift its fence
-    // and let waiting live batches continue from there.
     fn admit_resumed(
         &self,
         req: &ClusterRangeWalRequest,
@@ -2329,24 +2170,18 @@ impl LiveClusterCoordinator {
                 .then_some(wire)
         };
         {
-            // Reject unknown ranges before allocating a range lock.
             let catalog = self.catalog.read();
             current(&catalog, false).or_else(|| current(&catalog, true))?;
         }
         let start = Instant::now();
         let lock = self.range_write_lock(&req.collection, req.range_id);
         let _guard = lock.lock();
-        // A probe cannot create a mirror before replay has armed its fence.
         let mirror = self
             .range_mirrors
             .lock()
             .get(&(req.collection.clone(), req.range_id))
             .cloned()?;
         let mut state = mirror.state.lock();
-        // The owner may advance while a snapshot is in flight. A staged
-        // copy can receive the missing suffix only in the same term and
-        // epoch, outside the replica set. Across elections we still require
-        // an exact image with no further writes.
         let applied_lsn = state.applier.last_applied_lsn();
         let staged = applied_lsn != 0;
         let wire = current(&self.catalog.read(), staged)?;
@@ -2397,8 +2232,6 @@ impl LiveClusterCoordinator {
             }
         }
         if req.by_position {
-            // An earlier epoch is admissible only when catalog replay kept
-            // this fenced holder as a mirror of exactly the same slots.
             let held = store.range_cursor(&req.collection, req.range_id).ok()??;
             let tail = held.tail?;
             if recheck
@@ -2452,8 +2285,6 @@ impl LiveClusterCoordinator {
             }
             state.resume_epoch = None;
             if !records.is_empty() {
-                // A failed apply or interrupted publication must keep the range
-                // fenced. Never wait for storage under the catalog lock.
                 state.snapshot = SnapshotInstall::NeedsReset;
                 self.snapshot_installs
                     .begin(Some(path), &req.collection, req.range_id, wire.slot_end)
@@ -2513,8 +2344,6 @@ impl LiveClusterCoordinator {
         };
         let catalog = self.catalog.read();
         current(&catalog, staged)?;
-        // A proof of an identical, already durable image must not reopen
-        // the snapshot fence or invalidate concurrent collection reads.
         if !recheck {
             state.resume_epoch = None;
             state.snapshot = SnapshotInstall::NeedsReset;
@@ -2556,7 +2385,6 @@ impl LiveClusterCoordinator {
             return None;
         }
         let verified = Instant::now();
-        // The owner vouches for this image. Record it before lifting the fence.
         let certified = RangeCursor {
             epoch: req.ownership_epoch,
             term: req.term,
@@ -2586,8 +2414,6 @@ impl LiveClusterCoordinator {
         })
     }
 
-    /// Extract the framed, BLAKE3-verified pre-promotion sibling WAL delta for
-    /// `plan` from this node's retained [`RecoveryWal`].
     pub(super) fn extract_sibling_tail_delta(
         &self,
         plan: &SiblingTailFetchPlan,
@@ -2595,9 +2421,6 @@ impl LiveClusterCoordinator {
         self.recovery_wal.lock().frame_sibling_tail_delta(plan)
     }
 
-    /// Atomically verify and apply a pre-promotion sibling WAL tail delta onto
-    /// this candidate replica BEFORE promotion activates, updating its local
-    /// mirror applier, retained WAL, and range watermark.
     pub(super) fn apply_sibling_tail_before_promotion(
         &self,
         plan: &SiblingTailFetchPlan,
@@ -2687,8 +2510,7 @@ mod tests {
             dir.path().join("follower.rdb"),
         ))
         .unwrap();
-        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
+        rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         let (peer, lower, _) =
             mirrored_ranges_with_inventory(rt.clone(), Some("inventory".into()), None);
         assert!(peer.runtime.set(rt.clone()).is_ok());
@@ -2725,15 +2547,11 @@ mod tests {
             ..Default::default()
         };
         assert!(peer.handle_replicate_range_batch(base).accepted);
-        // The sender hashes the stored image, including materialized row
-        // metadata, rather than the original insert envelopes.
         let owner = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("owner.rdb"),
         ))
         .unwrap();
-        owner
-            .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
+        owner.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         LogicalChangeApplier::new(0)
             .apply_fenced_batch(&owner.db(), &rows, ApplyMode::Replica, None)
             .unwrap();
@@ -2834,18 +2652,14 @@ mod tests {
         peer.encode_for_mirrors(&[r2.clone(), r3.clone()], 2);
 
         let wal = peer.recovery_wal.lock();
-        // Empty delta when already caught up.
         assert!(wal.delta_after("kv", 0, 1, 1, 3, 3).unwrap().is_empty());
-        // Exact contiguous delta (1..=3] returns the single 2-record batch.
         let delta = wal.delta_after("kv", 0, 1, 1, 1, 3).unwrap();
         assert_eq!(delta.len(), 1);
         assert_eq!(delta[0].0, 2);
-        // Full contiguous delta (0..=3] returns both batches in ascending LSN order.
         let full = wal.delta_after("kv", 0, 1, 1, 0, 3).unwrap();
         assert_eq!(full.len(), 2);
         assert_eq!(full[0].0, 1);
         assert_eq!(full[1].0, 2);
-        // Mismatched epoch, mismatched term, mid-batch cut, or missing target rejected.
         assert!(wal.delta_after("kv", 0, 2, 1, 1, 3).is_none());
         assert!(wal.delta_after("kv", 0, 1, 2, 1, 3).is_none());
         assert!(wal.delta_after("kv", 0, 1, 1, 2, 3).is_none());
@@ -3038,7 +2852,6 @@ mod tests {
             ..probe()
         };
         let wal = retained(&[&[1, 2], &[3], &[4, 5]]);
-        // A mirror already at the target needs no record.
         assert!(wal.since(&to(5), 5, &hash(5)).unwrap().fragments.is_empty());
         assert_eq!(wal.since(&to(5), 2, &hash(2)).unwrap().fragments.len(), 2);
         let mut elected = to(5);
@@ -3060,13 +2873,10 @@ mod tests {
         assert!(wal
             .since(&to(5), 2, &range_position_hash(&different))
             .is_none());
-        // Inside a batch, another record at that LSN, a record this owner
-        // no longer retains, and a mirror ahead of the owner.
         assert!(wal.since(&to(5), 4, &hash(4)).is_none());
         assert!(wal.since(&to(5), 3, &hash(2)).is_none());
         assert!(wal.since(&to(5), 0, &[0; 32]).is_none());
         assert!(wal.since(&to(3), 5, &hash(5)).is_none());
-        // A batch written while no mirror was attached is never retained.
         let gapped = retained(&[&[1], &[3]]);
         assert!(gapped.since(&to(3), 1, &hash(1)).is_none());
         assert!(gapped
@@ -3117,7 +2927,6 @@ mod tests {
             min_ownership_epoch: 1,
         };
         let held = range_position_hash(&rows[0]);
-        // The last case carries a fenced mirror through an adjacent failover.
         for (target, term, epoch) in [(3, 1, 1), (1, 1, 1), (3, 2, 1), (3, 2, 2)] {
             let path = dir
                 .path()
@@ -3126,8 +2935,7 @@ mod tests {
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             {
                 let rt = open();
-                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                    .unwrap();
+                rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
                 LogicalChangeApplier::new(0)
                     .apply_range_batch(&rt.db(), &rows[..1], &authority)
                     .unwrap();
@@ -3181,8 +2989,6 @@ mod tests {
                 },
                 ..position.clone()
             };
-            // Another record at that LSN is not this mirror's history, and
-            // neither is a base beyond the position it recorded.
             let foreign = ClusterRangeWalRequest {
                 base_digest: vec![7; 32],
                 ..resume.clone()
@@ -3212,7 +3018,6 @@ mod tests {
                 (reached.epoch, reached.term, reached.lsn, reached.tail),
                 (epoch, term, target, Some(tail))
             );
-            // A mirror that is live again answers no further position probe.
             let again = peer.handle_recover_range_wal(position);
             assert!(again.position_hash.is_empty());
         }
@@ -3221,12 +3026,8 @@ mod tests {
     #[test]
     fn elected_owner_rechecks_the_actual_suffix_before_reissuing_it() {
         let runtime = RedDBRuntime::in_memory().unwrap();
-        runtime
-            .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-            .unwrap();
-        runtime
-            .execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
-            .unwrap();
+        runtime.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
+        runtime.exec(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#);
         let (peer, lower, _) = two_mirrored_ranges(runtime.clone());
         assert!(peer.runtime.set(runtime.clone()).is_ok());
         let promoted = lower.transfer_to(
@@ -3237,8 +3038,6 @@ mod tests {
         peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
             ranges: vec![wire.clone()],
         });
-        // Catalog replay canonicalizes slot zero to RangeBound::Min. Use
-        // the installed placement, just as a repair scheduled after replay does.
         let promoted = wire.to_range_ownership().unwrap();
         assert_eq!(
             peer.catalog
@@ -3259,7 +3058,6 @@ mod tests {
             wal: encode_change_batch_binary(&[retained]),
             ..probe()
         };
-        // No proof at a different cut, and no proof for a changed payload.
         assert!(peer.prove_position_suffix(&promoted, &mut req, 2).is_none());
         peer.record_local_range_watermark("kv", 0, 2, 2, 2);
         let mut valid = req.clone();
@@ -3271,7 +3069,6 @@ mod tests {
                     .prove_position_suffix(&promoted, &mut valid, 2)
                     .unwrap();
                 assert_eq!(ids, BTreeSet::from([records[1].entity_id]));
-                // Decode the retained WAL once and independently verify the reissued WAL.
                 assert_eq!(SUFFIX_DECODES.get(), 2);
             });
             std::thread::sleep(Duration::from_millis(20));
@@ -3406,8 +3203,7 @@ mod tests {
             let open =
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             let apply = |rt: &RedDBRuntime, rows: &[ChangeRecord]| {
-                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                    .unwrap();
+                rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
                 LogicalChangeApplier::new(0)
                     .apply_fenced_batch(&rt.db(), rows, ApplyMode::Replica, None)
                     .unwrap();
@@ -3498,8 +3294,6 @@ mod tests {
                 if corrupt { 0 } else { 2 }
             );
             assert!(!peer.handle_recover_range_wal(req.clone()).applied);
-            // A different leader wins the next term. A second immediate
-            // self-vote would (correctly) violate the managed ballot guard.
             let heartbeat = reddb_grpc_proto::supervisor::SupervisorHeartbeatRequest {
                 leader_id: "node-2".into(),
                 term: epoch + 1,
@@ -3558,8 +3352,7 @@ mod tests {
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             {
                 let rt = open();
-                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
-                    .unwrap();
+                rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
                 LogicalChangeApplier::new(0)
                     .apply_fenced_batch(
                         &rt.db(),
@@ -3571,7 +3364,6 @@ mod tests {
                 rt.checkpoint().unwrap();
             }
             let rt = open();
-            // Dynamic cluster: inventory_id is None, 3 admitted data nodes, RF=3.
             let (peer, mut lower, _) = mirrored_ranges_with_inventory(rt.clone(), None, None);
             assert!(peer.supervisor.inventory_id().is_none());
             assert!(peer.runtime.set(rt.clone()).is_ok());
@@ -3588,8 +3380,6 @@ mod tests {
             peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
                 ranges: vec![WireRangeOwnership::from_range(&lower)],
             });
-
-            // Former owner must retain its local rows fenced while the RF=3 vacancy is open.
             assert_eq!(peer.evicted_range_rows_total(), 0);
             assert!(peer.range_install_incomplete("kv", 0));
             assert_eq!(
@@ -3605,8 +3395,6 @@ mod tests {
             );
 
             if filled_by_fourth_node {
-                // A 4th node joins dynamically and takes the open vacancy.
-                // The displaced base fence must release and evict cleanly.
                 let filled = lower.update_replicas([third, node_identity_for_id("node-4")]);
                 peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
                     range: WireRangeOwnership::from_range(&filled),
@@ -3621,7 +3409,6 @@ mod tests {
                     0
                 );
             } else {
-                // Owner resumes the retained former owner with zero rows transferred.
                 let epoch = lower.epoch().value();
                 peer.supervisor.persist_self_vote_and_term(epoch).unwrap();
                 let mut req = ClusterRangeWalRequest {
@@ -3690,25 +3477,19 @@ mod tests {
         use crate::replication::logical::range_position_hash;
         let dir = tempfile::tempdir().unwrap();
         let ddl = "CREATE TIMESERIES cloud_metrics";
-
-        // Owner writes 2 TimeSeries points with distinct inline tag sets.
         let owner_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("ts-owner.rdb"),
         ))
         .unwrap();
-        owner_rt.execute_query(ddl).unwrap();
-        owner_rt
-            .execute_query(
-                r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
+        owner_rt.exec(ddl);
+        owner_rt.exec(
+            r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
                    VALUES ('cpu',42,{"host":"east","env":"prod"},1796601600000000000)"#,
-            )
-            .unwrap();
-        owner_rt
-            .execute_query(
-                r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
+        );
+        owner_rt.exec(
+            r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
                    VALUES ('cpu',99,{"host":"north","env":"prod"},1796601601000000000)"#,
-            )
-            .unwrap();
+        );
 
         let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
         let mut wire = WireRangeOwnership::from_range(&base_lower);
@@ -3737,10 +3518,7 @@ mod tests {
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             {
                 let rt = open();
-                rt.execute_query(ddl).unwrap();
-                // Pre-allocate series_id 0 for a DIFFERENT host on the mirror so
-                // owner and mirror hold distinct local series_id numbers for the
-                // exact same logical series.
+                rt.exec(ddl);
                 crate::runtime::intern_timeseries_series(
                     &rt.db().store(),
                     "cloud_metrics",
@@ -3779,8 +3557,6 @@ mod tests {
                 let probed = peer.handle_recover_range_wal(base_req.clone());
                 assert_eq!(probed.position_lsn, 1);
                 assert_eq!(probed.position_hash, held_hash);
-
-                // Corrupt position_hash must be rejected fail-closed.
                 let mut bad_hash = held_hash.to_vec();
                 bad_hash[0] ^= 0xff;
                 let corrupt_req = ClusterRangeWalRequest {
@@ -3802,7 +3578,6 @@ mod tests {
                 assert!(reply.applied);
                 assert_eq!(reply.rows, 1);
             } else {
-                // Digest-based WAL-delta resume must match despite different local series_id.
                 let probed = peer.handle_recover_range_wal(base_req.clone());
                 assert_eq!(probed.rows, 1);
                 assert_eq!(probed.digest.len(), 32);
@@ -3827,11 +3602,9 @@ mod tests {
             assert_eq!(peer.evicted_range_rows_total(), 0);
             assert_eq!(peer.local_range_applied_lsn("cloud_metrics", 0), 2);
             for (host, expected_count) in [("east", 1), ("north", 1), ("west", 0)] {
-                let res = rt
-                    .execute_query(&format!(
-                        "SELECT metric, value FROM cloud_metrics WHERE tags.host = '{host}'"
-                    ))
-                    .unwrap();
+                let res = rt.exec(&format!(
+                    "SELECT metric, value FROM cloud_metrics WHERE tags.host = '{host}'"
+                ));
                 assert_eq!(res.result.records.len(), expected_count);
             }
         }
@@ -3841,17 +3614,13 @@ mod tests {
     async fn restarted_mirror_resumes_table_and_document_updates_and_deletes_by_position() {
         use crate::replication::logical::range_position_hash;
         let dir = tempfile::tempdir().unwrap();
-
-        // 1. SQL Table with INSERT + MVCC UPDATE (new physical entity_id) + DELETE.
         let owner_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("dml-owner.rdb"),
         ))
         .unwrap();
         let table_ddl = r#"CREATE TABLE "items" (id INT PRIMARY KEY, val INT)"#;
-        owner_rt.execute_query(table_ddl).unwrap();
-        owner_rt
-            .execute_query(r#"INSERT INTO "items" (id, val) VALUES (1, 10), (2, 20)"#)
-            .unwrap();
+        owner_rt.exec(table_ddl);
+        owner_rt.exec(r#"INSERT INTO "items" (id, val) VALUES (1, 10), (2, 20)"#);
         let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
         let mut wire = WireRangeOwnership::from_range(&base_lower);
         wire.collection = "items".into();
@@ -3867,17 +3636,9 @@ mod tests {
         initial[1].lsn = 2;
         let row1_id = initial[0].entity_id;
         let row2_id = initial[1].entity_id;
-
-        // Perform an MVCC UPDATE on id=1, a DELETE on id=2, and an INSERT of id=3.
-        owner_rt
-            .execute_query(r#"UPDATE "items" SET val = 111 WHERE id = 1"#)
-            .unwrap();
-        owner_rt
-            .execute_query(r#"DELETE FROM "items" WHERE id = 2"#)
-            .unwrap();
-        owner_rt
-            .execute_query(r#"INSERT INTO "items" (id, val) VALUES (3, 30)"#)
-            .unwrap();
+        owner_rt.exec(r#"UPDATE "items" SET val = 111 WHERE id = 1"#);
+        owner_rt.exec(r#"DELETE FROM "items" WHERE id = 2"#);
+        owner_rt.exec(r#"INSERT INTO "items" (id, val) VALUES (3, 30)"#);
 
         let updated_entity = owner_store
             .try_get_table_row_by_logical_id("items", EntityId::new(row1_id))
@@ -3902,12 +3663,9 @@ mod tests {
             entity_id: updated_entity.id.raw(),
             entity_kind: "row".into(),
             entity_bytes: Some(UnifiedStore::serialize_entity(&updated_entity, version)),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
             range_id: Some(0),
             ownership_epoch: Some(1),
+            ..Default::default()
         };
         let delete_rec = ChangeRecord {
             term: 1,
@@ -3917,13 +3675,9 @@ mod tests {
             collection: "items".into(),
             entity_id: row2_id,
             entity_kind: "row".into(),
-            entity_bytes: None,
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
             range_id: Some(0),
             ownership_epoch: Some(1),
+            ..Default::default()
         };
         let insert_rec = ChangeRecord { lsn: 5, ..row3 };
         let dml_suffix = vec![update_rec, delete_rec, insert_rec];
@@ -3936,7 +3690,7 @@ mod tests {
         let seed_mirror = |name: &str| {
             let path = dir.path().join(name);
             let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
-            rt.execute_query(table_ddl).unwrap();
+            rt.exec(table_ddl);
             LogicalChangeApplier::new(0)
                 .apply_range_batch(&rt.db(), &initial, &authority)
                 .unwrap();
@@ -3969,8 +3723,6 @@ mod tests {
         let probed = peer.handle_recover_range_wal(probe_req.clone());
         assert_eq!(probed.position_lsn, 2);
         assert_eq!(probed.position_hash, held_hash);
-
-        // Cross-term reissue MUST fail closed for pre-existing UPDATE/DELETE.
         let cross_term_suffix: Vec<_> =
             dml_suffix.iter().cloned().map(|r| r.with_term(2)).collect();
         peer.supervisor.persist_self_vote_and_term(2).unwrap();
@@ -3983,8 +3735,6 @@ mod tests {
         };
         assert!(!peer.handle_recover_range_wal(cross_term_req).applied);
         assert!(peer.range_install_incomplete("items", 0));
-
-        // Exact same (epoch, term) + matching position_hash succeeds with 0 resets.
         let mirror_rt_same = seed_mirror("dml-mirror-same.rdb");
         let (peer_same, _, _) = two_mirrored_ranges(mirror_rt_same.clone());
         peer_same
@@ -4010,9 +3760,7 @@ mod tests {
         assert_eq!(peer_same.evicted_range_rows_total(), 0);
         assert_eq!(peer_same.local_range_applied_lsn("items", 0), 5);
 
-        let rows = mirror_rt_same
-            .execute_query(r#"SELECT id, val FROM "items" ORDER BY id"#)
-            .unwrap();
+        let rows = mirror_rt_same.exec(r#"SELECT id, val FROM "items" ORDER BY id"#);
         assert_eq!(
             rows.result.records.len(),
             2,
@@ -4026,17 +3774,13 @@ mod tests {
         );
         assert_eq!(rows.result.records[1].get("id"), Some(&Value::Integer(3)));
         assert_eq!(rows.result.records[1].get("val"), Some(&Value::Integer(30)));
-
-        // 2. Document collection (`CREATE DOCUMENT`) with INSERT + UPDATE + DELETE by position.
         let doc_owner = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("doc-owner.rdb"),
         ))
         .unwrap();
         let doc_ddl = "CREATE DOCUMENT notes";
-        doc_owner.execute_query(doc_ddl).unwrap();
-        doc_owner
-            .execute_query(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d1","text":"v1"})"#)
-            .unwrap();
+        doc_owner.exec(doc_ddl);
+        doc_owner.exec(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d1","text":"v1"})"#);
         let (doc_coord, doc_base, _) = two_mirrored_ranges(doc_owner.clone());
         let mut doc_wire = WireRangeOwnership::from_range(&doc_base);
         doc_wire.collection = "notes".into();
@@ -4047,9 +3791,7 @@ mod tests {
         assert_eq!(doc_initial.len(), 1);
         doc_initial[0].lsn = 1;
 
-        doc_owner
-            .execute_query(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d2","text":"v2"})"#)
-            .unwrap();
+        doc_owner.exec(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d2","text":"v2"})"#);
         let doc_after = doc_coord.snapshot_rows(&doc_store, &doc_wire, 1).unwrap();
         let doc2 = doc_after
             .iter()
@@ -4066,13 +3808,9 @@ mod tests {
                 collection: "notes".into(),
                 entity_id: doc_initial[0].entity_id,
                 entity_kind: "row".into(),
-                entity_bytes: None,
-                metadata: None,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
                 range_id: Some(0),
                 ownership_epoch: Some(1),
+                ..Default::default()
             },
         ];
 
@@ -4082,7 +3820,7 @@ mod tests {
         };
         {
             let rt = open_doc_mirror();
-            rt.execute_query(doc_ddl).unwrap();
+            rt.exec(doc_ddl);
             LogicalChangeApplier::new(0)
                 .apply_range_batch(&rt.db(), &doc_initial, &authority)
                 .unwrap();
@@ -4121,9 +3859,7 @@ mod tests {
         assert!(doc_reply.applied);
         assert_eq!(doc_reply.rows, 2);
         assert_eq!(doc_peer.evicted_range_rows_total(), 0);
-        let remaining_docs = doc_mirror_rt
-            .execute_query("SELECT body FROM notes")
-            .unwrap();
+        let remaining_docs = doc_mirror_rt.exec("SELECT body FROM notes");
         assert_eq!(remaining_docs.result.records.len(), 1);
     }
 
@@ -4135,8 +3871,7 @@ mod tests {
         ))
         .unwrap();
         let ddl = "CREATE TIMESERIES cloud_metrics";
-        owner_rt.execute_query(ddl).unwrap();
-        // 1,000 points across 100 distinct series (matching cloud_metrics scale).
+        owner_rt.exec(ddl);
         for batch in 0..20 {
             let mut values = Vec::with_capacity(50);
             for offset in 0..50 {
@@ -4148,12 +3883,10 @@ mod tests {
                     r#"('cpu',{idx},{{"host":"h{host}","env":"{env}"}},{ts})"#
                 ));
             }
-            owner_rt
-                .execute_query(&format!(
-                    "INSERT INTO cloud_metrics (metric,value,tags,timestamp) VALUES {}",
-                    values.join(",")
-                ))
-                .unwrap();
+            owner_rt.exec(&format!(
+                "INSERT INTO cloud_metrics (metric,value,tags,timestamp) VALUES {}",
+                values.join(",")
+            ));
         }
 
         let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
@@ -4169,7 +3902,7 @@ mod tests {
             dir.path().join("ts-scale-target.rdb"),
         ))
         .unwrap();
-        target_rt.execute_query(ddl).unwrap();
+        target_rt.exec(ddl);
         let authority = RangeAuthority {
             range_id: 0,
             min_term: 1,
@@ -4206,17 +3939,11 @@ mod tests {
         }
         assert_eq!(chunk_count, 2);
 
-        let total = target_rt
-            .execute_query("SELECT metric FROM cloud_metrics")
-            .unwrap();
+        let total = target_rt.exec("SELECT metric FROM cloud_metrics");
         assert_eq!(total.result.records.len(), 1_000);
-        let h42 = target_rt
-            .execute_query("SELECT metric FROM cloud_metrics WHERE tags.host = 'h42'")
-            .unwrap();
+        let h42 = target_rt.exec("SELECT metric FROM cloud_metrics WHERE tags.host = 'h42'");
         assert_eq!(h42.result.records.len(), 10);
-        let prod = target_rt
-            .execute_query("SELECT metric FROM cloud_metrics WHERE tags.env = 'prod'")
-            .unwrap();
+        let prod = target_rt.exec("SELECT metric FROM cloud_metrics WHERE tags.env = 'prod'");
         assert_eq!(prod.result.records.len(), 500);
     }
 
@@ -4226,7 +3953,7 @@ mod tests {
         let epoch = 2u64;
         let term = 5u64;
         let batch_size = 100u64;
-        let total_batches = 60u64; // 6,000 records (> legacy 4,096 cap, <= 16,384 cap)
+        let total_batches = 60u64;
         for batch_idx in 0..total_batches {
             let mut records = Vec::with_capacity(batch_size as usize);
             for offset in 1..=batch_size {
@@ -4240,27 +3967,20 @@ mod tests {
                     entity_id: lsn,
                     entity_kind: "row".into(),
                     entity_bytes: Some(vec![1, 2, 3, 4]),
-                    metadata: None,
-                    old_key: None,
-                    publication: None,
-                    refresh_records: None,
                     range_id: Some(3),
                     ownership_epoch: Some(epoch),
+                    ..Default::default()
                 };
                 records.push(rec);
             }
             wal.retain(&records, Arc::new(vec![0u8; 256]), false);
         }
-
-        // Single-shot large burst extraction (6,000 records) succeeds under raised cap.
         let full = wal
             .delta_after("logs", 3, epoch, term, 0, 6_000)
             .expect("6,000-record burst must remain retained during snapshot + checkpoint");
         let full_count: u64 = full.iter().map(|(count, _)| u64::from(*count)).sum();
         assert_eq!(full_count, 6_000);
         assert_eq!(full.len(), 60);
-
-        // Multi-round iterative pre-cutover slices converge contiguously with zero gaps.
         let round1 = wal
             .delta_after("logs", 3, epoch, term, 0, 4_000)
             .expect("round 1 pre-cutover delta");
@@ -4294,10 +4014,6 @@ mod tests {
             min_term: term,
             min_ownership_epoch: epoch,
         };
-
-        // Surviving sibling B applied and retained through LSN 42 (including a
-        // coalesced boundary batch [41, 42] in one run and an aligned [42] batch
-        // in another).
         for coalesced_tail in [false, true] {
             let candidate_path = dir
                 .path()
@@ -4308,8 +4024,6 @@ mod tests {
             candidate_rt
                 .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
                 .expect("create kv");
-
-            // Candidate C only received 1..=41 before primary A disappeared.
             let candidate_applier = LogicalChangeApplier::new(0);
             candidate_applier
                 .apply_range_batch(&candidate_rt.db(), &records[..41], &authority)
@@ -4499,8 +4213,6 @@ mod tests {
         applier
             .apply_range_batch(&rt.db(), &records[..40], &authority)
             .expect("apply 1..=40");
-
-        // 1. Donor reports `!gap_free` -> planner fails closed immediately.
         let gapped_replicas = vec![
             SiblingReplicaState {
                 node_id: "node-b".to_owned(),
@@ -4526,9 +4238,6 @@ mod tests {
                 applied_lsn: 42,
             })
         );
-
-        // 2. Donor WAL is truncated (retains only LSN 42, missing LSN 41) ->
-        //    execution fails closed without mutating C (still at 40 rows).
         let healthy_replicas = vec![
             SiblingReplicaState {
                 node_id: "node-b".to_owned(),
@@ -4602,8 +4311,6 @@ mod tests {
             .apply_range_batch(&rt.db(), std::slice::from_ref(&rec41), &authority)
             .expect("apply LSN 41");
         assert_eq!(applier.last_applied_lsn(), 41);
-
-        // 1. Lower-term candidate ahead in LSN (uncommitted stale tail) -> TermRegression.
         let diverged_replicas = vec![
             SiblingReplicaState {
                 node_id: "node-b".to_owned(),
@@ -4626,8 +4333,6 @@ mod tests {
             plan_sibling_tail_fetch("kv", 0, "node-c", &diverged_replicas),
             Err(SiblingTailFetchError::TermRegression { .. })
         ));
-
-        // 2. Donor WAL holds term 3 while plan expects donor_term 4 -> TermRegression.
         let plan_term4 = plan_sibling_tail_fetch(
             "kv",
             0,
@@ -4665,9 +4370,6 @@ mod tests {
             Err(SiblingTailFetchError::TermRegression { .. })
         ));
         assert_eq!(applier.last_applied_lsn(), 41);
-
-        // 3. Framed delta payload checksum corruption and tail-hash corruption ->
-        //    ChecksumMismatch, leaving C completely untouched at LSN 41.
         let mut good_wal = RecoveryWal::default();
         good_wal.retain(
             std::slice::from_ref(&rec42_term4),

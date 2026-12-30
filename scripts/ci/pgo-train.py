@@ -32,12 +32,10 @@ import sys
 import tempfile
 import time
 
-
 def pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
-
 
 class RedWirePgoClient:
     """Minimal zero-dependency RedWire binary TCP client (v1 + QueueStream)."""
@@ -255,7 +253,6 @@ class RedWirePgoClient:
         finally:
             self.s.settimeout(30.0)
 
-
 def http_query(conn: http.client.HTTPConnection, sql: str, accept: str = "application/json") -> bytes:
     body = json.dumps({"query": sql}).encode("utf-8")
     conn.request(
@@ -269,7 +266,6 @@ def http_query(conn: http.client.HTTPConnection, sql: str, accept: str = "applic
     if resp.status >= 400:
         raise RuntimeError(f"HTTP /query failed ({resp.status}): {data[:240]!r}")
     return data
-
 
 def wait_for_health(http_port: int, timeout_s: float = 45.0) -> None:
     deadline = time.monotonic() + timeout_s
@@ -287,7 +283,6 @@ def wait_for_health(http_port: int, timeout_s: float = 45.0) -> None:
         time.sleep(0.15)
     raise RuntimeError(f"red server did not become healthy on 127.0.0.1:{http_port} within {timeout_s}s")
 
-
 def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
     scale = 0.25 if quick else 1.0
     n_single_ins = max(40, int(400 * scale))
@@ -302,7 +297,6 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
     t0 = time.monotonic()
     rw = RedWirePgoClient("127.0.0.1", wire_port)
     try:
-        # --- Phase 1: Relational OLTP + Batch + Scans + GROUP BY ---
         rw.query(
             "CREATE TABLE pgo_orders ("
             "id INT PRIMARY KEY, customer_id INT, region TEXT, amount INT, status TEXT)"
@@ -358,7 +352,6 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
         rw.query(f"DELETE FROM pgo_orders WHERE id > {total_rows - 20}")
         print(f"[pgo-train] phase 1 (OLTP SQL + scans) done in {time.monotonic() - t0:.2f}s", flush=True)
 
-        # --- Phase 2: KV + HTTP JSON/TOON Serialization + /metrics ---
         t1 = time.monotonic()
         rw.query("CREATE KV pgo_kv")
         http_conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=15.0)
@@ -383,7 +376,6 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
             http_conn.close()
         print(f"[pgo-train] phase 2 (KV + HTTP JSON/TOON + /metrics) done in {time.monotonic() - t1:.2f}s", flush=True)
 
-        # --- Phase 3: Queue Engine (WORK + FANOUT + Express Binary RedWire + SEEK) ---
         t2 = time.monotonic()
         rw.query("CREATE QUEUE pgo_work WORK LEASE_DURABILITY VOLATILE")
         rw.query("QUEUE GROUP CREATE pgo_work workers")
@@ -405,7 +397,6 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
                 drained += len(mids)
         rw.queue_unsubscribe(sid)
 
-        # Fanout + multi-group + QUEUE GROUP SEEK TO EARLIEST + replay
         rw.query("CREATE QUEUE pgo_fanout FANOUT LEASE_DURABILITY VOLATILE")
         rw.query("QUEUE GROUP CREATE pgo_fanout grp_a")
         rw.query("QUEUE GROUP CREATE pgo_fanout grp_b")
@@ -439,7 +430,6 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
         print(f"[pgo-train] phase 3 (Queues + Binary RedWire + Fanout Replay) done in {time.monotonic() - t2:.2f}s", flush=True)
     finally:
         rw.close()
-
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Clean-room PGO training harness for red server")
@@ -512,7 +502,6 @@ def main() -> int:
         sys.stderr.write("[pgo-train] ERROR: expected non-empty *.profraw output\n")
         return 1
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

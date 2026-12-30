@@ -1,12 +1,8 @@
-//! Opt-in qualification over an independently preserved historical copy. Never
-//! selected by the normal suite or the managed runtime's storage factory.
 use crate::json::Value as JsonValue;
 use crate::storage::{UnifiedStore, UnifiedStoreConfig};
 use reddb_types::encoding::hex;
 use std::time::Instant;
 
-/// Phase-boundary observations only; no per-row instrumentation. CPU is scoped
-/// to the qualifier's cgroup, while I/O counters belong to the test process.
 #[derive(Default)]
 struct PhaseResources {
     cpu_usage_us: Option<u64>,
@@ -140,9 +136,6 @@ fn sql_projection(result: &crate::storage::query::unified::UnifiedResult) -> Jso
         result,
         &result.records,
     );
-    // The independent SQL reference contains each HTTP record's complete
-    // projected values map, not its multimodel envelope. Preserve every field
-    // and use the same transport round trip to normalize JSON numbers.
     let rows = JsonValue::Array(
         rendered["records"]
             .as_array()
@@ -267,8 +260,6 @@ fn complete_runtime_historical_copy_preserves_sql_results() {
         _ => panic!("explicit bounded or eager-control qualification mode required"),
     };
     let memory_budget = if eager_control {
-        // Reproduce the serving Platform's current budget on an independent
-        // historical copy. This control cannot qualify bounded residency.
         let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
             .expect("eager control requires an external cgroup limit");
         assert_eq!(limit.trim(), "5368709120", "eager control requires 5 GiB");
@@ -406,16 +397,8 @@ fn fingerprint(store: &UnifiedStore, expected: &JsonValue) -> u64 {
         let mut samples = String::new();
         manager
             .try_scan_for_each(None, 16 * 1024 * 1024, |entity| {
-                // The external API reference was produced by ordinary recovery,
-                // which compacts eligible named maps into positional rows. Use
-                // that exact projection, without retaining the decoded rows.
-                // It preserves conflicting explicit positions and the bounded
-                // per-collection schema diversity rather than sorting blindly.
                 let mut entity = entity.clone();
                 manager.restore_snapshot_row_layout(&mut entity);
-                // This is the actual public native entity DTO used to produce
-                // the independently exported reference. Its object maps are
-                // ordered, and its integer/decimal lexemes stay lossless.
                 let json = super::entity_json(&entity).to_string_compact();
                 let digest = crate::crypto::sha256(json.as_bytes());
                 if capture.is_some()
@@ -489,8 +472,6 @@ fn disk_resident_historical_copy_preserves_every_exported_entity() {
     let expected: JsonValue = crate::json::from_str(&reference).expect("reference JSON");
     assert_eq!(expected["complete"].as_bool(), Some(true));
     let config = UnifiedStoreConfig {
-        // 128 MiB of pager slots and 256 MiB of resident overlays. The external
-        // 1-GiB limit measures all native metadata, scratch and allocator RSS too.
         page_cache_slots: Some(8192),
         resident_memory_bytes_max: Some(256 * 1024 * 1024),
         ..UnifiedStoreConfig::default()

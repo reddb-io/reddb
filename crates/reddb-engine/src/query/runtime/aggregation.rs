@@ -1,5 +1,3 @@
-//! Canonical native slot-indexed aggregate kernels over admitted values.
-//! Hosts retain scan/visibility, secret input/output policy, memory admission and spill I/O.
 use super::histogram::{ExplicitBucketHistogram, HistogramError, HISTOGRAM_BUCKETS_MAX};
 use super::sketches::{HyperLogLog, SpaceSavingTopK, TDigest};
 use crate::query::runtime::projection::field_ref_name;
@@ -412,9 +410,6 @@ fn aggregate_storage_key_for(func_name: &str, arguments: &[Projection]) -> Strin
     aggregate_storage_key(arguments)
 }
 
-// Compiler metadata only: retain the complete typed argument (including spans)
-// instead of its display label. Derived Debug distinguishes literals/fields and
-// remains reflexive for NaN; it is never persisted or exposed as an output name.
 fn aggregate_storage_key(arguments: &[Projection]) -> String {
     let (inputs, filter) = aggregate_filter_projection(arguments)
         .map_or((arguments, None), |(inputs, predicate)| {
@@ -579,40 +574,27 @@ pub enum GroupKeyPart {
     Rendered(String),
 }
 
-// ── Slot-indexed aggregate state ─────────────────────────────────────────────
-//
-// Replaces the HashMap<String, T> fields in the old AggState with Vec<T>
-// indexed by pre-assigned compile-time slot indices. The "plan" is compiled
-// once from `all_aggregate_projections` before the hot loop; thereafter every
-// accumulation step is a single array write — zero String allocation,
-// zero hash lookup.
-//
-// Slot assignment is deduplicated by storage group and admitted argument: SUM(age) and
-// AVG(age) share the same SumCount slot; MIN(price) and MAX(price) get
-// separate Min and Max slots for the same column.
-
-/// Which backing Vec within `SlottedAggState` stores a given function's data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
 enum AggStorageGroup {
-    SumCount = 0, // sums + sum_agg_counts (+sum_squares for STDDEV/VARIANCE)
-    Count = 1,    // count_only (COUNT(col))
+    SumCount = 0,
+    Count = 1,
     Min = 2,
     Max = 3,
-    AllValues = 4, // MEDIAN, PERCENTILE
-    Concat = 5,    // GROUP_CONCAT, STRING_AGG
+    AllValues = 4,
+    Concat = 5,
     First = 6,
     Last = 7,
-    Array = 8,    // ARRAY_AGG
-    Distinct = 9, // COUNT_DISTINCT
+    Array = 8,
+    Distinct = 9,
     SumDistinct = 10,
-    ApproxHll = 11,      // APPROX_COUNT_DISTINCT, HLL_STATE
-    HllMerge = 12,       // HLL_MERGE
-    ApproxTDigest = 13,  // APPROX_PERCENTILE, TDIGEST_STATE
-    TDigestMerge = 14,   // TDIGEST_MERGE
-    ApproxTopK = 15,     // APPROX_TOP_K
-    HistogramState = 16, // HISTOGRAM_STATE
-    HistogramMerge = 17, // HISTOGRAM_MERGE
+    ApproxHll = 11,
+    HllMerge = 12,
+    ApproxTDigest = 13,
+    TDigestMerge = 14,
+    ApproxTopK = 15,
+    HistogramState = 16,
+    HistogramMerge = 17,
 }
 
 fn func_storage_group(func_name: &str) -> Option<AggStorageGroup> {
@@ -639,32 +621,20 @@ fn func_storage_group(func_name: &str) -> Option<AggStorageGroup> {
     }
 }
 
-/// Fail-closed slot state for `HISTOGRAM_STATE` and `HISTOGRAM_MERGE`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HistogramSlotState {
-    /// Validated `HISTOGRAM_STATE` schema with zero non-null observations accumulated so far.
     Configured(ExplicitBucketHistogram),
-    /// `HISTOGRAM_MERGE` slot with zero non-null `RHB1` states merged so far.
     Empty,
-    /// Active histogram carrying one or more observations or decoded `RHB1` states.
     Populated(ExplicitBucketHistogram),
-    /// Latched fail-closed error preserved across merges and surfaced on result extraction.
     Failed(String),
 }
 
-/// Per-projection slot reference: tells the hot loop exactly which Vec index
-/// to write for each aggregate projection.
 #[derive(Debug, Clone, Copy)]
 pub enum ProjSlot {
-    /// COUNT(*) — just increment the global `state.count`.
     CountStar,
-    /// Another projection owns this slot's single per-row update.
     Shared,
-    /// sums[idx] + sum_agg_counts[idx] — SUM, AVG.
     SumCount(usize),
-    /// SumCount + sum_squares[idx] — STDDEV, VARIANCE.
     SumCountSq(usize),
-    /// count_only[idx] — COUNT(col).
     CountOnly(usize),
     Min(usize),
     Max(usize),
@@ -684,11 +654,8 @@ pub enum ProjSlot {
     HistogramMerge(usize),
 }
 
-/// Compiled per-query aggregation plan: slot assignments for all projections.
 pub struct CompiledAggPlan {
-    /// One slot per entry in `all_aggregate_projections`.
     pub proj_slots: Vec<ProjSlot>,
-    /// Vec sizes for `SlottedAggState` allocation.
     n_sum_count: usize,
     n_count: usize,
     n_min: usize,
@@ -707,7 +674,6 @@ pub struct CompiledAggPlan {
     n_approx_top_k: usize,
     histogram_state_templates: Vec<HistogramSlotState>,
     histogram_merge_templates: Vec<HistogramSlotState>,
-    /// Reverse lookup for result building: (group, typed argument key) → slot_idx.
     result_slot_map: std::collections::HashMap<(AggStorageGroup, String), usize>,
 }
 
@@ -720,7 +686,6 @@ impl CompiledAggPlan {
         let mut slot_key_to_idx: HashMap<(AggStorageGroup, String), usize> = HashMap::new();
         let mut counters = [0usize; 18];
         let mut proj_slots = Vec::with_capacity(projections.len());
-        // Tracks whether each SumCount slot needs sum_squares.
         let mut sum_count_needs_sq: Vec<bool> = Vec::new();
         let mut histogram_state_templates: Vec<HistogramSlotState> = Vec::new();
         let mut histogram_merge_templates: Vec<HistogramSlotState> = Vec::new();
@@ -761,8 +726,6 @@ impl CompiledAggPlan {
                 }
                 index
             });
-
-            // STDDEV/VARIANCE need sum_squares for this slot.
             if group == AggStorageGroup::SumCount
                 && (func_name == "STDDEV" || func_name == "VARIANCE")
                 && idx < sum_count_needs_sq.len()
@@ -803,9 +766,6 @@ impl CompiledAggPlan {
             };
             proj_slots.push(ps);
         }
-
-        // The first projection owns the shared update, even when a later
-        // VARIANCE/STDDEV projection introduces the need for squared values.
         for slot in &mut proj_slots {
             if let ProjSlot::SumCount(index) = slot {
                 if sum_count_needs_sq[*index] {
@@ -838,8 +798,6 @@ impl CompiledAggPlan {
         })
     }
 
-    /// Return the first compile-time histogram error (e.g. non-monotonic bounds or bad arity)
-    /// so queries over empty tables still fail closed.
     pub fn first_histogram_error(&self) -> Option<&str> {
         self.histogram_state_templates
             .iter()
@@ -850,19 +808,16 @@ impl CompiledAggPlan {
             })
     }
 
-    /// Look up the slot index for a result-building call.
     fn slot_for(&self, group: AggStorageGroup, argument_key: &str) -> Option<usize> {
         self.result_slot_map
             .get(&(group, argument_key.to_string()))
             .copied()
     }
 
-    /// Resolve the shared accumulator for a SUM or AVG argument.
     pub fn sum_count_slot(&self, arguments: &[Projection]) -> Option<usize> {
         self.slot_for(AggStorageGroup::SumCount, &aggregate_storage_key(arguments))
     }
 
-    /// Resolve the count slot for COUNT(expr) or a filtered COUNT(*).
     pub fn count_slot(&self, arguments: &[Projection]) -> Option<usize> {
         self.slot_for(AggStorageGroup::Count, &aggregate_storage_key(arguments))
     }
@@ -883,11 +838,7 @@ impl CompiledAggPlan {
     }
 }
 
-/// Vec-indexed replacement for the old HashMap-based `AggState`.
-/// Allocated once per group; hot-path writes are direct array assignments.
 #[derive(Clone)]
-// Public fields are retained for the native spill codec.
-// Hosts must reconstruct this state from the same compiled plan before use.
 #[doc(hidden)]
 pub struct SlottedAggState {
     pub count: u64,
@@ -943,14 +894,10 @@ impl SlottedAggState {
             merged_histograms: plan.histogram_merge_templates.clone(),
         }
     }
-
     #[inline]
     pub fn sum_slot_count(&self) -> usize {
         self.sums.len()
     }
-
-    /// Accumulate one exact integer sample into `slot`, keeping `sums`,
-    /// `sum_ints`, `sum_has_float`, and `sum_agg_counts` synchronized.
     #[inline]
     pub fn add_sum_int_sample(&mut self, slot: usize, value: i128) {
         add_exact_sum_int(
@@ -961,9 +908,6 @@ impl SlottedAggState {
         );
         self.sum_agg_counts[slot] += 1;
     }
-
-    /// Accumulate one floating-point sample into `slot`, keeping `sums`,
-    /// `sum_ints`, `sum_has_float`, and `sum_agg_counts` synchronized.
     #[inline]
     pub fn add_sum_float_sample(&mut self, slot: usize, value: f64) {
         add_exact_sum_float(
@@ -974,8 +918,6 @@ impl SlottedAggState {
         );
         self.sum_agg_counts[slot] += 1;
     }
-
-    /// Accumulate a pre-summed batch of `count` exact integers into `slot`.
     #[inline]
     pub fn add_sum_int_batch(&mut self, slot: usize, sum: i128, count: u64) {
         if count == 0 {
@@ -989,8 +931,6 @@ impl SlottedAggState {
         );
         self.sum_agg_counts[slot] += count;
     }
-
-    /// Replace `slot` with a precomputed exact integer sum of `count` values.
     #[inline]
     pub fn set_sum_int(&mut self, slot: usize, sum: i128, count: u64) {
         if count == 0 {
@@ -1005,8 +945,6 @@ impl SlottedAggState {
             self.sum_agg_counts[slot] = count;
         }
     }
-
-    /// Replace `slot` with a precomputed floating-point sum of `count` values.
     #[inline]
     pub fn set_sum_float(&mut self, slot: usize, sum: f64, count: u64) {
         if count == 0 {
@@ -1021,16 +959,12 @@ impl SlottedAggState {
             self.sum_agg_counts[slot] = count;
         }
     }
-
-    /// Fill every sum slot with a precomputed exact integer sum of `count` values.
     #[inline]
     pub fn fill_sum_int(&mut self, sum: i128, count: u64) {
         for slot in 0..self.sums.len() {
             self.set_sum_int(slot, sum, count);
         }
     }
-
-    /// Fill every sum slot with a precomputed floating-point sum of `count` values.
     #[inline]
     pub fn fill_sum_float(&mut self, sum: f64, count: u64) {
         if count == 0 {
@@ -1045,15 +979,11 @@ impl SlottedAggState {
             self.sum_agg_counts.fill(count);
         }
     }
-
-    /// Borrow the synchronized sum vectors for native spill encoding.
     #[inline]
     pub fn spill_sums(&self) -> (&[f64], &[i128], &[bool]) {
         (&self.sums, &self.sum_ints, &self.sum_has_float)
     }
 
-    /// Reconstruct the sum portion of a spilled `SlottedAggState`, validating
-    /// that all three parallel sum vectors have identical length.
     pub fn with_spilled_sums(
         count: u64,
         sums: Vec<f64>,
@@ -1122,12 +1052,6 @@ pub fn sum_f64_to_value(f: f64) -> Value {
     }
 }
 
-/// Accumulate a single numeric `Value` into exact integer (`i128`) + floating (`f64`)
-/// `SUM`/`AVG` state, returning the `f64` value when numeric.
-///
-/// Pure integer inputs stay exact in `sum_int` (preventing IEEE-754 `2^53` rounding),
-/// while any floating-point input (`Float`, `Decimal`, or `i128` overflow) latches
-/// `has_float = true` so `SUM(1.5 + 2.5)` remains `Value::Float(4.0)`.
 #[inline]
 pub fn add_exact_sum_value(
     sum_f64: &mut f64,
@@ -1304,10 +1228,6 @@ fn sum_distinct_values(values: &BTreeSet<CanonicalKey>) -> Value {
     Value::DecimalText(format!("{sign}{whole}.{fraction:0digits$}"))
 }
 
-/// Convert values accepted by `SUM` and `AVG` into their accumulator form.
-///
-/// Both aggregate execution routes use this function so their accepted types
-/// and IEEE 754 behavior cannot drift apart.
 pub fn aggregate_value_to_f64(value: &Value) -> Option<f64> {
     match value {
         Value::Integer(value) => Some(*value as f64),
@@ -1320,7 +1240,6 @@ pub fn aggregate_value_to_f64(value: &Value) -> Option<f64> {
     }
 }
 
-// Expr/Filter trees remain subject to the host's existing parser/AST admission.
 fn projection_depth_allowed(projections: &[Projection]) -> bool {
     let mut pending: Vec<_> = projections
         .iter()
@@ -1342,8 +1261,6 @@ fn projection_depth_allowed(projections: &[Projection]) -> bool {
 }
 
 impl SlottedAggState {
-    /// The slot must come from the plan that allocated this state; values must
-    /// already have passed the host's secret input policy.
     pub fn accumulate<H: AggregateHost>(&mut self, host: &H, slot: &ProjSlot, val: Value) {
         let state = self;
 
@@ -1484,7 +1401,6 @@ impl SlottedAggState {
             }
         }
     }
-    /// Merge states from the same plan in batch order, retaining native FIRST/LAST rules.
     pub fn merge_with_host<H: AggregateHost>(&mut self, host: &H, other: Self) {
         let s = self;
         let o = other;
@@ -1549,13 +1465,11 @@ impl SlottedAggState {
                 s.concat_values[i].extend(v);
             }
         }
-        // FIRST: keep self (first batch wins)
         for (i, v) in o.first_values.into_iter().enumerate() {
             if i < s.first_values.len() && s.first_values[i].is_none() {
                 s.first_values[i] = v;
             }
         }
-        // LAST: overwrite with other (later batch)
         for (i, v) in o.last_values.into_iter().enumerate() {
             if i < s.last_values.len() && v.is_some() {
                 s.last_values[i] = v;
@@ -1894,15 +1808,11 @@ mod histogram_aggregate_tests {
         let blob_a = run_region(&region_a);
         let blob_b = run_region(&region_b);
         let blob_c = run_region(&region_c);
-
-        // Combined single-pass dataset.
         let mut all_samples = Vec::new();
         all_samples.extend_from_slice(&region_a);
         all_samples.extend_from_slice(&region_b);
         all_samples.extend_from_slice(&region_c);
         let combined_blob = run_region(&all_samples);
-
-        // Merge unequal regions via HISTOGRAM_MERGE (NULL row ignored per SQL semantics).
         let merge_proj = hist_merge_proj("hist");
         let merge_plan = CompiledAggPlan::compile(std::slice::from_ref(&merge_proj))
             .expect("compile merge plan");
@@ -1919,8 +1829,6 @@ mod histogram_aggregate_tests {
         )
         .expect("merge ok")
         .expect("merge value");
-
-        // Exact RHB1 byte equality and scalar parity (count, mean, p50, p90, p95, p99).
         assert_eq!(merged_blob, combined_blob);
         assert_eq!(
             evaluate_histogram_function("HISTOGRAM_COUNT", std::slice::from_ref(&merged_blob)),
@@ -1967,8 +1875,6 @@ mod histogram_aggregate_tests {
         let projections = [proj_a.clone(), proj_b.clone()];
         let plan = CompiledAggPlan::compile(&projections).expect("plan");
         assert!(plan.first_histogram_error().is_none());
-
-        // Empty (0 rows) yields NULL for both slots.
         let empty = SlottedAggState::new(&plan);
         assert_eq!(
             try_aggregate_projection_result_with_host(&TestHost, &proj_a, &empty, &plan),
@@ -1978,8 +1884,6 @@ mod histogram_aggregate_tests {
             try_aggregate_projection_result_with_host(&TestHost, &proj_b, &empty, &plan),
             Ok(Some(("b".to_string(), Value::Null)))
         );
-
-        // Two distinct bound schemas on the same column do not collide.
         let mut st = SlottedAggState::new(&plan);
         for (slot, _) in plan.proj_slots.iter().zip(&projections) {
             st.accumulate(&TestHost, slot, Value::Float(-5.0));
@@ -2005,7 +1909,6 @@ mod histogram_aggregate_tests {
 
     #[test]
     fn histogram_aggregates_fail_closed_on_invalid_bounds_corrupt_bytes_and_mismatches() {
-        // 1. Non-monotonic bounds fail closed even with 0 rows.
         let bad_bounds = hist_state_proj("latency_ms", &["50", "10"]);
         let bad_plan = CompiledAggPlan::compile(std::slice::from_ref(&bad_bounds)).expect("plan");
         assert!(bad_plan.first_histogram_error().is_some());
@@ -2017,8 +1920,6 @@ mod histogram_aggregate_tests {
             &bad_plan
         )
         .is_err());
-
-        // 2. Empty bounds and >512 bounds fail closed.
         let no_bounds = hist_state_proj("latency_ms", &[]);
         let no_bounds_plan =
             CompiledAggPlan::compile(std::slice::from_ref(&no_bounds)).expect("plan");
@@ -2030,8 +1931,6 @@ mod histogram_aggregate_tests {
         let too_many_plan =
             CompiledAggPlan::compile(std::slice::from_ref(&too_many)).expect("plan");
         assert!(too_many_plan.first_histogram_error().is_some());
-
-        // 3. Non-finite observation fails closed.
         let ok_proj = hist_state_proj("latency_ms", &["10", "50"]);
         let ok_plan = CompiledAggPlan::compile(std::slice::from_ref(&ok_proj)).expect("plan");
         let mut nan_state = SlottedAggState::new(&ok_plan);
@@ -2040,8 +1939,6 @@ mod histogram_aggregate_tests {
             &TestHost, &ok_proj, &nan_state, &ok_plan
         )
         .is_err());
-
-        // 4. HISTOGRAM_MERGE fails closed on incompatible bucket boundaries and corrupt RHB1 bytes.
         let merge_proj = hist_merge_proj("h");
         let merge_plan = CompiledAggPlan::compile(std::slice::from_ref(&merge_proj)).expect("plan");
 
@@ -2083,8 +1980,6 @@ mod histogram_aggregate_tests {
             &merge_plan,
         )
         .is_err());
-
-        // 5. Parallel merge_with_host also fails closed on mismatched schemas.
         let mut left = SlottedAggState::new(&merge_plan);
         left.accumulate(
             &TestHost,

@@ -1,16 +1,3 @@
-//! Wave 2 — Step 2 PR 1 end-to-end crash/kill verification:
-//! 1. Stable durable per-node identity (`cluster-identity.json`) survives kill,
-//!    restart, and peer-list shifts without `EntityId` prefix drift or collision.
-//! 2. Identity mismatches (`cluster_id`, `node_id`, booting data disk as witness)
-//!    and torn/corrupt `cluster-identity.json` fail closed before opening traffic.
-//! 3. Impossible layouts (RF=3 over 2 zones, 2 data + 1 witness for RF=3, shared
-//!    disk across hosts, duplicate gRPC address, malformed `REDDB_CLUSTER_FAILURE_DOMAINS`,
-//!    and collection RF > distinct `spread_key` domains) reject fail-closed.
-//! 4. Strict `spread_key=zone` placement and post-kill mirror healing preserve
-//!    exact `{z1, z2, z3}` spread across every RF=3 range without co-location.
-//! 5. Persistent DDL catalog (`RecordDdl` / `DropDdl` in `FileControlPlaneLog`)
-//!    survives leader kill, full cluster restart, and blank-disk `node-4` join.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -392,8 +379,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
         10_000,
     )
     .await;
-
-    // 1. Verify cluster-identity.json persisted on disk for all 3 nodes.
     for node in &nodes {
         let root = primary_replica_root(&node.db_path);
         assert!(
@@ -417,8 +402,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
     let node3_tag = nodes[2].coordinator.effective_entity_id_node_tag();
     assert_eq!(node2_tag_before, 2);
     assert_eq!(node3_tag, 3);
-
-    // Verify topology_json exposes entity_id_node_tag and per-peer failure_domains.
     let topo_before: serde_json::Value =
         serde_json::from_str(&nodes[1].coordinator.topology_json("").to_string())
             .expect("parse topology json");
@@ -433,8 +416,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
         .find(|p| p["node_id"].as_str() == Some("node-2"))
         .expect("node-2 in peers");
     assert_eq!(peer2_json["failure_domains"]["zone"].as_str(), Some("z2"));
-
-    // 2. Create table and insert deterministic pre-kill rows owned by each of the 3 nodes.
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(&rt0, "CREATE TABLE items (id INT PRIMARY KEY, label TEXT)")
@@ -491,9 +472,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
         6,
         "node-3 must mint 6 pre-kill EntityIds with tag {node3_tag}"
     );
-
-    // 3. Kill node-2 and restart node-2 on the SAME disk with an expanded peer list
-    //    adding a lexicographically earlier `node-0` (which would shift unpinned tag 2 -> 3).
     let node2 = nodes.remove(1);
     let node2_port = node2.grpc_port;
     let node2_path = node2.db_path.clone();
@@ -536,8 +514,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
         lease_safety_margin_ms: 2_200,
     })
     .await;
-
-    // Unpinned config tag shifted 2 -> 3 due to `node-0`, yet effective pinned tag stays 2!
     assert_eq!(restarted_node2.coordinator.config().entity_id_node_tag(), 3);
     assert_eq!(
         restarted_node2.coordinator.effective_entity_id_node_tag(),
@@ -561,10 +537,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
 
     nodes.insert(1, restarted_node2);
     wait_for_cluster_ready(&nodes, 2).await;
-
-    // 4. Write deterministic post-restart rows owned by node-2 and node-3; verify ZERO
-    //    EntityId collision, pinned tag continuity (node-2 keeps tag 2, never shifts to 3),
-    //    and exact key/value parity across all 30 rows.
     let post_n2 = keys_owned_by(&nodes[1].coordinator, "items", "node-2", 10_000, 6);
     let post_n3 = keys_owned_by(&nodes[2].coordinator, "items", "node-3", 10_000, 6);
     for id in post_n2.iter().chain(post_n3.iter()) {
@@ -629,10 +601,6 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
             "row mismatch for id={id}"
         );
     }
-
-    // Verify ZERO EntityId collisions across all 30 rows on all 3 nodes (including
-    // restarted node-2's paged+resident storage) and that node-2 kept minting
-    // with pinned tag 2 while node-3 minted with tag 3 (never colliding on tag 3!).
     for node in &nodes {
         let (post_ids, post_prefixes) = entity_id_prefix_counts(&node.runtime, "items");
         assert_eq!(
@@ -672,8 +640,6 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         "",
         "",
     )];
-
-    // 1. Initial boot binds durable data identity (`cluster-alpha`, `node-1`, Data).
     {
         let rt = open_runtime_with_retry(data_path.clone()).await;
         let sup_cfg = SupervisorConfig::from_failover_profile(
@@ -706,8 +672,6 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         })
         .await;
     }
-
-    // 2. Wrong cluster_id must fail closed before attaching coordinator.
     {
         let rt = open_runtime_with_retry(data_path.clone()).await;
         let sup_cfg = SupervisorConfig::from_failover_profile(
@@ -737,8 +701,6 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         })
         .await;
     }
-
-    // 3. Wrong node_id must fail closed.
     {
         let rt = open_runtime_with_retry(data_path.clone()).await;
         let sup_cfg = SupervisorConfig::from_failover_profile(
@@ -768,9 +730,6 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         })
         .await;
     }
-
-    // 4. Booting a data disk (either primary_replica_root or data file directory) as a witness
-    //    must fail closed.
     let witness_cfg = SupervisorConfig::from_failover_profile(
         "node-1",
         "http://127.0.0.1:55101",
@@ -793,8 +752,6 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         err_dir.contains("refusing to boot witness on data directory"),
         "unexpected witness-on-rdb-dir error: {err_dir}"
     );
-
-    // 5. Witness durable identity: fresh boot creates Witness record; mismatch fails closed.
     let witness_dir = dir.path().join("witness-1");
     let w_cfg = SupervisorConfig::from_failover_profile(
         "witness-1",
@@ -828,9 +785,6 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         SupervisorNode::new_witness(&witness_dir, w_wrong_cluster).is_err(),
         "witness wrong cluster_id must fail closed"
     );
-
-    // 6. Torn/truncated cluster-identity.json on BOTH data node and witness fails closed
-    //    and never overwrites the damaged file.
     let id_file = cluster_identity_path(&data_root);
     let torn_bytes = b"{\"version\":1,\"cluster_id\":\"cluster-alpha\",\"node_id\":\"no";
     std::fs::write(&id_file, torn_bytes).expect("write torn data identity");
@@ -888,7 +842,6 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn step2_impossible_layouts_rejected_fail_closed() {
-    // 1. RF=3 over only 2 zones rejected fail-closed.
     let two_zone_peers = vec![
         ClusterPeerInfo::data("n1", "http://127.0.0.1:55201", "", ""),
         ClusterPeerInfo::data("n2", "http://127.0.0.1:55202", "", ""),
@@ -912,8 +865,6 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
         err.contains("insufficient distinct"),
         "unexpected two-zone err: {err}"
     );
-
-    // 2. 2 data + 1 witness for RF=3 rejected fail-closed.
     let two_data_one_witness = vec![
         ClusterPeerInfo::data("n1", "http://127.0.0.1:55211", "", ""),
         ClusterPeerInfo::data("n2", "http://127.0.0.1:55212", "", ""),
@@ -937,8 +888,6 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
         err.contains("insufficient active data members"),
         "unexpected witness-rf3 err: {err}"
     );
-
-    // 3. Shared disk across distinct hosts rejected fail-closed.
     let shared_disk_cfg = ClusterConfig::new(
         "layout-cluster",
         "n1",
@@ -958,8 +907,6 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
         err.contains("shared across distinct hosts"),
         "unexpected shared-disk err: {err}"
     );
-
-    // 4. Duplicate gRPC address rejected fail-closed.
     let dup_addr_peers = vec![
         ClusterPeerInfo::data("n1", "http://127.0.0.1:55201", "", ""),
         ClusterPeerInfo::data("n2", "http://127.0.0.1:55201", "", ""),
@@ -983,8 +930,6 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
         err.contains("duplicate cluster gRPC address"),
         "unexpected duplicate-addr err: {err}"
     );
-
-    // 5. Malformed REDDB_CLUSTER_FAILURE_DOMAINS rejected fail-closed.
     for bad in [
         "n1=region=r1,zone=z1,n2=region=r2,zone=z2",
         "n1=h1,n1=h2",
@@ -996,10 +941,6 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
             "malformed REDDB_CLUSTER_FAILURE_DOMAINS {bad:?} must fail closed"
         );
     }
-
-    // 6. Live cluster with 3 nodes across 2 zones (`z1, z1, z2`), spread_key=zone, RF=2:
-    //    RF=2 collection placement succeeds, while collection RF=3 (> 2 distinct zones)
-    //    MUST fail closed at both SetTieringPolicy and ensure_collection_placed.
     let dir = tempfile::tempdir().expect("tempdir");
     let specs = [
         ("node-1", "region=us-east-1,zone=z1,host=h1,disk=d1"),
@@ -1044,8 +985,6 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
         policy_err.to_string().contains("insufficient distinct"),
         "unexpected policy rejection: {policy_err}"
     );
-
-    // Direct strict placement with RF=3 over only 2 zones must also fail closed without co-locating.
     let dir_rf3 = tempfile::tempdir().expect("tempdir rf3");
     let (rf3_nodes, _, _) = boot_zoned_cluster(
         dir_rf3.path(),
@@ -1107,8 +1046,6 @@ async fn step2_strict_zone_placement_and_kill_heal_preserves_spread() {
             .expect("node has zone")
             .to_owned()
     };
-
-    // 1. Create table `orders` (4 ranges, RF=3) and seed 24 rows.
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(&rt0, "CREATE TABLE orders (id INT PRIMARY KEY, v INT)").expect("create orders");
@@ -1122,9 +1059,6 @@ async fn step2_strict_zone_placement_and_kill_heal_preserves_spread() {
     })
     .await
     .expect("join order inserts");
-
-    // 2. Verify EVERY RF=3 range spans all 3 distinct zones {z1, z2, z3}, and that
-    //    `node-3` (z3) is currently a mirror on at least one range.
     let expected_zones: BTreeSet<String> =
         ["z1", "z2", "z3"].into_iter().map(str::to_owned).collect();
     let coll_id = CollectionId::new("orders").expect("orders coll id");
@@ -1159,15 +1093,9 @@ async fn step2_strict_zone_placement_and_kill_heal_preserves_spread() {
         node3_was_mirror,
         "node-3 (z3) should be a mirror on at least one range before kill"
     );
-
-    // 3. Kill `node-3` (z3). Surviving 3 nodes `{node-1(z1), node-2(z2), node-4(z3)}`
-    //    maintain quorum (3 of 4) and can satisfy strict `{z1, z2, z3}` spread!
     let dead_node3 = nodes.remove(2);
     assert_eq!(dead_node3.node_id, "node-3");
     dead_node3.kill_and_release().await;
-
-    // 4. Wait for failover + strict-spread self-healing to replace `node-3` with `node-4` (z3)
-    //    on every range (never co-locating into z1 or z2).
     let heal_deadline = Instant::now() + Duration::from_secs(20);
     let mut healed = false;
     while Instant::now() < heal_deadline {
@@ -1202,8 +1130,6 @@ async fn step2_strict_zone_placement_and_kill_heal_preserves_spread() {
         healed,
         "after killing node-3 (z3), all 4 RF=3 ranges must heal onto node-4 (z3) preserving {{z1, z2, z3}}"
     );
-
-    // 5. Verify all 24 committed rows survive and post-heal quorum writes succeed.
     let rt_surv = nodes[0].runtime.clone();
     let total_rows = tokio::task::spawn_blocking(move || {
         exec_sql(&rt_surv, "INSERT INTO orders (id, v) VALUES (25, 250)")
@@ -1237,9 +1163,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
         800,
     )
     .await;
-
-    // 1. Create a table, a 2D hypertable, an index (then DROP INDEX), and a throwaway table
-    //    (then DROP TABLE) to verify RecordDdl + DropDdl semantics in FileControlPlaneLog.
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1285,8 +1208,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
     })
     .await
     .expect("join ddl + inserts");
-
-    // Wait for all 3 nodes to replicate RecordDdl / DropDdl through FileControlPlaneLog.
     let ddl_deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < ddl_deadline {
         if nodes.iter().all(|n| {
@@ -1312,8 +1233,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
             n.node_id
         );
     }
-
-    // 2. Kill the current control leader and confirm a surviving follower wins leadership.
     let saved_nodes: Vec<(String, u16, PathBuf)> = nodes
         .iter()
         .map(|n| (n.node_id.clone(), n.grpc_port, n.db_path.clone()))
@@ -1341,8 +1260,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
             .any(|n| n.supervisor.is_control_leader() && n.supervisor.has_valid_cluster_lease()),
         "surviving follower must take leadership after leader kill"
     );
-
-    // 3. Full cluster restart: stop remaining nodes and reboot all 3 from disk.
     for survivor in nodes {
         survivor.kill_and_release().await;
     }
@@ -1370,8 +1287,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
         restarted.push(node);
     }
     wait_for_cluster_ready(&restarted, 2).await;
-
-    // Every restarted node must have recovered both DDLs from FileControlPlaneLog on boot.
     for n in &restarted {
         let ddls = n.coordinator.known_ddl_collections();
         assert!(
@@ -1385,9 +1300,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
             n.node_id
         );
     }
-
-    // 4. Join a brand-new blank-disk `node-4` and verify it receives all persisted DDLs
-    //    automatically from the restarted leader and serves queries cleanly.
     let (listener4, port4) = bind_free_tcp();
     let grpc4_addr = format!("http://127.0.0.1:{port4}");
     let node4_fd = FailureDomainMap::parse_member_spec("region=us-east-1,zone=z3,host=h4,disk=d4")
@@ -1427,8 +1339,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
         .await
         .expect("join blank-disk node-4");
     assert_eq!(join_topo.peers.len(), 4);
-
-    // Wait for blank-disk node-4 to sync control-plane log + schemas + lease.
     let orders_coll = CollectionId::new("orders").expect("orders coll");
     let metrics_coll = CollectionId::new("sensor_metrics").expect("metrics coll");
     let join_deadline = Instant::now() + Duration::from_secs(10);
@@ -1483,8 +1393,6 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
             && node4_ddls.iter().any(|c| c == "sensor_metrics"),
         "node-4 must persist replicated DDL catalog, got {node4_ddls:?}"
     );
-
-    // Execute queries directly through freshly joined blank-disk node-4.
     let rt4 = node4.runtime.clone();
     let (orders_count, metrics_count) = tokio::task::spawn_blocking(move || {
         (

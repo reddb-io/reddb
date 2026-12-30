@@ -1,29 +1,13 @@
-//! Blockchain collection kind — pure logic.
-//!
-//! A `KIND blockchain` collection stores append-only rows whose `hash` field
-//! depends on the previous row's hash, forming a tamper-evident chain.
-//! Issue #521 lands the engine integration in a later iteration; this module
-//! ships the deterministic primitives (hash, verify_chain, error types) so the
-//! later wiring is a thin storage adapter on top of audited logic.
-
 use crate::crypto::Sha256;
 
-/// All-zero hash used as `prev_hash` for the genesis block.
 pub const GENESIS_PREV_HASH: [u8; 32] = [0u8; 32];
 
-/// Optional signer fields included in the hash preimage when the collection
-/// has `SIGNED_BY (...)` declared. Issue #520 supplies the signer registry;
-/// the chain hash binds the signature so a replaced signature also breaks the
-/// chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedFields {
     pub signer_pubkey: [u8; 32],
     pub signature: Vec<u8>,
 }
 
-/// A materialized block as stored. `hash` MUST equal
-/// `compute_block_hash(...)` over the other fields — `verify_chain` enforces
-/// this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub block_height: u64,
@@ -34,7 +18,6 @@ pub struct Block {
     pub hash: [u8; 32],
 }
 
-/// Engine response to `GET /collections/:name/chain-tip`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainTip {
     pub block_height: u64,
@@ -42,14 +25,9 @@ pub struct ChainTip {
     pub timestamp_ms: u64,
 }
 
-/// Operational errors surfaced by the blockchain engine path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockchainError {
-    /// Client submitted a `prev_hash` that no longer matches the current tip
-    /// (someone else appended first). Surface as HTTP 409.
     ConflictRetry { expected: [u8; 32], got: [u8; 32] },
-    /// Caller attempted UPDATE or DELETE on a `KIND blockchain` collection.
-    /// Surface as HTTP 409 (`BlockchainCollectionImmutable`).
     Immutable,
 }
 
@@ -64,30 +42,12 @@ impl std::fmt::Display for BlockchainError {
 
 impl std::error::Error for BlockchainError {}
 
-/// Result of walking a chain end-to-end. `Inconsistent` reports the FIRST
-/// block whose stored fields disagree with a recomputed hash; the chain is
-/// not walked past the first failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyReport {
     Ok,
     Inconsistent { block_height: u64, reason: String },
 }
 
-/// Canonical hash preimage:
-///
-///   prev_hash (32)
-///   || block_height (u64 big-endian)
-///   || timestamp_ms (u64 big-endian)
-///   || payload_len   (u64 big-endian)
-///   || payload bytes
-///   || [if signed]
-///        signer_pubkey (32)
-///        || sig_len   (u64 big-endian)
-///        || signature bytes
-///
-/// Length prefixes make the encoding unambiguous: a signed block with empty
-/// payload cannot collide with an unsigned block whose payload happens to
-/// equal the signer/signature concatenation.
 pub fn compute_block_hash(
     prev_hash: &[u8; 32],
     block_height: u64,
@@ -109,9 +69,6 @@ pub fn compute_block_hash(
     h.finalize()
 }
 
-/// Walk `blocks` in order. Returns the first inconsistency or `Ok` if every
-/// block's stored hash matches the recomputed hash AND links the previous
-/// block.
 pub fn verify_chain(blocks: &[Block]) -> VerifyReport {
     let mut expected_prev: [u8; 32] = GENESIS_PREV_HASH;
     let mut expected_height: u64 = 0;
@@ -209,8 +166,6 @@ mod tests {
     fn corrupting_prev_hash_breaks_chain() {
         let mut chain = build_chain(3);
         chain[1].prev_hash = [0xAAu8; 32];
-        // Recompute hash so the per-block hash check passes; the linkage
-        // check must still fail.
         chain[1].hash = compute_block_hash(
             &chain[1].prev_hash,
             chain[1].block_height,
@@ -250,8 +205,6 @@ mod tests {
 
     #[test]
     fn empty_payload_signed_vs_unsigned_disambiguates() {
-        // Length-prefix encoding must prevent a signed block from colliding
-        // with an unsigned block that has the signer bytes inlined in payload.
         let prev = GENESIS_PREV_HASH;
         let signer = [0x55u8; 32];
         let sig = vec![0x66u8; 8];

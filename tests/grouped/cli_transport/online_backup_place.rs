@@ -1,10 +1,5 @@
-//! B-583: with a file store, an online backup must be in the configured
-//! folder, wherever the server was started. The same paths must work for
-//! `red pitr-list` and `red pitr-restore`.
-//!
-//! B-585: scheduled backups follow the environment and the settings, and only
-//! their own old ones are removed.
-
+#[allow(unused_imports)]
+use crate::runtime_ext::RuntimeTestExt;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -136,8 +131,6 @@ fn round(store: (&str, &str)) {
     let answer = server.json("POST", "/admin/backup", "");
     assert_eq!(answer["uploaded"], true, "{answer}");
     assert!(answer.get("warning").is_none(), "{answer}");
-
-    // `clusters/dev/data.rdb` was always in the right folder. Look for the snapshot.
     let place = shared.join("clusters").join("dev");
     let found = snapshots(&place.join("snapshots"));
     assert_eq!(found.len(), 1, "{answer}");
@@ -158,7 +151,6 @@ fn round(store: (&str, &str)) {
         "{points}"
     );
 
-    // An older version put its backups below the start folder.
     #[cfg(unix)]
     {
         let old = server_folder
@@ -215,9 +207,7 @@ fn round(store: (&str, &str)) {
     );
     let runtime = reddb::RedDBRuntime::with_options(reddb::RedDBOptions::persistent(&restored))
         .expect("open the restored database");
-    let rows = runtime
-        .execute_query("SELECT id FROM kept ORDER BY id")
-        .expect("read the restored rows");
+    let rows = runtime.exec("SELECT id FROM kept ORDER BY id");
     assert_eq!(rows.result.records.len(), 2);
 }
 
@@ -231,7 +221,6 @@ fn an_online_backup_is_in_the_configured_folder_of_an_nfs_store() {
     round(("nfs", "RED_NFS_PATH"));
 }
 
-/// This setting was the way around the wrong folder. It must keep working.
 #[cfg(unix)]
 #[test]
 fn a_backend_root_of_slash_keeps_the_configured_folder() {
@@ -253,8 +242,6 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// The folders of one test: start folder, data file, store, and the place where
-/// the snapshots belong.
 struct Folders {
     _root: tempfile::TempDir,
     start: PathBuf,
@@ -342,7 +329,6 @@ fn backup_settings_work_at_once_and_after_a_restart() {
     let answer = server.json("PUT", "/config/backup.enabled", r#"{"value": true}"#);
     let warning = answer["warning"].as_str().expect("all copies stay");
     assert!(warning.contains("backup.retention_count"), "{answer}");
-    // Without a number of backups to keep, all of them stay.
     wait_for("four backups", || snapshots(&folders.snapshots).len() >= 4);
     let oldest = |folder: &Path| snapshots(folder).into_iter().min();
     let first = oldest(&folders.snapshots);

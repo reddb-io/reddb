@@ -1,4 +1,3 @@
-//! Multi-source routing on visible rows of a single named graph.
 use super::execution_context::{
     caller_account, capture_current_snapshot, current_auth_identity, current_tenant,
 };
@@ -25,8 +24,6 @@ fn labels(input: &str) -> RedDBResult<HashSet<String>> {
 }
 
 fn validate_path_select(table: &reddb_rql::ast::TableQuery) -> RedDBResult<()> {
-    // Graph TVFs are dispatched before the relational evaluator. Reject
-    // surrounding clauses that would otherwise silently return unfiltered rows.
     use reddb_rql::ast::{FieldRef, SelectItem};
     let ordered_by_step = match table.order_by.as_slice() {
         [] => true,
@@ -234,7 +231,6 @@ fn shortest_path(
             queue.push(Reverse((0u64, i)));
         }
     }
-    // Non-negative finite f64 bit patterns have the same ordering as their costs.
     while let Some(Reverse((bits, from))) = queue.pop() {
         super::function_budget::charge(1)?;
         if bits != distance[from].to_bits() {

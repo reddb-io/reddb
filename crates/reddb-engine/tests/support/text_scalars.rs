@@ -1,4 +1,3 @@
-//! The native text algorithms execute unchanged in native and WASM fixtures.
 use reddb_engine::query::runtime::text::*;
 
 pub const CASES: &[(&str, fn())] = &[
@@ -56,7 +55,7 @@ fn regex_capture_and_limits() {
         ("é42z", "[0-9]+", Some("42")),
         ("é42z", "é([0-9]+)z", Some("42")),
         ("42z", "([0-9]+)(z)", Some("42")),
-        ("b", "(a)?b", None), // First capture is absent; do not substitute the whole match.
+        ("b", "(a)?b", None),
         ("é42z", "[A-Z]+", None),
         ("abc", "[", None),
         ("é🦀", "(é🦀)", Some("é🦀")),

@@ -1,48 +1,20 @@
-//! Hash aggregation with query-local spill files.
-//!
-//! Each batch file stores the same hash partitions in contiguous ranges.
-//! The query executor merges and emits one partition at a time.
-
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-// At 64 MiB / 256 bytes per group, 32 partitions average 8192 groups
-// and need 16384 buckets apiece. 48 average 5461 and fit in 8192.
 const PARTITION_COUNT: usize = 48;
 
-/// Trait implemented by any aggregation state that can absorb
-/// another value of its own type. Used by the drain step to merge
-/// spilled batches back into the in-memory table.
-///
-/// Implementors:
-/// - SUM:    `lhs += rhs`
-/// - COUNT:  `lhs += rhs`
-/// - MIN:    `lhs = min(lhs, rhs)`
-/// - MAX:    `lhs = max(lhs, rhs)`
-/// - AVG:    pair `(sum, count)` → element-wise add
-/// - STDDEV: triple `(n, mean, M2)` → Welford's parallel formula
 pub trait Mergeable {
-    /// Combine `other` into `self`, leaving `self` as the merged
-    /// result and consuming `other`.
     fn merge(&mut self, other: Self);
 }
 
-/// Errors raised by the spill helper.
 #[derive(Debug)]
 pub enum SpillError {
-    /// I/O failure writing or reading a spill batch.
     Io(std::io::Error),
-    /// A single spill batch exceeds the configured memory limit
-    /// even after offloading. Caller should fall back to
-    /// sort-based aggregation.
     BatchTooLarge { size: usize, limit: usize },
-    /// The partition merge exceeded its group budget.
     PartitionTooLarge { limit: usize },
-    /// Encoding / decoding of a key / state failed during
-    /// round-trip.
     Codec(String),
 }
 
@@ -69,13 +41,10 @@ impl std::fmt::Display for SpillError {
 
 impl std::error::Error for SpillError {}
 
-/// A file becomes owned only after create_new succeeds. Ownership stays with
-/// the aggregator through every read/error path; readers close before cleanup.
 struct SpillBatch {
     path: PathBuf,
     bytes: u64,
     partitions: [SpillRange; PARTITION_COUNT],
-    /// Scratch-space accounting for this file; released when it is removed.
     _space: Option<reddb_file::host::ScratchReservation>,
 }
 
@@ -92,8 +61,6 @@ impl Drop for SpillBatch {
     }
 }
 
-/// Only zero bytes at the start of a record mean clean EOF. A partially read
-/// length/key must remain an error, including with readers that return short reads.
 pub(crate) fn read_spill_header<R: Read, const N: usize>(
     reader: &mut R,
 ) -> std::io::Result<Option<[u8; N]>> {
@@ -112,13 +79,8 @@ pub(crate) fn read_spill_header<R: Read, const N: usize>(
     Ok(Some(bytes))
 }
 
-/// Default allowance for standalone codec reads and manually spilled aggregators
-/// with automatic spilling disabled. Zero never means unlimited decode memory.
 pub const DEFAULT_SPILL_DECODE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Local decoded-allocation admission for every key/state pair in one batch,
-/// including nested vectors and codec scratch. Merged tables, transport and global
-/// ownership need their own shared reservations; this is not a process-wide limit.
 pub struct SpillDecodeBudget {
     limit_bytes: usize,
     remaining_bytes: usize,
@@ -158,24 +120,10 @@ impl SpillDecodeBudget {
     }
 }
 
-/// Trait for serialising a key or state into a flat byte
-/// representation. Implementations should be deterministic so the
-/// spill file is byte-equal across runs (helpful for debugging).
-///
-/// Default impls below use `bincode`-style length-prefixed
-/// encoding; the helper doesn't require a specific serde crate
-/// because reddb deliberately avoids large transitive deps.
 pub trait SpillCodec: Sized {
-    /// Encode `self` into the writer. Returns the number of bytes
-    /// written so the caller can track per-batch size.
     fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError>;
-    /// Decode a fresh value from the reader. Reads exactly one
-    /// element; returns `Ok(None)` on a clean end-of-file so
-    /// drain loops can terminate naturally.
     fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError>;
 
-    /// Implementations must admit heap allocations before reserving them. The
-    /// drain path refuses legacy codecs without a bounded implementation.
     fn decode_with_budget<R: Read>(
         _r: &mut R,
         _budget: &mut SpillDecodeBudget,
@@ -186,57 +134,29 @@ pub trait SpillCodec: Sized {
     }
 }
 
-/// Implementation strategy for fixed-size primitive types. The
-/// code uses raw little-endian writes so we don't depend on
-/// `bincode` / `serde` from this module — keeps the dep graph
-/// flat.
-impl SpillCodec for u64 {
-    fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
-        w.write_all(&self.to_le_bytes())?;
-        Ok(8)
-    }
-    fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError> {
-        Ok(read_spill_header(r)?.map(u64::from_le_bytes))
-    }
-    fn decode_with_budget<R: Read>(
-        r: &mut R,
-        _budget: &mut SpillDecodeBudget,
-    ) -> Result<Option<Self>, SpillError> {
-        Self::decode(r)
-    }
+macro_rules! impl_fixed_spill_codec {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl SpillCodec for $ty {
+                fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
+                    w.write_all(&self.to_le_bytes())?;
+                    Ok(std::mem::size_of::<$ty>())
+                }
+                fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError> {
+                    Ok(read_spill_header(r)?.map(<$ty>::from_le_bytes))
+                }
+                fn decode_with_budget<R: Read>(
+                    r: &mut R,
+                    _budget: &mut SpillDecodeBudget,
+                ) -> Result<Option<Self>, SpillError> {
+                    Self::decode(r)
+                }
+            }
+        )+
+    };
 }
 
-impl SpillCodec for i64 {
-    fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
-        w.write_all(&self.to_le_bytes())?;
-        Ok(8)
-    }
-    fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError> {
-        Ok(read_spill_header(r)?.map(i64::from_le_bytes))
-    }
-    fn decode_with_budget<R: Read>(
-        r: &mut R,
-        _budget: &mut SpillDecodeBudget,
-    ) -> Result<Option<Self>, SpillError> {
-        Self::decode(r)
-    }
-}
-
-impl SpillCodec for f64 {
-    fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
-        w.write_all(&self.to_le_bytes())?;
-        Ok(8)
-    }
-    fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError> {
-        Ok(read_spill_header(r)?.map(f64::from_le_bytes))
-    }
-    fn decode_with_budget<R: Read>(
-        r: &mut R,
-        _budget: &mut SpillDecodeBudget,
-    ) -> Result<Option<Self>, SpillError> {
-        Self::decode(r)
-    }
-}
+impl_fixed_spill_codec!(u64, i64, f64);
 
 impl SpillCodec for String {
     fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
@@ -290,39 +210,20 @@ impl SpillDirectory {
     }
 }
 
-/// Hash aggregation table with optional spill-to-disk overflow.
-///
-/// Owns the in-memory partitions plus a list of `PathBuf`s
-/// pointing at spilled batch files. The caller drives the
-/// lifecycle by calling `accumulate` for each input row and
-/// `drain` once the input is exhausted.
 pub struct SpilledHashAgg<K, S>
 where
     K: Hash + Eq + Clone + SpillCodec,
     S: Clone + Mergeable + SpillCodec,
 {
-    /// Keep each partition contiguous at write time without a second index.
     partitions: Vec<HashMap<K, S>>,
     groups: usize,
-    // A query-local seed routes equal keys to the same partition in every batch.
     partition_hash: RandomState,
-    /// Estimated bytes-per-(key, state) pair. Used to compute
-    /// when to spill — a rough proxy for actual heap usage.
-    /// Callers can tune by passing a more accurate value.
     avg_entry_bytes: usize,
-    /// Soft limit on `groups * avg_entry_bytes`. Crossing
-    /// this triggers a spill.
     mem_limit_bytes: usize,
-    /// Directory where spill batches land. Each batch is a single
-    /// file named `spill_{seq}.bin`.
     spill_dir: SpillDirectory,
-    /// Owned batches in order of creation, including their committed framing.
     spilled_batches: Vec<SpillBatch>,
-    /// Monotonic batch counter for unique filenames.
     next_seq: u64,
-    /// Total bytes spilled across all batches — diagnostic.
     pub total_spilled_bytes: u64,
-    /// Number of times `spill_partition` was called — diagnostic.
     pub spill_count: u64,
 }
 
@@ -331,10 +232,6 @@ where
     K: Hash + Eq + Clone + SpillCodec,
     S: Clone + Mergeable + SpillCodec,
 {
-    /// Create a new spillable hash aggregator. `spill_dir` must
-    /// exist and be writable; the helper does NOT create it.
-    /// `mem_limit_bytes == 0` disables spilling entirely (useful
-    /// for tests that want to exercise the in-memory path).
     pub fn new(
         spill_dir: impl AsRef<Path>,
         mem_limit_bytes: usize,
@@ -374,12 +271,8 @@ where
         }
     }
 
-    /// Insert or update an aggregation state for the given key.
-    /// `accumulate` triggers a spill when the in-memory table's
-    /// estimated footprint exceeds the configured limit.
     pub fn accumulate(&mut self, key: K, increment: S) -> Result<(), SpillError> {
         use std::collections::hash_map::Entry;
-        // The SQL path leaves the spill helper unused until work_mem fills.
         if self.partitions.is_empty() {
             self.partitions.resize_with(PARTITION_COUNT, HashMap::new);
         }
@@ -397,10 +290,6 @@ where
         Ok(())
     }
 
-    /// Returns true when the current in-memory footprint exceeds
-    /// `mem_limit_bytes`. Cheap O(1) check using the estimated
-    /// per-entry size; callers should keep `avg_entry_bytes`
-    /// in sync with reality if precision matters.
     fn should_spill(&self) -> bool {
         if self.mem_limit_bytes == 0 {
             return false;
@@ -413,10 +302,6 @@ where
         (hash.hash_one(key) % PARTITION_COUNT as u64) as usize
     }
 
-    /// Write the entire in-memory table to a new spill batch file
-    /// and clear the table. Updates the spill diagnostics. Caller
-    /// is free to keep accumulating after this returns — the
-    /// batch will be merged back during `drain`.
     pub fn spill_partition(&mut self) -> Result<(), SpillError> {
         if self.groups == 0 {
             return Ok(());
@@ -437,8 +322,6 @@ where
             _space: None,
         };
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
-        // Borrow until flush and scratch admission both succeed, so a failed
-        // write leaves all groups available for retry.
         let mut bytes_written = 0usize;
         let overflow = || SpillError::Codec("spill byte count overflow".into());
         for (range, entries) in batch.partitions.iter_mut().zip(&self.partitions) {
@@ -457,8 +340,6 @@ where
         }
         writer.flush()?;
         batch.bytes = u64::try_from(bytes_written).map_err(|_| overflow())?;
-        // Past the scratch cap the batch is dropped (and its file removed)
-        // and the query fails, leaving the volume to the database's writes.
         batch._space = Some(reddb_file::host::ScratchReservation::reserve(batch.bytes)?);
         let total_bytes = self
             .total_spilled_bytes
@@ -474,7 +355,6 @@ where
         Ok(())
     }
 
-    /// Collect all groups for callers that require an owned map.
     pub fn drain(self) -> Result<HashMap<K, S>, SpillError> {
         let mut groups = HashMap::with_capacity(self.groups);
         self.drain_partitions(
@@ -488,9 +368,6 @@ where
         Ok(groups)
     }
 
-    /// Merge one partition at a time, checking the group ceiling before growing
-    /// its map. A group keeps the original fold order: residual state first,
-    /// then older spill batches in creation order.
     pub fn try_drain_partitions<E>(
         self,
         groups_max: usize,
@@ -514,9 +391,6 @@ where
         } else {
             self.mem_limit_bytes
         };
-        // Collecting the entire map keeps the legacy per-file allowance. A
-        // partition visitor bounds its merge map by group count and budgets
-        // each input range independently, since decoding can allocate scratch.
         let partitioned = groups_max.is_some();
         let groups_max = groups_max.unwrap_or(usize::MAX);
         let mut batch_budgets = Vec::new();
@@ -579,7 +453,6 @@ where
             ));
         }
         file.seek(SeekFrom::Start(range.offset))?;
-        // Amortize small reads across the whole drain. Large ranges stay streamed.
         if range.bytes <= 512 * 1024 {
             buffer.resize(range.bytes as usize, 0);
             file.read_exact(buffer)?;
@@ -628,27 +501,15 @@ where
         Ok(())
     }
 
-    /// Number of spill batches currently on disk. Diagnostic
-    /// hook for tests / metrics.
     pub fn spilled_batch_count(&self) -> usize {
         self.spilled_batches.len()
     }
 
-    /// Number of groups currently held in memory.
     pub fn in_memory_groups(&self) -> usize {
         self.groups
     }
 }
 
-// ────────────────────────────────────────────────────────────────
-// Convenience Mergeable implementations for the common scalar
-// aggregates. The aggregation executor wires its concrete state
-// types through these so callers don't need to spell out the
-// merge logic at every call site.
-// ────────────────────────────────────────────────────────────────
-
-/// SUM state — running total. Generic over any numeric type that
-/// supports `+=`.
 #[derive(Debug, Clone, Copy)]
 pub struct SumState<T>(pub T);
 
@@ -692,7 +553,6 @@ impl SpillCodec for SumState<f64> {
     }
 }
 
-/// COUNT state — monotonic non-negative counter.
 #[derive(Debug, Clone, Copy)]
 pub struct CountState(pub u64);
 
@@ -716,8 +576,6 @@ impl SpillCodec for CountState {
     }
 }
 
-/// MIN/MAX state — wraps a numeric and merges via comparison.
-/// Two distinct types so the type system enforces direction.
 #[derive(Debug, Clone, Copy)]
 pub struct MinState<T>(pub T);
 #[derive(Debug, Clone, Copy)]
@@ -767,7 +625,6 @@ impl SpillCodec for MaxState<i64> {
     }
 }
 
-/// AVG state — pair (sum, count). Final value is sum / count.
 #[derive(Debug, Clone, Copy)]
 pub struct AvgState {
     pub sum: f64,
@@ -810,8 +667,6 @@ impl SpillCodec for AvgState {
 }
 
 impl AvgState {
-    /// Final average value. Returns `None` for an empty state to
-    /// distinguish "no rows" from `0.0`.
     pub fn finalize(self) -> Option<f64> {
         if self.count == 0 {
             None
@@ -821,18 +676,6 @@ impl AvgState {
     }
 }
 
-/// Phase 3.3 wiring entry point. Builds a `SpilledHashAgg` with
-/// production-grade defaults (`mem_limit_bytes = 64 MiB`,
-/// `avg_entry_bytes = 128`). Used by `executors/aggregation.rs::execute_group_by`
-/// when the input row count exceeds the in-memory threshold.
-///
-/// The caller is expected to feed every row via `accumulate` and
-/// then call `drain` to materialise the merged result. The helper
-/// returns the constructed aggregator so the caller can wire it
-/// into its existing per-row loop without re-implementing the
-/// spill bookkeeping.
-///
-/// The first spill creates a private temporary directory, removed on drop.
 pub fn spilled_hash_agg_default<K, S>() -> std::io::Result<SpilledHashAgg<K, S>>
 where
     K: std::hash::Hash + Eq + Clone + SpillCodec,
@@ -854,8 +697,6 @@ mod temporary_directory_tests {
         let batch = &mut agg.spilled_batches[0];
         assert_eq!(batch.bytes, 32);
         let path = batch.path.clone();
-        // Each key and state pair is 16 bytes. Set the two ranges explicitly
-        // so the test never depends on the distribution of a random hash.
         batch.partitions.fill(SpillRange::default());
         for (index, range) in batch.partitions[..2].iter_mut().enumerate() {
             *range = SpillRange {

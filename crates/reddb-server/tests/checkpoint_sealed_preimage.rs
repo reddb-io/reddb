@@ -1,7 +1,9 @@
-//! Physical relocation must not change an uncommitted update's durable preimage.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::storage::EntityId;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn growing_preimage_keeps_identity_through_pending_checkpoint_and_rollback() {
@@ -19,7 +21,7 @@ fn seed(runtime: &RedDBRuntime) {
         "CREATE TABLE checkpoint_payload (id INT,n INT,payload TEXT)",
         "CREATE UNIQUE INDEX checkpoint_payload_id ON checkpoint_payload (id)",
     ] {
-        runtime.execute_query(query).expect("schema");
+        runtime.exec(query);
     }
     let payload = "p".repeat(4096);
     for batch in 0..10 {
@@ -27,11 +29,9 @@ fn seed(runtime: &RedDBRuntime) {
             .map(|id| format!("({id},0,'{payload}')"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO checkpoint_payload (id,n,payload) VALUES {rows}"
-            ))
-            .expect("seed");
+        runtime.exec(&format!(
+            "INSERT INTO checkpoint_payload (id,n,payload) VALUES {rows}"
+        ));
     }
 }
 
@@ -77,9 +77,6 @@ fn qualify_preimage(seal_before_update: bool) {
         .store()
         .get_collection("checkpoint_payload")
         .expect("collection");
-    // The trees the baseline retired are freed by the next publication, one
-    // checkpoint later: walk them here so that the reads counted below are
-    // those of the pre-image relocation.
     runtime
         .checkpoint()
         .expect("checkpoint that frees the baseline's trees");
@@ -89,14 +86,10 @@ fn qualify_preimage(seal_before_update: bool) {
         manager.force_seal().expect("seal preimage");
     }
     set_current_connection_id(101);
-    runtime.execute_query("BEGIN").expect("pending writer");
-    runtime
-        .execute_query("UPDATE checkpoint_payload SET n=9999 WHERE id=999")
-        .expect("pending update");
+    runtime.exec("BEGIN");
+    runtime.exec("UPDATE checkpoint_payload SET n=9999 WHERE id=999");
     set_current_connection_id(202);
-    runtime
-        .execute_query("UPDATE checkpoint_payload SET n=77 WHERE id=998")
-        .expect("committed neighbour");
+    runtime.exec("UPDATE checkpoint_payload SET n=77 WHERE id=998");
     let sequence_during_pending = manager
         .get(preimage_id)
         .expect("pending preimage")
@@ -109,7 +102,7 @@ fn qualify_preimage(seal_before_update: bool) {
     let after = pager.cache_stats();
     let pending_reads = after.hits + after.misses - before.hits - before.misses;
     set_current_connection_id(101);
-    runtime.execute_query("ROLLBACK").expect("rollback");
+    runtime.exec("ROLLBACK");
     set_current_connection_id(202);
     let before = pager.cache_stats();
     runtime.checkpoint().expect("checkpoint after rollback");
@@ -119,9 +112,7 @@ fn qualify_preimage(seal_before_update: bool) {
         .get(preimage_id)
         .expect("restored preimage")
         .sequence_id;
-    runtime
-        .execute_query("INSERT INTO checkpoint_payload (id,n,payload) VALUES (1001,1,'next')")
-        .expect("insert after relocation");
+    runtime.exec("INSERT INTO checkpoint_payload (id,n,payload) VALUES (1001,1,'next')");
     let next_sequence = identity(&runtime, 1001).1;
     eprintln!("sealed={seal_before_update}, sequence={sequence_before}/{sequence_during_pending}/{sequence_after_rollback}, next={next_sequence}, checkpoint reads={pending_reads}/{rollback_reads}");
     drop(pager);
@@ -130,17 +121,13 @@ fn qualify_preimage(seal_before_update: bool) {
     clear_current_connection_id();
     let recovered = RedDBRuntime::with_options(options()).expect("reopen committed projection");
     for (id, n) in [(999, 0), (998, 77), (1001, 1)] {
-        let read = recovered
-            .execute_query(&format!("SELECT n FROM checkpoint_payload WHERE id={id}"))
-            .expect("durable readback");
+        let read = recovered.exec(&format!("SELECT n FROM checkpoint_payload WHERE id={id}"));
         assert_eq!(
             read.result.records[0].get("n").expect("n").to_string(),
             n.to_string()
         );
     }
-    let plan = recovered
-        .execute_query("EXPLAIN SELECT n FROM checkpoint_payload WHERE id=999")
-        .expect("recovered index");
+    let plan = recovered.exec("EXPLAIN SELECT n FROM checkpoint_payload WHERE id=999");
     assert!(plan.result.records.iter().any(|row| row
         .get("op")
         .is_some_and(|value| value == &reddb_types::Value::text("index_seek"))));

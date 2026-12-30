@@ -1,5 +1,3 @@
-//! Seeded TM commit-path workload binary, driven under `unreliable-libc`.
-
 #![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;

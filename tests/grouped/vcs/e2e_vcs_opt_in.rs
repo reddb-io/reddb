@@ -1,14 +1,11 @@
-//! Phase 7: opt-in per collection. Default is non-versioned; AS OF
-//! against a non-opted collection must error; merge / diff skip
-//! non-versioned collections entirely.
-
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb::application::VcsUseCases;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
 }
 
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
@@ -18,9 +15,7 @@ fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
 #[test]
 fn collections_are_non_versioned_by_default() {
     let rt = rt();
-    // Creating a user collection implicitly — insert a row via SQL.
-    rt.execute_query("CREATE TABLE sessions (id INT, user TEXT)")
-        .expect("create table");
+    rt.exec("CREATE TABLE sessions (id INT, user TEXT)");
     assert!(!vcs(&rt).is_versioned("sessions").unwrap());
     let list = vcs(&rt).list_versioned().unwrap();
     assert!(list.is_empty(), "no user collection should be opted in");
@@ -29,16 +24,13 @@ fn collections_are_non_versioned_by_default() {
 #[test]
 fn set_versioned_on_and_off() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE users (id INT, name TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE users (id INT, name TEXT)");
     vcs(&rt).set_versioned("users", true).unwrap();
     assert!(vcs(&rt).is_versioned("users").unwrap());
     assert_eq!(
         vcs(&rt).list_versioned().unwrap(),
         vec!["users".to_string()]
     );
-
-    // Toggle off — row deleted, list empty.
     vcs(&rt).set_versioned("users", false).unwrap();
     assert!(!vcs(&rt).is_versioned("users").unwrap());
     assert!(vcs(&rt).list_versioned().unwrap().is_empty());
@@ -47,8 +39,7 @@ fn set_versioned_on_and_off() {
 #[test]
 fn opt_in_is_idempotent() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE users (id INT, name TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE users (id INT, name TEXT)");
     for _ in 0..3 {
         vcs(&rt).set_versioned("users", true).unwrap();
     }
@@ -68,9 +59,7 @@ fn internal_red_collections_cannot_be_versioned() {
 #[test]
 fn as_of_errors_on_unversioned_table() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE sessions (id INT, user TEXT)")
-        .unwrap();
-    // Make a commit so there's a HEAD to reference.
+    rt.exec("CREATE TABLE sessions (id INT, user TEXT)");
     vcs(&rt)
         .commit(reddb::application::CreateCommitInput {
             connection_id: 1,
@@ -79,15 +68,12 @@ fn as_of_errors_on_unversioned_table() {
                 name: "t".to_string(),
                 email: "t@x".to_string(),
             },
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .unwrap();
 
-    let err = rt
-        .execute_query("SELECT * FROM sessions AS OF BRANCH 'main'")
-        .expect_err("unversioned table refused");
+    let err = rt.exec_err("SELECT * FROM sessions AS OF BRANCH 'main'");
     let msg = format!("{err}");
     assert!(
         msg.contains("versioned collection") || msg.contains("opted in"),
@@ -98,34 +84,25 @@ fn as_of_errors_on_unversioned_table() {
 #[test]
 fn alter_table_set_versioned_opts_in() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE products (id INT, name TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE products (id INT, name TEXT)");
     assert!(!vcs(&rt).is_versioned("products").unwrap());
-    rt.execute_query("ALTER TABLE products SET VERSIONED = true")
-        .expect("ALTER SET VERSIONED = true");
+    rt.exec("ALTER TABLE products SET VERSIONED = true");
     assert!(vcs(&rt).is_versioned("products").unwrap());
 }
 
 #[test]
 fn alter_table_set_versioned_false_opts_out() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE products (id INT, name TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE products (id INT, name TEXT)");
     vcs(&rt).set_versioned("products", true).unwrap();
-    rt.execute_query("ALTER TABLE products SET VERSIONED = false")
-        .expect("ALTER SET VERSIONED = false");
+    rt.exec("ALTER TABLE products SET VERSIONED = false");
     assert!(!vcs(&rt).is_versioned("products").unwrap());
 }
 
 #[test]
 fn as_of_works_after_opt_in_retroactively() {
-    // Classic retroactive flow: create, insert, commit, opt-in,
-    // then AS OF the earlier commit. Must work — the xid is
-    // pinned by the commit regardless of opt-in status at commit
-    // time.
     let rt = rt();
-    rt.execute_query("CREATE TABLE products (id INT, name TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE products (id INT, name TEXT)");
     let before = vcs(&rt)
         .commit(reddb::application::CreateCommitInput {
             connection_id: 1,
@@ -134,25 +111,20 @@ fn as_of_works_after_opt_in_retroactively() {
                 name: "t".to_string(),
                 email: "t@x".to_string(),
             },
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .unwrap();
-    // Opt-in AFTER the commit — SQL path.
-    rt.execute_query("ALTER TABLE products SET VERSIONED = true")
-        .unwrap();
+    rt.exec("ALTER TABLE products SET VERSIONED = true");
 
     let sql = format!("SELECT * FROM products AS OF COMMIT '{}'", before.hash);
-    rt.execute_query(&sql)
-        .expect("retroactive AS OF on opted-in table succeeds");
+    rt.exec(&sql);
 }
 
 #[test]
 fn as_of_works_after_opt_in() {
     let rt = rt();
-    rt.execute_query("CREATE TABLE products (id INT, name TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE products (id INT, name TEXT)");
     vcs(&rt).set_versioned("products", true).unwrap();
     vcs(&rt)
         .commit(reddb::application::CreateCommitInput {
@@ -162,12 +134,10 @@ fn as_of_works_after_opt_in() {
                 name: "t".to_string(),
                 email: "t@x".to_string(),
             },
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .unwrap();
 
-    rt.execute_query("SELECT * FROM products AS OF BRANCH 'main'")
-        .expect("opt-in table accepts AS OF");
+    rt.exec("SELECT * FROM products AS OF BRANCH 'main'");
 }

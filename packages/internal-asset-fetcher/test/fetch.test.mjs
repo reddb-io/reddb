@@ -1,9 +1,3 @@
-/**
- * Tests for @reddb-io/internal-asset-fetcher.
- *
- * Run: node test/fetch.test.mjs
- */
-
 import { createServer } from 'node:http'
 
 import { fetchReleaseAsset } from '../src/index.js'
@@ -18,11 +12,6 @@ import {
 } from '../src/download.js'
 import { sha256FromSumsFile } from '../src/index.js'
 
-/**
- * The transport tests drive a local http server. Production downloads are
- * https-only on a GitHub allowlist, so the suite opts into loopback
- * explicitly rather than the policy being loose enough to admit it.
- */
 const LOOPBACK = { allowedHosts: new Set(['127.0.0.1']) }
 
 let passed = 0
@@ -87,10 +76,6 @@ function stopServer(server) {
   return new Promise((resolve) => server.close(() => resolve()))
 }
 
-// -----------------------------------------------------------------------
-// Download policy — the bytes fetched here are written to disk and executed
-// by postinstall, so where they may come from is a security boundary.
-
 await test('downloadFollowingRedirects refuses non-https URLs under the default policy', async () => {
   await assertRejects(
     downloadFollowingRedirects('http://github.com/reddb-io/reddb/releases/download/v1/red'),
@@ -108,8 +93,6 @@ await test('downloadFollowingRedirects refuses hosts outside the allowlist', asy
 })
 
 await test('a redirect off the allowlist is refused mid-chain', async () => {
-  // The allowlist has to be re-checked per hop: a redirect is exactly how an
-  // attacker would leave it after a legitimate first request.
   const { server, url } = await startServer((req, res) => {
     res.writeHead(302, { Location: 'https://attacker.example/evil' })
     res.end()
@@ -139,9 +122,6 @@ await test('sha256FromSumsFile finds the digest for one asset', () => {
 })
 
 await test('fetchReleaseAsset rejects a repo that is not owner/name', async () => {
-  // `repo` comes from REDDB_POSTINSTALL_REPO and is interpolated into the
-  // download URL, so a value carrying a path or authority would redirect the
-  // download somewhere else.
   for (const repo of ['evil.example/x/../..', 'not-a-repo', 'a/b/c', 'https://evil/x']) {
     await assertRejects(
       fetchReleaseAsset({ repo, tag: 'v1.0.0', platform: 'linux', arch: 'x64', binName: 'red' }),
@@ -152,10 +132,6 @@ await test('fetchReleaseAsset rejects a repo that is not owner/name', async () =
 })
 
 console.log('@reddb-io/internal-asset-fetcher tests')
-
-// -----------------------------------------------------------------------
-// composeAssetName — platform/arch mapping
-// -----------------------------------------------------------------------
 
 await test('composeAssetName covers every shipped platform/arch', () => {
   const cases = [
@@ -217,10 +193,6 @@ await test('composeAssetName rejects empty binName', () => {
   )
 })
 
-// -----------------------------------------------------------------------
-// verifySha256
-// -----------------------------------------------------------------------
-
 await test('verifySha256 accepts matching digest', () => {
   const buf = Buffer.from('hello reddb', 'utf8')
   verifySha256(buf, sha256Hex(buf))
@@ -244,10 +216,6 @@ await test('verifySha256 normalises case + whitespace on expected', () => {
   const hex = sha256Hex(buf)
   verifySha256(buf, `  ${hex.toUpperCase()}  `)
 })
-
-// -----------------------------------------------------------------------
-// downloadFollowingRedirects — body, redirects, 404, too-many-redirects
-// -----------------------------------------------------------------------
 
 await test('downloadFollowingRedirects returns 200 body as Buffer', async () => {
   const payload = Buffer.from('binary-bytes-here')
@@ -346,10 +314,6 @@ await test('downloadFollowingRedirects raises TooManyRedirectsError after 5 hops
   }
 })
 
-// -----------------------------------------------------------------------
-// fetchReleaseAsset — input validation
-// -----------------------------------------------------------------------
-
 await test('fetchReleaseAsset validates required fields', async () => {
   await assertRejects(
     fetchReleaseAsset({ tag: 'v1', platform: 'linux', arch: 'x64', binName: 'red' }),
@@ -374,8 +338,6 @@ await test('fetchReleaseAsset validates required fields', async () => {
 })
 
 await test('fetchReleaseAsset surfaces UNSUPPORTED_PLATFORM before any network call', async () => {
-  // No HTTP server stood up — if the function reached the download stage,
-  // this would hang or fail with ECONNREFUSED, not UNSUPPORTED_PLATFORM.
   await assertRejects(
     fetchReleaseAsset({
       repo: 'reddb-io/reddb',

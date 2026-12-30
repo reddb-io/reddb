@@ -1,4 +1,3 @@
-//! A pgoutput stream reads committed native WAL envelopes and uses PostgreSQL text tuples.
 use super::super::protocol::{read_frame, FrontendMessage};
 use super::*;
 use crate::storage::unified::UnifiedStore;
@@ -19,7 +18,6 @@ static START: LazyLock<Regex> = LazyLock::new(|| {
 static OPTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)^\s*([a-z_]+)\s+'((?:[^']|'')*)'\s*").unwrap());
 const PG_EPOCH_MS: u64 = 946_684_800_000;
-// PostgreSQL reserves 0/0 as InvalidXLogRecPtr, including on an empty publisher.
 pub(super) fn wire_lsn(native: u64) -> u64 {
     native.saturating_add(1)
 }
@@ -369,7 +367,6 @@ pub(in crate::wire::postgres) async fn start<S: AsyncRead + AsyncWrite + Unpin>(
         &BackendMessage::CommandComplete("COPY 0".into()),
     )
     .await?;
-    // libpq ends COPY and consumes its result before it reads the result of START_REPLICATION.
     write_frame(
         &mut writer,
         &BackendMessage::CommandComplete("START_REPLICATION".into()),

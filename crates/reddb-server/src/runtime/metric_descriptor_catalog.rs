@@ -1,8 +1,3 @@
-//! Metric descriptor catalog persisted in `red.config`.
-//!
-//! Analytics v0 starts with descriptor state only: CREATE METRIC stores a
-//! catalog record and `red.analytics.metrics` projects it back for reads.
-
 use super::definition_list;
 use crate::api::{RedDBError, RedDBResult};
 use crate::storage::unified::UnifiedStore;
@@ -18,15 +13,6 @@ pub struct MetricDescriptor {
     pub kind: String,
     pub role: String,
     pub created_at_ms: u128,
-    /// Issue #790 — derived metric descriptors.
-    ///
-    /// A descriptor is "derived" when at least one of these fields is set.
-    /// They name the inputs that *would* feed a future execution layer:
-    /// `source` references an `red.analytics.sources` profile,
-    /// `query` is a free-form expression string (opaque at v0),
-    /// `window_ms` is the evaluation window in milliseconds, and
-    /// `time_field` overrides the source's time column. v0 stores them
-    /// verbatim — there is no execution engine yet; see [`read_output_unsupported`].
     pub source: Option<String>,
     pub query: Option<String>,
     pub window_ms: Option<u64>,
@@ -50,20 +36,6 @@ impl DerivedSpec {
     }
 }
 
-/// Build the standard "metric output reads are not yet implemented" error.
-///
-/// Analytics v0 ships descriptor state only — there is no execution engine
-/// that turns a derived metric definition into a value. Callers asking for
-/// the *output* (current value, sample series, etc.) get a structured error
-/// that names the path and explains why, so downstream tooling does not
-/// confuse "not yet built" with "metric does not exist".
-/// Parse `READ METRIC <dotted.path>` into the requested path.
-///
-/// Returns `Ok(None)` for any statement that does not start with
-/// `READ METRIC`, leaving the regular SQL pipeline untouched. Recognising
-/// the form here (rather than in the grammar) keeps the intercept narrow
-/// and avoids polluting the executor planner pipe-patterns just to surface
-/// a structured "not yet implemented" error.
 pub fn parse_read_metric_statement(sql: &str) -> Option<String> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let mut tokens = trimmed.split_whitespace();
@@ -74,8 +46,6 @@ pub fn parse_read_metric_statement(sql: &str) -> Option<String> {
     }
     let path = tokens.next()?.to_string();
     if tokens.next().is_some() {
-        // Reject trailing tokens — keep the surface narrow so users get
-        // a clear "unsupported" error rather than silently dropped args.
         return Some(path + " <trailing>");
     }
     Some(path)
@@ -92,12 +62,7 @@ pub fn read_output_unsupported(path: &str) -> RedDBError {
     ))
 }
 
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
+use crate::auth::now_ms;
 
 pub fn create(
     store: &UnifiedStore,
@@ -137,17 +102,6 @@ pub fn list(store: &UnifiedStore) -> Vec<MetricDescriptor> {
     load(store).unwrap_or_default()
 }
 
-/// Update mutable fields of an existing metric descriptor.
-///
-/// v0 mutability rules:
-/// - `set_role`: mutable. Role is a semantic label (operational/kpi/sli)
-///   that does not change how stored samples are interpreted.
-/// - `attempted_kind`: rejected. Changing kind (counter ⇄ gauge ⇄
-///   histogram, etc.) silently changes the mathematical meaning of any
-///   already-stored or future samples; the safe path is DROP + CREATE.
-/// - `attempted_path`: rejected. Path is the descriptor's identity; an
-///   "in-place" rename would invalidate every consumer that addresses
-///   the metric by dotted path.
 pub fn update(
     store: &UnifiedStore,
     path: &str,

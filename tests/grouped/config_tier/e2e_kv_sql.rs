@@ -1,10 +1,5 @@
-//! `$kv.*` plain (non-encrypted) user KV store — resolver + `SET KV` /
-//! `DELETE KV` DDL + `kv:read` / `kv:write` IAM gates (#1602).
-//!
-//! Sibling to `e2e_secret_sql.rs`: same shape, but the KV store is a
-//! separate flat-map with no vault encryption, so projected values are
-//! returned verbatim (not masked with `***`).
-
+use crate::runtime_ext::as_user;
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -12,7 +7,6 @@ use std::sync::Arc;
 
 use reddb::auth::enforcement_mode::PolicyEnforcementMode;
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::storage::StorageDeployPreset;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -46,13 +40,6 @@ fn open_runtime_with_auth(name: &str) -> (TempDbFile, RedDBRuntime, Arc<AuthStor
     );
     rt.set_auth_store(Arc::clone(&auth));
     (path, rt, auth)
-}
-
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
 }
 
 fn attach_policy_to_user(
@@ -95,30 +82,17 @@ fn attach_policy_to_user(
 fn set_kv_stores_plain_entry_and_dollar_kv_resolves_verbatim() {
     let (_path, rt, auth) = open_runtime_with_auth("kv_sql_set_and_resolve");
 
-    rt.execute_query("CREATE TABLE items (id INT, val TEXT)")
-        .expect("create table");
-    rt.execute_query("INSERT INTO items (id, val) VALUES (1, 'plain-val'), (2, 'other')")
-        .expect("insert rows");
-    rt.execute_query("SET KV acme.key = 'plain-val'")
-        .expect("SET KV should succeed");
-
-    // Stored in the plain KV flat-map, NOT the encrypted vault (#1602).
+    rt.exec("CREATE TABLE items (id INT, val TEXT)");
+    rt.exec("INSERT INTO items (id, val) VALUES (1, 'plain-val'), (2, 'other')");
+    rt.exec("SET KV acme.key = 'plain-val'");
     assert_eq!(auth.plain_kv_get("acme.key").as_deref(), Some("plain-val"));
     assert!(auth.vault_kv_get("acme.key").is_none());
-
-    // Unlike secrets, the projected value is returned verbatim (not `***`).
-    let projected = rt
-        .execute_query("SELECT $kv.acme.key AS kv_value FROM items LIMIT 1")
-        .expect("project kv");
+    let projected = rt.exec("SELECT $kv.acme.key AS kv_value FROM items LIMIT 1");
     assert_eq!(
         projected.result.records[0].get("kv_value"),
         Some(&Value::Text("plain-val".into()))
     );
-
-    // Resolves in filter position too.
-    let filtered = rt
-        .execute_query("SELECT id FROM items WHERE val = $kv.acme.key")
-        .expect("filter by kv");
+    let filtered = rt.exec("SELECT id FROM items WHERE val = $kv.acme.key");
     assert_eq!(filtered.result.records.len(), 1);
     assert_eq!(
         filtered.result.records[0].get("id"),
@@ -130,12 +104,10 @@ fn set_kv_stores_plain_entry_and_dollar_kv_resolves_verbatim() {
 fn delete_kv_removes_entry() {
     let (_path, rt, auth) = open_runtime_with_auth("kv_sql_delete");
 
-    rt.execute_query("SET KV acme.key = 'v'")
-        .expect("SET KV should succeed");
+    rt.exec("SET KV acme.key = 'v'");
     assert_eq!(auth.plain_kv_get("acme.key").as_deref(), Some("v"));
 
-    rt.execute_query("DELETE KV acme.key")
-        .expect("DELETE KV should succeed");
+    rt.exec("DELETE KV acme.key");
     assert!(auth.plain_kv_get("acme.key").is_none());
 }
 
@@ -145,10 +117,8 @@ fn dollar_kv_reference_requires_kv_read_policy_in_policy_only_mode() {
     auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
 
     auth.plain_kv_set("acme.key".to_string(), "match-me".to_string());
-    rt.execute_query("CREATE TABLE items (id INT, val TEXT)")
-        .expect("create table");
-    rt.execute_query("INSERT INTO items (id, val) VALUES (1, 'match-me')")
-        .expect("insert row");
+    rt.exec("CREATE TABLE items (id INT, val TEXT)");
+    rt.exec("INSERT INTO items (id, val) VALUES (1, 'match-me')");
     attach_policy_to_user(
         &auth,
         "alice",
@@ -156,8 +126,6 @@ fn dollar_kv_reference_requires_kv_read_policy_in_policy_only_mode() {
         &["select"],
         &["table:items", "column:items.id", "column:items.val"],
     );
-
-    // Denied reads resolve to NULL — the filter matches nothing, no error.
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT id FROM items WHERE val = $kv.acme.key")
     })

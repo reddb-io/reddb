@@ -1,17 +1,3 @@
-//! Streamable HTTP MCP endpoint (`POST /mcp`, canonical alias `POST /v1/mcp`).
-//!
-//! Exposes the same JSON-RPC 2.0 Model Context Protocol surface as `red mcp`
-//! over HTTP so remote AI agents (RedDB Cloud, Claude, Cursor, custom agent
-//! runners) can connect directly with a standard Bearer token or API key.
-//!
-//! Security boundary: the HTTP router authenticates the caller first and
-//! installs the verified identity into the request context. This route derives
-//! [`McpCapability`] strictly from that verified role (`Admin` -> `Admin`,
-//! `Write` -> `Write`, `Read` -> `ReadOnly`) and defaults unauthenticated
-//! open/dev listeners to `ReadOnly`. The role only decides which tools the
-//! caller sees. Each tool then applies the same permission rules as the
-//! statement or HTTP route that does the same thing.
-
 use std::sync::Arc;
 
 use crate::auth::store::AuthStore;
@@ -28,7 +14,6 @@ use crate::server::route_catalog::{
 use crate::server::routes::common::STANDARD_MIDDLEWARE;
 use crate::server::*;
 
-/// Upper bound on JSON-RPC batch items accepted in a single HTTP `/mcp` POST.
 const MAX_MCP_HTTP_BATCH: usize = 64;
 
 const MCP_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public];
@@ -68,8 +53,6 @@ fn capability_for_http_caller() -> McpCapability {
     }
 }
 
-/// The answer to one JSON-RPC request of an HTTP request that left a
-/// transaction open: nothing it wrote in there was saved.
 fn left_open_error(request: &JsonValue, error: &RedDBError) -> Option<String> {
     let id = request.get("id")?;
     let message = error.to_string();
@@ -119,8 +102,6 @@ fn mcp_rpc(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse>
                     body: response.into_bytes().into(),
                     extra_headers: Vec::new(),
                 }),
-                // JSON-RPC notifications (e.g. `notifications/initialized`) return
-                // 202 Accepted per MCP Streamable HTTP 2025-03-26.
                 None => Some(HttpResponse {
                     status: 202,
                     content_type: "application/json",
@@ -194,7 +175,6 @@ fn mcp_rpc(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RedDBOptions;
     use crate::json::from_str as json_from_str;
     use crate::runtime::RedDBRuntime;
     use std::collections::BTreeMap;
@@ -205,7 +185,7 @@ mod tests {
             require_auth: true,
             ..AuthConfig::default()
         }));
-        let rt = RedDBRuntime::with_options(RedDBOptions::memory_only()).expect("memory runtime");
+        let rt = RedDBRuntime::memory_only().expect("memory runtime");
         let server = RedDBServer::new(rt).with_auth(Arc::clone(&store));
         store.create_user("reader", "pw", Role::Read).unwrap();
         store.create_user("writer", "pw", Role::Write).unwrap();
@@ -234,8 +214,6 @@ mod tests {
     #[test]
     fn http_mcp_enforces_role_capabilities_and_supports_v1_alias() {
         let (server, read_tok, write_tok, admin_tok) = authed_server();
-
-        // Unauthenticated caller gets 401 when auth is required.
         let unauth = post_mcp(
             &server,
             "/mcp",
@@ -243,8 +221,6 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
         );
         assert_eq!(unauth.status, 401);
-
-        // Notification returns 202 Accepted per MCP Streamable HTTP 2025-03-26.
         let notif = post_mcp(
             &server,
             "/v1/mcp",
@@ -252,8 +228,6 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         );
         assert_eq!(notif.status, 202);
-
-        // Initialize negotiates 2025-03-26 when requested.
         let init = post_mcp(
             &server,
             "/v1/mcp",
@@ -266,8 +240,6 @@ mod tests {
             init_json["result"]["protocolVersion"].as_str(),
             Some("2025-03-26")
         );
-
-        // Read role: tools/list omits write/admin tools, SELECT works, DDL is refused.
         let list_read = post_mcp(
             &server,
             "/mcp",
@@ -298,8 +270,6 @@ mod tests {
         );
         assert_eq!(read_ddl.status, 200);
         assert!(String::from_utf8_lossy(&read_ddl.body).contains("\"isError\":true"));
-
-        // Write role: DDL works, vault/admin tools remain hidden & refused.
         let write_ddl = post_mcp(
             &server,
             "/mcp",
@@ -318,8 +288,6 @@ mod tests {
         let list_write_body = String::from_utf8_lossy(&list_write.body);
         assert!(list_write_body.contains("reddb_vcs_branch_create"));
         assert!(!list_write_body.contains("reddb_vault_unseal"));
-
-        // Admin role: full tool catalog visible.
         let list_admin = post_mcp(
             &server,
             "/mcp",
@@ -329,7 +297,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&list_admin.body).contains("reddb_vault_unseal"));
     }
 
-    /// The text of a tool call, `Err` when the tool refused it.
     fn call_tool(
         server: &RedDBServer,
         token: &str,
@@ -398,8 +365,6 @@ mod tests {
         )
         .expect("own tenant");
         call_tool(&server, &root, "reddb_auth_bootstrap", login).expect_err("bootstrap");
-
-        // A platform admin still creates platform users and sees everyone.
         call_tool(&server, &root, "reddb_auth_create_user", user).expect("platform user");
         assert!(store.get_user(None, "ann").is_some());
         call_tool(&server, &root, "reddb_auth_create_api_key", &key("ann")).expect("key");
@@ -501,13 +466,9 @@ mod tests {
 
     #[test]
     fn http_mcp_accept_text_toon_negotiates_toon_rpc_tool_output() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE metrics (id BIGINT PRIMARY KEY, label TEXT, val BIGINT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO metrics (id, label, val) VALUES (1, 'cpu', 42)")
-            .expect("seed");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime.exec("CREATE TABLE metrics (id BIGINT PRIMARY KEY, label TEXT, val BIGINT)");
+        runtime.exec("INSERT INTO metrics (id, label, val) VALUES (1, 'cpu', 42)");
         let server = RedDBServer::new(runtime);
 
         let mut headers = BTreeMap::new();

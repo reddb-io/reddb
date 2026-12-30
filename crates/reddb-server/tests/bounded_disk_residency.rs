@@ -514,8 +514,6 @@ fn prepared_short_wal_boot_does_not_rebuild_unrelated_cold_payloads() {
             store.try_get("rows", EntityId::new(9), 4096).is_err(),
             "large unrelated row requires a larger read allowance"
         );
-        // Intentionally retain the WAL across both opens; no checkpoint/drop
-        // hook may erase replay evidence before publishing its row images.
     }
 }
 
@@ -774,8 +772,6 @@ fn prepared_legacy_positional_keys_keep_a_fallible_scan_fallback() {
         let store =
             UnifiedStore::open_with_config(&path, cold_config()).expect("prepared legacy base");
         let manager = store.get_collection("keys").expect("keys");
-        // The runtime catalog restores the authoritative names after opening
-        // the storage layer. An incomplete key index must never claim absence.
         manager.set_column_schema_if_empty(vec!["key".into(), "value".into()]);
         assert_eq!(
             manager

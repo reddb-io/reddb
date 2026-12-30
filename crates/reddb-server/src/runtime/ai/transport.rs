@@ -1,9 +1,3 @@
-//! Shared async HTTP transport foundation for AI providers.
-//!
-//! The provider modules still own request/response shaping. This module
-//! centralises the outbound HTTP client, retry policy, and contextual
-//! errors so providers can migrate off ad hoc blocking calls incrementally.
-
 use std::fmt;
 #[cfg(not(target_os = "wasi"))]
 use std::io;

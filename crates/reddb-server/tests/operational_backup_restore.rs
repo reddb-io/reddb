@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,15 +97,12 @@ fn populated_single_file_backup_restores_into_an_independent_store() {
         );
     let runtime = RedDBRuntime::with_options(options).expect("source runtime");
     for id in 0..25 {
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO backup_rows (id, name) VALUES ({id}, 'row-{id}')"
-            ))
-            .expect("synthetic row");
+        runtime.exec(&format!(
+            "INSERT INTO backup_rows (id, name) VALUES ({id}, 'row-{id}')"
+        ));
     }
     let expected = runtime
-        .execute_query("SELECT id, name FROM backup_rows ORDER BY id")
-        .expect("source readback")
+        .exec("SELECT id, name FROM backup_rows ORDER BY id")
         .result;
     assert_eq!(expected.len(), 25);
     let backup = runtime.trigger_backup().expect("runtime backup");
@@ -116,8 +116,7 @@ fn populated_single_file_backup_restores_into_an_independent_store() {
     let restored_options = RedDBOptions::persistent(&destination);
     let restored = RedDBRuntime::with_options(restored_options).expect("restored runtime");
     let actual = restored
-        .execute_query("SELECT id, name FROM backup_rows ORDER BY id")
-        .expect("restored readback")
+        .exec("SELECT id, name FROM backup_rows ORDER BY id")
         .result;
     let rows = |result: &reddb_server::storage::query::unified::UnifiedResult| {
         result
@@ -157,24 +156,14 @@ fn concurrent_update_ddl_and_vacuum_leave_a_restorable_backup_cut() {
             remote.join("HEAD.json").to_string_lossy(),
         );
     let runtime = RedDBRuntime::with_options(options).expect("source runtime");
-    runtime
-        .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
-        .expect("deterministic vacuum");
-    runtime
-        .execute_query("CREATE TABLE backup_cut (id INT, generation INT, payload TEXT)")
-        .expect("table");
-    runtime
-        .execute_query("CREATE UNIQUE INDEX backup_cut_id ON backup_cut (id) USING HASH")
-        .expect("hash index");
-    runtime
-        .execute_query("CREATE INDEX backup_cut_generation ON backup_cut (generation) USING BTREE")
-        .expect("btree index");
+    runtime.exec("SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+    runtime.exec("CREATE TABLE backup_cut (id INT, generation INT, payload TEXT)");
+    runtime.exec("CREATE UNIQUE INDEX backup_cut_id ON backup_cut (id) USING HASH");
+    runtime.exec("CREATE INDEX backup_cut_generation ON backup_cut (generation) USING BTREE");
     for id in 0..128 {
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO backup_cut (id,generation,payload) VALUES ({id},1,'baseline-{id}')"
-            ))
-            .expect("baseline row");
+        runtime.exec(&format!(
+            "INSERT INTO backup_cut (id,generation,payload) VALUES ({id},1,'baseline-{id}')"
+        ));
     }
 
     std::thread::scope(|scope| {
@@ -205,26 +194,18 @@ fn concurrent_update_ddl_and_vacuum_leave_a_restorable_backup_cut() {
         .expect("concurrent backup must remain restorable");
     let restored = RedDBRuntime::with_options(RedDBOptions::persistent(&destination))
         .expect("restored runtime");
-    let rows = restored
-        .execute_query("SELECT id, generation FROM backup_cut ORDER BY id")
-        .expect("restored rows");
+    let rows = restored.exec("SELECT id, generation FROM backup_cut ORDER BY id");
     assert_eq!(rows.result.records.len(), 128);
     assert!(rows
         .result
         .records
         .iter()
         .all(|row| { row.get("generation") == Some(&reddb_types::Value::Integer(1)) }));
-    let hash = restored
-        .execute_query("SELECT id FROM backup_cut WHERE id = 64")
-        .expect("cold restored HASH lookup");
+    let hash = restored.exec("SELECT id FROM backup_cut WHERE id = 64");
     assert_eq!(hash.result.records.len(), 1);
-    let btree = restored
-        .execute_query("SELECT id FROM backup_cut WHERE generation = 1 ORDER BY id")
-        .expect("cold restored BTREE lookup");
+    let btree = restored.exec("SELECT id FROM backup_cut WHERE generation = 1 ORDER BY id");
     assert_eq!(btree.result.records.len(), 128);
-    let described = restored
-        .execute_query("DESCRIBE backup_cut")
-        .expect("restored schema");
+    let described = restored.exec("DESCRIBE backup_cut");
     assert!(described
         .result
         .records
@@ -248,9 +229,7 @@ fn operational_backup_refuses_an_unrestorable_main_file_snapshot() {
     options.storage_profile.packaging =
         reddb_server::storage::StoragePackaging::OperationalDirectory;
     let runtime = RedDBRuntime::with_options(options).expect("operational source runtime");
-    runtime
-        .execute_query("INSERT INTO backup_rows (id, name) VALUES (1, 'preserved')")
-        .unwrap();
+    runtime.exec("INSERT INTO backup_rows (id, name) VALUES (1, 'preserved')");
     assert!(!source
         .with_extension("rdb.ops")
         .join("collections")
@@ -270,8 +249,7 @@ fn operational_backup_refuses_an_unrestorable_main_file_snapshot() {
     assert!(status.last_backup.is_none());
     assert_eq!(
         runtime
-            .execute_query("SELECT id, name FROM backup_rows")
-            .unwrap()
+            .exec("SELECT id, name FROM backup_rows")
             .result
             .len(),
         1
@@ -297,14 +275,8 @@ fn embedded_options_do_not_allow_incomplete_backup_of_an_existing_paged_store() 
         .with_metadata("red.config.backup.snapshot_prefix", &snapshots);
     let runtime = RedDBRuntime::with_options(options).expect("legacy runtime");
     assert!(runtime.db().is_paged(), "actual file format is paged");
-    runtime
-        .execute_query("CREATE DOCUMENT backup_contract_probe")
-        .expect("durable document definition");
-    runtime
-        .execute_query(
-            "INSERT INTO backup_contract_probe DOCUMENT VALUES ({\"name\":\"preserved\"})",
-        )
-        .expect("source document");
+    runtime.exec("CREATE DOCUMENT backup_contract_probe");
+    runtime.exec("INSERT INTO backup_contract_probe DOCUMENT VALUES ({\"name\":\"preserved\"})");
 
     let error = runtime
         .trigger_backup()
@@ -329,8 +301,7 @@ fn embedded_options_do_not_allow_incomplete_backup_of_an_existing_paged_store() 
     );
     assert_eq!(
         runtime
-            .execute_query("SELECT name FROM backup_contract_probe")
-            .expect("source readback")
+            .exec("SELECT name FROM backup_contract_probe")
             .result
             .len(),
         1
@@ -359,12 +330,10 @@ fn a_primary_restores_to_a_time_between_two_backups() {
             remote.join("HEAD.json").to_string_lossy(),
         );
     let primary = RedDBRuntime::with_options(options).expect("primary");
-    // A database of an older version has this, and its log went to another folder.
     primary.db().store().set_config_tree(
         "wal",
         &reddb_server::json!({ "archive": reddb_server::json!({ "prefix": "wal/" }) }),
     );
-    // Changes and backups must not share a millisecond with the chosen times.
     let now = || {
         let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
         wait();
@@ -374,11 +343,10 @@ fn a_primary_restores_to_a_time_between_two_backups() {
         wait();
         now.as_millis() as u64
     };
-    let run = |sql: &str| primary.execute_query(sql).expect("write");
+    let run = |sql: &str| primary.exec(sql);
     run("CREATE TABLE orders (id INTEGER, note TEXT)");
     run("CREATE TABLE numbers (id SERIAL PRIMARY KEY, note TEXT)");
     let mut times = Vec::new();
-    // Three backups with two inserts each, and one time after every insert.
     for id in 1..=6 {
         run(&format!(
             "INSERT INTO orders (id, note) VALUES ({id}, 'order {id}')"
@@ -389,7 +357,6 @@ fn a_primary_restores_to_a_time_between_two_backups() {
             assert!(primary.trigger_backup().expect("backup").uploaded);
         }
     }
-    // The first backup was made after the second insert.
     for (time, last) in times.into_iter().filter(|(_, id)| *id > 2) {
         let path = folder(&format!("restored-{last}")).join("data.rdb");
         PointInTimeRecovery::new(backend.clone(), &snapshots, &wal)
@@ -398,8 +365,7 @@ fn a_primary_restores_to_a_time_between_two_backups() {
         let restored =
             RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("restored");
         let found = restored
-            .execute_query("SELECT id, note FROM orders ORDER BY id")
-            .expect("read")
+            .exec("SELECT id, note FROM orders ORDER BY id")
             .result
             .records
             .iter()
@@ -414,20 +380,15 @@ fn a_primary_restores_to_a_time_between_two_backups() {
             })
             .collect::<Vec<_>>();
         assert_eq!(found, expected, "restored to order {last}");
-        // `SERIAL` goes on after the last number that was restored.
-        restored
-            .execute_query("INSERT INTO numbers (note) VALUES ('after')")
-            .expect("the number is new");
+        restored.exec("INSERT INTO numbers (note) VALUES ('after')");
         let found = restored
-            .execute_query("SELECT id FROM numbers WHERE note = 'after'")
-            .expect("read")
+            .exec("SELECT id FROM numbers WHERE note = 'after'")
             .result;
         let expected = reddb_types::Value::Integer(last + 1);
         assert_eq!(found.records[0].get("id"), Some(&expected));
     }
 }
 
-/// The notes of the restored orders, and the warning.
 fn restored_orders(
     recovery: &PointInTimeRecovery,
     time: u64,
@@ -435,11 +396,7 @@ fn restored_orders(
 ) -> Result<(usize, Option<String>), BackendError> {
     let report = recovery.restore_to(time, path)?;
     let restored = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("restored");
-    let rows = restored
-        .execute_query("SELECT id FROM orders")
-        .expect("read")
-        .result
-        .len();
+    let rows = restored.exec("SELECT id FROM orders").result.len();
     Ok((rows, report.warning))
 }
 
@@ -464,19 +421,14 @@ fn backup_options(source: &Path, remote: &Path, replication: ReplicationConfig) 
         )
 }
 
-/// Three backups with one more order each. Returns a time between the last two.
 fn three_backups(source: &Path, remote: &Path, replication: ReplicationConfig) -> u64 {
     let options = backup_options(source, remote, replication);
     let server = RedDBRuntime::with_options(options).expect("server");
     let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
     let mut between = 0;
-    server
-        .execute_query("CREATE TABLE orders (id INTEGER)")
-        .expect("table");
+    server.exec("CREATE TABLE orders (id INTEGER)");
     for id in 1..=3 {
-        server
-            .execute_query(&format!("INSERT INTO orders (id) VALUES ({id})"))
-            .expect("order");
+        server.exec(&format!("INSERT INTO orders (id) VALUES ({id})"));
         if id == 3 {
             wait();
             between = std::time::SystemTime::now()
@@ -491,7 +443,6 @@ fn three_backups(source: &Path, remote: &Path, replication: ReplicationConfig) -
     between
 }
 
-/// Removes the newest file of a backup folder and its description.
 fn remove_newest(folder: &Path, is_wanted: fn(&str) -> bool, order: fn(&str) -> u64) {
     let newest = std::fs::read_dir(folder)
         .expect("backup folder")
@@ -539,7 +490,6 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
         .allow_incomplete(allow);
         let path = folder(name).join("data.rdb");
         let result = restored_orders(&recovery, time, &path);
-        // A refused restore must not touch the database that is there.
         assert_eq!(path.exists(), result.is_ok(), "{name}");
         result
     };
@@ -560,13 +510,11 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
         restore(&remote, 0, "newest", false).expect("newest"),
         (3, None)
     );
-    // The change that made this time complete is the last one, so the log ends there.
     assert_eq!(
         restore(&remote, between, "between", false).expect("between"),
         (3, None)
     );
     remove_newest_snapshot(&remote);
-    // The log still has everything.
     assert_eq!(
         restore(&remote, 0, "from-the-log", false).expect("from the log"),
         (3, None)
@@ -587,7 +535,6 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
         restore(&remote, between, "allowed-2", true),
         "allowed, time",
     );
-    // An old backup, or one whose description is lost.
     std::fs::remove_file(remote.join("HEAD.json")).expect("remove the description");
     let (rows, warning) = restore(&remote, 0, "unknown", false).expect("no description");
     assert_eq!(rows, 2);
@@ -602,17 +549,11 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
     let (rows, warning) = restore(&remote, between, "single-2", false).expect("single, time");
     assert_eq!(rows, 2);
     assert!(warning.expect("warning").contains("nobody can say"));
-    // A server with an empty folder restores itself.
     let start = |name: &str| {
         let folder = folder(name);
         let options = backup_options(&folder, &remote, ReplicationConfig::standalone());
-        let started = RedDBRuntime::with_options(options).map(|server| {
-            server
-                .execute_query("SELECT id FROM orders")
-                .expect("read")
-                .result
-                .len()
-        });
+        let started = RedDBRuntime::with_options(options)
+            .map(|server| server.exec("SELECT id FROM orders").result.len());
         assert_eq!(folder.join("data.rdb").exists(), started.is_ok(), "{name}");
         started.map_err(|error| error.to_string())
     };
@@ -632,8 +573,6 @@ fn a_restore_without_a_part_of_the_backup_is_refused() {
     assert!(error.contains("is missing"), "{error}");
 }
 
-/// A server that starts with an empty folder takes the newest state: the newest
-/// backup with its log, or the file of the last checkpoint.
 #[test]
 fn an_empty_folder_gets_the_newest_state() {
     for (kind, replication) in [
@@ -654,25 +593,15 @@ fn an_empty_folder_gets_the_newest_state() {
         };
         let orders = |name: &str| {
             open(name)
-                .map(|server| {
-                    server
-                        .execute_query("SELECT id FROM orders")
-                        .expect("read")
-                        .result
-                        .len()
-                })
+                .map(|server| server.exec("SELECT id FROM orders").result.len())
                 .map_err(|error| error.to_string())
         };
         let add = |server: &RedDBRuntime, id: u32| {
-            server
-                .execute_query(&format!("INSERT INTO orders (id) VALUES ({id})"))
-                .expect("order");
+            server.exec(&format!("INSERT INTO orders (id) VALUES ({id})"));
         };
 
         let server = open("source").expect("server");
-        server
-            .execute_query("CREATE TABLE orders (id INTEGER)")
-            .expect("table");
+        server.exec("CREATE TABLE orders (id INTEGER)");
         add(&server, 1);
         assert!(server.trigger_backup().expect("first backup").uploaded);
         add(&server, 2);
@@ -693,8 +622,6 @@ fn an_empty_folder_gets_the_newest_state() {
         assert_eq!(orders("after-second-checkpoint"), Ok(4), "{kind}");
         drop(server);
         let newest_copy = std::fs::read(&last_copy).expect("last copy");
-
-        // Another database wrote to the same place.
         let other = folder("other-remote");
         let options = backup_options(&folder("other"), &other, replication.clone());
         let server = RedDBRuntime::with_options(options).expect("other server");
@@ -712,7 +639,6 @@ fn an_empty_folder_gets_the_newest_state() {
         assert!(!folder("another-database").join("data.rdb").exists());
 
         if kind == "primary" {
-            // The first backup and the log go up to the third order.
             remove_newest_snapshot(&remote);
             std::fs::write(&last_copy, &old_copy).expect("older copy");
             assert_eq!(orders("log-and-older-copy"), Ok(3));

@@ -1,4 +1,3 @@
-//! Canonical read-plan sequencing, errors and bounds in native and WASM.
 use reddb_engine::query::{
     logical_plan::CanonicalLogicalNode,
     runtime::table_plan::{execute_table_plan_with_host, table_scan_cap, TablePlanHost},

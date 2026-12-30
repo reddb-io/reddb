@@ -1,13 +1,8 @@
 use super::*;
 
-// Bound expansion before the physical decoder allocates a TOAST value.
-// Encrypted Vault values do not expand; this budget covers compressed row text.
 const VAULT_IMPORT_EXPANSION_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 impl UnifiedStore {
-    /// Validate external Vault records before using the trusted physical decoder.
-    /// Counts and lengths are bounded by the payload, and nested values use the
-    /// same depth limit as query literals. This does not change the storage format.
     pub(crate) fn deserialize_vault_entity_record(
         data: &[u8],
         format_version: u32,
@@ -138,8 +133,6 @@ impl<'a> VaultImportReader<'a> {
 
     fn validate_entity(&mut self, format_version: u32) -> Result<(), StoreError> {
         self.variable(64)?;
-        // Paged RER2 rows may intern the table name and the column names
-        // independently. Match the entity codec and bound each expansion.
         match self.byte()? {
             0 => self.bytes_variable()?,
             6 => self.reference_name()?,
@@ -159,8 +152,8 @@ impl<'a> VaultImportReader<'a> {
             }
             self.validate_value(0)?;
         }
-        self.variable(64)?; // created_at
-        self.variable(64)?; // updated_at
+        self.variable(64)?;
+        self.variable(64)?;
         let embedding_count = self.count_variable()?;
         for _ in 0..embedding_count {
             self.bytes_variable()?;
@@ -182,25 +175,22 @@ impl<'a> VaultImportReader<'a> {
                 self.variable(64)?;
             }
         }
-        self.variable(64)?; // sequence_id
+        self.variable(64)?;
         if format_version >= STORE_VERSION_V8 && self.byte()? != 0 {
             self.variable(64)?;
         }
         if format_version >= STORE_VERSION_V9 {
-            self.variable(64)?; // xmin
-            self.variable(64)?; // xmax
+            self.variable(64)?;
+            self.variable(64)?;
         }
         if format_version >= reddb_file::STORE_VERSION_V14 {
-            // A versioned dump must carry the provenance flag even when
-            // the row does not belong to a branch. The entity decoder
-            // checks the ordering and validity of the deletion stamps.
             match self.byte()? {
                 0 => {}
                 1 => {
-                    self.variable(64)?; // origin
+                    self.variable(64)?;
                     for _ in 0..self.count_variable()? {
-                        self.variable(64)?; // epoch
-                        self.variable(64)?; // xid
+                        self.variable(64)?;
+                        self.variable(64)?;
                     }
                 }
                 _ => return Err(vault_import_error("invalid branch provenance flag")),

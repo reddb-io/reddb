@@ -1,22 +1,5 @@
-//! 3-way JSON merge used by `VCS.merge`, `cherry_pick`, and `revert`.
-//!
-//! Given `base` (LCA), `ours` (current HEAD content), and `theirs` (commit
-//! being merged in), produces either a cleanly merged value or a list of
-//! conflicting paths. Pure data logic, no storage dependencies — unit
-//! testable in isolation.
-//!
-//! Semantics per node:
-//! - equal on both sides             → take it
-//! - one side equals base            → take the other
-//! - both objects                    → recurse per key union
-//! - both arrays                     → length-aware element merge
-//! - primitives diverge both ways    → conflict
-//! - type mismatch across sides      → conflict
-
 use crate::json::{Map, Value};
 
-/// Dot-path into a JSON value, with `[idx]` for array indices.
-/// Example: `user.roles[2].name`. Used to report conflict locations.
 pub type JsonPath = String;
 
 #[derive(Debug, Clone)]
@@ -29,8 +12,6 @@ pub struct MergeConflict {
 
 #[derive(Debug, Clone)]
 pub struct MergeResult {
-    /// Best-effort merged value. Conflicting positions fall back to
-    /// `ours` so callers can still persist a coherent document.
     pub merged: Value,
     pub conflicts: Vec<MergeConflict>,
 }
@@ -41,7 +22,6 @@ impl MergeResult {
     }
 }
 
-/// Run a 3-way merge. Returns merged value + conflict list.
 pub fn three_way_merge(base: &Value, ours: &Value, theirs: &Value) -> MergeResult {
     let mut conflicts = Vec::new();
     let merged = merge_at(base, ours, theirs, "", &mut conflicts);
@@ -129,22 +109,19 @@ fn merge_objects(
         } else {
             format!("{path}.{k}")
         };
-
-        // Both sides deleted (absent + base had it).
         let ours_deleted = !ours.contains_key(k) && base.contains_key(k);
         let theirs_deleted = !theirs.contains_key(k) && base.contains_key(k);
 
         if ours_deleted && theirs_deleted {
-            continue; // both removed — honour the removal
+            continue;
         }
         if ours_deleted && t == b {
-            continue; // we removed, they left untouched
+            continue;
         }
         if theirs_deleted && o == b {
-            continue; // they removed, we left untouched
+            continue;
         }
         if ours_deleted && t != b {
-            // we removed, they modified — conflict
             conflicts.push(MergeConflict {
                 path: child_path,
                 base: b.clone(),
@@ -155,7 +132,6 @@ fn merge_objects(
             continue;
         }
         if theirs_deleted && o != b {
-            // they removed, we modified — conflict, keep ours
             conflicts.push(MergeConflict {
                 path: child_path,
                 base: b.clone(),
@@ -173,9 +149,6 @@ fn merge_objects(
     Value::Object(out)
 }
 
-/// Array merge: length-aware. If lengths match, element-wise recursive.
-/// If they differ, the side that extended the array from base wins;
-/// if both extended differently, whole-array conflict.
 fn merge_arrays(
     base: &[Value],
     ours: &[Value],
@@ -183,12 +156,10 @@ fn merge_arrays(
     path: &str,
     conflicts: &mut Vec<MergeConflict>,
 ) -> Value {
-    // Fast path: exactly one side changed length vs base.
     let ours_same_len = ours.len() == base.len();
     let theirs_same_len = theirs.len() == base.len();
 
     if ours_same_len && theirs_same_len {
-        // Both kept the length — element-wise 3-way.
         let mut out = Vec::with_capacity(ours.len());
         for i in 0..ours.len() {
             let child = format!("{path}[{i}]");
@@ -198,15 +169,11 @@ fn merge_arrays(
     }
 
     if theirs_same_len && !ours_same_len {
-        // Only we changed length — take ours.
         return Value::Array(ours.to_vec());
     }
     if ours_same_len && !theirs_same_len {
-        // Only they changed length — take theirs.
         return Value::Array(theirs.to_vec());
     }
-
-    // Both changed length differently — whole-array conflict, keep ours.
     conflicts.push(MergeConflict {
         path: path.to_string(),
         base: Value::Array(base.to_vec()),

@@ -55,13 +55,9 @@ fn layout_presets_expand_to_deterministic_toggles() {
         (
             StorageLayout::Standard,
             LayoutToggles {
-                dedicated_wal_dir: false,
                 dedicated_index_dir: true,
-                dedicated_cache_dir: false,
                 dedicated_snapshot_dir: true,
-                dedicated_blob_dir: false,
-                dedicated_temp_dir: false,
-                dedicated_metrics_dir: false,
+                ..Default::default()
             },
         ),
         (
@@ -72,8 +68,7 @@ fn layout_presets_expand_to_deterministic_toggles() {
                 dedicated_cache_dir: true,
                 dedicated_snapshot_dir: true,
                 dedicated_blob_dir: true,
-                dedicated_temp_dir: false,
-                dedicated_metrics_dir: false,
+                ..Default::default()
             },
         ),
         (
@@ -102,22 +97,18 @@ fn overrides_apply_after_preset_expansion() {
         dedicated_index_dir: Some(false),
         dedicated_cache_dir: Some(true),
         dedicated_snapshot_dir: Some(false),
-        dedicated_blob_dir: None,
         dedicated_temp_dir: Some(true),
-        dedicated_metrics_dir: None,
         logs: LogRoutingOverrides::default(),
+        ..Default::default()
     };
 
     assert_eq!(
         StorageLayout::Standard.expand(&overrides),
         LayoutToggles {
             dedicated_wal_dir: true,
-            dedicated_index_dir: false,
             dedicated_cache_dir: true,
-            dedicated_snapshot_dir: false,
-            dedicated_blob_dir: false,
             dedicated_temp_dir: true,
-            dedicated_metrics_dir: false,
+            ..Default::default()
         }
     );
 }

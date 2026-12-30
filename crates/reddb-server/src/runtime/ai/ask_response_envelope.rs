@@ -1,91 +1,29 @@
-//! `AskResponseEnvelope` — pure serializer for the canonical
-//! non-streaming ASK JSON response (issue #406, PRD #391).
-//!
-//! Deep module: no I/O, no transport, no clock. Owns the on-wire JSON
-//! shape that the embedded stdio JSON-RPC `query` method returns, and
-//! that gRPC (#407), Postgres-wire (#408), and MCP non-stream (#409)
-//! all embed verbatim. Pinning the shape here means a future transport
-//! slice cannot accidentally drop `citations`, rename `cache_hit`, or
-//! re-shape `validation` without the tests in this file failing first.
-//!
-//! ## Why a separate module
-//!
-//! ASK has six new fields the legacy bucketed response did not carry
-//! (`answer`, `sources_flat`, `citations`, `validation`, `cache_hit`,
-//! `cost_usd`). The acceptance criteria for #406 require every one
-//! present in the JSON-RPC response. That's a "field-presence" bug
-//! surface — easy to forget one when the wiring slice lands and hard
-//! to notice in review. Building the JSON in a tested deep module
-//! keeps the wiring slice focused on "where do I write these bytes"
-//! and the contract here on "are the bytes right".
-//!
-//! ## Shape pinned by tests
-//!
-//! Top-level keys (alphabetised by the `BTreeMap`-backed encoder):
-//!
-//! - `answer` — full answer text with inline `[^N]` markers.
-//! - `cache_hit` — bool.
-//! - `citations` — `[{marker, urn}]`, sorted by marker ascending.
-//! - `completion_tokens` — number.
-//! - `cost_usd` — number.
-//! - `exploratory_queries` — bounded SQL queries used during investigation.
-//! - `final_query` / `final_query_params` — terminal validation query.
-//! - `mode` — `"strict"` or `"lenient"`, the *effective* mode after
-//!   provider-capability fallback (#396) — mirrors the audit row #402.
-//! - `model` — string.
-//! - `prompt_tokens` — number.
-//! - `provider` — string.
-//! - `reasoning` — bounded planner summary and auditable tool steps; never raw
-//!   hidden chain-of-thought.
-//! - `retry_count` — number (0 or 1 per #395's one-retry budget).
-//! - `sources_flat` — `[{payload, urn}]`, post-RRF (#398) order
-//!   preserved verbatim so the client can map `[^N]` → `sources_flat[N-1]`.
-//! - `validation` — `{errors, ok, warnings}`. Errors and warnings are
-//!   `[{detail, kind}]` to match the shapes audit_record_builder (#402)
-//!   and sse_frame_encoder (#405) already pin.
-//!
-//! Determinism = seed (#400) is *not* in the response. It's recorded
-//! in the audit row, not surfaced to the caller — leaking the seed
-//! would let a hostile caller replay deterministic answers.
-
 use crate::serde_json::{Map, Value};
 
-/// One row from `sources_flat`. `urn` is the engine entity URN,
-/// `payload` is the column-policy-redacted JSON serialised as a
-/// string so the envelope JSON stays flat (the client re-parses if
-/// it wants structure — matches the SSE `sources` frame shape #405).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceRow {
     pub urn: String,
     pub payload: String,
 }
 
-/// One citation: `[^N]` in the answer ↔ `sources_flat[N-1]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Citation {
     pub marker: u32,
     pub urn: String,
 }
 
-/// One validation warning. Same shape as the SSE terminal frame so
-/// HTTP clients can share parsing code across streaming and non-
-/// streaming paths.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidationWarning {
     pub kind: String,
     pub detail: String,
 }
 
-/// One validation error. Same shape as warnings; `kind` is one of
-/// `"malformed"` / `"out_of_range"` per #395's `ValidationErrorKind`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidationError {
     pub kind: String,
     pub detail: String,
 }
 
-/// Validation block. `ok = false` with non-empty `errors` corresponds
-/// to the HTTP 422 path on retry exhaustion (#395).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Validation {
     pub ok: bool,
@@ -93,9 +31,6 @@ pub struct Validation {
     pub errors: Vec<ValidationError>,
 }
 
-/// Effective mode actually applied — *after* provider-capability
-/// fallback (#396). The originally-requested mode is recorded in the
-/// audit row, not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Strict,
@@ -111,14 +46,9 @@ impl Mode {
     }
 }
 
-/// Internal result a non-streaming ASK call produces — input to
-/// [`build`]. The wiring slice (deferred) constructs this from
-/// `execute_ask`'s outputs.
 #[derive(Debug, Clone)]
 pub struct AskResult {
     pub answer: String,
-    /// Bounded planner trace intended for callers. This is a structured
-    /// summary, not hidden model chain-of-thought.
     pub reasoning: Value,
     pub exploratory_queries: Value,
     pub final_query: Option<String>,
@@ -163,13 +93,6 @@ impl Default for AskResult {
     }
 }
 
-/// Serialise an [`AskResult`] to its canonical JSON envelope.
-///
-/// Output is a `Value::Object` ready to drop into a JSON-RPC `result`
-/// field, a gRPC message, or a Postgres-wire single-row result set.
-/// Re-running on byte-equal input is byte-equal output (pinned by
-/// `build_is_deterministic_across_calls`) — required by the ASK
-/// determinism contract (#400).
 pub fn build(result: &AskResult) -> Value {
     let mut m = Map::new();
     m.insert("answer".into(), Value::String(result.answer.clone()));
@@ -216,9 +139,6 @@ pub fn build(result: &AskResult) -> Value {
 }
 
 fn citations_value(cites: &[Citation]) -> Value {
-    // Marker order is the contract — `[^1]` must come before `[^2]`
-    // in the array so the index aligns with the marker. Pinned by
-    // `citations_are_sorted_by_marker_ascending`.
     let mut sorted: Vec<Citation> = cites.to_vec();
     sorted.sort_by_key(|c| c.marker);
     Value::Array(
@@ -417,8 +337,6 @@ mod tests {
 
     #[test]
     fn sources_flat_preserves_input_order() {
-        // Post-RRF order is the contract — `[^N]` indexes into this
-        // array, so reordering would silently break grounding.
         let mut r = fixture();
         r.sources_flat = vec![
             SourceRow {
@@ -514,9 +432,6 @@ mod tests {
 
     #[test]
     fn usage_fields_flat_at_top_level() {
-        // Matches the audit row shape (#402) and SSE audit frame
-        // (#405). Nested `usage: {...}` would force every transport
-        // and SDK to re-shape.
         let v = build(&fixture());
         assert_eq!(v.get("prompt_tokens").and_then(|x| x.as_u64()), Some(123));
         assert_eq!(
@@ -536,8 +451,6 @@ mod tests {
 
     #[test]
     fn retry_count_zero_and_one_both_round_trip() {
-        // #395 caps retries at one — pinning both endpoints guards
-        // against an off-by-one if the budget ever changes.
         let mut r = fixture();
         r.retry_count = 0;
         assert_eq!(
@@ -553,9 +466,6 @@ mod tests {
 
     #[test]
     fn does_not_expose_seed_or_temperature() {
-        // Determinism inputs (#400) are recorded in the audit row,
-        // not surfaced to the caller. Leaking the seed would let a
-        // hostile caller replay deterministic answers.
         let v = build(&fixture());
         let obj = v.as_object().unwrap();
         assert!(!obj.contains_key("seed"));
@@ -564,9 +474,6 @@ mod tests {
 
     #[test]
     fn empty_sources_and_citations_are_arrays_not_null() {
-        // Empty arrays are well-formed (`STRICT OFF` on a refusal can
-        // produce no citations). Missing keys would break a downstream
-        // `.length` access.
         let mut r = fixture();
         r.sources_flat = vec![];
         r.citations = vec![];
@@ -612,9 +519,6 @@ mod tests {
 
     #[test]
     fn top_level_key_order_is_alphabetical() {
-        // Pinned because clients on weak parsers (e.g. some PG-wire
-        // bindings doing string slicing) have been known to depend on
-        // it. BTreeMap-backed encoder gives it for free.
         let bytes = build(&fixture()).to_string_compact();
         let answer_pos = bytes.find("\"answer\"").unwrap();
         let cache_pos = bytes.find("\"cache_hit\"").unwrap();
@@ -627,11 +531,6 @@ mod tests {
 
     #[test]
     fn citation_with_same_marker_is_stable_under_sort() {
-        // Defensive: if two citations share a marker (malformed input
-        // from the validator path), the sort must be stable so the
-        // input order is preserved. Pinned because a different sort
-        // strategy (unstable + tie on marker) would non-determinise
-        // the response and break #400.
         let mut r = fixture();
         r.citations = vec![
             Citation {

@@ -90,8 +90,6 @@ pub fn cleanup_rebootstrap_artifacts(data_path: impl AsRef<Path>) {
     let _ = fs::remove_file(previous_path);
 }
 
-/// The version of a copy that only a newer release can read. `first_piece` is the
-/// start of the primary's native dump.
 pub fn version_of_newer_copy(first_piece: &[u8]) -> Option<u32> {
     use crate::native_store::{
         decode_native_store_header, native_store_magic_matches, STORE_VERSION_CURRENT,
@@ -104,10 +102,8 @@ pub fn version_of_newer_copy(first_piece: &[u8]) -> Option<u32> {
     .then_some(version)
 }
 
-/// Free the space of a copy that the replica cannot use. Its own database stays.
 pub fn discard_unusable_rebootstrap_copy(data_path: impl AsRef<Path>) {
     let data_path = data_path.as_ref();
-    // The marker first: a start fails when it names a copy that is not there.
     if remove_file_if_exists(&crate::layout::rebootstrap_ready_marker_path(data_path)).is_ok() {
         let _ = fs::remove_file(crate::layout::rebootstrap_pending_path(data_path));
         let _ = fs::remove_dir_all(crate::layout::rebootstrap_staging_root(data_path));
@@ -121,9 +117,6 @@ pub fn discard_ready_rebootstrap_marker(data_path: impl AsRef<Path>) -> RdbFileR
     Ok(())
 }
 
-/// Put the pending copy in the place of the active database. The replaced
-/// database and its logs stay at the previous path. After an error in the move,
-/// the active database is back at its own path.
 pub fn promote_rebootstrap_pending_database(data_path: impl AsRef<Path>) -> RdbFileResult<()> {
     let data_path = data_path.as_ref();
     let pending_path = crate::layout::rebootstrap_pending_path(data_path);
@@ -149,8 +142,6 @@ pub fn promote_rebootstrap_pending_database(data_path: impl AsRef<Path>) -> RdbF
     Ok(())
 }
 
-/// Undo [`promote_rebootstrap_pending_database`] when the new copy cannot be
-/// opened: delete the copy and put the previous database back.
 pub fn undo_rebootstrap_promotion(data_path: impl AsRef<Path>) -> RdbFileResult<()> {
     let data_path = data_path.as_ref();
     let previous_path = crate::layout::rebootstrap_previous_path(data_path);
@@ -159,7 +150,6 @@ pub fn undo_rebootstrap_promotion(data_path: impl AsRef<Path>) -> RdbFileResult<
             "there is no previous database to put back".into(),
         ));
     }
-    // The logs of the copy must never be replayed into the previous database.
     for log in unified_wal_lanes(data_path) {
         remove_file_if_exists(&log)?;
     }
@@ -167,8 +157,6 @@ pub fn undo_rebootstrap_promotion(data_path: impl AsRef<Path>) -> RdbFileResult<
     put_previous_database_back(data_path, &previous_path)
 }
 
-/// Every log of a database. A log that stays behind is replayed into the
-/// database that takes its path.
 fn unified_wal_lanes(data_path: &Path) -> impl Iterator<Item = PathBuf> {
     let primary = crate::layout::unified_wal_path(data_path);
     (0..crate::layout::MAX_WAL_LANES)
@@ -385,7 +373,6 @@ mod tests {
         for readable in 1..=FOREIGN_KEY_SNAPSHOT_VERSION {
             assert_eq!(version_of(readable), None);
         }
-        // Damaged copies are fetched again.
         assert_eq!(version_of_newer_copy(b"RDST"), None);
         assert_eq!(version_of_newer_copy(&[0xff; 64]), None);
     }
@@ -436,8 +423,6 @@ mod tests {
         promote_rebootstrap_pending_database(&data_path).expect("promote");
         assert_eq!(fs::read(&data_path).expect("read copy"), b"new");
         assert!(unified_wal_lanes(&data_path).all(|log| !log.exists()));
-
-        // The copy wrote more logs than the old database has.
         for log in unified_wal_lanes(&data_path).take(3) {
             fs::write(log, b"log of the copy").expect("write log of the copy");
         }

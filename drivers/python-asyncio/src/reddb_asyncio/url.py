@@ -42,8 +42,6 @@ __all__ = [
     "default_port_for",
 ]
 
-
-# Default ports — keep aligned with drivers/js/src/url.js.
 _DEFAULT_PORTS: dict[str, int] = {
     "red": 5050,
     "reds": 5050,
@@ -52,10 +50,8 @@ _DEFAULT_PORTS: dict[str, int] = {
     "https": 55555,
 }
 
-
 def default_port_for(kind: str) -> int:
     return _DEFAULT_PORTS.get(kind, 5050)
-
 
 @dataclass
 class ParsedUri:
@@ -93,11 +89,9 @@ class ParsedUri:
     params: dict[str, str] = field(default_factory=dict)
     original_uri: str = ""
 
-
 def _flatten_qs(qs: dict[str, list[str]]) -> dict[str, str]:
     """`urllib.parse.parse_qs` returns lists; we only ever take the first."""
     return {k: v[0] for k, v in qs.items() if v}
-
 
 def parse_uri(uri: str) -> ParsedUri:
     """Parse a connection URI into a :class:`ParsedUri`.
@@ -110,7 +104,6 @@ def parse_uri(uri: str) -> ParsedUri:
     if not isinstance(uri, str) or not uri:
         raise InvalidUri("connection URI must be a non-empty string")
 
-    # Embedded shortcuts that ``urllib`` cannot represent cleanly.
     if uri in (
         "memory:", "memory://", "tmp:", "tmp://", "red:", "red:/", "red://",
         "red://memory", "red://memory/", "red://:memory", "red://:memory:",
@@ -119,7 +112,6 @@ def parse_uri(uri: str) -> ParsedUri:
     if uri.startswith("red:///"):
         return ParsedUri(kind="embedded", path=uri[len("red://") :], original_uri=uri)
 
-    # Allow Python's urllib to handle the rest.
     try:
         parsed = urlparse(uri)
     except ValueError as exc:  # pragma: no cover - urllib rarely raises here
@@ -134,13 +126,11 @@ def parse_uri(uri: str) -> ParsedUri:
     qs_raw = parse_qs(parsed.query, keep_blank_values=True)
     flat = _flatten_qs(qs_raw)
 
-    # Embedded short-circuits when the host is missing.
     if not parsed.hostname and scheme == "red":
         if parsed.path and parsed.path not in ("", "/"):
             return ParsedUri(kind="embedded", path=parsed.path, original_uri=uri)
         return ParsedUri(kind="embedded", original_uri=uri)
 
-    # Resolve final transport kind.
     proto = _kind_from_proto(flat.get("proto", "").lower())
     if scheme in ("http", "https"):
         kind = scheme
@@ -149,8 +139,6 @@ def parse_uri(uri: str) -> ParsedUri:
     else:
         kind = proto
 
-    # `red://...` defaults to RedWire plain TCP. An address that asks for TLS
-    # gets it or is an error. TLS always checks the certificate and the host name.
     sslmode = flat.get("sslmode", "").lower()
     if sslmode not in ("", "disable", "require", "verify-ca", "verify-full"):
         raise InvalidUri(f"unknown sslmode={sslmode!r}")
@@ -203,14 +191,12 @@ def parse_uri(uri: str) -> ParsedUri:
         original_uri=uri,
     )
 
-
 def refuse_tls_files_without_tls(kind: str, given: Mapping[str, Any]) -> None:
     """``ca``, ``cert`` and ``key`` need TLS, in the address and as options."""
     if kind in ("redwire", "http"):
         for name in ("ca", "cert", "key"):
             if given.get(name) is not None:
                 raise InvalidUri(f"{name} needs TLS: use reds:// or https://, or tls=true")
-
 
 def _kind_from_proto(proto: str) -> str:
     if proto in ("", "red", "redwire", "grpc"):
@@ -225,19 +211,12 @@ def _kind_from_proto(proto: str) -> str:
         f"unknown proto='{proto}'. Supported: red | reds | http | https"
     )
 
-
 def _scheme_for_default(kind: str) -> str:
     if kind == "redwire":
         return "red"
     if kind == "redwire-tls":
         return "reds"
     return kind
-
-
-# ---------------------------------------------------------------------------
-# Helper for tests / introspection.
-# ---------------------------------------------------------------------------
-
 
 def to_dict(parsed: ParsedUri) -> dict[str, Any]:  # pragma: no cover - cosmetic
     return {k: v for k, v in parsed.__dict__.items() if v not in (None, {}, "")}

@@ -1,33 +1,7 @@
-//! Resolution of the HTTP admission and execution knobs.
-//!
-//! The values are configurable through the standard precedence chain
-//! used elsewhere in the boot path:
-//!
-//!   flag > red.config > env > built-in default
-//!
-//! Built-in defaults preserve the existing request envelope and add a
-//! CPU-sized synchronous execution bound:
-//!   - max_handlers      = (2 * num_cpus).clamp(8, 256)
-//!   - execution_workers = num_cpus, clamped to max_handlers
-//!   - handler_timeout   = 30_000 ms
-//!   - retry_after_secs  = 5
-//!   - max_inflight_per_principal = min(64, max_handlers - 1)
-//!     (issue #934; 0 disables; one slot is reserved when possible)
-//!
-//! Each knob is validated at parse time and at resolution time so a
-//! stale red.config value cannot corrupt the running server.
-
-/// Lower bound for `handler_timeout_ms`. Anything below this is so
-/// short the deadline trips on healthy requests; we reject the value.
 pub const MIN_HANDLER_TIMEOUT_MS: u64 = 100;
-/// Inclusive bounds for `retry_after_secs`. Below 1s means clients
-/// hammer the server; above 30s means a transient overload looks like
-/// a permanent outage to load balancers.
 pub const MIN_RETRY_AFTER_SECS: u64 = 1;
 pub const MAX_RETRY_AFTER_SECS: u64 = 30;
 
-/// Built-in default for `max_handlers`. Matches
-/// `HttpConnectionLimiter::with_default_cap`.
 pub fn default_max_handlers() -> usize {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -35,9 +9,6 @@ pub fn default_max_handlers() -> usize {
     (2 * cores).clamp(8, 256)
 }
 
-/// Synchronous engine calls are CPU/storage work, not connection work. Keep
-/// their default parallelism tied to the CPU budget while the larger
-/// `max_handlers` allowance becomes the bounded wait envelope.
 pub fn default_execution_workers() -> usize {
     std::thread::available_parallelism()
         .map(|parallelism| parallelism.get())
@@ -47,21 +18,12 @@ pub fn default_execution_workers() -> usize {
 pub const DEFAULT_HANDLER_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
 
-/// Built-in default for `max_inflight_per_principal` (issue #934). Bounds
-/// any single principal's concurrent in-flight requests at the async edge so
-/// one caller can't drain the whole global handler cap and starve the rest.
-/// `0` disables the per-principal cap entirely; a single-tenant deployment
-/// can set it there to pay nothing. The effective default is clamped below
-/// the global handler envelope when possible so even a one-CPU server keeps
-/// one request slot available for another principal.
 pub const DEFAULT_MAX_INFLIGHT_PER_PRINCIPAL: usize = 64;
 
 fn default_max_inflight_per_principal(max_handlers: usize) -> usize {
     DEFAULT_MAX_INFLIGHT_PER_PRINCIPAL.min(max_handlers.saturating_sub(1).max(1))
 }
 
-/// Validate a `max_handlers` candidate from any source. Returns the
-/// value unchanged on success.
 pub fn validate_max_handlers(value: usize) -> Result<usize, String> {
     if value == 0 {
         return Err("http max_handlers must be >= 1".to_string());
@@ -76,11 +38,6 @@ pub fn validate_execution_workers(value: usize) -> Result<usize, String> {
     Ok(value)
 }
 
-/// Validate a `max_inflight_per_principal` candidate (issue #934). Every
-/// `usize` is acceptable: a positive value caps each principal's concurrent
-/// in-flight requests, and `0` disables the per-principal cap. Present for
-/// symmetry with the other knobs so the CLI parser can run all four through
-/// the same validated-parse helper.
 pub fn validate_max_inflight_per_principal(value: usize) -> Result<usize, String> {
     Ok(value)
 }
@@ -103,10 +60,6 @@ pub fn validate_retry_after_secs(value: u64) -> Result<u64, String> {
     Ok(value)
 }
 
-/// CLI-layer input. Each pair holds the already-validated value coming
-/// from a flag and from an env var, respectively. The resolver applies
-/// the `flag > red.config > env > default` precedence using these
-/// inputs plus a config-store lookup.
 #[derive(Debug, Default, Clone)]
 pub struct HttpLimitsCliInput {
     pub max_handlers_flag: Option<usize>,
@@ -121,18 +74,12 @@ pub struct HttpLimitsCliInput {
     pub max_inflight_per_principal_env: Option<usize>,
 }
 
-/// Resolved values after applying the full precedence chain. Stamped
-/// into both the `RedDBServer` and the startup log line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpLimitsResolved {
     pub max_handlers: usize,
-    /// Maximum synchronous engine calls running concurrently. Values from
-    /// configuration are clamped to `max_handlers`, which is the outer
-    /// admitted-request envelope.
     pub execution_workers: usize,
     pub handler_timeout_ms: u64,
     pub retry_after_secs: u64,
-    /// Per-principal concurrent in-flight cap (issue #934). `0` disables.
     pub max_inflight_per_principal: usize,
 }
 
@@ -148,13 +95,6 @@ impl HttpLimitsResolved {
         }
     }
 
-    /// Derive HTTP admission and synchronous execution defaults from the
-    /// boot-time [`crate::utils::AutoTuningPlan`] (B-30).
-    ///
-    /// Keeps `ExecutionAdmission` and `HttpConnectionLimiter` aligned with
-    /// the cgroup-aware `HardwareEnvelope` instead of falling back to raw
-    /// `available_parallelism()`, which capped 4-core nodes at 4 active / 4
-    /// queued slots and rejected 8-worker bursts with `execution_queue_full`.
     pub fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
         let max_handlers = plan.http_max_handlers.max(1);
         let execution_workers = plan.io_execution_workers.max(1).min(max_handlers);
@@ -168,13 +108,6 @@ impl HttpLimitsResolved {
     }
 }
 
-/// Apply the `flag > red.config > env > default` chain using static host
-/// defaults.
-///
-/// `config_lookup` is a closure so this function is independent of the
-/// runtime/config-store type — keeps the resolver pure and testable.
-/// Each lookup returns the raw text value stored under the given key,
-/// matching how `set_config_tree` persists scalars.
 pub fn resolve_http_limits<F>(input: &HttpLimitsCliInput, config_lookup: F) -> HttpLimitsResolved
 where
     F: Fn(&str) -> Option<String>,
@@ -182,8 +115,6 @@ where
     resolve_http_limits_with_defaults(input, HttpLimitsResolved::builtin_defaults(), config_lookup)
 }
 
-/// Apply the `flag > red.config > env > auto_tuning_plan` chain so servers
-/// inherit hardware-probed defaults unless explicitly overridden by operators.
 pub fn resolve_http_limits_with_plan<F>(
     input: &HttpLimitsCliInput,
     plan: &crate::utils::AutoTuningPlan,
@@ -368,20 +299,17 @@ mod tests {
 
     #[test]
     fn invalid_canonical_config_is_ignored_in_favor_of_lower_layers() {
-        // Garbage in red.config — must not break boot. Env value wins;
-        // if env is absent, default wins.
         let input = HttpLimitsCliInput {
             max_handlers_env: Some(11),
             ..Default::default()
         };
         let lookup = map_lookup(HashMap::from([
-            ("http.max_handlers", "0"),        // rejected by validate
-            ("http.execution_workers", "0"),   // rejected by validate
-            ("http.handler_timeout_ms", "5"),  // rejected by validate
-            ("http.retry_after_secs", "9999"), // rejected by validate
+            ("http.max_handlers", "0"),
+            ("http.execution_workers", "0"),
+            ("http.handler_timeout_ms", "5"),
+            ("http.retry_after_secs", "9999"),
         ]));
         let resolved = resolve_http_limits(&input, lookup);
-        // max_handlers: red.config invalid -> env (11)
         assert_eq!(resolved.max_handlers, 11);
         assert_eq!(
             resolved.execution_workers,
@@ -389,9 +317,7 @@ mod tests {
                 .execution_workers
                 .min(11)
         );
-        // handler_timeout_ms: red.config invalid, no env -> default
         assert_eq!(resolved.handler_timeout_ms, DEFAULT_HANDLER_TIMEOUT_MS);
-        // retry_after_secs: red.config invalid, no env -> default
         assert_eq!(resolved.retry_after_secs, DEFAULT_RETRY_AFTER_SECS);
     }
 
@@ -438,13 +364,11 @@ mod tests {
 
     #[test]
     fn max_inflight_per_principal_follows_precedence_chain() {
-        // default
         let resolved = resolve_http_limits(&HttpLimitsCliInput::default(), no_config());
         assert_eq!(
             resolved.max_inflight_per_principal,
             default_max_inflight_per_principal(resolved.max_handlers)
         );
-
         let input = HttpLimitsCliInput {
             max_handlers_flag: Some(2),
             ..Default::default()
@@ -453,8 +377,6 @@ mod tests {
             resolve_http_limits(&input, no_config()).max_inflight_per_principal,
             1
         );
-
-        // env over default
         let input = HttpLimitsCliInput {
             max_inflight_per_principal_env: Some(17),
             ..Default::default()
@@ -463,8 +385,6 @@ mod tests {
             resolve_http_limits(&input, no_config()).max_inflight_per_principal,
             17
         );
-
-        // red.config over env
         let input = HttpLimitsCliInput {
             max_inflight_per_principal_env: Some(17),
             ..Default::default()
@@ -474,8 +394,6 @@ mod tests {
             resolve_http_limits(&input, lookup).max_inflight_per_principal,
             9
         );
-
-        // flag over everything
         let input = HttpLimitsCliInput {
             max_inflight_per_principal_flag: Some(3),
             max_inflight_per_principal_env: Some(17),
@@ -490,8 +408,6 @@ mod tests {
 
     #[test]
     fn max_inflight_per_principal_zero_disables_and_is_honored() {
-        // 0 is a legal value (disables the per-principal cap) and must
-        // survive the resolve chain rather than being treated as unset.
         let lookup = map_lookup(HashMap::from([("http.max_inflight_per_principal", "0")]));
         assert_eq!(
             resolve_http_limits(&HttpLimitsCliInput::default(), lookup).max_inflight_per_principal,
@@ -534,8 +450,6 @@ mod tests {
             resolved.execution_workers
         );
         assert!(resolved.max_handlers > resolved.execution_workers);
-
-        // Explicit CLI flags still take precedence over AutoTuningPlan defaults.
         let overridden = resolve_http_limits_with_plan(
             &HttpLimitsCliInput {
                 max_handlers_flag: Some(24),

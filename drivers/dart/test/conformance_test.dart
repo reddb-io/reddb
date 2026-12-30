@@ -7,19 +7,6 @@ import 'dart:io';
 import 'package:reddb/reddb.dart';
 import 'package:test/test.dart';
 
-/// SDK Helper Spec v1.0 conformance harness (docs/spec/sdk-helpers.md §12).
-///
-/// Case IDs mirror the spec verbatim (dots → underscores in test names so
-/// cross-driver CI dashboards line up). The Dart driver does not embed the
-/// engine, so this harness spawns one `red server` process per `dart test`
-/// run. Gated on `RED_SMOKE=1`; skippable via `RED_SKIP_SMOKE=1`.
-///
-/// Run:
-///
-/// ```
-/// RED_SMOKE=1 RED_BIN=/path/to/red \
-///   dart test test/conformance_test.dart
-/// ```
 void main() {
   final smoke = Platform.environment['RED_SMOKE'] == '1';
   final skip = Platform.environment['RED_SKIP_SMOKE'] == '1';
@@ -56,13 +43,9 @@ void main() {
     await server.exitCode;
   });
 
-  // ---- meta ---------------------------------------------------------
-
   test('TestConformance_meta_spec_version', () {
     expect(Helpers.helperSpecVersion, '1.0');
   });
-
-  // ---- generic ------------------------------------------------------
 
   test('TestConformance_generic_query_no_params', () async {
     final body = await db.query('SELECT 1');
@@ -91,11 +74,9 @@ void main() {
   });
 
   test('TestConformance_generic_bulk_insert_rids', () async {
-    // empty no-op
     final empty = await h.documents.bulkInsert(_uniq('c_bulk_e'), const []);
     expect(empty.affected, 0);
     expect(empty.rids, isEmpty);
-    // non-empty preserves order
     final col = _uniq('c_bulk');
     final out = await h.documents.bulkInsert(col, [
       {'i': 1},
@@ -116,8 +97,6 @@ void main() {
     expect(d.deleted, isTrue);
   });
 
-  // ---- documents ----------------------------------------------------
-
   test('TestConformance_documents_crud_nested_patch', () async {
     final col = _uniq('d_crud');
     final ins = await h.documents.insert(col, {'name': 'alice', 'age': 30});
@@ -133,7 +112,7 @@ void main() {
 
   test('TestConformance_documents_delete_missing_no_error', () async {
     final col = _uniq('d_dm');
-    await h.documents.insert(col, {'k': 1}); // ensure collection
+    await h.documents.insert(col, {'k': 1});
     final d = await h.documents.delete(col, 'no-such-rid');
     expect(d.affected, 0);
     expect(d.deleted, isFalse);
@@ -145,8 +124,6 @@ void main() {
       throwsA(isA<InvalidArgument>()),
     );
   });
-
-  // ---- kv -----------------------------------------------------------
 
   test('TestConformance_kv_exact_key_round_trip', () async {
     final coll = _uniq('kvc');
@@ -174,8 +151,6 @@ void main() {
     final d = await kv.delete('k');
     expect(d.deleted, isTrue);
   });
-
-  // ---- queues -------------------------------------------------------
 
   test('TestConformance_queues_fifo_peek_pop_len', () async {
     final qn = _uniq('q_fifo');
@@ -209,11 +184,9 @@ void main() {
     expect(await q.len(qn), 0);
   });
 
-  // ---- tx -----------------------------------------------------------
-
   test('TestConformance_tx_commit_persists', () async {
     final col = _uniq('tx_commit');
-    await h.documents.insert(col, {'seed': true}); // ensure collection
+    await h.documents.insert(col, {'seed': true});
     final tx = h.tx();
     await tx.begin();
     final ins = await h.documents.insert(col, {'x': 1});
@@ -224,7 +197,7 @@ void main() {
 
   test('TestConformance_tx_rollback_discards', () async {
     final col = _uniq('tx_rb');
-    await h.documents.insert(col, {'seed': true}); // ensure collection
+    await h.documents.insert(col, {'seed': true});
     final tx = h.tx();
     await tx.begin();
     final ins = await h.documents.insert(col, {'x': 1});
@@ -235,12 +208,7 @@ void main() {
     );
   });
 
-  // ---- errors -------------------------------------------------------
-
   test('TestConformance_errors_invalid_argument_empty_sql', () async {
-    // The Dart Querier accepts an empty SQL string and the server rejects
-    // it. Either local validation or a server INVALID_ARGUMENT is spec-
-    // compliant; we assert the helper-level path raises.
     expect(
       () => h.documents.patch('any_col', 'any_rid', const {}),
       throwsA(isA<InvalidArgument>()),
@@ -249,14 +217,12 @@ void main() {
 
   test('TestConformance_errors_not_found_document_get', () async {
     final col = _uniq('err_nf');
-    await h.documents.insert(col, {'seed': true}); // ensure collection
+    await h.documents.insert(col, {'seed': true});
     expect(
       () => h.documents.get(col, 'no-such-rid'),
       throwsA(isA<NotFound>()),
     );
   });
-
-  // ---- provisional wire --------------------------------------------
 
   test('TestConformance_wire_probabilistic_hll_round_trip', () async {
     final name = _uniq('hll');

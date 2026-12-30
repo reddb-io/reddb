@@ -1,10 +1,3 @@
-//! Fast per-query seeded non-cryptographic hasher for internal cache-resident
-//! aggregation and hash-join execution.
-//!
-//! Each query draws a fresh 64-bit seed from `std::collections::hash_map::RandomState`,
-//! preventing static HashDoS collisions while avoiding SipHash's ~40-cycle per-key
-//! overhead on high-cardinality `GROUP BY` and `HASH JOIN` hot paths.
-
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -121,9 +114,6 @@ impl Hasher for FastHasher {
     }
 }
 
-/// SplitMix64 finalizer — provides strong avalanche across all 64 bits so both
-/// high bits (used for radix partitioning) and low bits (used for HashMap
-/// probing) are uniformly distributed.
 #[inline(always)]
 pub(crate) fn mix64(mut x: u64) -> u64 {
     x ^= x >> 30;

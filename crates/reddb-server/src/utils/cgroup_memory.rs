@@ -1,9 +1,5 @@
-//! Process memory ceilings, including limits inherited from ancestor cgroups.
-//! A host service does not necessarily live at the controller mount root.
-
 use std::path::{Component, Path, PathBuf};
 
-/// Separate sources preserve the budget resolver's v2-before-v1 precedence.
 pub(crate) fn limits() -> (Option<u64>, Option<u64>) {
     let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     limits_at(Path::new("/sys/fs/cgroup"), &membership)

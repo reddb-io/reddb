@@ -173,8 +173,6 @@ fn page_proofs_cover_cold_point_cursor_overflow_and_prior_valid_images() {
 
     tree.upsert(&0_u64.to_be_bytes(), &[77; 128])
         .expect("new value");
-    // Copy-on-first-mutation must preserve the prior proof path for an
-    // unchanged page. The changed page itself is no longer an old snapshot.
     let prior =
         BTree::with_verified_root(Arc::clone(&pager), old_root, old_proof).expect("prior proof");
     assert_eq!(

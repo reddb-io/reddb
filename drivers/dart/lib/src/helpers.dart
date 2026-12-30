@@ -5,52 +5,33 @@ import 'dart:typed_data';
 
 import 'errors.dart';
 
-// SDK Helper Spec v1.0 — rich helper surface on top of the transport-agnostic
-// Conn. Helpers compile SQL strings against the engine; the same wire request
-// works across RedWire and HTTP. See docs/spec/sdk-helpers.md.
-
-/// Minimal contract helpers need. `Conn` and `Reddb` both satisfy it via
-/// `query`; tests pass fakes that record SQL.
 abstract class Querier {
   Future<Uint8List> query(String sql, {List<Object?>? params});
 }
 
-/// Groups the rich namespaces (`documents`, `kv`, `queues`, `tx`) bound to a
-/// single transport. Helpers are stateless — safe to construct per call.
 class Helpers {
   Helpers(this._q);
 
-  /// SDK Helper Spec version this driver implements.
-  /// See `docs/spec/sdk-helpers.md` §14.
   static const String helperSpecVersion = '1.0';
 
   final Querier _q;
 
   DocumentClient get documents => DocumentClient(_q);
 
-  /// KV namespace bound to the default collection (``kv_default``).
   KvClient get kv => KvClient(_q);
 
-  /// KV client bound to one explicit collection.
   KvClient kvNamed(String collection) => KvClient(_q, collection: collection);
 
   SecretsClient secrets(String collection) => SecretsClient(_q, collection);
 
-  /// Queue namespace (spec-canonical alias of [queue]).
   QueueClient get queues => QueueClient(_q);
 
-  /// Single-handle queue namespace (legacy singular alias).
   QueueClient get queue => QueueClient(_q);
 
-  /// Queue client bound to one explicit queue name.
   ScopedQueueClient queueNamed(String name) => QueueClient(_q).scope(name);
 
-  /// Imperative transaction client (`begin`/`commit`/`rollback` +
-  /// optional callback form). See spec §7.
   TxClient tx() => TxClient(_q);
 }
-
-// --- Envelopes -------------------------------------------------------
 
 class InsertResult {
   InsertResult({required this.affected, required this.rid, this.item});
@@ -65,8 +46,6 @@ class DeleteResult {
 
   final int affected;
 
-  /// Per spec §2.4: `deleted == affected > 0`. A delete of a missing item
-  /// surfaces `{affected: 0, deleted: false}` and is NOT an error.
   final bool deleted;
 }
 
@@ -146,8 +125,6 @@ class QueueMessage {
   final int deliveryCount;
   final Map<String, Object?> raw;
 }
-
-// --- Documents -------------------------------------------------------
 
 class DocumentClient {
   DocumentClient(this._q);
@@ -243,8 +220,6 @@ class DocumentClient {
     return DeleteResult(_affectedFromBody(body));
   }
 
-  /// Bulk insert. Empty payloads is a no-op. Identity (`rids`) preserved in
-  /// input order per spec §3.4.
   Future<BulkInsertResult> bulkInsert(
     String collection,
     List<Map<String, Object?>> payloads,
@@ -279,8 +254,6 @@ class DocumentClient {
     }
   }
 }
-
-// --- KV --------------------------------------------------------------
 
 class KvClient {
   KvClient(this._q, {this.collection = 'kv_default'});
@@ -366,8 +339,6 @@ class KvClient {
   }
 }
 
-// --- Queue -----------------------------------------------------------
-
 class QueueClient {
   QueueClient(this._q);
 
@@ -378,7 +349,6 @@ class QueueClient {
     return ScopedQueueClient(this, name);
   }
 
-  /// Idempotent `CREATE QUEUE IF NOT EXISTS`.
   Future<void> create(String queue) async {
     _assertIdentifier(queue, 'queue name');
     await _q.query('CREATE QUEUE IF NOT EXISTS ${_sqlIdentifier(queue)}');
@@ -441,12 +411,6 @@ class QueueClient {
     return DeleteResult(_affectedFromBody(body));
   }
 
-  /// Live `QUEUE READ … WAIT <ms>` helper (PRD #718 / #725). Blocks
-  /// until a message is available for [consumer] on [queue], the
-  /// [wait] budget elapses, or the server cancels. Timeout returns
-  /// an empty list — same shape as an empty [pop]; never throws.
-  /// [wait] is required; there is no infinite-wait default.
-  /// Cancellation and cap rejection surface via the transport.
   Future<List<Object?>> readWait(
     String queue,
     String consumer, {
@@ -666,7 +630,6 @@ class QueueConsumerStatus {
   final int concurrency;
 }
 
-/// Managed at-least-once worker with bounded concurrency and renewable leases.
 class QueueConsumer {
   QueueConsumer(this._queue, this._options) {
     _assertIdentifier(_options.consumer, 'consumer name');
@@ -879,7 +842,6 @@ class QueueConsumer {
     try {
       await _queue.ack(message.deliveryId);
     } catch (error) {
-      // An ambiguous ACK must never be followed by a NACK.
       await _report(error, message);
     }
   }
@@ -939,16 +901,8 @@ class QueueConsumer {
   }
 }
 
-// --- Transactions ----------------------------------------------------
-
-/// Callback signature for [TxClient.run].
 typedef TxBody = Future<void> Function(TxClient tx);
 
-/// Imperative + optional callback transactions per spec §7.
-///
-/// Nested [run] calls are rejected with `INVALID_ARGUMENT`; callers who need
-/// savepoints should issue them directly via `conn.query`. Matches the Java
-/// and Rust driver decision so cross-driver docs stay consistent.
 class TxClient {
   TxClient(this._q);
 
@@ -971,8 +925,6 @@ class TxClient {
     _open = false;
   }
 
-  /// Run [body] inside a transaction. Successful body commits; a thrown
-  /// error rolls back and re-throws.
   Future<void> run(TxBody body) async {
     if (_inRun) {
       throw InvalidArgument('nested tx.run is not supported');
@@ -988,7 +940,6 @@ class TxClient {
           try {
             await rollback();
           } catch (_) {
-            // swallow secondary rollback failure to preserve original error
           }
         }
         rethrow;
@@ -999,10 +950,6 @@ class TxClient {
   }
 }
 
-// --- pure SQL helpers (unit-testable) --------------------------------
-
-/// Builds a fully qualified ``collection.key`` reference, quoting the key
-/// segment when it contains anything but `[A-Za-z0-9_]`.
 String kvPath(String collection, String key) {
   for (final ch in collection.codeUnits) {
     if (!_isIdentChar(ch)) {
@@ -1046,8 +993,6 @@ String _queueValueLiteral(Object? value) {
 
 String _valueLiteral(Object? value) => _kvValueLiteral(value);
 
-/// ADR 0067 (#1709): a document body is written as an inline strict-JSON
-/// literal (no surrounding quotes) — the quoted-string coercion is removed.
 String _jsonInlineLiteral(Object? value) => jsonEncode(value);
 
 String _sqlIdentifier(String value) {
@@ -1077,10 +1022,10 @@ int _normalizeLimit(int? value) {
 }
 
 bool _isIdentChar(int r) =>
-    (r >= 0x61 && r <= 0x7A) || // a-z
-    (r >= 0x41 && r <= 0x5A) || // A-Z
-    (r >= 0x30 && r <= 0x39) || // 0-9
-    r == 0x5F; // _
+    (r >= 0x61 && r <= 0x7A) ||
+    (r >= 0x41 && r <= 0x5A) ||
+    (r >= 0x30 && r <= 0x39) ||
+    r == 0x5F;
 
 bool _allIdentChars(String s) {
   for (final ch in s.codeUnits) {
@@ -1088,8 +1033,6 @@ bool _allIdentChars(String s) {
   }
   return true;
 }
-
-// --- response parsing -------------------------------------------------
 
 Map<String, Object?>? _decodeBody(Uint8List body) {
   if (body.isEmpty) return null;

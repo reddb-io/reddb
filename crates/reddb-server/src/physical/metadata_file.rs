@@ -119,7 +119,6 @@ impl PhysicalMetadataFile {
         Self::load_for_data_path_with_repair(data_path, true)
     }
 
-    /// Inspect available metadata without repairing or publishing any file.
     pub fn inspect_for_data_path(data_path: &Path) -> io::Result<Self> {
         Self::inspect_for_data_path_with_source(data_path).map(|(metadata, _)| metadata)
     }
@@ -298,7 +297,6 @@ impl PhysicalMetadataFile {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("{context}: {err}")))
     }
 
-    /// `collection_contracts_json`: see [`encode_collection_contract`].
     pub(super) fn to_document_envelope(
         &self,
         collection_contracts_json: Vec<String>,
@@ -353,8 +351,6 @@ impl PhysicalMetadataFile {
         }
     }
 
-    /// `contracts` are the texts of the definitions, `known` the ones that are
-    /// decoded already.
     pub(super) fn from_document_parts(
         envelope: reddb_file::PhysicalMetadataDocumentEnvelope,
         contracts: &[String],
@@ -425,8 +421,6 @@ impl PhysicalMetadataFile {
         Ok(metadata)
     }
 
-    /// What [`Self::from_document_json`] says after this was stored: the text
-    /// has times in milliseconds, a part of the options and canonical names.
     pub(super) fn as_read_back(&self) -> io::Result<Self> {
         let mut metadata = self.clone();
         metadata.manifest = manifest_from_json(&manifest_to_json(&self.manifest))?;
@@ -522,7 +516,6 @@ pub(super) fn encode_collection_contract(contract: &CollectionContract) -> Strin
     collection_contract_to_json(contract).to_string_compact()
 }
 
-/// An error if the reader leaves this definition out.
 pub(super) fn decode_collection_contract(text: &str) -> io::Result<CollectionContract> {
     let texts = [text.to_string()];
     let mut read = parse_collection_contracts(&texts, &HashMap::new())?;
@@ -543,7 +536,6 @@ fn parse_collection_contracts(
     let is_new = |fragment: &&String| !known.contains_key(fragment.as_str());
     let new = decode(&mut fragments.iter().filter(is_new))?;
     if new.len() != fragments.iter().filter(is_new).count() {
-        // Some are left out: the new ones can't be put in their places.
         return decode(&mut fragments.iter());
     }
     let mut new = new.into_iter();
@@ -556,11 +548,7 @@ fn parse_collection_contracts(
         .collect())
 }
 
-/// Refuse a database whose collections this version can't read. Recovery asks
-/// this before its first write, so that the version that wrote the database can
-/// still open it.
 pub(crate) fn check_collection_models(document: &str) -> io::Result<()> {
-    // Damage of another kind is reported by the full decoder later in the start.
     let Ok(envelope) = reddb_file::decode_physical_metadata_document_root_json(document) else {
         return Ok(());
     };

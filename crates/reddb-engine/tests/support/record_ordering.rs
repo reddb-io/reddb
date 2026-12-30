@@ -1,4 +1,3 @@
-//! Native runtime ORDER BY semantics exercised unchanged in native and WASM.
 use reddb_engine::catalog::CollectionContract;
 use reddb_engine::query::{
     runtime::{
@@ -82,7 +81,6 @@ impl OrderingHost for Host<'_> {
     }
     fn record_identity_key(&self, record: &UnifiedRecord) -> String {
         self.identities.set(self.identities.get() + 1);
-        // A supplied test identity; native identity construction stays in its host.
         record
             .get("rid")
             .expect("fixture identity")
@@ -162,7 +160,6 @@ pub fn sort_records(
     );
 }
 
-/// Test-only composition over supplied/admitted rows, not a public SQL dispatcher.
 pub fn ordered_records(
     records: &[UnifiedRecord],
     query: &TableQuery,
@@ -547,8 +544,6 @@ pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract
     }
 }
 
-/// Test-only record/context adapter. Pure functions use the canonical native
-/// value dispatcher; native effects are deliberately rejected by this fixture.
 struct RecordExpressionHost<'a> {
     query: &'a TableQuery,
     record: &'a UnifiedRecord,

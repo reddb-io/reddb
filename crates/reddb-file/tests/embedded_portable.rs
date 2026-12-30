@@ -131,7 +131,6 @@ impl VfsFile for MemoryFile {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let image = self.image.borrow();
         let start = usize::try_from(self.position).expect("test offset");
-        // Exercise the default read_exact loop rather than full reads only.
         let count = bytes
             .len()
             .min(37)
@@ -262,14 +261,12 @@ fn invalid_checkpoint_input_does_not_publish_or_invalidate_the_handle() {
 const PAGE: usize = 4096;
 const FRAME_HEADER: usize = 44;
 
-/// Neighbouring pages differ, so a page that never reached the disk shows.
 fn value(len: usize) -> Vec<u8> {
     (0..len as u64)
         .map(|index| (index.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
         .collect()
 }
 
-/// A closed file holding `commits`, each one confirmed on its own.
 fn file_with(commits: &[Vec<u8>]) -> Vec<u8> {
     let image = Rc::new(RefCell::new(Image::default()));
     let mut file = EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", b"RDSTbase", 1)
@@ -303,8 +300,6 @@ fn wal_offset(bytes: &[u8]) -> usize {
 fn every_set_of_pages_left_by_an_interrupted_commit_recovers() {
     let directory = tempfile::tempdir().expect("directory");
     let after = b"after recovery".to_vec();
-    // The later cases split the header of the interrupted frame between two
-    // pages: after its generation, and after its sequence number.
     for confirmed_len in [12, PAGE - 20 - FRAME_HEADER, PAGE - 30 - FRAME_HEADER] {
         let confirmed = value(confirmed_len);
         let interrupted = value(3 * PAGE + 100);
@@ -330,7 +325,6 @@ fn every_set_of_pages_left_by_an_interrupted_commit_recovers() {
             }
             let context = format!("confirmed {confirmed_len}, pages {written:b}");
             let complete = bytes == new;
-            // Magic, version, lengths, generation and sequence: 28 bytes.
             let recognizable = bytes[end..end + 28] == new[end..end + 28];
             let mut expected = vec![confirmed.clone()];
             if complete {
@@ -459,8 +453,6 @@ fn damage_in_the_last_commit_is_reported_and_keeps_every_earlier_commit() {
 
 #[test]
 fn damage_inside_the_published_log_length_is_refused() {
-    // Files written before the single-barrier WAL name the length of the log in
-    // the superblock, so even their last commit is known to be confirmed.
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join("published.rdb");
     EmbeddedRdbArtifact::create(&path).expect("create");
@@ -487,7 +479,6 @@ fn damage_inside_the_published_log_length_is_refused() {
     let first = usize::try_from(state.manifest.wal_region_offset).expect("offset");
     let second = first + FRAME_HEADER + commits[0].len();
     for frame in [first, second] {
-        // Even with its first bytes gone, the frame is known to be missing.
         for at in [frame, frame + FRAME_HEADER + 10] {
             let mut bytes = intact.clone();
             bytes[at] ^= 0xFF;
@@ -527,7 +518,6 @@ fn an_append_never_overwrites_a_commit_this_process_confirmed() {
     }
     let intact = std::fs::read(&path).expect("bytes");
     for frame in starts {
-        // Without its first bytes a frame looks like the unused end of the log.
         for at in [frame, frame + 12, frame + 20, frame + FRAME_HEADER + 10] {
             let mut bytes = intact.clone();
             bytes[at] ^= 0xFF;
@@ -547,8 +537,6 @@ fn a_damaged_page_full_of_small_commits_is_refused() {
     let commits = vec![vec![7u8]; 300];
     let intact = file_with(&commits);
     let second = wal_offset(&intact) + FRAME_HEADER + 1;
-    // The damage starts after the sequence number, in the length, or in the
-    // payload, and reaches over many complete headers.
     for at in [28, 40, FRAME_HEADER] {
         let mut bytes = intact.clone();
         bytes[second + at..second + at + PAGE].fill(0);
@@ -561,8 +549,6 @@ fn a_damaged_page_full_of_small_commits_is_refused() {
 
 #[test]
 fn a_stored_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
-    // The value holds a complete frame with the same generation and a higher
-    // sequence number, such as a copy of another database would.
     let other = file_with(&[value(8), value(8), value(8), value(8)]);
     let frame = FRAME_HEADER + 8;
     let fourth = wal_offset(&other) + 3 * frame;
@@ -583,10 +569,6 @@ fn a_stored_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
 
 #[test]
 fn an_older_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
-    // The value is stored before a checkpoint, so its bytes are still in the
-    // log region when a later commit is interrupted. It holds complete frames
-    // of the generation that follows, with sequence numbers that no commit in
-    // this region can have.
     let image = Rc::new(RefCell::new(Image::default()));
     let mut file = EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", b"RDSTbase", 1)
         .expect("create");
@@ -620,8 +602,6 @@ fn an_older_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
         bytes.windows(planted.len()).any(|window| window == planted),
         "the planted frame must still be in the log region"
     );
-
-    // Either the payload or the end of the header never reached the disk.
     for missing in [start + PAGE..end, start + 28..end] {
         let mut bytes = bytes.clone();
         bytes[missing].fill(0);
@@ -634,7 +614,6 @@ fn an_older_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
     }
 }
 
-/// A complete frame that follows a commit with checksum 0.
 fn frame(generation: u64, sequence: u64, payload: &[u8]) -> Vec<u8> {
     let mut bytes = b"RDBEWAL1".to_vec();
     bytes.extend_from_slice(&3u16.to_le_bytes());
@@ -660,7 +639,6 @@ fn action(name_len: usize, seed: u8) -> Vec<u8> {
     .expect("action")
 }
 
-/// Three transactions that one append makes durable, and their actions.
 fn batch(name_len: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let actions: Vec<Vec<u8>> = (0..4).map(|seed| action(name_len, seed)).collect();
     let payloads = vec![
@@ -720,8 +698,6 @@ fn one_append_is_recovered_completely_or_not_at_all() {
             let payloads = file.read_wal_payloads().expect("WAL");
             assert_eq!(recovered_actions(&payloads), expected, "{context}");
         };
-        // Cut at every byte of the small batch, and around the edges and every
-        // 97th byte of the large one.
         let step = if name_len < 100 { 1 } else { 97 };
         for cut in (start..=end).filter(|cut| (cut - start) % step == 0 || end - cut < 4) {
             let mut bytes = old.clone();
@@ -761,8 +737,6 @@ fn sharing_a_frame_never_needs_more_space() {
     }
     let smallest = vec![vec![1, 0], vec![1, 0]];
     assert!(shared(&smallest) < separate(&smallest));
-
-    // A batch fits when exactly its length is free, and not with a byte less.
     let needed = shared(&payloads);
     for (missing, fits) in [(0, true), (1, false)] {
         let image = Rc::new(RefCell::new(Image::default()));

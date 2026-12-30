@@ -1,4 +1,3 @@
-//! Native write-admission rules, executed identically in browser WASM.
 use reddb_engine::catalog::{codec::collection_contract_from_persisted, enforcement::*, *};
 use reddb_engine::storage::{entity::EntityId, metadata::MetadataValue};
 use reddb_file::PhysicalDeclaredColumnContract;
@@ -124,7 +123,6 @@ fn coercion_and_nulls() {
             Value::Json(b"{\"n\":1}".to_vec()),
             Some(Value::Json(b"{\"n\":1}".to_vec())),
         ),
-        // A written list is accepted since B-568.
         (
             DataType::Vector,
             Value::text("[1,2]"),
@@ -371,8 +369,6 @@ fn models_and_vector_dimensions() {
     ));
 }
 
-/// `VECTOR(n)` refuses a new vector of another length. A row from an older
-/// version keeps its vector when another column changes.
 fn vector_column_length() {
     let vector = |length: usize| Value::Vector(vec![0.5; length]);
     let mut persisted = super::catalog::persisted();
@@ -419,7 +415,6 @@ fn vector_column_length() {
             assert!(enforcer.ensure_assigned_vector("e", &good).is_ok());
             assert!(assign("e", good).is_ok());
         }
-        // A list that is written in the statement.
         let list = |length: i64| Value::Array((0..length).map(Value::Integer).collect());
         assert!(enforcer.ensure_assigned_vector("e", &list(2)).is_ok());
         assert_eq!(

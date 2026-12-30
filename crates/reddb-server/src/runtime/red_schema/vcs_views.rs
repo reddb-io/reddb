@@ -1,9 +1,3 @@
-//! VCS / versioning `red.*` snapshot builders.
-//!
-//! Extracted from the `red_schema` dispatcher (issue #1638). Serves
-//! `red.commits`, `red.branches`, `red.tags`, `red.status`,
-//! `red.conflicts`, and `red.versioned`.
-
 use super::helpers::*;
 use super::*;
 use crate::runtime::request_connection::lasting_connection_id;

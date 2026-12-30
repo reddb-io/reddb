@@ -1,18 +1,3 @@
-//! Local half of the serverless WAL archive.
-//!
-//! The commit WAL's LSN is a byte offset that restarts whenever a checkpoint
-//! truncates or rewrites the file. The archive needs a position that survives
-//! those rewrites, so the tap numbers every captured logical frame with a
-//! monotonic *stream LSN*. The commit coordinator feeds it from two places:
-//!
-//! * the archiver's periodic capture (frames up to the durable LSN), and
-//! * the checkpoint path, under the coordinator's exclusive epoch lock,
-//!   immediately before frames are discarded from the local WAL.
-//!
-//! Commits never wait on the tap. Captured frames are batched in memory and
-//! sealed into encoded segment files that the runtime uploads off the commit
-//! path.
-
 use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -20,14 +5,12 @@ use std::time::Instant;
 
 use crate::storage::wal::WalRecord;
 
-/// A sealed, encoded segment waiting for upload.
 pub(crate) struct SealedWalSegment {
     pub epoch: u64,
     pub first_lsn: u64,
     pub last_lsn: u64,
     pub sha256: [u8; 32],
     pub bytes: u64,
-    /// When the oldest frame in the segment was captured.
     pub oldest_captured_at: Instant,
     pub file: reddb_file::ServerlessWriterLeaseTempFile,
 }
@@ -50,17 +33,12 @@ struct TapState {
     pending: PendingBatch,
     sealed: VecDeque<SealedWalSegment>,
     last_sealed_sha: Option<[u8; 32]>,
-    /// Set when the local WAL changed under the tap without a capture (for
-    /// example a rewrite the tap was not told about). The stream then has an
-    /// unknown gap and only a new generation can restart it.
     discontinuity: Option<String>,
-    /// Segment popped for upload: (oldest capture time, bytes).
     in_flight: Option<(Instant, u64)>,
     captured_frames_total: u64,
     captured_bytes_total: u64,
 }
 
-/// Point-in-time view used by metrics and the archiver.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct WalArchiveTapStatus {
     pub epoch: u64,
@@ -74,8 +52,6 @@ pub(crate) struct WalArchiveTapStatus {
     pub captured_bytes_total: u64,
 }
 
-/// Result of cutting a generation: the stream LSN its files include and the
-/// digest of the segment that ends at that LSN (if any frame was archived).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WalArchiveCut {
     pub wal_lsn: u64,
@@ -87,9 +63,6 @@ pub(crate) struct WalArchiveTap {
 }
 
 impl WalArchiveTap {
-    /// `next_lsn` is the first stream LSN this writer will assign; `prev_sha`
-    /// links the first segment it seals to the last segment of the stream it
-    /// continues (the restored tail, or `None` for a new stream).
     pub(crate) fn new(
         epoch: u64,
         next_lsn: u64,
@@ -122,9 +95,6 @@ impl WalArchiveTap {
         state.wal_format_version = format_version;
     }
 
-    /// Capture logical frames in `[cursor, end)` of the local WAL. The caller
-    /// holds the coordinator's epoch lock so the file cannot be rewritten and
-    /// `end` is a durable frame boundary.
     pub(crate) fn capture(&self, wal_path: &Path, wal_generation: u64, end: u64) -> io::Result<()> {
         let mut state = self.state.lock();
         Self::capture_locked(&mut state, wal_path, wal_generation, end)
@@ -169,8 +139,6 @@ impl WalArchiveTap {
             let record = match WalRecord::read_with_format_version(&mut cursor, format_version) {
                 Ok(Some((_, record))) => record,
                 Ok(None) => break,
-                // A frame still being written past a sync boundary; the next
-                // capture picks it up once it is complete.
                 Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
                 Err(err) => {
                     let reason = format!(
@@ -198,8 +166,6 @@ impl WalArchiveTap {
             pending.frames += 1;
             state.captured_frames_total += 1;
             state.captured_bytes_total += frame.len() as u64;
-            // Bound segment size (and memory) even when one capture spans a
-            // large WAL range, such as a checkpoint after a bulk load.
             if state.pending.payload.len() as u64 >= state.max_segment_bytes {
                 Self::seal_locked(state)?;
             }
@@ -208,9 +174,6 @@ impl WalArchiveTap {
         Ok(())
     }
 
-    /// Seal the pending batch when it is old enough (`max_age`) or large
-    /// enough (`max_bytes`), or unconditionally when `force` is set. Returns
-    /// whether a segment was sealed.
     pub(crate) fn seal_if_due(
         &self,
         now: Instant,
@@ -240,9 +203,6 @@ impl WalArchiveTap {
         }
         let pending = std::mem::take(&mut state.pending);
         let header = reddb_file::ServerlessWalSegmentHeader {
-            // Like copy_logical_wal_prefix, archive only complete frames.
-            // V4 preallocation is local. Its frame encoding is identical to
-            // the EOF-terminated V3 generation that receives these segments.
             wal_format_version: match state.wal_format_version {
                 reddb_file::WAL_FILE_VERSION_V4 => reddb_file::WAL_FILE_VERSION,
                 version => version,
@@ -271,11 +231,6 @@ impl WalArchiveTap {
         Ok(())
     }
 
-    /// Capture through `end`, let `copy` persist the local WAL prefix that
-    /// ends at the captured offset, then seal and report the cut position.
-    /// All three happen under one tap lock so a concurrent capture cannot
-    /// move the stream between the copy and the reported LSN. Called with
-    /// the coordinator's epoch lease held.
     pub(crate) fn cut(
         &self,
         wal_path: &Path,
@@ -293,17 +248,11 @@ impl WalArchiveTap {
         })
     }
 
-    /// Run `upload` on the oldest sealed segment if it ends below
-    /// `limit_lsn`; drop it on success. Returns `Ok(None)` when nothing is
-    /// sealed or the oldest segment must wait.
     pub(crate) fn upload_front_below<E>(
         &self,
         limit_lsn: u64,
         upload: impl FnOnce(&SealedWalSegment) -> Result<(), E>,
     ) -> Result<Option<(u64, u64, u64)>, E> {
-        // Uploads run without the state lock so capture (and therefore the
-        // checkpoint path that captures under the epoch lock) never waits on
-        // object storage. Only the archiver pops, so the front is stable.
         let front = {
             let mut state = self.state.lock();
             if state
@@ -353,7 +302,6 @@ impl WalArchiveTap {
         }
     }
 
-    /// The end of the stream, unless captured frames still wait for a segment.
     pub(crate) fn sealed_end(&self) -> Option<reddb_file::ServerlessStreamPosition> {
         let state = self.state.lock();
         (state.discontinuity.is_none() && state.pending.frames == 0).then(|| {
@@ -368,11 +316,6 @@ impl WalArchiveTap {
         self.state.lock().discontinuity.clone()
     }
 
-    /// Restart capture at `wal_offset` after a discontinuity. Frames between
-    /// the last capture and `wal_offset` were never archived, so one stream
-    /// LSN is skipped on purpose: a restore that would replay across the hole
-    /// sees a gap and fails closed. Only a generation cut after this call can
-    /// be followed by the frames captured from here on.
     pub(crate) fn restart_after_discontinuity(
         &self,
         wal_generation: u64,
@@ -433,9 +376,6 @@ impl super::UnifiedStore {
     }
 }
 
-/// Logical frames replay on any physical layout; page ownership, page images,
-/// checkpoint markers and the marks of the waves describe this node's file and
-/// stay local.
 pub(crate) fn archived_record(record: &WalRecord) -> bool {
     match record {
         WalRecord::PageOwnership { .. }

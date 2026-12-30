@@ -26,8 +26,6 @@ const PROM_COMPAT: RouteGroupDefaults = RouteGroupDefaults {
     family: "prometheus",
     audience: RouteAudience::CompatibilityAdapter,
     auth: RouteAuth::UserRequired,
-    // Not on the metrics address: it is open to more machines than the main
-    // one, and these routes read and store samples.
     surfaces: PUBLIC_SURFACES,
     stability: RouteStability::Compatibility,
     middlewares: STANDARD_MIDDLEWARE,
@@ -136,9 +134,6 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(METRICS_OPERATOR, METRICS_ROUTES);
     registry.routes(PROM_COMPAT, PROMETHEUS_ROUTES);
 }
-
-// Handlers. Each route above binds one of these by fn pointer, so a
-// declared route always has a live handler behind it.
 
 fn metrics_scrape(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.metrics_for_probe(crate::runtime::probe_answers::METRICS_WAIT))

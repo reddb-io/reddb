@@ -1,49 +1,17 @@
-//! Intent-lock hierarchy adapter — `Resource` naming + `LockerGuard` RAII.
-//!
-//! Thin layer over `crate::runtime::lock_manager::LockManager`
-//! that gives the runtime dispatch paths a typed API:
-//!
-//! - Read dispatch: `(Global, IS) → (Collection, IS)`
-//! - Write dispatch: `(Global, IX) → (Collection, IX)`
-//! - DDL dispatch: `(Global, IX) → (Catalog, X) → (Collection, X)`
-//!
-//! The adapter owns:
-//!
-//! 1. A `Resource` enum that maps the two hierarchy levels to the
-//!    byte-key format `LockManager` expects (no string collisions,
-//!    cheap encoding).
-//! 2. A `LockerGuard` that records each `(resource, mode)` pair in
-//!    acquisition order and releases them on drop. Releases run in
-//!    reverse order so the global lock is the last to go.
-//! 3. A tiny monotonic `TxnId` allocator keyed by the current
-//!    connection id — enough for deadlock detection to distinguish
-//!    concurrent acquirers.
-//!
-//! The adapter does **not** implement ordered-acquire enforcement
-//! via phantom types yet (TODO for P1.T4); callers currently discipline
-//! themselves by always going `Global → Collection`.
-
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::runtime::lock_manager::{FastIntentGuard, LockManager, LockMode, LockResult, TxnId};
 
-/// Hierarchical resources the runtime locks on. The byte-key encoding
-/// prefixes each level with a discriminator so `Collection("global")`
-/// can never collide with the true global-scope `Resource::Global`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Resource {
     Global,
-    /// Shared catalog state every DDL rewrites (system collections,
-    /// physical metadata, full-store persist). DDL holds it exclusively
-    /// between `Global` and `Collection`, which serialises DDL (#2376).
     Catalog,
     Collection(String),
 }
 
 impl Resource {
-    /// Deterministic byte-key for the underlying `LockManager`.
     pub fn key(&self) -> Vec<u8> {
         match self {
             Resource::Global => b"G/".to_vec(),
@@ -58,16 +26,11 @@ impl Resource {
     }
 }
 
-/// Outcome of a `try_acquire` — `Granted` / `Upgraded` fall through to
-/// the guard, the rest bubble up as an error the caller can log or
-/// retry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcquireError {
     Deadlock(Vec<TxnId>),
     Timeout,
     LockLimitExceeded,
-    /// Requested mode isn't compatible with a mode this guard already
-    /// holds on the same resource and can't be upgraded there.
     IncompatibleEscalation {
         resource: Resource,
         held: LockMode,
@@ -95,18 +58,12 @@ impl std::fmt::Display for AcquireError {
 
 impl std::error::Error for AcquireError {}
 
-/// Monotonic per-process TxnId allocator. Deadlock detection needs
-/// acquirer uniqueness, not connection identity, so a plain counter
-/// suffices. `0` is reserved by the underlying lock manager for "not
-/// a real txn", so allocation starts at `1`.
 static NEXT_TXN_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn fresh_txn_id() -> TxnId {
     NEXT_TXN_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Acquisition record tracked by the guard so drop can release in
-/// reverse order.
 #[derive(Debug, Clone)]
 struct Held {
     resource: Resource,
@@ -114,14 +71,9 @@ struct Held {
 }
 
 thread_local! {
-    /// Guards on this thread that hold locks from the lock table.
     static HOLDING_GUARDS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// RAII guard over a set of acquired locks. Drop releases every
-/// acquired resource in reverse-acquire order, so the common
-/// `Global → Collection` path releases `Collection` first then
-/// `Global`.
 pub struct LockerGuard {
     manager: Arc<LockManager>,
     txn_id: TxnId,
@@ -131,11 +83,6 @@ pub struct LockerGuard {
 }
 
 impl LockerGuard {
-    /// Start a new guard bound to the given manager. No locks are
-    /// acquired yet — callers chain `acquire` calls.
-    ///
-    /// A statement that runs inside another one doesn't queue behind waiting
-    /// DDL: that DDL can be waiting for the outer statement.
     pub fn new(manager: Arc<LockManager>) -> Self {
         let nested =
             LockManager::thread_holds_fast_intent() || HOLDING_GUARDS.with(|n| n.get() > 0);
@@ -148,14 +95,10 @@ impl LockerGuard {
         }
     }
 
-    /// Don't queue behind waiting DDL. For a caller that already holds something
-    /// other statements wait for, such as reserved rows.
     pub(crate) fn pass_queue(&mut self) {
         self.passes_queue = true;
     }
 
-    /// Zero-allocation fast path for mutually-compatible statement intent locks
-    /// (`IS`/`IX`) when no DDL / Exclusive / Shared lock is active.
     pub fn try_fast_intent(manager: Arc<LockManager>, count: u64) -> Option<Self> {
         let fast = manager.try_acquire_fast_intent(count)?;
         Some(Self {
@@ -167,13 +110,7 @@ impl LockerGuard {
         })
     }
 
-    /// Acquire a lock on `resource` with `mode`. Records the
-    /// acquisition so drop can reverse it. Rejects illegal upgrades
-    /// (already holding Exclusive, requesting Shared) with
-    /// `IncompatibleEscalation` so bugs in the dispatch layer don't
-    /// silently downgrade.
     pub fn acquire(&mut self, resource: Resource, mode: LockMode) -> Result<(), AcquireError> {
-        // If we already hold this resource, only allow legal upgrades.
         if let Some(existing) = self.held.iter().find(|h| h.resource == resource) {
             let already = existing.mode;
             if already == mode {
@@ -196,18 +133,12 @@ impl LockerGuard {
         };
         match result {
             LockResult::Granted | LockResult::Upgraded | LockResult::Waiting => {
-                // `Waiting` shouldn't surface under the blocking
-                // `acquire()` — treat it defensively as granted.
                 self.record(resource, mode);
                 Ok(())
             }
             LockResult::Deadlock(cycle) => Err(AcquireError::Deadlock(cycle)),
             LockResult::Timeout => Err(AcquireError::Timeout),
             LockResult::LockLimitExceeded => Err(AcquireError::LockLimitExceeded),
-            // `AlreadyHeld` only fires when our own txn already had
-            // the lock — equivalent to a no-op acquire from the
-            // caller's POV. `TxnNotFound` shouldn't reach this layer
-            // (release-before-acquire bug); treat both as success.
             LockResult::AlreadyHeld | LockResult::TxnNotFound => {
                 self.record(resource, mode);
                 Ok(())
@@ -222,14 +153,10 @@ impl LockerGuard {
         self.held.push(Held { resource, mode });
     }
 
-    /// Number of currently-held resources. Useful for lock-stats
-    /// assertions in tests.
     pub fn held_count(&self) -> usize {
         self.held.len()
     }
 
-    /// The txn id this guard uses for underlying `LockManager`
-    /// acquisitions. Exposed for lock-stats inspection in tests.
     pub fn txn_id(&self) -> TxnId {
         self.txn_id
     }
@@ -243,19 +170,10 @@ impl Drop for LockerGuard {
         if !self.held.is_empty() {
             HOLDING_GUARDS.with(|n| n.set(n.get().saturating_sub(1)));
         }
-        // Release in reverse acquire order. The per-resource release
-        // is already robust against the lock not existing (manager
-        // returns false), so we can just drain.
         while let Some(Held { resource, .. }) = self.held.pop() {
             let key = resource.key();
             self.manager.release(self.txn_id, &key);
         }
-        // Belt-and-suspenders — clear any residue so deadlock
-        // detection's wait-graph doesn't leak this txn.
         self.manager.release_all(self.txn_id);
     }
 }
-
-// Unit-level tests live in `tests/unit_locking.rs` because the
-// project's lib-test target has pre-existing unrelated compile
-// errors that would block `cargo test --lib`.

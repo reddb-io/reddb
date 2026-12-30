@@ -1,11 +1,3 @@
-//! Values of a row that are stored beside it, for the conditions of a `DELETE`.
-//!
-//! A point of a time series stores only the number of its series; the tags are
-//! kept once per series, in a collection of their own. The metadata of a
-//! vector is kept beside the vector. A condition that is tested on the stored
-//! row alone takes these values for missing, and then `NOT IN`, `NOT (...)`
-//! and `IS NULL` accept every row.
-
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
@@ -16,17 +8,13 @@ use crate::catalog::CollectionModel;
 use crate::storage::{EntityData, UnifiedEntity};
 use reddb_rql::ast::Filter;
 
-/// What one `DELETE` reads beside its rows. Nothing is looked up before the
-/// first row that needs it.
 #[derive(Default)]
 pub(super) struct SideValues {
-    /// The columns that the condition names.
     columns: OnceLock<BTreeSet<String>>,
     tags: OnceLock<HashMap<u64, HashMap<String, String>>>,
 }
 
 impl SideValues {
-    /// Whether `filter` reads a tag of the time series `table`.
     pub(super) fn tags_read_by(runtime: &RedDBRuntime, table: &str, filter: &Filter) -> bool {
         names(&filter_columns(table, filter), "tags")
             && runtime
@@ -37,8 +25,6 @@ impl SideValues {
                 })
     }
 
-    /// The row as the condition has to see it. `outer` are the columns that a
-    /// subquery reads of it.
     pub(super) fn complete<'a>(
         &self,
         runtime: &RedDBRuntime,
@@ -53,7 +39,6 @@ impl SideValues {
         };
         let series = match &entity.data {
             EntityData::TimeSeries(point) if point.tags.is_empty() => point.series_id,
-            // The metadata is not part of the row that is tested here.
             EntityData::Vector(_) if named("metadata") => {
                 return Err(RedDBError::Query(
                     "DELETE can't test the `metadata` of a vector. \
@@ -76,7 +61,6 @@ impl SideValues {
                 self.tags.get_or_init(|| tags)
             }
         };
-        // Without its tags the point could be deleted by mistake.
         let tags = tags.get(&series).ok_or_else(|| {
             RedDBError::Internal(format!(
                 "the tags of series {series} in '{table}' are missing"
@@ -96,12 +80,10 @@ fn filter_columns(table: &str, filter: &Filter) -> BTreeSet<String> {
     columns
 }
 
-/// Whether one of `columns` is `name` or a field inside it.
 fn names(columns: &BTreeSet<String>, name: &str) -> bool {
     columns
         .iter()
         .filter_map(|column| column.split('.').next())
-        // A rule can hold a keyword such as `metadata` in capitals.
         .any(|first| first.eq_ignore_ascii_case(name))
 }
 
@@ -110,8 +92,7 @@ mod tests {
     use super::*;
 
     fn run(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
-        rt.execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        rt.exec(sql)
     }
 
     fn metrics(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
@@ -154,7 +135,6 @@ mod tests {
         }
     }
 
-    /// Every condition removes the points that the same `SELECT` shows.
     #[test]
     fn delete_reads_the_tags_like_select() {
         let rt = RedDBRuntime::in_memory().expect("runtime");
@@ -236,9 +216,7 @@ mod tests {
         for id in ids {
             store.delete("red.timeseries.series", id).expect("delete");
         }
-        let error = rt
-            .execute_query("DELETE FROM lost WHERE tags.org NOT IN ('b')")
-            .expect_err("no tag can be read");
+        let error = rt.exec_err("DELETE FROM lost WHERE tags.org NOT IN ('b')");
         assert!(error.to_string().contains("tags of series"), "{error}");
         assert_eq!(metrics(&rt, "SELECT * FROM lost").len(), 3);
         run(&rt, "DELETE FROM lost WHERE metric = 'm0'");

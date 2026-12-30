@@ -1,7 +1,3 @@
-//! Offline native rewrite. Source is read-locked against writers and never
-//! opened by a recovering writer. A new directory owns all output; the main
-//! filename is published only after sync and a complete record-by-record
-//! readback.
 use crate::storage::engine::{Page, PageType, Pager, PagerConfig, HEADER_SIZE, PAGE_SIZE};
 use reddb_engine::storage::{
     btree::BTree,
@@ -35,9 +31,6 @@ pub use scrub::{
 use source::Source;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Kinds of pages that say nothing when no owner names them, once all trees
-/// with rows are verified: then they are no part of any row. Metadata that the
-/// header names is claimed and verified before, so the rest is a replaced copy.
 fn verified_without(kind: PageType) -> bool {
     !matches!(kind, PageType::Header | PageType::Vault)
 }
@@ -48,18 +41,11 @@ pub struct CompactionReport {
     pub destination_bytes: u64,
     pub source_allocated_bytes: Option<u64>,
     pub destination_allocated_bytes: Option<u64>,
-    /// Includes exact persisted key and secondary-index records.
     pub records: u64,
     pub trees: usize,
-    /// Historical stale backlinks reconstructed from validated forward/owner order.
     pub repaired_leaf_backlinks: u64,
-    /// Legacy/canonical runtime catalog pairs reconciled by
-    /// `recover_paged_wal_reconciling_legacy_runtime_catalogs`.
     pub reconciled_system_collections: usize,
-    /// Legacy-only definitions imported into their canonical catalogs.
     pub imported_system_records: usize,
-    /// Pages without an owner that a recovery found and left out. A plain
-    /// compaction leaves them out without a look.
     pub lost_pages: u64,
 }
 
@@ -83,27 +69,14 @@ impl CompactionReport {
     }
 }
 
-/// Rewrite a closed, checkpointed paged file into an exclusively-created output
-/// directory. On failure the source is unchanged and the incomplete output is
-/// retained for diagnosis. This does not switch a serving database or vacuum MVCC.
 pub fn compact_paged(source: &Path, destination: &Path) -> Result<CompactionReport> {
     compact_paged_inner(source, destination, None, None)
 }
 
-/// Replay a supported pending unified WAL only against an isolated copy, then
-/// publish a validated compacted database. The locked source is never opened
-/// by a writer. Unsupported WAL families and ambiguous recovery fail closed.
 pub fn recover_paged_wal(source: &Path, destination: &Path) -> Result<CompactionReport> {
     recover_paged_wal_inner(source, destination, false)
 }
 
-/// Recover an isolated copy while reconciling duplicate legacy/canonical
-/// runtime catalogs (planner statistics, index descriptors, queue groups and
-/// materialized-view definitions) that ordinary boot refuses as ambiguous.
-/// Canonical observations are kept, equal definitions are required for keys
-/// present on both sides, and legacy-only definitions are imported. Unlike
-/// plain recovery this also runs on a checkpointed store with no pending WAL.
-/// The retired `red_config` pair is not reconciled.
 pub fn recover_paged_wal_reconciling_legacy_runtime_catalogs(
     source: &Path,
     destination: &Path,
@@ -193,9 +166,6 @@ fn recover_paged_wal_inner(
                         "engine WAL page identity mismatch",
                     )?;
                     page.page_type()?;
-                    // Engine transactions log page bytes before Pager::write_page
-                    // updates the page checksum. The WAL frame itself protects
-                    // the image; redo will seal the page before writing it.
                 }
                 _ => return Err("unsupported engine WAL record".into()),
             }
@@ -237,8 +207,6 @@ fn recover_paged_wal_inner(
         writer.sync()?;
     }
     if reconcile_legacy_catalogs && guard.pending_double_write {
-        // Restore the copy's DWB before trusting catalog roots. The preserved
-        // source and its pending frame remain untouched.
         let pager = Pager::open(
             &staged_source,
             PagerConfig {
@@ -269,9 +237,6 @@ fn recover_paged_wal_inner(
             store.reconcile_physical_recovery()?;
         }
         if pending_unified || pending_engine || guard.pending_double_write {
-            // Replayed physical pages or logical overlays may contain newer
-            // identifiers than the old catalog. Capture their floors before
-            // checkpoint turns the overlay into an immutable base.
             let mut high = store
                 .startup_xid_high_water_mark()
                 .unwrap_or(0)
@@ -341,9 +306,6 @@ fn recover_paged_wal_inner(
             })
             .map(|meta| meta.collection_contracts)
             .unwrap_or_default();
-        // Turbo WAL is an index projection, while the persisted entity owns
-        // its content and metadata. Do not discard a vector that cannot be
-        // rebuilt exactly from the recovered entities.
         for (collection, records) in store.replayed_turbo_inserts.lock().iter() {
             has_vector_cache = true;
             ensure(
@@ -418,8 +380,6 @@ fn recover_paged_wal_inner(
     sync_directory(destination)?;
     std::fs::hard_link(validated_dir.join(name), &final_path)?;
     sync_directory(destination)?;
-    // The published database must not retain a second pathname with a
-    // different WAL family: future opens through that name would be unsafe.
     std::fs::remove_file(validated_dir.join(name))?;
     sync_directory(&validated_dir)?;
     std::fs::remove_dir_all(&stage)?;
@@ -514,8 +474,6 @@ fn verify_turbo_snapshots(
                 "snapshot vector differs from recovered entity",
             )?;
         }
-        // This verified cache predates WAL replay. Rebuild it from the durable
-        // entities instead of allowing a stale snapshot to hide recovered rows.
         std::fs::remove_file(path)?;
     }
     Ok(found)
@@ -601,7 +559,6 @@ fn replay_engine_wal_on_copy(pager: &Pager, path: &Path) -> Result<u64> {
         target_seen,
         "engine WAL does not contain the interrupted checkpoint target",
     )?;
-    // Store only the LSN of each latest committed page, not every page image.
     let mut latest = std::collections::HashMap::new();
     for item in WalReader::open(path)?.iter() {
         let (lsn, record) = item?;
@@ -734,7 +691,6 @@ fn compact_paged_inner(
     let name = source_path
         .file_name()
         .ok_or("source filename is missing")?;
-    // Exclusive creation prevents clobbering files, symlinks and other runs.
     std::fs::create_dir(destination)?;
     #[cfg(unix)]
     {
@@ -937,13 +893,11 @@ fn compact_paged_inner(
             }
         }
         lost_pages = if lost_collections.is_some() {
-            // A row in a damaged leaf can have owned any other page.
             source.lost_pages(|kind| kind == PageType::ColumnBlock)?
         } else {
             source.lost_pages(verified_without)?
         };
     }
-    // The unpublished output has no readers or prior authoritative generation.
     let (pending, _) = target.deferred_reclamation_pages()?;
     target.complete_deferred_publication(&[], &pending)?;
     let enabled =
@@ -965,7 +919,6 @@ fn compact_paged_inner(
     }
     target.fence_file_format_version(source.header.version.max(target.header()?.version))?;
     target.sync()?;
-    // Preserve source schema/LSN, but retain the newly allocated page boundary.
     for _ in 0..2 {
         target.commit_superblock(|slot| {
             let mut header = f::decode_published_database_header(slot).map_err(|error| {
@@ -979,8 +932,6 @@ fn compact_paged_inner(
         })?;
     }
     if lost_collections.is_some() || source.header.is_recovery_read_only() {
-        // Both copies must be fenced before the recovered filename is published.
-        // Old engines reject this newer version; this engine admits it read-only.
         target.fence_required_capabilities(f::file_format::FILE_CAPABILITY_RECOVERY_READ_ONLY)?;
     }
     let assets_verification = assets.into_verification();
@@ -1061,7 +1012,6 @@ fn compact_paged_inner(
         total_trees,
         records,
     )?;
-    // hard_link is create-new even if an unexpected file appears during work.
     std::fs::hard_link(&temporary, &output)?;
     sync_directory(destination)?;
     std::fs::remove_file(&temporary)?;
@@ -1250,9 +1200,6 @@ fn rewrite_tree(
     roots.insert(root, destination.root_page_id());
     Ok(count)
 }
-// Interior ownership and forward traversal must agree exactly. Old split code
-// omitted the successor backlink update; that redundant edge can be rebuilt
-// without guessing any ownership or key/value. Never repair forward omissions.
 fn inventory_tree(
     source: &Source,
     tree: &BTree<Source>,
@@ -1269,8 +1216,6 @@ fn inventory_tree(
             expected += u64::from(page.cell_count());
         }
     }
-    // Ownership traversal is right-to-left. A cursor follows the independent
-    // leaf chain; prove it visits exactly the structurally owned leaves.
     leaves.reverse();
     let mut repaired = 0;
     for (index, &(id, previous, next)) in leaves.iter().enumerate() {
@@ -1321,8 +1266,6 @@ fn verify_tree(
     }
 }
 fn copy_sidecars(source: &Path, destination: &Path, recovery: bool) -> Result<()> {
-    // These files contain logical records, not physical page addresses. Empty
-    // checkpointed WALs also preserve their version exactly.
     let src_wal = f::unified_wal_path(source);
     let dst_wal = f::unified_wal_path(destination);
     for (old, new) in [
@@ -1376,9 +1319,6 @@ pub(crate) fn copy_operational_directory(source: &Path, destination: &Path) -> R
     Ok(())
 }
 
-/// Write the live records of `copy`, a changed copy of the database `original`,
-/// into a new folder. Opening the copy started new audit logs and tokens, so
-/// those come from the original. Its slow log and other files stay behind.
 pub(crate) fn compact_server_copy(copy: &Path, original: &Path, destination: &Path) -> Result<()> {
     for log in audit_log_family(copy)? {
         std::fs::remove_file(log)?;
@@ -1418,7 +1358,6 @@ pub(crate) fn compact_server_copy(copy: &Path, original: &Path, destination: &Pa
         f::host::create_private_dir(&new)?;
         copy_directory(&tokens, &f::layout::credential_registry_path(&output), 1)?;
     }
-    // Old versions kept a second copy of some rows, which nobody changed.
     f::OperationalManifest::for_db_path(&output).remove_old_row_copies()?;
     sync_directory(destination)
 }
@@ -1466,7 +1405,6 @@ fn audit_log_family(data_path: &Path) -> Result<Vec<PathBuf>> {
     audit_log_family_at(f::legacy_audit_log_path(data_path))
 }
 
-/// Rotated archives of `active` in rotation order, then `active` itself.
 fn audit_log_family_at(active: PathBuf) -> Result<Vec<PathBuf>> {
     let parent = active.parent().ok_or("audit log parent is missing")?;
     let mut rotated = Vec::new();
@@ -1633,11 +1571,8 @@ fn copy_directory(source: &Path, destination: &Path, depth: usize) -> Result<()>
     }
     sync_directory(destination)
 }
-/// How a top-level support entry written by a running server is carried over.
 enum ServerSupportEntry {
-    /// Scratch files are process-private and never copied.
     Scratch,
-    /// The server audit log: verified as one hash chain, then copied.
     Logs,
 }
 
@@ -1656,8 +1591,6 @@ fn server_support_entry(entry: &std::fs::DirEntry) -> Result<Option<ServerSuppor
     Ok(None)
 }
 
-/// The audit family inside `<support>/logs`, verified end to end. Any other
-/// file there needs its own qualification.
 fn verified_support_audit_logs(logs: &Path) -> Result<Vec<PathBuf>> {
     let support = logs.parent().ok_or("support logs parent is missing")?;
     let active = f::layout::audit_log_path_in(support);
@@ -1683,7 +1616,6 @@ fn copy_support_audit_logs(logs: &Path, destination: &Path) -> Result<()> {
     sync_directory(destination)
 }
 
-/// Copy a recovery support tree, leaving out the scratch directory.
 fn copy_recovery_support(source: &Path, destination: &Path) -> Result<()> {
     std::fs::create_dir(destination)?;
     for entry in std::fs::read_dir(source)? {
@@ -1768,8 +1700,6 @@ fn copy_compaction_support(
                 depth == 0 && entry.file_name() == "snapshots",
             )?;
         } else {
-            // Turbo snapshots are derived caches. Omitting them prevents a
-            // stale snapshot from hiding entities copied into the new store.
             ensure(
                 snapshots
                     && kind.is_file()

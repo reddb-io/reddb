@@ -10,11 +10,9 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// How often this thread read a whole collection for the versions of one row.
     pub(crate) static ROW_VERSION_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Rows deleted before the memory of their segments is given back.
 const DELETE_AND_FREE_ROWS: usize = if cfg!(test) { 100 } else { 50_000 };
 
 impl UnifiedStore {
@@ -22,20 +20,11 @@ impl UnifiedStore {
         reddb_engine::storage::system_collection_names::canonical_or_self(name)
     }
 
-    /// Fail closed BEFORE any in-memory or WAL mutation when persisting an
-    /// entity that requires a newer native entity codec than this store's
-    /// persisted `format_version` (`B-88a`, e.g. `TimeSeriesData.fields` on a
-    /// legacy `< V12` database).
-    /// Set the largest entity this server accepts as a primary; zero removes
-    /// the limit.
     pub(crate) fn set_replicated_entity_limit(&self, bytes: usize) {
         self.replicated_entity_limit
             .store(bytes, std::sync::atomic::Ordering::Release);
     }
 
-    /// Refuse an entity whose replication record would not fit in one gRPC
-    /// message. Once stored, such an entity would stop every replica. Callers
-    /// check before they change anything.
     pub(crate) fn ensure_entity_replicable(
         &self,
         entity: &UnifiedEntity,
@@ -43,13 +32,11 @@ impl UnifiedStore {
         let limit_bytes = self
             .replicated_entity_limit
             .load(std::sync::atomic::Ordering::Acquire);
-        // Serialize only what is already near the limit in memory.
         if limit_bytes == 0
             || crate::storage::unified::memory_size::entity_bytes(entity) <= limit_bytes / 2
         {
             return Ok(());
         }
-        // Internal collections are not sent to replicas row by row.
         if matches!(&entity.kind, EntityKind::TableRow { table, .. } if table.starts_with("red.")) {
             return Ok(());
         }
@@ -63,7 +50,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Checks every new entity before it is stored.
     pub(crate) fn ensure_entity_format_supported(
         &self,
         entity: &UnifiedEntity,
@@ -87,9 +73,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Vault versions are WAL-backed in memory until a committed checkpoint.
-    /// Preparing a commit must not dirty pager pages: eviction or an auth
-    /// flush could otherwise persist a version before its WAL batch exists.
     pub(crate) fn insert_vault_version(
         &self,
         collection: &str,
@@ -118,28 +101,23 @@ impl UnifiedStore {
         collection: &str,
         entities: &[UnifiedEntity],
     ) -> Result<(), StoreError> {
-        self.persist_entities_impl(collection, entities, /* skip_btree= */ false)
+        self.persist_entities_impl(collection, entities, false)
     }
 
-    /// Same as `persist_entities_to_pager` but takes `&[&UnifiedEntity]` so
-    /// callers that already hold references (SQL UPDATE fast path) don't
-    /// have to clone a `Vec<UnifiedEntity>` just to satisfy the signature.
     pub(crate) fn persist_entity_refs_to_pager(
         &self,
         collection: &str,
         entities: &[&UnifiedEntity],
     ) -> Result<(), StoreError> {
-        self.persist_entity_refs_impl(collection, entities, /* skip_btree= */ false)
+        self.persist_entity_refs_impl(collection, entities, false)
     }
 
-    /// Reference-taking WAL-only variant — see
-    /// `persist_entities_to_pager_wal_only` for semantics.
     pub(crate) fn persist_entity_refs_to_pager_wal_only(
         &self,
         collection: &str,
         entities: &[&UnifiedEntity],
     ) -> Result<(), StoreError> {
-        self.persist_entity_refs_impl(collection, entities, /* skip_btree= */ true)
+        self.persist_entity_refs_impl(collection, entities, true)
     }
 
     fn persist_entity_refs_impl(
@@ -218,23 +196,12 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// PG-HOT-like UPDATE persist: emit the WAL record so the update
-    /// survives a crash, but skip the in-line B-tree upsert. Reads
-    /// continue to see the new entity because `manager.get()` prefers
-    /// the segment over the B-tree; WAL replay re-applies the upsert
-    /// to the B-tree on recovery so the two views converge before
-    /// any stale B-tree page can be surfaced.
-    ///
-    /// Safe to use only when the caller has already updated the
-    /// segment in-place (so live reads see the new value). Cuts out
-    /// the dominant cost of single-row UPDATEs: per-entity serialize
-    /// + leaf descent + page decompress / compress / write_page.
     pub(crate) fn persist_entities_to_pager_wal_only(
         &self,
         collection: &str,
         entities: &[UnifiedEntity],
     ) -> Result<(), StoreError> {
-        self.persist_entities_impl(collection, entities, /* skip_btree= */ true)
+        self.persist_entities_impl(collection, entities, true)
     }
 
     fn persist_entities_impl(
@@ -303,7 +270,6 @@ impl UnifiedStore {
                 )
             })
             .collect();
-        // u64 IDs encoded as big-endian — lex order = numeric order.
         serialized.sort_by(|a, b| a.0.cmp(&b.0));
 
         if let Some(pager) = &self.pager {
@@ -312,10 +278,6 @@ impl UnifiedStore {
                 .entry(collection.to_string())
                 .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
             let root_before = btree.root_page_id();
-
-            // Walks each distinct leaf once, applies all in-place overwrites
-            // that belong there under one read+write. Keys that miss or grow
-            // fall back to the per-key `upsert` path internally.
             btree.upsert_batch_sorted(&serialized).map_err(|e| {
                 StoreError::Io(std::io::Error::other(format!("B-tree upsert error: {}", e)))
             })?;
@@ -325,7 +287,6 @@ impl UnifiedStore {
                 self.mark_paged_registry_dirty();
             }
         }
-        // One WAL action covering the whole bulk.
         let records: Vec<Vec<u8>> = serialized.into_iter().map(|(_id, record)| record).collect();
         self.finish_paged_write_for_projection(
             [StoreWalAction::BulkUpsertEntityRecords {
@@ -338,8 +299,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Persist a compact MVCC bulk tombstone stamp (`BulkStampXmax`) carrying
-    /// only `(stamp, branch_epoch, entity_ids)` instead of full row payloads.
     pub(crate) fn persist_bulk_stamp_xmax(
         &self,
         collection: &str,
@@ -367,7 +326,6 @@ impl UnifiedStore {
         )
     }
 
-    /// Insert a label→entity_id mapping into the graph label index.
     pub(crate) fn update_graph_label_index(
         &self,
         collection: &str,
@@ -378,7 +336,6 @@ impl UnifiedStore {
             .update_graph_label_index(collection, label, entity_id)
     }
 
-    /// Remove a specific entity_id from the graph label index (called on delete).
     pub(crate) fn remove_from_graph_label_index(&self, collection: &str, entity_id: EntityId) {
         self.resident
             .remove_from_graph_label_index(collection, entity_id)
@@ -405,12 +362,10 @@ impl UnifiedStore {
         self.resident.complete_graph_labels(collection, stored)
     }
 
-    /// Look up entity IDs for a graph node label across all collections.
     pub fn lookup_graph_nodes_by_label(&self, label: &str) -> Vec<EntityId> {
         self.resident.lookup_graph_nodes_by_label(label)
     }
 
-    /// Look up entity IDs for a graph node label scoped to a single collection.
     pub fn lookup_graph_nodes_by_label_in(&self, collection: &str, label: &str) -> Vec<EntityId> {
         self.resident
             .lookup_graph_nodes_by_label_in(collection, label)
@@ -418,7 +373,6 @@ impl UnifiedStore {
 
     pub fn create_collection(&self, name: impl Into<String>) -> Result<(), StoreError> {
         let name = reddb_engine::storage::system_collection_names::canonical_owned(name.into());
-        // Serialize collection identity changes with catalog/WAL publication.
         let _publication = self.vault_publication_lock.lock();
         let mut collections = self.resident.collections.write();
 
@@ -436,7 +390,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Get or create a collection
     pub fn get_or_create_collection(&self, name: impl Into<String>) -> Arc<SegmentManager> {
         self.resident.get_or_create_collection(
             reddb_engine::storage::system_collection_names::canonical_owned(name.into()),
@@ -444,29 +397,20 @@ impl UnifiedStore {
         )
     }
 
-    /// Get a collection
     pub fn get_collection(&self, name: &str) -> Option<Arc<SegmentManager>> {
         self.resident
             .get_collection(Self::canonical_collection(name))
     }
 
-    /// Get the context index for cross-structure search.
     pub fn context_index(&self) -> &ContextIndex {
         self.resident.context_index()
     }
 
-    /// Drain WAL-replayed `VectorInsert` records for `collection`
-    /// (issue #694). Returns `None` when nothing was captured at open
-    /// time (in-memory mode, fresh database, or non-turbo collection).
-    /// One-shot: the caller owns the records after this call, the
-    /// store's internal buffer is cleared for that collection.
     pub fn take_replayed_turbo_inserts(&self, collection: &str) -> Option<Vec<(u64, Vec<f32>)>> {
         let mut map = self.replayed_turbo_inserts.lock();
         map.remove(Self::canonical_collection(collection))
     }
 
-    /// A stored row holds the whole state of its sketch, so changes before it
-    /// in the log must not be added to it again.
     pub(super) fn forget_sketch_changes_before(
         &self,
         action: &StoreWalAction,
@@ -502,15 +446,7 @@ impl UnifiedStore {
         std::mem::take(&mut *deltas)
     }
 
-    /// Set multiple config KV pairs at once from a JSON tree.
-    /// Keys are flattened with dot-notation: `{"a":{"b":1}}` → `a.b = 1`.
-    ///
-    /// `red.config` is last-writer-wins (ADR 0014): each write replaces the
-    /// key's earlier rows. Appending instead grew the store on every boot,
-    /// since boot re-seeds keys such as `system.*`.
     pub fn set_config_tree(&self, prefix: &str, json: &crate::serde_json::Value) -> usize {
-        // Historical best-effort adapter. Authoritative callers propagate the
-        // result of try_set_config_tree instead of ignoring failed persistence.
         self.try_set_config_tree(prefix, json).unwrap_or_default()
     }
 
@@ -523,7 +459,6 @@ impl UnifiedStore {
         self.try_set_key_value_tree("red.config", prefix, json, None)
     }
 
-    /// Storage control documents are isolated from application CONFIG reads.
     pub fn try_set_storage_metadata(
         &self,
         key: &str,
@@ -532,8 +467,6 @@ impl UnifiedStore {
         self.try_set_key_value_tree("red.storage.metadata", key, value, None)
     }
 
-    /// Store a typed `Value` (such as binary `Value::Blob` with automatic C3
-    /// TOAST compression) under `red.storage.metadata`.
     pub(crate) fn try_set_storage_metadata_value(
         &self,
         key: &str,
@@ -562,8 +495,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// A reserved SQL identity range is a control write. Its values are
-    /// consumed even if the statement inserting them is rolled back.
     pub(crate) fn publish_sql_identity_current(
         &self,
         key: &str,
@@ -576,7 +507,6 @@ impl UnifiedStore {
         )
     }
 
-    /// The counter `key` was compared with its rows after `event`.
     pub(crate) fn publish_sql_identity_checked(
         &self,
         key: &str,
@@ -615,13 +545,6 @@ impl UnifiedStore {
         self.try_get_key_value("red.storage.forks", key)
     }
 
-    /// Record how far this node has applied one cluster range, or `None` when
-    /// that is about to become unknown. Inside a WAL capture the position
-    /// joins the group of the batch that reached it.
-    ///
-    /// Preserves any previously persisted `committed_lsn` watermark (clamped to
-    /// `cursor.lsn`) so legacy callers updating `RangeCursor` never regress or
-    /// erase durable commit watermarks.
     pub(crate) fn stage_range_cursor(
         &self,
         collection: &str,
@@ -631,9 +554,6 @@ impl UnifiedStore {
         self.stage_range_cursor_inner(collection, range_id, cursor.map(|cursor| (cursor, None)))
     }
 
-    /// Stage a cluster range cursor together with an explicit durable
-    /// `committed_lsn` watermark (clamped to `cursor.lsn`) using the v2 binary
-    /// codec (`0x00`/`0x01` when `committed_lsn == 0`, `0x02`/`0x03` otherwise).
     pub(crate) fn stage_range_cursor_with_committed_lsn(
         &self,
         collection: &str,
@@ -647,9 +567,6 @@ impl UnifiedStore {
         )
     }
 
-    /// Monotonically advance the persisted `committed_lsn` watermark for an
-    /// existing range cursor, clamping to `cursor.lsn` and refusing to regress.
-    /// Returns the resulting durable `committed_lsn` (`0` if no cursor exists).
     pub(crate) fn stage_range_committed_lsn(
         &self,
         collection: &str,
@@ -727,7 +644,6 @@ impl UnifiedStore {
                                         row_id: 0,
                                     },
                                     EntityData::Row(RowData {
-                                        columns: Vec::new(),
                                         named: Some(Box::new(
                                             [
                                                 ("key".to_string(), reddb_types::Value::text(key)),
@@ -736,7 +652,7 @@ impl UnifiedStore {
                                             .into_iter()
                                             .collect(),
                                         )),
-                                        schema: None,
+                                        ..Default::default()
                                     }),
                                 );
                                 self.resident.entity_cache.remove(existing_id.raw());
@@ -775,7 +691,6 @@ impl UnifiedStore {
             vec![(key.clone(), value)],
             None,
         )?;
-        // Populate O(1) cursor EntityId cache for subsequent in-place updates.
         if let Some(manager) = self.get_collection(super::range_cursor::RANGE_CURSOR_COLLECTION) {
             let mut newest: Option<EntityId> = None;
             let mut record = |entity: &UnifiedEntity| {
@@ -879,7 +794,6 @@ impl UnifiedStore {
             .map_or(0, |(_, committed_lsn)| committed_lsn))
     }
 
-    /// Publish replica config keys and an optional relay manifest in one durable write.
     pub(crate) fn publish_replica_control(
         &self,
         manifest: Option<(&str, &crate::serde_json::Value)>,
@@ -909,10 +823,6 @@ impl UnifiedStore {
         result
     }
 
-    /// Binary-native variant of [`Self::publish_replica_control_with_wal`]
-    /// storing raw `Value::Blob` metadata entries (automatic C3 TOAST zstd
-    /// compression, zero hex bloat) updated in place with the replica cursor
-    /// and replayed user rows inside a single WAL `fdatasync`.
     pub(crate) fn publish_replica_control_values_with_wal(
         &self,
         metadata: &[(&str, reddb_types::Value)],
@@ -961,7 +871,6 @@ impl UnifiedStore {
             }
         }
         let manager = self.get_or_create_collection(collection);
-        // Existing rows per key, with the value each one holds.
         let mut previous: HashMap<String, Vec<(EntityId, Option<reddb_types::Value>)>> = pairs
             .iter()
             .map(|(key, _)| (key.clone(), Vec::new()))
@@ -991,9 +900,6 @@ impl UnifiedStore {
         let mut saved = 0;
         for (key, value) in pairs {
             let stale = previous.remove(&key).unwrap_or_default();
-            // Rewriting a key with the value it already holds is a no-op.
-            // Boot re-seeds the same config every time, and each write is a
-            // durable WAL append with its own fsync.
             if let [(_, Some(current))] = stale.as_slice() {
                 if *current == value {
                     saved += 1;
@@ -1017,7 +923,6 @@ impl UnifiedStore {
                     row_id: 0,
                 },
                 EntityData::Row(RowData {
-                    columns: Vec::new(),
                     named: Some(Box::new(
                         [
                             ("key".to_string(), reddb_types::Value::text(key)),
@@ -1026,7 +931,7 @@ impl UnifiedStore {
                         .into_iter()
                         .collect(),
                     )),
-                    schema: None,
+                    ..Default::default()
                 }),
             );
             if let Some(rows) = &mut publication {
@@ -1051,10 +956,6 @@ impl UnifiedStore {
                 saved += 1;
                 continue;
             }
-            // When updating a single existing control/cursor row inside an
-            // active deferred WAL capture (e.g. hot-mirror `stage_range_cursor`),
-            // update the existing EntityId in place so we emit ONE WAL-only
-            // upsert instead of INSERT + DELETE + B-tree tombstone churn.
             if let [existing_id] = stale.as_slice() {
                 if reserved == 0 && Self::deferred_store_wal_capture_active() {
                     let mut replacement = entity;
@@ -1072,8 +973,6 @@ impl UnifiedStore {
                     continue;
                 }
             }
-            // Insert before removing multiple old rows: a failure in between
-            // leaves a duplicate that readers resolve to the newest row.
             self.insert_auto(collection, entity)?;
             saved += 1;
             if !stale.is_empty() {
@@ -1086,12 +985,7 @@ impl UnifiedStore {
         Ok(saved)
     }
 
-    /// Read a single config value from `red.config` by dot-notation key.
-    /// When a key has several rows the newest one wins, like every other
-    /// `red.config` reader.
     pub fn get_config(&self, key: &str) -> Option<reddb_types::Value> {
-        // Historical best-effort adapter; bootstrap and authoritative runtime
-        // callers use try_get_config so a fault cannot become a default value.
         self.try_get_config(key).ok().flatten()
     }
 
@@ -1102,7 +996,6 @@ impl UnifiedStore {
 
     pub fn try_get_config(&self, key: &str) -> Result<Option<reddb_types::Value>, StoreError> {
         super::config_keys::validate_config_key(key)?;
-        // These keys can be staged together before their durable publication.
         let _progress = matches!(
             key,
             "replication.last_applied_lsn"
@@ -1121,8 +1014,6 @@ impl UnifiedStore {
         let Some(manager) = self.get_collection("red.config") else {
             return Ok(None);
         };
-        // Sampled before the read: a write that lands meanwhile moves the
-        // stamp, so the value stored under the old one is dropped next time.
         let current_stamp = || {
             (
                 Arc::as_ptr(&manager) as usize,
@@ -1141,10 +1032,6 @@ impl UnifiedStore {
                 }
             }
         }
-        // Every statement reads settings, and a large one holds the publication
-        // lock to its end. So this read does not wait for that lock: it keeps the
-        // rows on disk as they are, and the stamp tells whether a row in memory
-        // changed meanwhile.
         let read = Self::newest_with_key(&manager, key).ok();
         let entity = match read.filter(|_| current_stamp() == stamp) {
             Some(entity) => entity,
@@ -1175,8 +1062,6 @@ impl UnifiedStore {
         self.try_get_key_value("red.storage.metadata", key)
     }
 
-    /// Refuse the database before recovery writes to it, if one of its
-    /// collections has a model this version can't read.
     pub(super) fn check_collection_models(&self) -> std::io::Result<()> {
         let document = self
             .try_get_storage_metadata(super::PHYSICAL_METADATA_KEY)
@@ -1241,19 +1126,10 @@ impl UnifiedStore {
         Ok(latest)
     }
 
-    /// Replace the opaque store-level auxiliary metadata blob. Persisted
-    /// inside the binary dump (store format V10+); see the `aux_metadata`
-    /// field. RedDB uses it to carry collection contracts through the
-    /// single-file artifact.
     pub fn set_aux_metadata(&self, bytes: Vec<u8>) {
         self.resident.set_aux_metadata(bytes)
     }
 
-    /// Persist single-file contracts through the same commit fence as rows.
-    /// Memory-only stores retain the same auxiliary snapshot behavior.
-    ///
-    /// They are the contracts of every session, so they never wait for the
-    /// `COMMIT` of one, see [`Self::outside_deferred_capture`].
     pub(crate) fn persist_aux_metadata(&self, bytes: Vec<u8>) -> Result<(), StoreError> {
         let bytes = reddb_engine::catalog::codec::canonicalize_collection_contract_blob(&bytes)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
@@ -1266,9 +1142,6 @@ impl UnifiedStore {
         })
     }
 
-    /// The new bytes are in memory before `write` puts them into the log. A
-    /// full log ends with a snapshot of the memory instead of the entry, which
-    /// then has to have them. The caller holds the publication lock.
     fn with_aux_metadata(
         &self,
         bytes: Vec<u8>,
@@ -1298,17 +1171,14 @@ impl UnifiedStore {
         self.with_aux_metadata(bytes, || self.publish_control_rows(rows, actions))
     }
 
-    /// Read the opaque store-level auxiliary metadata blob. Empty when unset.
     pub fn aux_metadata(&self) -> Vec<u8> {
         self.resident.aux_metadata()
     }
 
-    /// List all collections
     pub fn list_collections(&self) -> Vec<String> {
         self.resident.list_collections()
     }
 
-    /// Drop a collection
     pub fn drop_collection(&self, name: &str) -> Result<(), StoreError> {
         let name = Self::canonical_collection(name);
         let _vault_guard = self.vault_publication_lock.lock();
@@ -1319,8 +1189,6 @@ impl UnifiedStore {
                 .remove(name)
                 .ok_or_else(|| StoreError::CollectionNotFound(name.to_string()))?
         };
-
-        // No copy of the rows: DROP helps a server at its memory limit.
         let mut entity_ids: Vec<EntityId> = Vec::new();
         manager.for_each_entity(|entity| {
             entity_ids.push(entity.id);
@@ -1373,7 +1241,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Insert an entity into a collection
     pub fn insert(&self, collection: &str, entity: UnifiedEntity) -> Result<EntityId, StoreError> {
         let collection = Self::canonical_collection(collection);
         super::config_keys::validate_config_entity(collection, &entity)?;
@@ -1390,7 +1257,6 @@ impl UnifiedStore {
         } else {
             self.register_entity_id(entity.id);
         }
-        // Assign per-table sequential row_id if not set
         if let EntityKind::TableRow { ref mut row_id, .. } = entity.kind {
             if *row_id == 0 {
                 *row_id = manager.next_row_id();
@@ -1399,7 +1265,6 @@ impl UnifiedStore {
             }
         }
         entity.ensure_table_logical_id();
-        // Capture graph node label before entity is moved into the manager
         let graph_node_label: Option<String> = if let EntityKind::GraphNode(ref node) = entity.kind
         {
             Some(node.label.clone())
@@ -1409,14 +1274,9 @@ impl UnifiedStore {
 
         let id = manager.insert(entity)?;
         self.register_entity_id(id);
-
-        // Update graph label index for GraphNode entities
         if let Some(ref label) = graph_node_label {
             self.update_graph_label_index(collection, label, id);
         }
-
-        // Captured transactions stay WAL-only until commit; pager flushes must
-        // never make an unfinished row durable.
         let mut registry_dirty = false;
         let immutable = self.immutable_paged_base()?;
         if let Some(pager) = self
@@ -1438,22 +1298,15 @@ impl UnifiedStore {
                     metadata.as_ref(),
                     self.format_version(),
                 );
-                // Ignore duplicate key errors (update scenario)
                 let _ = btree.insert(&key, &value);
                 registry_dirty = root_before != btree.root_page_id();
             }
         }
-
-        // Index cross-references if enabled
         if self.config.auto_index_refs {
             if let Some(entity) = manager.get(id) {
                 self.index_cross_refs(&entity, collection)?;
             }
         }
-
-        // Perf: skip WAL-action construction when the store is
-        // pagerless. For in-memory benchmarks this saved another
-        // `manager.get(id)` + `serialize_entity_record` per call.
         if self.pager.is_some() || self.config.embedded_wal_path.is_some() {
             let actions = manager
                 .get(id)
@@ -1478,10 +1331,6 @@ impl UnifiedStore {
         Ok(id)
     }
 
-    /// Turbo bulk insert — optimized fast path.
-    ///
-    /// Single lock for the entire batch. Skips bloom filter,
-    /// context index, and cross-ref indexing. B-tree writes are batched.
     pub fn bulk_insert(
         &self,
         collection: &str,
@@ -1498,12 +1347,7 @@ impl UnifiedStore {
                 super::config_keys::validate_config_entity(collection, entity)?;
             }
         }
-        // A transaction can begin after checkpoint visibility is frozen.
-        // Fence the entire row batch, including its captured or committed WAL.
         let mut publication = Some(self.lock_publication_for_collection(collection));
-        // REDDB_BULK_TIMING=1 prints a per-call breakdown of the bulk
-        // insert path to stderr. Off by default — used by the reddb
-        // benchmark harness to locate ingest bottlenecks.
         #[cfg(not(test))]
         let trace = {
             static BULK_TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1523,15 +1367,6 @@ impl UnifiedStore {
         let n = entities.len();
         let manager = self.get_or_create_collection(collection);
         let t_get_coll = t_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
-
-        // Assign IDs and per-table row_ids before serialization. Bulk
-        // insert must follow the same global ID semantics as
-        // insert()/insert_auto(). Reserve ID ranges in single fetch_add
-        // calls instead of one-per-entity. The overwhelming common case
-        // is "every entity comes in with id==0 and kind==TableRow with
-        // row_id==0" (the wire bulk insert path). Any entity that
-        // already carries an id or row_id falls back to the individual
-        // register_* path to preserve those semantics exactly.
         let t0 = trace.then(std::time::Instant::now);
         let n_missing_entity_ids = entities.iter().filter(|e| e.id.raw() == 0).count() as u64;
         let n_missing_row_ids = entities
@@ -1569,9 +1404,6 @@ impl UnifiedStore {
             entity.ensure_table_logical_id();
         }
         let t_assign_ids = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
-
-        // Capture graph node labels only when GraphNode entities are present
-        // (zero allocation for TableRow batches).
         let graph_labels: Vec<(String, EntityId)> = entities
             .iter()
             .filter_map(|e| match &e.kind {
@@ -1579,9 +1411,6 @@ impl UnifiedStore {
                 _ => None,
             })
             .collect();
-
-        // Move entities into segment before serializing their canonical image:
-        // bulk insertion assigns sequence identities used by checkpoint proofs.
         let t0 = trace.then(std::time::Instant::now);
         let ids = manager.bulk_insert(entities)?;
         super::commit::note_deferred_insert(collection, &ids);
@@ -1589,9 +1418,6 @@ impl UnifiedStore {
         let t_manager = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         self.register_entity_ids(&ids);
 
-        // Compute `immutable_base` and `skip_btree` BEFORE serializing so
-        // WAL-only batches (`serverless` with tree proofs and `embedded`) skip
-        // allocating 25k temporary 8-byte key `Vec<u8>`s.
         #[cfg(not(test))]
         let skip_btree_requested = {
             static SKIP_PERSIST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1634,10 +1460,6 @@ impl UnifiedStore {
             && !Self::deferred_store_wal_capture_active()
             && !immutable_base
             && self.pager.is_some();
-
-        // Serialize for B-tree and WAL from the installed segment rows.
-        // `serialize_entity_record` is pure; with `n >= 512` the rayon
-        // fan-out amortises dispatch overhead across cores.
         let t0 = trace.then(std::time::Instant::now);
         let mut serialized_btree: Option<Vec<(Vec<u8>, Vec<u8>)>> = None;
         let mut serialized_wal_only: Option<Vec<Vec<u8>>> = None;
@@ -1661,9 +1483,6 @@ impl UnifiedStore {
                     serialized_btree = Some(ids.iter().map(serial_map).collect());
                 }
             } else {
-                // Lock-free contiguous-slice fast path: acquire the growing
-                // segment read lock ONCE instead of 2*N cross-core RwLock
-                // bounces across Rayon worker threads.
                 let fast_wal = manager.with_growing_read(|seg| {
                     let slice = seg.flat_slice_for_contiguous_ids(&ids)?;
                     if slice.len() >= 8_192 {
@@ -1698,13 +1517,9 @@ impl UnifiedStore {
             }
         }
         let t_serialize = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
-
-        // Update graph label index for bulk-inserted GraphNode entities
         for (label, entity_id) in &graph_labels {
             self.update_graph_label_index(collection, label, *entity_id);
         }
-
-        // Batch B-tree write from pre-serialized data.
         let mut t_btree_lock = std::time::Duration::ZERO;
         let mut t_btree_insert = std::time::Duration::ZERO;
         let mut t_flush = std::time::Duration::ZERO;
@@ -1730,9 +1545,6 @@ impl UnifiedStore {
                 t_flush = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
             }
         }
-
-        // Fold N per-entity `UpsertEntityRecord` actions into one
-        // `BulkUpsertEntityRecords`.
         let actions = if let Some(records) = serialized_wal_only {
             vec![StoreWalAction::BulkUpsertEntityRecords {
                 collection: collection.to_string(),
@@ -1747,16 +1559,6 @@ impl UnifiedStore {
         } else {
             Vec::new()
         };
-        // A batch that skipped the published tree reaches it through the next
-        // checkpoint, which projects each row from its exact WAL image. The
-        // tree is skipped whenever the base is immutable, not only under
-        // bounded residency: without the image the checkpoint has neither the
-        // rows nor their proof and rebuilds the whole collection.
-        //
-        // Split-phase WAL unlock: enqueue into the group-commit ring while
-        // still fenced by `_publication`, then release `vault_publication_lock`
-        // BEFORE waiting on `fdatasync` so concurrent batches and readers never
-        // stall behind disk latency.
         let pending_grouped = if !actions.is_empty() {
             self.enqueue_grouped_actions_with_projection(&actions, immutable_base)
         } else {
@@ -1773,8 +1575,6 @@ impl UnifiedStore {
             Err(error) => Err(error),
         };
         if let Err(error) = wal_result {
-            // Rows are already installed in the resident segment. A failed
-            // WAL publication must not leave a successful-looking scan.
             let _rollback_publication = publication
                 .is_none()
                 .then(|| self.lock_publication_for_collection(collection));
@@ -1808,17 +1608,6 @@ impl UnifiedStore {
         Ok(ids)
     }
 
-    /// Parallel-prep split-phase bulk insert (`M-14` Pillar 1A): caller has
-    /// already assigned contiguous `entity.id`, `row_id`, `logical_id`, and
-    /// `sequence_id` values and pre-serialized WAL records OUTSIDE all locks.
-    /// Stage a pre-serialized multi-row batch into the resident segment (and
-    /// mutable B-tree when applicable) WITHOUT enqueueing or fsyncing the WAL
-    /// yet (`M-07` Part 6B).
-    ///
-    /// Caller MUST hold `self.vault_publication_lock` continuously from this
-    /// call through `RedDBRuntime::enqueue_autocommit_primary_batch_outbox_with_actions`
-    /// so user rows and their `RBO1`/`RCB1` replication outbox land atomically
-    /// in ONE `.rdb` WAL `TxCommitBatch` and ONE coalesced `fdatasync`.
     pub(crate) fn bulk_insert_preserialized_staged(
         &self,
         collection: &str,
@@ -1863,11 +1652,6 @@ impl UnifiedStore {
         });
         Ok((ids, row_action))
     }
-
-    /// Stage and enqueue a pre-serialized, pre-hashed bulk-insert batch (`M-15`
-    /// Slice 2) so zero per-row `Vec<u8>` allocations, zero `StoreWalAction`
-    /// clones, zero `encode()` copies, and zero payload CRC32 scans occur under
-    /// `vault_publication_lock` or the WAL staging mutex.
     #[allow(clippy::type_complexity)]
     pub(crate) fn bulk_insert_preframed_enqueued(
         &self,
@@ -1928,9 +1712,6 @@ impl UnifiedStore {
         match self.enqueue_preframed_grouped_action(&prep, track) {
             Ok(Some(pending)) => {
                 drop(publication);
-                // Paged completions never touch `prep` again, so drop the flat
-                // action buffer immediately; Embedded keeps it only for rare
-                // WAL-full overflow recovery.
                 let embedded_fallback = self.config.embedded_wal_path.is_some().then_some(prep);
                 Ok((ids, Some((pending, embedded_fallback))))
             }
@@ -1991,7 +1772,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Take rows out of memory whose log record was refused.
     pub(crate) fn remove_refused_rows(&self, collection: &str, ids: &[EntityId]) {
         let _publication = self.vault_publication_lock.lock();
         for id in ids {
@@ -2005,7 +1785,6 @@ impl UnifiedStore {
         }
     }
 
-    /// Insert an entity, creating collection if needed
     pub fn insert_auto(
         &self,
         collection: &str,
@@ -2014,8 +1793,6 @@ impl UnifiedStore {
         self.insert_auto_with_metadata(collection, entity, None)
     }
 
-    /// Atomically insert an entity together with optional metadata in a single
-    /// WAL record and publication fence.
     pub fn insert_auto_with_metadata(
         &self,
         collection: &str,
@@ -2047,13 +1824,6 @@ impl UnifiedStore {
         }
         Ok(id)
     }
-
-    /// Split-phase variant of [`Self::insert_auto`] for `WalDurableGrouped`
-    /// mode: installs the entity in memory and enqueues its WAL batch under
-    /// `vault_publication_lock`, then releases `vault_publication_lock` and
-    /// returns the pending durability handle so callers (e.g. `MutationEngine`)
-    /// can populate secondary indexes and release collection constraint locks
-    /// before awaiting the coalesced group-commit `fsync`.
     #[allow(clippy::type_complexity)]
     pub(crate) fn insert_auto_enqueued(
         &self,
@@ -2072,7 +1842,6 @@ impl UnifiedStore {
     > {
         self.insert_auto_enqueued_with_metadata(collection, entity, None)
     }
-
     #[allow(clippy::type_complexity)]
     fn insert_auto_enqueued_with_metadata(
         &self,
@@ -2095,7 +1864,6 @@ impl UnifiedStore {
         super::config_keys::validate_config_entity(collection, &entity)?;
         self.ensure_entity_format_supported(&entity)?;
         super::secret_guard::ensure_protected(collection, &entity)?;
-        // Include the WAL append in the checkpoint publication fence.
         let mut publication = Some(self.lock_publication_for_collection(collection));
         let manager = self.get_or_create_collection(collection);
         let mut entity = entity;
@@ -2105,7 +1873,6 @@ impl UnifiedStore {
         } else {
             self.register_entity_id(entity.id);
         }
-        // Assign per-table sequential row_id if not set
         if let EntityKind::TableRow { ref mut row_id, .. } = entity.kind {
             if *row_id == 0 {
                 *row_id = manager.next_row_id();
@@ -2114,32 +1881,19 @@ impl UnifiedStore {
             }
         }
         entity.ensure_table_logical_id();
-
-        // Capture graph node label before entity is moved into the manager
         let graph_node_label: Option<String> = if let EntityKind::GraphNode(ref node) = entity.kind
         {
             Some(node.label.clone())
         } else {
             None
         };
-        // Index into context index before consuming the entity
         self.resident
             .context_index
             .index_entity(collection, &entity);
-
-        // Serialize the canonical segment image after insertion: the segment
-        // assigns its sequence identity. Borrow it instead of cloning payloads.
         let persist_record = self.pager.is_some() || self.config.embedded_wal_path.is_some();
         if self.config.auto_index_refs {
             self.index_cross_refs(&entity, collection)?;
         }
-
-        // #2376: `persist()` rebuilds every collection B-tree from the
-        // manager under `btree_indices.write()`. Hold the read side from the
-        // manager insert through the B-tree insert so a rebuild observes
-        // both or neither. Otherwise the rebuild re-inserts this row from the
-        // manager and one of the two B-tree inserts fails on a duplicate key,
-        // or lands mid-rebuild and tears the tree.
         let paged_btree = if persist_record
             && !Self::deferred_store_wal_capture_active()
             && !self.immutable_paged_base()?
@@ -2167,17 +1921,9 @@ impl UnifiedStore {
         if let Some(metadata) = metadata {
             manager.set_metadata(id, metadata)?;
         }
-        // `register_entity_id` already advances the atomic counter on
-        // the allocation path above (`self.next_entity_id()`), so the
-        // second call here is a no-op CAS loop on the hot path. Only
-        // needed for the caller-supplied-id branch which happens via
-        // the `register_entity_id` call on line 573.
-
-        // Update graph label index for GraphNode entities
         if let Some(ref label) = graph_node_label {
             self.update_graph_label_index(collection, label, id);
         }
-
         let mut registry_dirty = false;
         if let (Some(btree), Some(record)) = (paged_btree.as_ref(), serialized_record.as_ref()) {
             let root_before = btree.root_page_id();
@@ -2191,10 +1937,6 @@ impl UnifiedStore {
             registry_dirty = root_before != btree.root_page_id();
         }
         drop(persist_fence);
-
-        // Perf: pagerless → skip WAL-action construction (saves a
-        // third manager.get + entity serialize per insert). For
-        // in-memory runtimes finish_paged_write is a no-op.
         if self.pager.is_some() || self.config.embedded_wal_path.is_some() {
             let actions = serialized_record
                 .map(|record| {
@@ -2252,13 +1994,6 @@ impl UnifiedStore {
         Ok((id, None))
     }
 
-    /// Stage a single-row insert in memory and B-tree under the caller's
-    /// unbroken `vault_publication_lock` without enqueuing its WAL action yet.
-    ///
-    /// Used by autocommit Primary replication (`M-07`) to fuse the user data
-    /// row and its `RBO1` replication outbox row into ONE atomic `TxCommitBatch`
-    /// and ONE coalesced `.rdb` WAL `fdatasync`, while also returning the
-    /// serialized entity bytes for CDC so no second store lookup is required.
     pub(crate) fn insert_auto_staged(
         &self,
         collection: &str,
@@ -2285,7 +2020,6 @@ impl UnifiedStore {
             }
         }
         entity.ensure_table_logical_id();
-
         let graph_node_label: Option<String> = if let EntityKind::GraphNode(ref node) = entity.kind
         {
             Some(node.label.clone())
@@ -2295,12 +2029,10 @@ impl UnifiedStore {
         self.resident
             .context_index
             .index_entity(collection, &entity);
-
         let persist_record = self.pager.is_some() || self.config.embedded_wal_path.is_some();
         if self.config.auto_index_refs {
             self.index_cross_refs(&entity, collection)?;
         }
-
         let paged_btree = if persist_record
             && !Self::deferred_store_wal_capture_active()
             && !self.immutable_paged_base()?
@@ -2332,7 +2064,6 @@ impl UnifiedStore {
         if let Some(ref label) = graph_node_label {
             self.update_graph_label_index(collection, label, id);
         }
-
         let mut registry_dirty = false;
         if let (Some(btree), Some(record)) = (paged_btree.as_ref(), serialized_record.as_ref()) {
             let root_before = btree.root_page_id();
@@ -2361,14 +2092,7 @@ impl UnifiedStore {
         Ok((id, wal_action, entity_bytes))
     }
 
-    /// Get an entity from a collection
-    ///
-    /// Prefers the live SegmentManager view so reads after update/delete observe
-    /// the current in-memory state even when the paged B-tree image has not been
-    /// refreshed yet. Falls back to the B-tree image for recovery-oriented reads.
     pub fn get(&self, collection: &str, id: EntityId) -> Option<UnifiedEntity> {
-        // Historical best-effort adapter. Authoritative host reads use try_get
-        // so a failed cold read cannot become a successful "missing" result.
         self.try_get(collection, id, usize::MAX).ok().flatten()
     }
 
@@ -2384,10 +2108,6 @@ impl UnifiedStore {
         manager.try_get(id, limit_bytes)
     }
 
-    /// Fallible single-probe read of an entity together with its metadata.
-    ///
-    /// Decodes a cold paged B-tree record once when callers need both the
-    /// payload and its metadata (e.g. filtered vector search and RLS).
     pub fn try_get_with_metadata(
         &self,
         collection: &str,
@@ -2409,11 +2129,6 @@ impl UnifiedStore {
             .map(|(entity, metadata, _rev)| (entity, metadata)))
     }
 
-    /// Resolve a table row by stable logical identity.
-    ///
-    /// Legacy rows use `logical_id == id`, so the physical-id lookup remains
-    /// the fast path. Versioned rows may have a different physical id and fall
-    /// back to a scan until the history-store/index slices add a dedicated map.
     pub fn get_table_row_by_logical_id(
         &self,
         collection: &str,
@@ -2444,7 +2159,6 @@ impl UnifiedStore {
         selected
     }
 
-    /// Spare the next reader the scan that just found this live version.
     fn remember_scanned_live_row_version(
         manager: &SegmentManager,
         logical_id: EntityId,
@@ -2475,8 +2189,6 @@ impl UnifiedStore {
         self.try_for_each_version_of_rows(collection, |row| row == logical_id, visit)
     }
 
-    /// Reads the collection once for the versions of all rows that `wanted`
-    /// accepts.
     pub(crate) fn try_for_each_version_of_rows(
         &self,
         collection: &str,
@@ -2488,10 +2200,6 @@ impl UnifiedStore {
         };
         #[cfg(test)]
         ROW_VERSION_WALKS.with(|walks| walks.set(walks.get() + 1));
-        // The walk passes every row of the collection, not only this one.
-        // Hints live in memory, so after a restart every row whose live
-        // version sits in the disk base has none: without this, each of them
-        // costs its own walk the next time it is resolved.
         let mut walked = Vec::new();
         let result = manager.try_for_each_entity(usize::MAX, |entity| {
             if !matches!(entity.kind, EntityKind::TableRow { .. }) {
@@ -2506,7 +2214,6 @@ impl UnifiedStore {
                 }
                 return true;
             }
-            // The walk just paid for this; spare the next reader.
             if live_elsewhere {
                 manager.remember_live_row_version(row, entity.id);
             }
@@ -2521,10 +2228,6 @@ impl UnifiedStore {
             .is_none_or(|settings| settings.identity_counters().0 <= 1)
     }
 
-    /// Versions that are still open although their row has a newer open one.
-    /// An older fault can have left them, and such a row is visible twice.
-    /// Reads the collection once after a start, and again only while it finds
-    /// some. The same read fills the hints for `try_live_table_row_head`.
     pub(crate) fn try_superseded_open_versions(
         &self,
         collection: &str,
@@ -2578,8 +2281,6 @@ impl UnifiedStore {
         }
         let mut superseded = Vec::new();
         for (row, ids) in candidates {
-            // A writer can replace a row while it is being read, so that both
-            // versions look open. The older one was closed first: ask again.
             let mut open = Vec::with_capacity(ids.len());
             for id in ids {
                 open.extend(manager.try_get(id, usize::MAX)?.filter(is_open));
@@ -2598,10 +2299,6 @@ impl UnifiedStore {
         Ok(superseded)
     }
 
-    /// Head of a row's version chain without walking the collection: the
-    /// physical row itself while it was never replaced, else the hinted live
-    /// version. Declined once any collection opted into VCS, where branch
-    /// versions of one row can be visible side by side.
     pub(crate) fn try_live_table_row_head(
         &self,
         collection: &str,
@@ -2625,9 +2322,6 @@ impl UnifiedStore {
         manager.try_hinted_live_row_version(logical_id, usize::MAX)
     }
 
-    /// [`Self::try_live_table_row_head`] for a caller that already knows a
-    /// physical version of the row, usually from an index or a scan. `None`
-    /// when that version was replaced since; it needs no hint otherwise.
     pub(crate) fn try_live_table_row_at(
         &self,
         collection: &str,
@@ -2666,8 +2360,6 @@ impl UnifiedStore {
         if let Some(entity) = manager.try_hinted_live_row_version(logical_id, usize::MAX)? {
             return Ok(Some(entity));
         }
-        // Preserve the current-row policy: first live version, otherwise the
-        // last matching physical version. Retain only one owned candidate.
         let mut selected = None;
         self.try_for_each_table_row_version(collection, logical_id, |entity| {
             selected = Some(entity.clone());
@@ -2686,11 +2378,6 @@ impl UnifiedStore {
         self.vacuum_mvcc_history_inner(collection, cutoff_xid, false)
     }
 
-    /// Reclaim dead MVCC history immediately prior to `VACUUM FULL` paged
-    /// compaction. Still removes the dead versions from `SegmentManager` and
-    /// logs `DeleteEntityRecord`s durably to the WAL, but skips per-key
-    /// mutations on the old paged B-tree that `vacuum_full_compact` is about to
-    /// rebuild from scratch.
     pub(crate) fn vacuum_mvcc_history_for_full_compaction(
         &self,
         collection: &str,
@@ -2708,8 +2395,6 @@ impl UnifiedStore {
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
-        // Only rows with a dead version: VACUUM must also work on a server at
-        // its memory limit.
         let mut logical: Vec<u64> = Vec::new();
         manager.for_each_entity(|entity| {
             if matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax != 0 {
@@ -2720,7 +2405,6 @@ impl UnifiedStore {
         if logical.is_empty() {
             return Ok(MvccVacuumStats::default());
         }
-        // The DELETE before this can have left a lot of unused memory behind.
         let trims = !manager.has_backing() && logical.len() >= DELETE_AND_FREE_ROWS / 5;
         if trims {
             crate::runtime::release_unused_pages_now(0, 0);
@@ -2811,10 +2495,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Variant of [`Self::install_versioned_table_row_update`] that returns a
-    /// pending embedded group-commit handle when `WalDurableGrouped` embedded
-    /// mode is active, allowing callers to release `vault_publication_lock`
-    /// before waiting on the WAL fsync so concurrent writers coalesce.
     pub(crate) fn install_versioned_table_row_update_enqueued(
         &self,
         collection: &str,
@@ -2832,11 +2512,6 @@ impl UnifiedStore {
         )
     }
 
-    /// Cold-aware variant of [`Self::install_versioned_table_row_update_enqueued`]
-    /// (`B-35c`): when the caller already decoded `old_version` and its
-    /// persisted metadata from a pinned backing generation, installs
-    /// `old_version` directly via `SegmentManager::update_replacing_backed`
-    /// without re-reading the B-tree under `vault_publication_lock`.
     pub(crate) fn install_versioned_table_row_update_enqueued_with_cold_hint(
         &self,
         collection: &str,
@@ -2927,8 +2602,6 @@ impl UnifiedStore {
             None
         };
         let fv = self.format_version();
-        // The inserted segment assigns the sequence identity. Persist that
-        // canonical image, rather than the caller's pre-insertion clone.
         let records = vec![
             manager
                 .get_with(old_id, |entity| {
@@ -2953,11 +2626,6 @@ impl UnifiedStore {
         Ok(None)
     }
 
-    /// Batch-fetch multiple entities from the same collection in minimal lock acquisitions.
-    ///
-    /// Preferred over N individual `get()` calls in indexed-scan loops (sorted index,
-    /// bitmap, hash). Reduces lock acquisitions from N×3 to 2-3 total.
-    /// Preserves input order: `result[i]` corresponds to `ids[i]`.
     pub fn get_batch(&self, collection: &str, ids: &[EntityId]) -> Vec<Option<UnifiedEntity>> {
         match self.get_collection(collection) {
             Some(manager) => manager.get_many(ids),
@@ -2965,7 +2633,6 @@ impl UnifiedStore {
         }
     }
 
-    /// Preserve I/O failures when fetching indexed query candidates.
     pub fn try_get_batch(
         &self,
         collection: &str,
@@ -2978,30 +2645,21 @@ impl UnifiedStore {
         }
     }
 
-    /// Get an entity from any collection
     pub fn get_any(&self, id: EntityId) -> Option<(String, UnifiedEntity)> {
         self.resident.get_any(id)
     }
 
-    /// Hit rate of the store's entity cache (`get_any` lookups).
-    ///
-    /// Returns `None` until the cache has served at least one lookup.
-    /// Exposed for observability — e.g. dashboards distinguishing graph
-    /// workloads (high hit rate) from OLTP DML (≈ 0 % hit rate).
     pub fn entity_cache_hit_rate(&self) -> Option<f64> {
         self.resident.entity_cache_hit_rate()
     }
 
-    /// Snapshot of cache hit / miss / eviction counters and current size.
     pub fn entity_cache_stats(&self) -> super::super::entity_cache::EntityCacheStats {
         self.resident.entity_cache_stats()
     }
 
-    /// Delete an entity
     pub fn delete(&self, collection: &str, id: EntityId) -> Result<bool, StoreError> {
         let collection = Self::canonical_collection(collection);
         let publication = self.lock_publication_for_collection(collection);
-        // Invalidate entity cache (read-lock probe; no write lock when cold).
         self.resident.entity_cache.remove(id.raw());
         let manager = self
             .get_collection(collection)
@@ -3011,8 +2669,6 @@ impl UnifiedStore {
         if !deleted {
             return Ok(false);
         }
-
-        // Remove from B-tree index if active
         let mut registry_dirty = false;
         if self.pager.is_some() && !self.is_read_only() && !self.immutable_paged_base()? {
             let btree_indices = self.btree_indices.read();
@@ -3023,11 +2679,7 @@ impl UnifiedStore {
                 registry_dirty = root_before != btree.root_page_id();
             }
         }
-
-        // Remove cross-references
         self.unindex_cross_refs(id)?;
-
-        // Remove from graph label index
         self.remove_from_graph_label_index(collection, id);
 
         if registry_dirty {
@@ -3055,10 +2707,6 @@ impl UnifiedStore {
         self.delete_batch_waiting(collection, ids, None)
     }
 
-    /// Delete every row of a collection, a part at a time. A deleted row in
-    /// memory keeps its place until the rows around it are moved, and its
-    /// deletion needs memory too: TRUNCATE must free some before it goes on.
-    /// The caller captures the log records, so it stays one commit.
     pub(crate) fn delete_all_rows(
         &self,
         collection: &str,
@@ -3081,7 +2729,6 @@ impl UnifiedStore {
         Ok(deleted)
     }
 
-    /// Log the removal of a row that stays in memory until its transaction ends.
     pub(crate) fn log_row_removal(&self, collection: &str, id: EntityId) -> Result<(), StoreError> {
         self.finish_paged_write([StoreWalAction::DeleteEntityRecord {
             collection: collection.to_string(),
@@ -3089,8 +2736,6 @@ impl UnifiedStore {
         }])
     }
 
-    /// Take rows out of memory without a log record: COMMIT has written their
-    /// removal already, or ROLLBACK means that the log never had them.
     pub(crate) fn forget_rows(&self, collection: &str, ids: &[EntityId]) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         let capture =
@@ -3103,9 +2748,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// `removed` left memory while a caller captured the log records, and that
-    /// caller has written them. Otherwise the next checkpoint writes the whole
-    /// collection again.
     pub(crate) fn confirm_removals_logged_elsewhere(&self, collection: &str, removed: &[EntityId]) {
         if self.config.resident_memory_bytes_max.is_some()
             && self.commit.is_some()
@@ -3117,9 +2759,6 @@ impl UnifiedStore {
         }
     }
 
-    /// [`delete_batch`](Self::delete_batch) for maintenance: rows of a
-    /// collection that is being walked are left for a later pass instead of
-    /// waiting for the walk under the publication fence.
     pub(crate) fn delete_batch_between_walks(
         &self,
         collection: &str,
@@ -3160,14 +2799,7 @@ impl UnifiedStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        // Physical reclamation must publish its mutation and WAL record under
-        // the same fence as checkpoint snapshots and WAL truncation.
         let _publication = self.vault_publication_lock.lock();
-
-        // Sharded invalidation. The bounded LRU's shard write lock is
-        // only acquired when the shard actually carries one of these ids,
-        // so the bench-typical zero-hit `delete_sequential` workload never
-        // takes a write lock here at all.
         self.resident
             .entity_cache
             .remove_many(ids.iter().map(|id| id.raw()));
@@ -3184,7 +2816,6 @@ impl UnifiedStore {
         if deleted_ids.is_empty() {
             return Ok(deleted_ids);
         }
-
         let mut registry_dirty = false;
         let mut updated_tree = false;
         if !defer_paged_btree_rebuild
@@ -3198,8 +2829,6 @@ impl UnifiedStore {
                 let root_before = btree.root_page_id();
                 for id in &deleted_ids {
                     let key = id.raw().to_be_bytes();
-                    // An aborted, never-published row is already absent. Its
-                    // durable physical removal also leaves the tree in sync.
                     updated_tree &= btree.delete(&key).is_ok();
                 }
                 registry_dirty = root_before != btree.root_page_id();
@@ -3233,14 +2862,7 @@ impl UnifiedStore {
         }
 
         if updated_tree {
-            // Paced GC must also pace publication: otherwise grouped WAL
-            // workloads can retain detached pages until a distant checkpoint.
-            // Publish roots and the deferred-page ledger without re-encoding
-            // unchanged row payloads. When an enclosing metadata write or
-            // batched config seed is about to publish the registry right after
-            // this batch, defer instead of issuing a duplicate 14-fsync flush.
             if Self::note_deferred_paged_registry_flush() {
-                // Deferred to enclosing publisher.
             } else if !Self::deferred_store_wal_capture_active() {
                 self.flush_paged_registry()?;
             }
@@ -3294,7 +2916,6 @@ impl UnifiedStore {
         })
     }
 
-    /// Set metadata for an entity
     pub fn set_metadata(
         &self,
         collection: &str,
@@ -3312,17 +2933,12 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Get metadata for an entity (resident or cold paged backing).
     pub fn get_metadata(&self, collection: &str, id: EntityId) -> Option<Metadata> {
-        // Historical best-effort adapter mirroring `Self::get`. Authoritative
-        // host reads use `try_get_metadata` so a failed cold read cannot become
-        // a successful "missing" result.
         self.try_get_metadata(collection, id, usize::MAX)
             .ok()
             .flatten()
     }
 
-    /// Fallible metadata access for authoritative reads and mutation preimages.
     pub fn try_get_metadata(
         &self,
         collection: &str,
@@ -3335,7 +2951,6 @@ impl UnifiedStore {
         manager.try_get_metadata(id, limit_bytes)
     }
 
-    /// Add a cross-reference between entities
     pub fn add_cross_ref(
         &self,
         source_collection: &str,
@@ -3370,17 +2985,14 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Get cross-references from an entity
     pub fn get_refs_from(&self, id: EntityId) -> Vec<(EntityId, RefType, String)> {
         self.resident.get_refs_from(id)
     }
 
-    /// Get cross-references to an entity
     pub fn get_refs_to(&self, id: EntityId) -> Vec<(EntityId, RefType, String)> {
         self.resident.get_refs_to(id)
     }
 
-    /// Expand cross-references to get related entities
     pub fn expand_refs(
         &self,
         id: EntityId,
@@ -3424,8 +3036,6 @@ impl UnifiedStore {
 
             if let Some(entity) = self.get(&target_collection, target_id) {
                 results.push((entity, current_depth, ref_type));
-
-                // Recurse
                 self.expand_refs_recursive(
                     target_id,
                     max_depth,
@@ -3438,7 +3048,6 @@ impl UnifiedStore {
         }
     }
 
-    /// Index cross-references from an entity
     pub(crate) fn index_cross_refs(
         &self,
         entity: &UnifiedEntity,
@@ -3447,7 +3056,6 @@ impl UnifiedStore {
         self.resident.index_cross_refs(entity, collection)
     }
 
-    /// Remove cross-references for an entity
     pub(crate) fn unindex_cross_refs(&self, id: EntityId) -> Result<(), StoreError> {
         self.resident.unindex_cross_refs(id)
     }
@@ -3456,16 +3064,10 @@ impl UnifiedStore {
         self.resident.unindex_cross_refs_batch(ids)
     }
 
-    /// Test/observability hook: number of times `unindex_cross_refs_batch`
-    /// took the read-only fast path. Used to pin the early-exit in tests
-    /// and as a cheap signal in delete-heavy benchmarks.
     pub fn unindex_cross_refs_fast_path_hits(&self) -> u64 {
         self.resident.unindex_cross_refs_fast_path_hits()
     }
 
-    /// Visit every row of a collection with its metadata, on disk and in memory,
-    /// old versions included. Writers wait only while the view is taken, not
-    /// while a large collection is read from disk.
     pub(crate) fn for_each_stored_row(
         &self,
         manager: &SegmentManager,
@@ -3486,7 +3088,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Query across all collections with a filter
     pub fn query_all<F>(&self, filter: F) -> Vec<(String, UnifiedEntity)>
     where
         F: Fn(&UnifiedEntity) -> bool + Clone + Send + Sync,
@@ -3494,7 +3095,6 @@ impl UnifiedStore {
         self.resident.query_all(filter)
     }
 
-    /// Scan every collection under an explicit MVCC snapshot.
     pub fn scan<F>(
         &self,
         snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
@@ -3506,7 +3106,6 @@ impl UnifiedStore {
         self.resident.scan(snapshot, filter)
     }
 
-    /// Filter by metadata across all collections
     pub fn filter_metadata_all(
         &self,
         filters: &[(String, MetadataFilter)],
@@ -3514,13 +3113,7 @@ impl UnifiedStore {
         self.resident.filter_metadata_all(filters)
     }
 
-    /// Get statistics
     pub fn stats(&self) -> StoreStats {
-        // Issue #815 — snapshot the manager handles, drop the `collections`
-        // read lock, then gather per-collection stats off the map lock. The
-        // readiness probe (via `health()`) walks `stats()`, so holding the
-        // store lock across a full-store stats scan was part of the same
-        // wedge that froze `/catalog` during a large replica re-apply.
         let pairs: Vec<(String, Arc<SegmentManager>)> = {
             let collections = self.resident.collections.read();
             collections
@@ -3553,7 +3146,6 @@ impl UnifiedStore {
         stats
     }
 
-    /// Run maintenance on all collections
     pub fn run_maintenance(&self) -> Result<(), StoreError> {
         let collections = self.resident.collections.read();
         for manager in collections.values() {
@@ -3562,7 +3154,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Bytes pressure consolidation could plausibly return across collections.
     pub fn reclaimable_segment_bytes(&self) -> u64 {
         let collections = self.resident.collections.read();
         collections
@@ -3571,12 +3162,8 @@ impl UnifiedStore {
             .fold(0, u64::saturating_add)
     }
 
-    /// Advance pressure-triggered consolidation by one paced tick per
-    /// collection. Returns true if any collection started or advanced a run.
     pub fn pressure_consolidation_tick(&self) -> bool {
         let managers: Vec<_> = self.resident.collections.read().values().cloned().collect();
-        // A plain loop, not `any()`: every collection must receive its tick —
-        // short-circuiting on the first advanced run would starve the rest.
         let mut advanced = false;
         for manager in &managers {
             advanced |= manager.pressure_consolidation_tick();
@@ -3585,7 +3172,6 @@ impl UnifiedStore {
     }
 }
 
-/// Flatten a JSON value into dot-notation key-value pairs for red.config.
 fn flatten_config_json(
     prefix: &str,
     value: &crate::serde_json::Value,

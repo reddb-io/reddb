@@ -17,8 +17,6 @@ pub(crate) fn backend_lock() -> &'static Mutex<()> {
 
 type MockProvider = fn() -> (String, std::thread::JoinHandle<()>);
 
-/// Configure the provider before the runtime or any of its workers start.
-/// A failed request cannot change the environment or poison a sibling's lock.
 pub(crate) fn with_provider_process(mock: Option<MockProvider>, check: fn()) {
     const CHILD: &str = "REDDB_PROVIDER_TEST_CHILD";
     let thread = std::thread::current();

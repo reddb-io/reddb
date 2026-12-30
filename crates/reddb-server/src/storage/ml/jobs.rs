@@ -1,31 +1,12 @@
-//! ML job definitions — what a job is, what state it can be in, how
-//! to serialize it for persistence.
-//!
-//! Jobs are the unit of async work. Training, backfill, and bulk
-//! inference-audit all flow through the same [`MlJob`] record so the
-//! operator can inspect `SELECT * FROM ML_JOBS` and see every
-//! long-running piece of ML work in one place.
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Opaque job identifier. 128-bit so it's collision-free across
-/// restarts and replicas without coordination.
 pub type MlJobId = u128;
 
-/// Kind of work a job performs. Determines which worker handler is
-/// dispatched and how `progress` is interpreted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MlJobKind {
-    /// `CREATE MODEL ... WITH (async = true)` — train a classifier,
-    /// symbolic regression, etc.
     Train,
-    /// `ALTER EMBEDDING COLUMN ... WITH BACKFILL = BACKGROUND` —
-    /// re-embed existing rows under a new model.
     Backfill,
-    /// `CREATE FEATURE ...` — materialise the bitemporal feature log
-    /// from the source query.
     FeatureRefresh,
-    /// Post-hoc drift computation over a window of recent writes.
     DriftCompute,
 }
 
@@ -50,9 +31,6 @@ impl MlJobKind {
     }
 }
 
-/// State machine for a job. Terminal states are `Completed`,
-/// `Failed`, and `Cancelled` — workers must not mutate a record in a
-/// terminal state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MlJobStatus {
     Queued,
@@ -92,31 +70,18 @@ impl MlJobStatus {
     }
 }
 
-/// Persistent state of a single ML job.
-///
-/// Everything the operator needs to inspect `SELECT * FROM ML_JOBS`
-/// lives here. `spec_json` carries kind-specific parameters (which
-/// algorithm, which features, which hyperparameters); workers parse
-/// it themselves so the registry stays schema-free.
 #[derive(Debug, Clone)]
 pub struct MlJob {
     pub id: MlJobId,
     pub kind: MlJobKind,
-    /// Name of the model / feature / embedding column the job mutates.
     pub target_name: String,
     pub status: MlJobStatus,
-    /// 0..=100.
     pub progress: u8,
-    /// Epoch millis. `0` when not yet scheduled / finished.
     pub created_at_ms: u64,
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
-    /// Populated on `Failed`.
     pub error_message: Option<String>,
-    /// Free-form payload describing the job — parsed by the worker.
     pub spec_json: String,
-    /// Free-form metrics (accuracy, f1, etc.) — written by the worker
-    /// before it transitions to `Completed`.
     pub metrics_json: Option<String>,
 }
 
@@ -137,13 +102,10 @@ impl MlJob {
         }
     }
 
-    /// True once the job has reached a terminal status.
     pub fn is_terminal(&self) -> bool {
         self.status.is_terminal()
     }
 
-    /// Duration between `started_at` and `finished_at`, if both are
-    /// set. `None` while the job is still running or never started.
     pub fn duration_ms(&self) -> Option<u64> {
         if self.started_at_ms == 0 || self.finished_at_ms == 0 {
             return None;
@@ -152,39 +114,11 @@ impl MlJob {
     }
 }
 
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-// ---- JSON serialisation --------------------------------------------------
-//
-// Jobs are persisted as a small JSON object per row. The schema is:
-//
-// {
-//   "id":           "0xdeadbeef..."  (hex, 32 chars),
-//   "kind":         "train" | "backfill" | ...,
-//   "target":       "<name>",
-//   "status":       "queued" | "running" | ...,
-//   "progress":     0..=100,
-//   "created_at":   <u64 ms>,
-//   "started_at":   <u64 ms>,
-//   "finished_at":  <u64 ms>,
-//   "error":        "<msg>" | null,
-//   "spec":         "<json string, opaque>",
-//   "metrics":      "<json string, opaque>" | null
-// }
-//
-// `spec` and `metrics` are quoted JSON strings (not nested objects)
-// so the registry layer stays schema-free — the worker owns the
-// payload shape.
+pub(crate) use crate::utils::now_unix_millis as now_ms;
 
 use crate::json::{Map, Value as JsonValue};
 
 impl MlJob {
-    /// Encode as a compact JSON object suitable for KV storage.
     pub fn to_json(&self) -> String {
         let mut obj = Map::new();
         obj.insert(
@@ -240,9 +174,6 @@ impl MlJob {
         JsonValue::Object(obj).to_string_compact()
     }
 
-    /// Inverse of [`Self::to_json`]. Returns `None` on any field
-    /// mismatch — callers either skip the record or surface a
-    /// persistence-corruption error.
     pub fn from_json(raw: &str) -> Option<Self> {
         let parsed = crate::json::parse_json(raw).ok()?;
         let value = JsonValue::from(parsed);

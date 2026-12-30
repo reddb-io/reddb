@@ -1,4 +1,3 @@
-//! Regression contracts for the production modules, independent of reference crates.
 use primitive_compat::{
     hexadecimal::{decode, decode_to_slice, DecodeError},
     serde_json::{self as json, Value},
@@ -109,7 +108,6 @@ fn float_accessors_do_not_manufacture_signed_or_unsigned_limits() {
         Some(u64::MAX - 2047)
     );
     assert_eq!(Value::Number(-0.0).as_u64(), Some(0));
-    // Compatibility getters truncate in-range fractions. Typed decoding rejects them.
     assert_eq!(Value::Number(42.5).as_i64(), Some(42));
     assert_eq!(Value::Number(42.5).as_u64(), Some(42));
 }
@@ -226,7 +224,6 @@ fn legacy_objects_can_be_mutated_without_changing_adjacent_fields() {
     assert!(obj.get("missing").is_none());
     assert!(obj.get_mut("missing").is_none());
     let encoded = obj.to_string();
-    // Rendering sorts the output without reordering the caller's vector.
     assert_eq!(obj.as_object().unwrap()[0].0, "key");
     obj.as_object_mut().unwrap().sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(parse_json(&encoded).unwrap(), obj);
@@ -494,8 +491,6 @@ fn canonical_keys_and_escapes_are_independent_of_input_order() {
 
 #[test]
 fn json_v1_is_idempotent_for_every_key_permutation() {
-    // Seven keys, each used exactly once. Independently pin the bytes, including
-    // the lexical order of numeric keys, UTF-8 vs UTF-16 and decomposed accents.
     let mut fields = [
         r#""10":-0.0"#,
         r#""2":1e20"#,

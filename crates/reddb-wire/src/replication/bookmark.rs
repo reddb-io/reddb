@@ -1,5 +1,3 @@
-//! Causal bookmark token contract.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CausalBookmark {
     term: u64,

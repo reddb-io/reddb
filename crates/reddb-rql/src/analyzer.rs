@@ -111,8 +111,6 @@ fn analyze_unique_constraints(
             "not_null_updated_at".to_string(),
         ]);
     }
-    // Reserve every explicit name before generating anonymous names, so declaration
-    // order cannot make an otherwise valid user-chosen name collide.
     for constraint in &query.unique_constraints {
         if let Some(name) = &constraint.name {
             if name.is_empty() || !names.insert(name.to_ascii_lowercase()) {
@@ -194,50 +192,23 @@ mod tests {
     fn column(name: &str, declared: &str) -> CreateColumnDef {
         CreateColumnDef {
             name: name.to_string(),
-            description: None,
             data_type: declared.to_string(),
             sql_type: SqlTypeName::parse_declared(declared),
-            not_null: false,
-            default: None,
-            default_current_timestamp: false,
-            identity: None,
-            generated: None,
-            check: None,
-            compress: None,
-            unique: false,
-            primary_key: false,
-            enum_variants: Vec::new(),
-            array_element: None,
-            decimal_precision: None,
-            masking: None,
+            ..Default::default()
         }
     }
 
     fn create_table(columns: Vec<CreateColumnDef>) -> CreateTableQuery {
         CreateTableQuery {
-            temporary: false,
-            as_select: None,
             collection_model: CollectionModel::TABLE,
             name: "orders".to_string(),
-            description: None,
             columns,
-            unique_constraints: Vec::new(),
-            foreign_keys: Vec::new(),
             if_not_exists: true,
             default_ttl_ms: Some(60_000),
-            metrics_rollup_policies: Vec::new(),
             context_index_fields: vec!["description".to_string()],
             context_index_enabled: true,
             timestamps: true,
-            partition_by: None,
-            tenant_by: None,
-            append_only: false,
-            subscriptions: Vec::new(),
-            analytics_config: Vec::new(),
-            vault_own_master_key: false,
-            ai_policy: None,
-            durability: None,
-            schema_mode: None,
+            ..Default::default()
         }
     }
 

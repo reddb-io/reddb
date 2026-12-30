@@ -1,4 +1,3 @@
-//! Native dump recovery cases also executed by the browser WASM harness.
 use reddb_engine::storage::{
     entity::{EntityId, UnifiedEntity},
     manager::ManagerConfig,
@@ -155,7 +154,6 @@ fn native_store_fixture() {
     verify_native_snapshot(include_bytes!("../fixtures/native-store-v12.rdst"));
 }
 
-/// Assert the same native-produced snapshot after an actual OPFS restart.
 pub fn verify_native_snapshot(bytes: &[u8]) -> u32 {
     let mut restored = Restored::default();
     let expected_version = reddb_file::decode_native_store_header(bytes).expect("snapshot header");
@@ -275,7 +273,6 @@ fn dump(version: u32, tails: bool) -> Vec<u8> {
     reddb_file::encode_native_dump_count(&mut bytes, 2);
     reddb_file::encode_native_dump_collection_header(&mut bytes, "empty", 0);
     reddb_file::encode_native_dump_collection_header(&mut bytes, "ação", 8);
-    // Frozen original entity bytes, rather than the reader's current encoder.
     let mut position = 0;
     let mut reader = NativeReader::new(
         include_bytes!("../fixtures/native-entity-v1-v12.bin"),
@@ -286,7 +283,6 @@ fn dump(version: u32, tails: bool) -> Vec<u8> {
         let _index = u32::from_le_bytes(reader.fixed().expect("index"));
         let size = u32::from_le_bytes(reader.fixed().expect("length")) as usize;
         let entity = reader.take(size).expect("frozen entity");
-        // Version 13 changes the compatibility fence, not entity encoding.
         if version.min(reddb_file::STORE_VERSION_V12) != entity_version {
             continue;
         }
@@ -475,8 +471,6 @@ fn native_committed_projection() {
     old.xmax = 30;
     let mut active = UnifiedEntity::table_row(EntityId::new(2), "rows", 2, vec![]);
     active.xmin = 30;
-    // Graph records follow the same projection as rows since V14: a node
-    // written by an unfinished transaction is not published as committed.
     let mut graph =
         UnifiedEntity::graph_node(EntityId::new(3), "unfinished", "node", HashMap::new());
     graph.xmin = 30;

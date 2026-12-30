@@ -1,7 +1,6 @@
 use super::*;
 
 impl Dijkstra {
-    /// Find shortest weighted path from source to target
     pub fn shortest_path(graph: &GraphStore, source: &str, target: &str) -> ShortestPathResult {
         if source == target {
             return ShortestPathResult {
@@ -23,23 +22,17 @@ impl Dijkstra {
 
         while let Some(DijkstraState { node, cost, path }) = heap.pop() {
             nodes_visited += 1;
-
-            // Found target
             if node == target {
                 return ShortestPathResult {
                     path: Some(path),
                     nodes_visited,
                 };
             }
-
-            // Skip if we've found a better path
             if let Some(&d) = dist.get(&node) {
                 if cost > d {
                     continue;
                 }
             }
-
-            // Explore neighbors
             for (edge_type, neighbor, weight) in graph.outgoing_edges(&node) {
                 let new_cost = cost + weight as f64;
 
@@ -60,7 +53,6 @@ impl Dijkstra {
         }
     }
 
-    /// Find shortest paths from source to ALL reachable nodes
     pub fn shortest_paths_from(graph: &GraphStore, source: &str) -> HashMap<String, Path> {
         let mut dist: HashMap<String, f64> = HashMap::new();
         let mut paths: HashMap<String, Path> = HashMap::new();
@@ -75,13 +67,11 @@ impl Dijkstra {
         });
 
         while let Some(DijkstraState { node, cost, path }) = heap.pop() {
-            // Skip if we've found a better path
             if let Some(&d) = dist.get(&node) {
                 if cost > d {
                     continue;
                 }
             }
-
             for (edge_type, neighbor, weight) in graph.outgoing_edges(&node) {
                 let new_cost = cost + weight as f64;
 

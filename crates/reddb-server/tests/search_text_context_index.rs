@@ -1,6 +1,3 @@
-//! Integration tests for `SEARCH TEXT` backed by `ContextIndex::search_bm25`
-//! and `$1` parameter binding (`SEARCH TEXT $1 COLLECTION ... LIMIT $2`).
-
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -91,8 +88,6 @@ fn seed_corpus(runtime: &RedDBRuntime, table: &str, total_rows: usize) {
                 sql.push(',');
             }
             let id = batch_start + offset + 1;
-            // ~500 documents (every 40th row) contain the target token `reddb`
-            // with varying lengths so BM25 ranks concise matches first.
             let body = if id % 40 == 0 {
                 match (id / 40) % 4 {
                     0 => format!("reddb doc{id}"),
@@ -136,8 +131,6 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
 
         seed_corpus(&runtime, "articles", TOTAL_ROWS);
         seed_corpus(&runtime, "articles_scan", TOTAL_ROWS);
-
-        // Indexed search via ContextIndex::search_bm25 (warm in-memory).
         let idx_start = Instant::now();
         let idx_result = runtime
             .search_text(
@@ -151,8 +144,6 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
             )
             .expect("indexed search_text must succeed");
         let idx_ms = idx_start.elapsed().as_secs_f64() * 1000.0;
-
-        // Baseline full-scan search on non-context_index sibling table.
         let scan_start = Instant::now();
         let scan_result = runtime
             .search_text(
@@ -183,8 +174,6 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
             scan_result.scanned, TOTAL_ROWS,
             "baseline table without context_index should scan full collection"
         );
-
-        // SQL literal vs `$1` bound parameter parity.
         let literal_res = runtime
             .execute_query("SEARCH TEXT 'reddb' COLLECTION articles LIMIT 50")
             .expect("literal SEARCH TEXT must succeed");
@@ -214,10 +203,6 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
             .checkpoint()
             .expect("invariant: checkpoint must succeed");
     }
-
-    // Reopen the paged `.rdb` database from disk and verify ContextIndex
-    // remains enabled, hydrates persisted rows once, and serves fast indexed
-    // searches thereafter.
     let reopened = open_paged(&db_path);
     run(&reopened, "SET CONFIG runtime.result_cache.enabled = false");
     assert!(
@@ -228,8 +213,6 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
             .is_collection_enabled("articles"),
         "context_index enablement must survive paged reopen"
     );
-
-    // First query after reopen triggers one-time lazy hydration from disk.
     let first_after_reopen = reopened
         .execute_query("SEARCH TEXT 'reddb' COLLECTION articles LIMIT 50")
         .expect("first SEARCH TEXT after reopen must succeed");
@@ -237,8 +220,6 @@ fn search_text_20k_context_index_and_paged_reopen_hits_inverted_index() {
         entity_ids_from_result(&first_after_reopen),
         expected_ids_before_reopen
     );
-
-    // Subsequent queries hit the warm hydrated ContextIndex without full scan.
     let warm_start = Instant::now();
     let warm_result = reopened
         .search_text(
@@ -311,8 +292,6 @@ fn search_text_parameter_binding_variants_and_validation() {
     assert_eq!(expected_ids.len(), 2);
     assert_eq!(entity_ids_from_result(&dollar_query), expected_ids);
     assert_eq!(entity_ids_from_result(&question_params), expected_ids);
-
-    // Quotes inside bound `$1` require no manual SQL escaping.
     let quoted_param = runtime
         .execute_query_with_params(
             "SEARCH TEXT $1 COLLECTION notes LIMIT 10",
@@ -320,8 +299,6 @@ fn search_text_parameter_binding_variants_and_validation() {
         )
         .expect("quoted param must bind safely");
     assert_eq!(entity_ids_from_result(&quoted_param).len(), 1);
-
-    // Fuzzy + bound `$1` works end-to-end.
     let fuzzy_param = runtime
         .execute_query_with_params(
             "SEARCH TEXT $1 COLLECTION notes LIMIT 10 FUZZY",
@@ -329,8 +306,6 @@ fn search_text_parameter_binding_variants_and_validation() {
         )
         .expect("fuzzy $1 query");
     assert_eq!(entity_ids_from_result(&fuzzy_param).len(), 1);
-
-    // Non-text parameter type and arity mismatch are rejected cleanly.
     assert!(
         runtime
             .execute_query_with_params(
@@ -364,9 +339,6 @@ fn search_text_context_index_mvcc_visibility_updates_and_deletes() {
          (2, 'beta reddb'), \
          (3, 'gamma reddb')",
     );
-
-    // 1. Uncommitted insert is visible to its writer, invisible to other
-    // connections, and disappears on rollback.
     {
         let _writer = ConnectionGuard::enter(11);
         run(&runtime, "BEGIN");
@@ -401,8 +373,6 @@ fn search_text_context_index_mvcc_visibility_updates_and_deletes() {
             .expect("post-rollback search");
         assert!(after_rollback.result.records.is_empty());
     }
-
-    // 2. Deleted rows are excluded.
     run(&runtime, "DELETE FROM docs WHERE id = 2");
     let deleted_hit = runtime
         .execute_query("SEARCH TEXT 'beta' COLLECTION docs LIMIT 10")
@@ -412,8 +382,6 @@ fn search_text_context_index_mvcc_visibility_updates_and_deletes() {
         .execute_query("SEARCH TEXT 'reddb' COLLECTION docs LIMIT 10")
         .expect("search remaining rows");
     assert_eq!(entity_ids_from_result(&remaining_hits).len(), 2);
-
-    // 3. Updated rows reflect new text and drop stale old text.
     run(
         &runtime,
         "UPDATE docs SET body = 'delta quantum' WHERE id = 1",
@@ -429,9 +397,6 @@ fn search_text_context_index_mvcc_visibility_updates_and_deletes() {
         .execute_query("SEARCH TEXT 'quantum' COLLECTION docs LIMIT 10")
         .expect("search updated text");
     assert_eq!(entity_ids_from_result(&fresh_hit).len(), 1);
-
-    // 4. Historical REPEATABLE READ snapshot still sees pre-update row when
-    // another connection updates it concurrently.
     {
         let _reader = ConnectionGuard::enter(21);
         run(&runtime, "BEGIN ISOLATION LEVEL REPEATABLE READ");
@@ -478,10 +443,6 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
         "CREATE TABLE secret_docs (id INT PRIMARY KEY, owner TEXT, body TEXT) \
          WITH (context_index = true)",
     );
-
-    // Insert 150 rows owned by `bob` BEFORE 5 rows owned by `alice` so
-    // `alice`'s search must expand past the initial over-fetch window of
-    // RLS-denied candidates.
     let mut values = Vec::with_capacity(155);
     for id in 1..=150 {
         values.push(format!("({id}, 'bob', 'reddb confidential')"));
@@ -543,10 +504,6 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
     .expect("attach denied policy");
     auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(auth);
-
-    // `alice` sees ONLY her 5 rows (no `bob` rows leak). Using `LIMIT 10`
-    // (initial over-fetch 64 < 150 denied `bob` rows) also exercises
-    // iterative candidate-window expansion past RLS-filtered hits.
     {
         let _auth = AuthGuard::enter("alice", Role::Read);
         let dsl_res = runtime
@@ -580,8 +537,6 @@ fn search_text_context_index_enforces_rls_and_collection_permissions() {
             .expect("alice parameterized SEARCH TEXT must succeed");
         assert_eq!(entity_ids_from_result(&sql_res).len(), 5);
     }
-
-    // `denied_user` is blocked at the collection permission gate.
     {
         let _auth = AuthGuard::enter("denied_user", Role::Read);
         let dsl_res = runtime
@@ -630,14 +585,10 @@ fn search_text_non_context_index_fuzzy_and_punctuation_fallback() {
             ),
         );
     }
-
-    // Non-context_index collection works via scan.
     let plain_exact = runtime
         .execute_query("SEARCH TEXT 'database' COLLECTION plain_docs LIMIT 10")
         .expect("plain exact");
     assert_eq!(entity_ids_from_result(&plain_exact).len(), 1);
-
-    // FUZZY works identically on both non-context_index and context_index collections.
     let plain_fuzzy = runtime
         .execute_query("SEARCH TEXT 'databse' COLLECTION plain_docs LIMIT 10 FUZZY")
         .expect("plain fuzzy");
@@ -646,8 +597,6 @@ fn search_text_non_context_index_fuzzy_and_punctuation_fallback() {
         .expect("indexed fuzzy");
     assert_eq!(entity_ids_from_result(&plain_fuzzy).len(), 1);
     assert_eq!(entity_ids_from_result(&indexed_fuzzy).len(), 1);
-
-    // Punctuation-only queries cleanly fall back to scan even when context_index = true.
     let punct = runtime
         .execute_query("SEARCH TEXT '!!!' COLLECTION indexed_docs LIMIT 10")
         .expect("punctuation-only fallback");

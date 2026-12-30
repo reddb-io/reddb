@@ -1,18 +1,8 @@
-//! Signal-plane dissemination seam (issue #1842, parent #1832, ADR 0073).
-//!
-//! This module names the non-authoritative peer-to-peer signal layer used by
-//! admitted cluster members to share routing and health hints. The vocabulary is
-//! closed over observations only: liveness, health inputs, load samples,
-//! catalog-version hints, and topology hints. There is no membership admission,
-//! ownership transition, vote, or bootstrap-state variant, so those authority
-//! facts cannot be represented by this seam.
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use super::MemberId;
 
-/// Peer reachability state observed by an admitted member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LivenessStatus {
     Alive,
@@ -20,7 +10,6 @@ pub enum LivenessStatus {
     Unreachable,
 }
 
-/// Coarse load bucket used by signal-plane load samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LoadBucket {
     Low,
@@ -29,7 +18,6 @@ pub enum LoadBucket {
     Saturated,
 }
 
-/// A peer reachability observation. This is a hint, not membership authority.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LivenessObservation {
     pub observer: MemberId,
@@ -38,7 +26,6 @@ pub struct LivenessObservation {
     pub status: LivenessStatus,
 }
 
-/// Bounded health inputs that may influence local scoring or refresh timing.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MemberHealthInput {
     pub member: MemberId,
@@ -48,7 +35,6 @@ pub struct MemberHealthInput {
     pub self_fenced: bool,
 }
 
-/// Coarse capacity and throughput sample for a known member.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LoadMetricSample {
     pub member: MemberId,
@@ -59,7 +45,6 @@ pub struct LoadMetricSample {
     pub read_throughput_bucket: u16,
 }
 
-/// Non-authoritative catalog and topology generation hint.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CatalogVersionHint {
     pub member: MemberId,
@@ -68,7 +53,6 @@ pub struct CatalogVersionHint {
     pub placement_generation: u64,
 }
 
-/// Routing-adjacent topology hint for an already-known member.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TopologyHint {
     pub member: MemberId,
@@ -77,11 +61,6 @@ pub struct TopologyHint {
     pub failure_domain: String,
 }
 
-/// Closed signal-plane vocabulary.
-///
-/// Deliberately absent: membership admission, ownership transitions, votes, and
-/// bootstrap state. Adding any authority-bearing variant is a boundary change,
-/// not an implementation detail.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SignalPlaneMessage {
     LivenessObservation(LivenessObservation),
@@ -91,7 +70,6 @@ pub enum SignalPlaneMessage {
     TopologyHint(TopologyHint),
 }
 
-/// A signal delivered to a local consumer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceivedSignal {
     pub from: MemberId,
@@ -99,28 +77,17 @@ pub struct ReceivedSignal {
     pub message: SignalPlaneMessage,
 }
 
-/// Narrow internal seam for signal dissemination.
-///
-/// Implementations receive authoritative membership as input and disseminate the
-/// closed signal vocabulary. They do not expose join, ownership, voting, or
-/// bootstrap APIs.
 pub trait SignalPlane {
-    /// Replace the admitted-member set this signal plane may talk to.
     fn set_members(&mut self, members: Vec<MemberId>);
 
-    /// Publish a non-authoritative signal from an admitted member.
     fn publish(&mut self, from: MemberId, message: SignalPlaneMessage);
 
-    /// Drain signals delivered to `member`.
     fn drain_received(&mut self, member: &MemberId) -> Vec<ReceivedSignal>;
 }
 
-/// Per-round bounds for signal-plane gossip traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignalPlaneLimits {
-    /// Maximum peers sampled by one member in a round.
     pub fanout: usize,
-    /// Maximum closed-vocabulary messages carried in one frame.
     pub max_payload_messages: usize,
 }
 
@@ -133,7 +100,6 @@ impl Default for SignalPlaneLimits {
     }
 }
 
-/// Signal-plane traffic counters exported by the transport and engines.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SignalPlaneMetrics {
     pub sent_frames_total: u64,
@@ -147,7 +113,6 @@ pub struct SignalPlaneMetrics {
     pub payload_cap: usize,
 }
 
-/// One authenticated intra-cluster signal frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalFrame {
     pub authenticated_peer: MemberId,
@@ -156,7 +121,6 @@ pub struct SignalFrame {
     pub messages: Vec<SignalPlaneMessage>,
 }
 
-/// Rejection from the secured intra-cluster signal transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignalTransportError {
     AuthenticatedPeerMismatch {
@@ -172,7 +136,6 @@ pub enum SignalTransportError {
     EndpointUnavailable(MemberId),
 }
 
-/// Secured member-to-member signal transport for admitted cluster members.
 #[derive(Debug)]
 pub struct IntraClusterSignalBus {
     admitted: BTreeSet<MemberId>,
@@ -272,7 +235,6 @@ impl IntraClusterSignalBus {
     }
 }
 
-/// Cloneable handle for the secured intra-cluster signal transport.
 #[derive(Debug, Clone, Default)]
 pub struct SharedSignalTransport {
     bus: Arc<Mutex<IntraClusterSignalBus>>,
@@ -329,7 +291,6 @@ impl SharedSignalTransport {
     }
 }
 
-/// SWIM-style signal-plane engine over the secured intra-cluster transport.
 #[derive(Debug)]
 pub struct TransportSignalPlane {
     local_member: MemberId,
@@ -494,7 +455,6 @@ fn stable_member_hash(member: &MemberId) -> u64 {
     })
 }
 
-/// Deterministic fault schedule for the in-process simulated-peer engine.
 #[derive(Debug, Clone, Default)]
 pub struct SignalPlaneSchedule {
     dropped: BTreeSet<ScheduledLink>,
@@ -503,18 +463,15 @@ pub struct SignalPlaneSchedule {
 }
 
 impl SignalPlaneSchedule {
-    /// Drop all sends on one directed link during `round`.
     pub fn drop_delivery(&mut self, round: u64, from: MemberId, to: MemberId) {
         self.dropped.insert(ScheduledLink { round, from, to });
     }
 
-    /// Add `extra_rounds` of delay to one directed link during `round`.
     pub fn delay_delivery(&mut self, round: u64, from: MemberId, to: MemberId, extra_rounds: u64) {
         self.delays
             .insert(ScheduledLink { round, from, to }, extra_rounds);
     }
 
-    /// Partition two members from each other for an inclusive round range.
     pub fn partition_between(
         &mut self,
         start_round: u64,
@@ -556,7 +513,6 @@ impl SignalPlaneSchedule {
     }
 }
 
-/// Deterministic in-process signal plane for seam tests and future consumers.
 #[derive(Debug, Default)]
 pub struct SimulatedSignalPlane {
     members: BTreeMap<MemberId, SimulatedPeer>,
@@ -580,14 +536,12 @@ impl SimulatedSignalPlane {
         self.round
     }
 
-    /// Advance one deterministic gossip round.
     pub fn advance_round(&mut self) {
         self.queue_known_signals();
         self.deliver_due_signals();
         self.round += 1;
     }
 
-    /// Members whose local simulated peer has learned `message`.
     pub fn members_with_signal(&self, message: &SignalPlaneMessage) -> Vec<MemberId> {
         self.members
             .iter()

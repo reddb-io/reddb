@@ -1,5 +1,3 @@
-//! SQL functions that take the name of a table as text must give no more than a
-//! statement on that table gives, and change no more.
 use reddb_server::auth::{
     enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
     AuthStore, Role, UserId,
@@ -8,19 +6,15 @@ use reddb_server::runtime::mvcc::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
     set_current_tenant,
 };
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 use std::sync::Arc;
 
 const WINDOW: &str = "TS_ADAPTIVE_WINDOW('pay', 'ts', '', 0, 'amount', 0, 1500)";
 const SECRET: &str = "777001";
 
-/// `clerk` reads every table, `outsider` does not read `pay`, `viewer` has the
-/// read role, and `owner` may also alter and drop everything and change the
-/// settings under `runtime`.
 fn runtime(policies: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    // The server removes a chunk by itself once its TTL is over.
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let now = std::time::UNIX_EPOCH.elapsed().expect("time").as_nanos();
     root(
         &runtime,
@@ -83,14 +77,12 @@ fn runtime(policies: &[&str]) -> RedDBRuntime {
     runtime
 }
 
-/// Without an identity, as an embedded caller.
 fn root(runtime: &RedDBRuntime, statements: &[&str]) {
     for sql in statements {
         runtime.execute_query(sql).expect(sql);
     }
 }
 
-/// The records of the result as text, or the error.
 fn run(runtime: &RedDBRuntime, user: &str, sql: &str) -> Result<String, String> {
     struct Reset;
     impl Drop for Reset {
@@ -145,7 +137,6 @@ fn a_function_reads_only_tables_that_the_user_may_select() {
         let seen = run(&runtime, "clerk", sql).expect(sql);
         assert!(seen.contains(expected), "{sql}: {seen}");
     }
-    // The outsider keeps the functions on a table that they may read.
     let own = window.replace("pay", "plain");
     let seen = run(&runtime, "outsider", &own).expect("own table");
     assert!(
@@ -180,7 +171,6 @@ fn no_part_of_a_statement_shows_the_result_of_a_refused_function() {
         .contains("id"));
 }
 
-/// A table this large is filtered on worker threads, which do not know the user.
 #[test]
 fn a_filter_on_a_large_table_checks_the_function_too() {
     let runtime = runtime(&["CREATE TABLE large (id INT, n INT)"]);
@@ -199,7 +189,6 @@ fn a_filter_on_a_large_table_checks_the_function_too() {
     let sql = "SELECT id FROM large WHERE TS_ADAPTIVE_WINDOW('pay', 'ts', '', 0, 'amount', 0, 1500) <> '' AND id < 3";
     let seen = run(&runtime, "clerk", sql).expect("allowed");
     assert!(seen.contains("id"), "{seen}");
-    // `outsider` may not read `large`; `partial` may, but not `pay.amount`.
     let seen = run(&runtime, "partial", sql).unwrap_or_default();
     assert!(!seen.contains("id"), "{seen}");
 }
@@ -273,7 +262,6 @@ fn a_cached_answer_returns_only_to_its_user_tenant_and_namespace() {
         clear_current_tenant();
         seen.expect(sql)
     };
-    // With and without a table, as each has its own evaluator.
     for (from, vector) in [("", "[1.0, 0.0]"), (" FROM plain", "[0.0, 1.0]")] {
         let put = |answer: &str| {
             format!(
@@ -295,7 +283,6 @@ fn a_cached_answer_returns_only_to_its_user_tenant_and_namespace() {
             (Some("acme"), "owner", "mine", None),
             (Some("globex"), "clerk", "mine", None),
         ] {
-            // In a tenant, this user's policy does not cover the table.
             if tenant.is_some() && !from.is_empty() {
                 continue;
             }
@@ -311,8 +298,6 @@ fn a_cached_answer_returns_only_to_its_user_tenant_and_namespace() {
         "SELECT id FROM plain WHERE SEMANTIC_CACHE_GET('mine', [1.0, 0.0]) = 'ANSWER-CLERK'";
     assert!(as_tenant(None, "clerk", filter).contains("id"));
     assert!(!as_tenant(None, "owner", filter).contains("id"));
-
-    // A new user with the name of a deleted one starts without its answers.
     let store = runtime.auth_store().expect("auth store");
     store.delete_user("clerk").expect("delete");
     store.create_user("clerk", "p", Role::Write).expect("user");
@@ -355,8 +340,6 @@ fn a_function_changes_only_what_the_user_may_alter_or_drop() {
         scalar(&runtime, "CA_QUERY('total', 0, 'total')"),
         Value::Float(777001.0)
     );
-    // An application may register its own aggregate at every start. Changing it
-    // is a replacement.
     let register = |field: &str| {
         let sql =
             format!("SELECT CA_REGISTER('own', 'plain', '1s', 'total', 'sum', '{field}') AS v");
@@ -373,7 +356,6 @@ fn a_function_changes_only_what_the_user_may_alter_or_drop() {
     assert_eq!(scalar(&runtime, "CA_STATE('total')"), Value::Null);
 }
 
-/// The parts and names of a hypertable go to those who may read its rows.
 #[test]
 fn a_function_describes_only_what_the_user_may_select() {
     let runtime = runtime(&[]);
@@ -393,8 +375,6 @@ fn a_function_describes_only_what_the_user_may_select() {
     }
     let seen = run(&runtime, "clerk", describes[0]).expect("chunks");
     assert!(seen.contains("readings:"), "{seen}");
-
-    // `total` reads `pay`, which the outsider may not.
     root(
         &runtime,
         &["SELECT CA_REGISTER('visible_sum', 'plain', '1s', 'total', 'sum', 'amount')"],

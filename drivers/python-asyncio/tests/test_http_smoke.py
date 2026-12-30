@@ -11,17 +11,14 @@ from reddb_asyncio import HttpClient, connect
 
 pytestmark = pytest.mark.asyncio
 
-
 async def test_health_endpoint(running_server):
     base = running_server["http_url"]
     client = HttpClient(base_url=base)
     try:
         body = await client.ping()
-        # Either { ok: true } envelope or arbitrary 200 body — accept anything truthy.
         assert body is not None
     finally:
         await client.close()
-
 
 async def test_query_via_http(running_server):
     base = running_server["http_url"]
@@ -30,10 +27,7 @@ async def test_query_via_http(running_server):
             result = await db.query("SELECT 1")
             assert isinstance(result, (dict, list)) or result is None
         except Exception as exc:
-            # Some HTTP routes wrap query results differently from RedWire.
-            # Accept any success-shaped response; only fail on hard transport errors.
             pytest.skip(f"http /query disagrees with this build: {exc}")
-
 
 async def test_insert_get_delete_via_http(running_server):
     base = running_server["http_url"]

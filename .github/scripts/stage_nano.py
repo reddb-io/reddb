@@ -8,7 +8,6 @@ import subprocess
 import tarfile
 import tempfile
 
-
 def stage(archive, version, destination):
     manifest = archive.with_name(archive.name + '.sha256')
     if not manifest.exists():
@@ -22,7 +21,6 @@ def stage(archive, version, destination):
         if not entry.isfile() or entry.size != 16 * 1024 * 1024:
             raise ValueError('expected a 16 MiB flash image')
         image = package.extractfile(entry).read()
-    # ESP image magic and ESP32-S3 chip ID in both the bootloader and app.
     for offset in (0, 0x10000):
         if image[offset] != 0xe9 or image[offset + 12:offset + 14] != b'\x09\x00':
             raise ValueError('wrong target')
@@ -30,9 +28,7 @@ def stage(archive, version, destination):
         raise ValueError('version mismatch')
     (destination / f'{version}.bin').write_bytes(image)
     return {'version': version, 'sha256': hashlib.sha256(image).hexdigest(),
-            # The ESP ROM uses MD5 for flash readback only.
             'md5': hashlib.md5(image, usedforsecurity=False).hexdigest()}
-
 
 def main():
     destination = Path('dist/docs/guide/nano-esp32')
@@ -60,7 +56,6 @@ def main():
         if len(images) == 3:
             break
     (destination / 'firmware.json').write_text(json.dumps(images) + '\n')
-
 
 if __name__ == '__main__':
     main()

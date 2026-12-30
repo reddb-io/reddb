@@ -1,6 +1,3 @@
-//! Zero-restart failover role transitions (`Replica <-> Primary`), durable
-//! term fencing (`FileTermStore`), and online `SwapDb` rebootstrap cutover.
-
 use std::path::PathBuf;
 
 use super::*;
@@ -48,8 +45,6 @@ pub(super) struct RuntimeReplicationState {
     pub(super) primary: parking_lot::RwLock<Option<Arc<PrimaryReplication>>>,
     pub(super) quorum: parking_lot::RwLock<Option<Arc<QuorumCoordinator>>>,
     pub(super) replica_loop: parking_lot::Mutex<Option<ReplicaLoopHandle>>,
-    /// The log positions before and after the records that this primary sent
-    /// while it started.
     pub(super) start_records: parking_lot::Mutex<Option<(u64, u64)>>,
 }
 
@@ -132,38 +127,26 @@ fn owner_subject_for_actor(actor_id: &str) -> String {
 }
 
 impl RedDBRuntime {
-    /// Current live replication role of this runtime (reflects zero-restart
-    /// hot promotions and demotions).
     pub fn replication_role(&self) -> ReplicationRole {
         self.inner.write_gate.role()
     }
-
-    /// Lock-free check whether this runtime is currently serving as a replica.
     #[inline]
     pub fn is_replica(&self) -> bool {
         self.inner.write_gate.is_replica()
     }
 
-    /// Active primary replication manager when this runtime is currently a
-    /// primary, or `None` when standalone / replica / demoted.
     pub fn primary_replication(&self) -> Option<Arc<PrimaryReplication>> {
         self.inner.replication_state.primary.read().clone()
     }
 
-    /// Active quorum coordinator when this runtime is currently a primary.
     pub fn quorum_coordinator(&self) -> Option<Arc<QuorumCoordinator>> {
         self.inner.replication_state.quorum.read().clone()
     }
-
-    /// Highest durably adopted replication term (backed by `FileTermStore` in
-    /// persistent mode; served from an atomic cache on hot paths).
     #[inline]
     pub fn current_replication_term(&self) -> u64 {
         self.inner.replication_state.term_store.cached_term()
     }
 
-    /// Durably adopt `term` via `FileTermStore` if it exceeds the current term,
-    /// returning the effective monotonic term.
     pub fn adopt_replication_term(&self, term: u64) -> RedDBResult<u64> {
         self.inner
             .replication_state
@@ -183,20 +166,14 @@ impl RedDBRuntime {
         self.inner.replication_state.term_store.clone()
     }
 
-    /// Path to this node's durable `FileLastVoteStore` outside the `.rdb` file,
-    /// if persistent.
     pub fn election_last_vote_path(&self) -> Option<PathBuf> {
         self.inner.replication_state.last_vote_path.clone()
     }
-
-    /// True while an online `SwapDb` rebootstrap is staging or cutting over.
     #[inline]
     pub fn is_rebootstrapping(&self) -> bool {
         self.inner.db.is_rebootstrapping()
     }
 
-    /// Read handle for causal (bookmark) reads: fails closed with
-    /// `RebootstrapInProgress` while the node is re-bootstrapping.
     pub fn db_causal(&self) -> RedDBResult<Arc<RedDB>> {
         self.inner
             .db
@@ -242,13 +219,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Promote a running replica into an active primary **in-process without
-    /// restarting**. Stops and joins the replica pull loop, validates the local
-    /// relay history, durably persists `new_term` (`FileTermStore`) and the
-    /// forked `TimelineHistory` (`parent.next()`), initializes
-    /// `PrimaryReplication` + `QuorumCoordinator` aligned to the applied LSN
-    /// floor, re-grants `WriteGate::ownership`, and flips `WriteGate::role` to
-    /// `ReplicationRole::Primary`.
     pub fn promote_to_primary_in_process(
         &self,
         actor_id: &str,
@@ -267,10 +237,6 @@ impl RedDBRuntime {
                 "hot promotion term {new_term} is older than current term {current_term}"
             )));
         }
-
-        // Stop and join the replica loop (and its ReplicaHealthWriter) BEFORE
-        // acquiring `vault_publication_lock` so no concurrent apply or health
-        // write can race promotion or form a lock-order inversion.
         self.stop_replica_loop();
 
         let cutover = self.inner.replication_state.swap_cutover_lock.write();
@@ -279,12 +245,7 @@ impl RedDBRuntime {
 
         self.validate_replica_relay_history(actor_id)?;
         let settings = crate::ec::config::EcRegistry::read_settings(&store)?;
-
-        // Persist the new term durably before publishing timeline or opening writes.
         let adopted_term = self.adopt_replication_term(new_term)?;
-
-        // Publish timeline history under `store.vault_publication_lock` (blocks
-        // until any in-flight checkpoint finishes publishing).
         let history = self.record_verified_failover_timeline_promotion(actor_id, applied_lsn)?;
         let timeline = history
             .current()
@@ -336,11 +297,7 @@ impl RedDBRuntime {
         primary.tell_the_disk_room(&store);
         *self.inner.replication_state.primary.write() = Some(Arc::clone(&primary));
         *self.inner.replication_state.quorum.write() = Some(quorum);
-
-        // Recover any staged outbox records now that PrimaryReplication is installed.
         self.recover_transactional_replication()?;
-
-        // Re-grant durable write ownership before opening the role gate.
         let owner_subject = owner_subject_for_actor(actor_id);
         self.inner
             .write_gate
@@ -371,11 +328,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Demote a running primary into a replica pointing at `primary_addr`
-    /// **in-process without restarting**. Immediately fences public writes,
-    /// durably adopts `new_term`, drains in-flight commits, shuts down open
-    /// `StreamWalRecords` / `CommitWaiter` waiters in sub-millisecond time,
-    /// releases WAL spool file handles, and starts the replica pull loop.
     pub fn demote_to_replica_in_process(
         &self,
         primary_addr: String,
@@ -388,8 +340,6 @@ impl RedDBRuntime {
                 "hot demotion term {new_term} is older than current term {current_term}"
             )));
         }
-
-        // Fence writes immediately (fail-closed) before draining or starting replica pull.
         let new_role = ReplicationRole::Replica {
             primary_addr: primary_addr.clone(),
         };
@@ -413,10 +363,6 @@ impl RedDBRuntime {
 
         let db = self.db();
         let store = db.store();
-
-        // Drain any in-flight commit / CDC publish using strict lock order:
-        // role_transition_lock -> vault_publication_lock -> logical_publication
-        // -> logical_sending.
         let old_primary = {
             let _publication = store.vault_publication_lock.lock();
             let _logical = self.inner.logical_publication.lock();
@@ -429,10 +375,6 @@ impl RedDBRuntime {
             .as_ref()
             .map(|primary| primary.current_logical_lsn())
             .unwrap_or_else(|| self.current_durable_logical_lsn());
-        // The records of its start repeat what this node already has. A primary
-        // that took over earlier used the same positions for its own changes,
-        // so follow from before them, unless a replica has them or something
-        // else was written since.
         let start_records = self.inner.replication_state.start_records.lock().take();
         let demoted_head_lsn = match (start_records, &old_primary) {
             (Some((before, after)), Some(primary)) if after == demoted_head_lsn => primary
@@ -447,12 +389,6 @@ impl RedDBRuntime {
         if let Some(primary) = old_primary {
             primary.shutdown();
         }
-
-        // Seed the replica's logical replay cursor from the old primary's
-        // durable head LSN so when this node starts following the successor
-        // primary, it requests records after `demoted_head_lsn` instead of
-        // replaying from LSN 0 (which would collide with the successor's
-        // WAL floor or re-apply already committed rows).
         store.set_config_tree(
             "replication",
             &crate::json!({
@@ -487,9 +423,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Re-point an active replica's background pull loop to a newly elected
-    /// primary address **without restarting the process**. Idempotent if
-    /// already pointing at `new_primary_addr`.
     pub fn repoint_replica_primary(&self, new_primary_addr: String) -> RedDBResult<bool> {
         let _role_guard = self.inner.replication_state.role_transition_lock.lock();
         match self.replication_role() {
@@ -519,8 +452,6 @@ impl RedDBRuntime {
         Ok(true)
     }
 
-    /// Highest logical LSN durably applied on this node (primary head LSN when
-    /// primary, or last applied logical LSN when replica).
     pub fn current_durable_logical_lsn(&self) -> u64 {
         if let Some(primary) = self.primary_replication() {
             return primary.current_logical_lsn();
@@ -536,14 +467,6 @@ impl RedDBRuntime {
             .unwrap_or(0)
     }
 
-    /// Highest LSN guaranteed durable to the configured quorum / commit
-    /// watermark on this primary (or local applied LSN on a replica).
-    ///
-    /// For `Sync { min_replicas }`, this is the `min_replicas`-th highest
-    /// replica-confirmed LSN. For `Async` (including per-request `ack_n=1`
-    /// commits), this is the highest replica-confirmed LSN so every write
-    /// confirmed to at least one replica is protected while an un-replicated
-    /// local async tail can never deadlock failover.
     pub fn current_commit_watermark(&self) -> u64 {
         if let Some(primary) = self.primary_replication() {
             let mut acked: Vec<u64> = primary
@@ -576,22 +499,16 @@ impl RedDBRuntime {
         self.current_durable_logical_lsn()
     }
 
-    /// Renew the supervisor writer lease on `WriteGate` until `deadline`,
-    /// keeping the primary writable only while it holds majority contact.
     pub fn renew_supervisor_lease(&self, deadline: std::time::Instant) {
         self.inner.write_gate.grant_lease_until(deadline);
     }
 
-    /// Immediately self-fence writes on this primary when quorum contact is
-    /// lost beyond the lease safety margin (prevents split-brain writes).
     pub fn fence_supervisor_lease_loss(&self) {
         self.inner
             .write_gate
             .set_lease_state(crate::runtime::write_gate::LeaseGateState::NotHeld);
     }
 
-    /// Remaining duration on the active supervisor writer lease, or `0` if
-    /// unfenced/expired.
     pub fn supervisor_lease_remaining_ms(&self) -> u64 {
         if matches!(
             self.inner.write_gate.lease_state(),
@@ -603,9 +520,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Complete a staged online rebootstrap by atomically replacing the active
-    /// `RedDB` inside `SwapDb<RedDB>` and rehydrating all runtime registries
-    /// and caches — with zero process restart.
     pub fn complete_online_rebootstrap(
         &self,
         expected_checkpoint_lsn: u64,
@@ -660,11 +574,6 @@ impl RedDBRuntime {
             let settings = crate::ec::config::EcRegistry::read_settings(&fresh.store())?;
             Ok((fresh, settings))
         };
-
-        // The old database has to be closed before the new one takes its path:
-        // on Windows, because its locks on the `.rdb` and its unified WAL prevent
-        // the rename while any `Arc<UnifiedStore>` or `Arc<RedDB>` remains alive;
-        // with single-file storage, because it is the one writer of that path.
         let close_old_first = cfg!(windows)
             || (reopen_options.storage_profile.deploy_profile
                 == crate::storage::DeployProfile::Embedded
@@ -678,8 +587,6 @@ impl RedDBRuntime {
                 let (fresh, settings) = match open_replacement() {
                     Ok(fresh) => fresh,
                     Err(err) => {
-                        // The old database is still open, but a restart needs
-                        // its files at their own path.
                         if let Err(undo_err) = reddb_file::undo_rebootstrap_promotion(&data_path) {
                             tracing::error!(
                                 target: "reddb::replication::rebootstrap",
@@ -693,8 +600,6 @@ impl RedDBRuntime {
                 let _old = self.inner.db.install_rebootstrap_arc(Arc::clone(&fresh));
                 (fresh, settings)
             } else {
-                // Detach runtime-owned store clones and run a deadlock-free
-                // exclusive cutover retry loop.
                 self.inner.result_blob_cache.detach_internal_l2();
                 self.inner.runtime_ledger.detach_store();
                 self.inner.query_audit.detach_store();
@@ -702,9 +607,7 @@ impl RedDBRuntime {
                 let deadline = std::time::Instant::now() + ONLINE_REBOOTSTRAP_CUTOVER_TIMEOUT;
                 let mut swapped_fresh = None;
                 let mut reopened_old: Option<Arc<RedDB>> = None;
-                // Without the new copy, keep answering from the old database.
                 let reopen_old = || {
-                    // The open would promote the copy again.
                     let _ = reddb_file::discard_ready_rebootstrap_marker(&data_path);
                     open_fresh(&reopen_options)
                         .map_err(|err| {
@@ -718,7 +621,6 @@ impl RedDBRuntime {
                 };
                 loop {
                     let result = self.inner.db.try_exclusive_swap(|old_db| {
-                        // Its rows are replaced, so don't write them out again.
                         old_db.mark_embedded_snapshot_clean_for_close();
                         drop(old_db);
                         if let Err(err) =
@@ -782,7 +684,6 @@ impl RedDBRuntime {
                                 .runtime_ledger
                                 .rebind_store(Arc::clone(&restored_store));
                             self.inner.query_audit.rebind_store(restored_store);
-                            // Indexes and catalogs still point to the closed store.
                             self.rehydrate_after_db_swap(&reopened_old)?;
                             return Err(err);
                         }
@@ -823,7 +724,6 @@ impl RedDBRuntime {
     }
 
     fn rehydrate_after_db_swap(&self, fresh_db: &Arc<RedDB>) -> RedDBResult<()> {
-        // Clear stale in-memory query/metadata caches before rehydrating from fresh_db.
         self.inner.query_cache.write().clear();
         self.inner.fast_point_lookup_cache.write().clear();
         self.inner.fast_range_limit_cache.write().clear();
@@ -927,8 +827,6 @@ mod tests {
             assert_eq!(runtime.adopt_replication_term(7).expect("adopt term 7"), 7);
             assert_eq!(runtime.current_replication_term(), 7);
         }
-
-        // Reopen with default CLI term=1: FileTermStore must preserve term=7.
         let options =
             RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
         let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
@@ -941,7 +839,6 @@ mod tests {
         ));
     }
 
-    /// A primary writes a second log, so it leaves more room on its disk.
     #[test]
     fn a_promoted_replica_leaves_as_much_room_as_a_primary() {
         use crate::storage::unified::store::disk_room::RoomUse;
@@ -956,7 +853,6 @@ mod tests {
             }
             RedDBRuntime::with_options(options).expect(name)
         };
-        // Below this free space a `DELETE` is refused.
         let room_to_delete = |runtime: &RedDBRuntime| {
             let store = runtime.db().store();
             store.set_free_disk_for_test(Some(0));
@@ -966,7 +862,6 @@ mod tests {
         };
         let primary = open("primary.rdb", Some(ReplicationConfig::primary()));
         let of_a_primary = room_to_delete(&primary);
-        // A replica with a file doesn't ask its primary for one.
         let alone = open("replica.rdb", None);
         alone.checkpoint().expect("saved");
         drop(alone);
@@ -983,8 +878,6 @@ mod tests {
     fn hot_promote_and_hot_demote_roundtrip_without_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("hot_flip.rdb");
-        // Seed an existing local database file so booting as a replica does
-        // not attempt an initial primary snapshot download from 127.0.0.1:1.
         {
             let seed = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
@@ -1012,15 +905,9 @@ mod tests {
         assert_eq!(runtime.current_replication_term(), 2);
         assert!(runtime.primary_replication().is_some());
 
-        runtime
-            .execute_query("CREATE TABLE after_flip (id INT, label TEXT)")
-            .expect("ddl on promoted primary");
-        runtime
-            .execute_query("INSERT INTO after_flip (id, label) VALUES (1, 'hot')")
-            .expect("dml on promoted primary");
-        let rows = runtime
-            .execute_query("SELECT id, label FROM after_flip")
-            .expect("select on promoted primary");
+        runtime.exec("CREATE TABLE after_flip (id INT, label TEXT)");
+        runtime.exec("INSERT INTO after_flip (id, label) VALUES (1, 'hot')");
+        let rows = runtime.exec("SELECT id, label FROM after_flip");
         assert_eq!(rows.result.records.len(), 1);
         assert!(runtime.primary_logical_head_lsn() > 10);
 
@@ -1040,8 +927,6 @@ mod tests {
             .is_err());
     }
 
-    /// The next primary used the positions of the start records for its own
-    /// changes, so a node must not skip them.
     #[test]
     fn hot_demote_follows_from_before_the_records_of_its_start() {
         for since_start in ["nothing", "confirmed", "written"] {
@@ -1054,9 +939,7 @@ mod tests {
                 RedDBRuntime::with_options(options).expect("boot primary")
             };
             let runtime = open();
-            runtime
-                .execute_query("CREATE TABLE kept (id INT)")
-                .expect("create table");
+            runtime.exec("CREATE TABLE kept (id INT)");
             let stopped_at = runtime.primary_logical_head_lsn();
             drop(runtime);
 
@@ -1066,15 +949,12 @@ mod tests {
             let expected = match since_start {
                 "nothing" => stopped_at,
                 "confirmed" => {
-                    // A new replica starts with everything sent so far.
                     let primary = runtime.primary_replication().expect("primary");
                     assert_eq!(primary.register_replica("replica".into()), started_at);
                     started_at
                 }
                 _ => {
-                    runtime
-                        .execute_query("INSERT INTO kept (id) VALUES (1)")
-                        .expect("insert");
+                    runtime.exec("INSERT INTO kept (id) VALUES (1)");
                     runtime.primary_logical_head_lsn()
                 }
             };
@@ -1134,13 +1014,11 @@ mod tests {
         });
     }
 
-    /// The old database is the one writer of its file until it is closed.
     #[test]
     fn online_swapdb_rebootstrap_works_with_single_file_storage() {
         online_swap(|path| RedDBOptions::persistent(path).with_bounded_disk_residency(false));
     }
 
-    /// Every log of the old database has to leave with it.
     #[test]
     fn online_swapdb_rebootstrap_works_with_four_logs() {
         online_swap(|path| {
@@ -1152,7 +1030,6 @@ mod tests {
         });
     }
 
-    /// Creates `items` for a tenant.
     fn create_items(runtime: &RedDBRuntime, tenant: &str) {
         crate::runtime::mvcc::set_current_tenant(tenant.into());
         let created = runtime.execute_query("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT)");
@@ -1166,8 +1043,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let replica_path = dir.path().join("replica.rdb");
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&replica_path);
-
-        // Seed v1 database on replica_path.
         {
             let seed_v1 = RedDBRuntime::with_options(options(&replica_path)).expect("seed v1");
             for sql in [
@@ -1179,17 +1054,12 @@ mod tests {
                 seed_v1.execute_query(sql).expect(sql);
             }
             create_items(&seed_v1, "globex");
-            seed_v1
-                .execute_query("INSERT INTO items (id, tag) VALUES (1, 'v1-old')")
-                .expect("insert v1");
+            seed_v1.exec("INSERT INTO items (id, tag) VALUES (1, 'v1-old')");
             seed_v1.checkpoint().expect("checkpoint v1");
-            // These can still be in the logs when the copy arrives.
             for id in 2..=40 {
-                seed_v1
-                    .execute_query(&format!(
-                        "INSERT INTO items (id, tag) VALUES ({id}, 'v1-late')"
-                    ))
-                    .expect("insert late v1");
+                seed_v1.exec(&format!(
+                    "INSERT INTO items (id, tag) VALUES ({id}, 'v1-late')"
+                ));
             }
         }
 
@@ -1214,9 +1084,7 @@ mod tests {
                 .ec_add("wallets", "arrivals", wallet, 7.0, None)
                 .expect("pending arrival");
             create_items(&seed_v2, "acme");
-            seed_v2
-                .execute_query("INSERT INTO items (id, tag) VALUES (42, 'v2-fresh')")
-                .expect("insert v2");
+            seed_v2.exec("INSERT INTO items (id, tag) VALUES (42, 'v2-fresh')");
             seed_v2.db().store().set_config_tree(
                 "replication",
                 &crate::json!({
@@ -1236,9 +1104,6 @@ mod tests {
             },
         )
         .expect("write ready marker");
-
-        // Remove ready marker temporarily while booting so boot-time promotion
-        // doesn't consume it — we want to test ONLINE cutover on a live runtime.
         reddb_file::discard_ready_rebootstrap_marker(&replica_path).expect("defer marker");
 
         let runtime = RedDBRuntime::with_options(
@@ -1267,11 +1132,7 @@ mod tests {
             assert!(!worker.is_running());
         };
         check_previous();
-
-        // Advance durable term to 5 BEFORE snapshot swap: snapshot must NEVER roll back term!
         assert_eq!(runtime.adopt_replication_term(5).expect("adopt term 5"), 5);
-
-        // Re-write ready marker as if background staging just completed.
         reddb_file::write_rebootstrap_ready_marker(
             &replica_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -1281,8 +1142,6 @@ mod tests {
             },
         )
         .expect("rewrite ready marker");
-
-        // A copy that cannot be opened: the replica keeps answering with its old rows.
         let good_copy = dir.path().join("good-copy.rdb");
         std::fs::rename(&pending_path, &good_copy).expect("set the good copy aside");
         crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&pending_path, b"RDST broken")
@@ -1291,9 +1150,7 @@ mod tests {
             .complete_online_rebootstrap(25)
             .expect_err("a broken copy cannot be opened");
         check_previous();
-        let kept_rows = runtime
-            .execute_query("SELECT id, tag FROM items WHERE id = 1")
-            .expect("read after a failed switch");
+        let kept_rows = runtime.exec("SELECT id, tag FROM items WHERE id = 1");
         assert_eq!(kept_rows.result.records.len(), 1);
         assert_eq!(
             kept_rows.result.records[0].get("tag"),
@@ -1312,8 +1169,6 @@ mod tests {
         assert!(runtime.db_causal().is_err());
         assert!(!reddb_file::layout::rebootstrap_ready_marker_path(&replica_path).exists());
         assert!(!reddb_file::layout::rebootstrap_previous_path(&replica_path).exists());
-
-        // The next copy is good.
         std::fs::rename(&good_copy, &pending_path).expect("put the good copy back");
         reddb_file::write_rebootstrap_ready_marker(
             &replica_path,
@@ -1324,13 +1179,9 @@ mod tests {
             },
         )
         .expect("write the marker of the good copy");
-
-        // Enter rebootstrap: non-causal reads still see v1, causal reads fail closed!
         runtime.inner.db.begin_rebootstrap();
         assert!(runtime.is_rebootstrapping());
-        let pre_rows = runtime
-            .execute_query("SELECT id, tag FROM items WHERE id = 1")
-            .expect("non-causal read succeeds during rebootstrap");
+        let pre_rows = runtime.exec("SELECT id, tag FROM items WHERE id = 1");
         assert_eq!(pre_rows.result.records.len(), 1);
         assert_eq!(
             pre_rows.result.records[0].get("tag"),
@@ -1347,8 +1198,6 @@ mod tests {
             causal_err.to_string().contains("re-bootstrapping"),
             "unexpected error: {causal_err}"
         );
-
-        // Execute zero-restart online swap!
         let outcome = runtime
             .complete_online_rebootstrap(25)
             .expect("online SwapDb rebootstrap succeeds");
@@ -1379,20 +1228,12 @@ mod tests {
             (status.pending_transactions, status.pending_value),
             (1, 7.0)
         );
-
-        // Durable FileTermStore term must NOT have regressed!
         assert_eq!(runtime.current_replication_term(), 5);
-
-        // Post-swap queries immediately observe v2 data & rehydrated PK index without restart!
-        let old_lookup = runtime
-            .execute_query("SELECT id FROM items WHERE id = 1")
-            .expect("old id gone");
+        let old_lookup = runtime.exec("SELECT id FROM items WHERE id = 1");
         assert_eq!(old_lookup.result.records.len(), 0);
         assert_eq!(all_rows("after the switch"), 1);
         assert_eq!(owner(), Some(Some("acme".to_string())));
-        let new_lookup = runtime
-            .execute_query("SELECT id, tag FROM items WHERE id = 42")
-            .expect("new id visible");
+        let new_lookup = runtime.exec("SELECT id, tag FROM items WHERE id = 42");
         assert_eq!(new_lookup.result.records.len(), 1);
         assert_eq!(
             new_lookup.result.records[0].get("tag"),
@@ -1409,7 +1250,6 @@ mod tests {
         let busy: Result<(), ExclusiveSwapError<&str>> =
             swap.try_exclusive_swap(|_old| Ok(Arc::new(vec![9u64])));
         assert!(matches!(busy, Err(ExclusiveSwapError::Busy)));
-        // Reader can still call snapshot() recursively without deadlocking!
         assert_eq!(*swap.read_noncausal(), vec![1u64, 2, 3]);
         assert!(swap.is_rebootstrapping());
 

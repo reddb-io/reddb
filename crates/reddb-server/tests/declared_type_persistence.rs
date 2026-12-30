@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn declared_columns_round_trip_with_native_values_after_insert_and_update() {
@@ -13,15 +16,12 @@ fn declared_columns_round_trip_with_native_values_after_insert_and_update() {
     };
     {
         let db = open();
-        db.execute_query("CREATE TABLE assets (id INTEGER PRIMARY KEY, token UUID UNIQUE, mac MACADDR, amount DECIMAL_TEXT, link ROWREF)")
-            .expect("create table");
-        db.execute_query("INSERT INTO assets (id, token, mac, amount, link) VALUES (1, '00112233-4455-6677-8899-aabbccddeeff', '01:23:45:67:89:ab', '9007199254740993.0100', 'row:other:42')")
-            .expect("insert typed literals");
-        db.execute_query_with_params(
+        db.exec("CREATE TABLE assets (id INTEGER PRIMARY KEY, token UUID UNIQUE, mac MACADDR, amount DECIMAL_TEXT, link ROWREF)");
+        db.exec("INSERT INTO assets (id, token, mac, amount, link) VALUES (1, '00112233-4455-6677-8899-aabbccddeeff', '01:23:45:67:89:ab', '9007199254740993.0100', 'row:other:42')");
+        db.exec_params(
             "UPDATE assets SET mac = $1 WHERE id = 1",
             &[Value::text("de:ad:be:ef:00:42")],
-        )
-        .expect("update with a text parameter");
+        );
         assert!(db
             .execute_query("UPDATE assets SET token = 'invalid' WHERE id = 1")
             .is_err());
@@ -34,16 +34,11 @@ fn declared_columns_round_trip_with_native_values_after_insert_and_update() {
         "link = 'row:other:42'",
     ] {
         let sql = format!("SELECT id FROM assets WHERE {predicate}");
-        let found = db
-            .execute_query(&sql)
-            .expect("text literal lookup")
-            .result
-            .records;
+        let found = db.exec(&sql).result.records;
         assert_eq!(found.len(), 1, "{predicate}");
     }
     let rows = db
-        .execute_query("SELECT token, mac, amount, link FROM assets WHERE id = 1")
-        .expect("read after reopen")
+        .exec("SELECT token, mac, amount, link FROM assets WHERE id = 1")
         .result
         .records;
     assert_eq!(rows.len(), 1);
@@ -94,11 +89,7 @@ fn a_vector_column_refuses_another_length_also_after_a_restart() {
                 );
             }
         }
-        let rows = db
-            .execute_query("SELECT e, later, free FROM kb")
-            .expect("rows")
-            .result
-            .records;
+        let rows = db.exec("SELECT e, later, free FROM kb").result.records;
         assert_eq!(rows.len(), 1, "a refused INSERT stores nothing");
         assert_eq!(rows[0].get("e"), Some(&vector(2)));
         assert_eq!(rows[0].get("later"), Some(&vector(3)));
@@ -112,24 +103,20 @@ fn a_vector_column_refuses_another_length_also_after_a_restart() {
         ] {
             db.execute_query(sql).expect(sql);
         }
-        db.execute_query_with_params(
+        db.exec_params(
             "INSERT INTO kb (id, e, later, free) VALUES (1, $1, $2, $3)",
             &[vector(2), vector(3), vector(5)],
-        )
-        .expect("the declared lengths");
+        );
         check(&db);
         db.checkpoint().expect("checkpoint");
     }
     check(&open());
 }
 
-/// Older versions stored vectors of every length in a `VECTOR(n)` column. A
-/// restore must not lose those rows, and they can still change.
 #[test]
 fn a_restore_keeps_a_vector_of_another_length() {
     let db = RedDBRuntime::in_memory().expect("open");
-    db.execute_query("CREATE TABLE kb (id INT, note TEXT, e VECTOR(2))")
-        .expect("table");
+    db.exec("CREATE TABLE kb (id INT, note TEXT, e VECTOR(2))");
     let old = Value::Vector(vec![0.5; 3]);
     let sql = "INSERT INTO kb (id, note, e) VALUES (1, 'old', NULL)";
     let reddb_rql::ast::QueryExpr::Insert(mut row) =
@@ -140,13 +127,11 @@ fn a_restore_keeps_a_vector_of_another_length() {
     row.value_exprs = Vec::new();
     row.values = vec![vec![Value::Integer(1), Value::text("old"), old.clone()]];
     db.import_dump_row(row, false).expect("restored as it was");
-    db.execute_query("UPDATE kb SET note = 'new' WHERE id = 1")
-        .expect("another column");
-    let rows = db.execute_query("SELECT note, e FROM kb").expect("rows");
+    db.exec("UPDATE kb SET note = 'new' WHERE id = 1");
+    let rows = db.exec("SELECT note, e FROM kb");
     let row = &rows.result.records[0];
     assert_eq!(row.get("note"), Some(&Value::text("new")));
     assert_eq!(row.get("e"), Some(&old));
-    // Only the restore may do this.
     db.execute_query_with_params("INSERT INTO kb (id, e) VALUES (2, $1)", &[old])
         .expect_err("a new row");
 }

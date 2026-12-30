@@ -1,9 +1,3 @@
-//! RedWire handshake payload contracts.
-//!
-//! Authentication policy and credential validation belong in the
-//! server. This module owns only the wire-visible JSON shapes used by
-//! Hello, HelloAck, AuthResponse, AuthOk, and AuthFail.
-
 use serde_json::Value as JsonValue;
 use std::fmt;
 
@@ -11,11 +5,8 @@ pub use reddb_types::encoding::base64_encode as base64_std;
 
 use super::{BuildError, Frame, FrameBuilder, MessageKind, MAX_KNOWN_MINOR_VERSION};
 
-/// Methods RedWire v2.1 knows how to negotiate.
 pub const SUPPORTED_METHODS: &[&str] = &["bearer", "anonymous", "scram-sha-256", "oauth-jwt"];
 
-/// Feature bit advertising support for per-connection read-only sessions
-/// (`Hello.read_only = true`, `B-118a`).
 pub const FEATURE_READ_ONLY: u32 = 0x0000_0020;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,10 +478,6 @@ pub fn build_auth_fail_payload(reason: &str) -> Vec<u8> {
     serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
 }
 
-/// Parse a SCRAM client-first-message.
-///
-/// Format: `n,,n=<user>,r=<client_nonce>` (no channel binding, no authzid).
-/// Returns `(username, client_nonce, bare_message)`.
 pub fn parse_scram_client_first(payload: &[u8]) -> Result<(String, String, String), String> {
     let s = std::str::from_utf8(payload).map_err(|_| "client-first not UTF-8".to_string())?;
     let bare = s
@@ -510,9 +497,6 @@ pub fn parse_scram_client_first(payload: &[u8]) -> Result<(String, String, Strin
     Ok((user, nonce, bare.to_string()))
 }
 
-/// Build the SCRAM server-first-message.
-///
-/// Format: `r=<client_nonce><server_nonce>,s=<salt_b64>,i=<iter>`.
 pub fn build_scram_server_first(
     client_nonce: &str,
     server_nonce: &str,
@@ -525,9 +509,6 @@ pub fn build_scram_server_first(
     )
 }
 
-/// Parse SCRAM client-final-message.
-///
-/// Format: `c=<channel_binding_b64>,r=<combined_nonce>,p=<proof_b64>`.
 pub fn parse_scram_client_final(payload: &[u8]) -> Result<(String, Vec<u8>, String), String> {
     let s = std::str::from_utf8(payload).map_err(|_| "client-final not UTF-8".to_string())?;
     let mut channel_binding = None;
@@ -829,14 +810,10 @@ mod tests {
 
     #[test]
     fn b118a_hello_read_only_roundtrip_and_backwards_compat() {
-        // Legacy clients omitting `read_only` decode cleanly as read-write.
         let legacy = br#"{"versions":[1],"auth_methods":["anonymous"],"features":1}"#;
         let parsed_legacy = Hello::from_payload(legacy).unwrap();
         assert!(!parsed_legacy.read_only);
         assert_eq!(parsed_legacy.features, 1);
-
-        // `read_only = false` keeps the wire JSON free of `"read_only"` so
-        // existing clients see byte-identical payloads.
         let rw_bytes =
             build_client_hello_payload_with_read_only(["anonymous"], 3, Some("rw"), false);
         let rw_json: JsonValue = serde_json::from_slice(&rw_bytes).unwrap();
@@ -844,8 +821,6 @@ mod tests {
         assert_eq!(rw_json["features"], 3);
         let rw_parsed = Hello::from_payload(&rw_bytes).unwrap();
         assert!(!rw_parsed.read_only);
-
-        // `read_only = true` sets both `"read_only": true` and `FEATURE_READ_ONLY`.
         let ro_frame =
             build_client_hello_frame_with_read_only(42, ["anonymous"], 3, Some("ro"), true)
                 .unwrap();
@@ -858,8 +833,6 @@ mod tests {
         assert!(ro_parsed.read_only);
         assert_ne!(ro_parsed.features & FEATURE_READ_ONLY, 0);
         assert_eq!(ro_parsed.client_name.as_deref(), Some("ro"));
-
-        // `Hello::to_payload` preserves `read_only`.
         let re_encoded = Hello::from_payload(&ro_parsed.to_payload()).unwrap();
         assert_eq!(re_encoded, ro_parsed);
     }

@@ -1,4 +1,3 @@
-// Each guide pairs a decision with an observable result in the adjacent SQL example.
 export const typeGuides = {
   overview: {
     task: 'Keep the zeros on a gate label',

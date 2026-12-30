@@ -1,11 +1,3 @@
-//! Version-one ordered projection for native secondary trees.
-//!
-//! Explicit family tags follow CanonicalKey's order. Signed numbers flip their
-//! sign bit; floats use the reversible total_cmp transform. Variable fields
-//! escape zero as 00 ff and terminate with 00 00. Thus complete keys are prefix
-//! free, including when physical IDs are appended or fixed-arity tuples are
-//! formed by concatenation. No record payload, heap buffer or network is needed:
-//! encoding costs O(key bytes), with output bounded by the caller's scratch.
 use super::error::StoreError;
 use reddb_types::{CanonicalKey, CanonicalKeyFamily};
 
@@ -25,7 +17,6 @@ enum Shape {
     I32I32,
 }
 
-// These tags are a durable codec contract, never enum-discriminant casts.
 fn family_encoding(family: CanonicalKeyFamily) -> (u8, Shape) {
     use CanonicalKeyFamily as F;
     match family {
@@ -133,9 +124,6 @@ impl Writer<'_> {
     }
 }
 
-/// Encode without allocating. Capacity and family errors leave output intact.
-/// Concatenate encodings only for tuples of fixed arity in the same index.
-/// Persisted projection identities must include this codec's version (1).
 pub fn encode_ordered_key(key: &CanonicalKey, output: &mut [u8]) -> Result<usize, StoreError> {
     let (tag, expected_shape) = family_encoding(key.family());
     let (shape, payload_length) = payload_shape_length(key);

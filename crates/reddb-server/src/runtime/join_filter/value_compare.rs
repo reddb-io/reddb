@@ -1,4 +1,3 @@
-//! Native comparison entry points retain ambient secret admission.
 use super::*;
 pub(in crate::runtime) use reddb_engine::query::runtime::values::{
     literal_beside_number, runtime_value_number, runtime_value_text, runtime_value_text_cow,
@@ -21,8 +20,6 @@ pub(in crate::runtime) fn compare_runtime_values(
     )
 }
 
-/// A row of an ENUM column holds a place in the list of its type, and only its
-/// table knows the names. Without them `<>` and NOT would accept every row.
 pub(in crate::runtime) fn refuse_unnamed_variant(
     left: &Value,
     right: &Value,
@@ -38,8 +35,6 @@ pub(in crate::runtime) fn refuse_unnamed_variant(
     ))
 }
 
-/// Decode each encrypted layer under the read allowance, without recursion.
-/// Missing keys and invalid ciphertext retain the existing optional policy.
 pub(in crate::runtime) fn try_secret_runtime_input(
     mut value: Value,
 ) -> crate::RedDBResult<Option<Value>> {
@@ -89,7 +84,6 @@ pub(in crate::runtime) fn try_compare_runtime_values(
     refuse_unnamed_variant(&left, &right)?;
     Ok(reddb_engine::query::runtime::values::compare_runtime_values(&left, &right, op, &Some))
 }
-/// The order that `ORDER BY`, `MIN` and `MAX` use.
 pub(in crate::runtime) fn runtime_sort_cmp(left: &Value, right: &Value) -> Option<Ordering> {
     reddb_engine::query::runtime::values::runtime_sort_cmp(
         left,

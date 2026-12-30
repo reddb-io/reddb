@@ -1,6 +1,3 @@
-//! Derived scalar time-series blocks. Labels occur once per block and sample
-//! values use the native RDCC timestamp and float codecs.
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -95,7 +92,6 @@ fn projectable_point(entity: &UnifiedEntity) -> Option<&TimeSeriesData> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SeriesBlock {
     series: SeriesIdentity,
-    /// Physical entity id and MVCC creator, in timestamp order alongside RDCC.
     rows: Vec<(u64, u64)>,
     column_block: String,
 }

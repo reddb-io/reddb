@@ -11,14 +11,6 @@ import 'redwire/conn.dart';
 import 'url.dart';
 import 'routing.dart';
 
-/// Top-level entry point. Pass any RedDB connection URI; the right
-/// transport is picked up automatically.
-///
-/// ```dart
-/// final db = await connect('red://localhost:5050');
-/// final res = await db.query('SELECT 1');
-/// await db.close();
-/// ```
 Future<Reddb> connect(
   String uri, {
   ConnectOptions options = const ConnectOptions(),
@@ -55,7 +47,7 @@ Future<Reddb> _connectDirect(
   }
 
   if (parsed.isHttp) {
-    final scheme = parsed.kind; // 'http' or 'https'
+    final scheme = parsed.kind;
     final port = parsed.port ?? defaultPortFor(parsed.kind);
     final host = parsed.host!.contains(':') ? '[${parsed.host}]' : parsed.host;
     final base = '$scheme://$host:$port${parsed.path ?? ""}';
@@ -75,7 +67,6 @@ Future<Reddb> _connectDirect(
     return Reddb._(http);
   }
 
-  // RedWire: plaintext or TLS.
   final port = parsed.port ?? defaultPortFor(parsed.kind);
   final token = options.token ?? parsed.token;
   final conn = await RedwireConn.connect(
@@ -90,9 +81,6 @@ Future<Reddb> _connectDirect(
   return Reddb._(conn);
 }
 
-/// Public façade returned by `connect()`. Thin wrapper around the
-/// underlying [Conn]; methods return raw JSON bytes for `query`/`get`,
-/// matching the JS / Python drivers' "decode at the call site" stance.
 class Reddb implements Querier {
   Reddb._(this._conn);
 
@@ -104,39 +92,28 @@ class Reddb implements Querier {
     throw RedDBError('CONSISTENCY_UNSUPPORTED', 'connection does not support read consistency');
   }
 
-  /// Rich SDK Helper namespaces (`documents`, `kv`, `queue`).
-  /// See `docs/clients/sdk-helper-spec.md`.
   late final Helpers helpers = Helpers(this);
 
-  /// Run a SQL string with optional positional params.
-  ///
-  /// Returns the raw response bytes (UTF-8 JSON).
   @override
   Future<Uint8List> query(String sql, {List<Object?>? params}) =>
       _conn.query(sql, params: params);
 
-  /// Insert a single row. `payload` is a JSON-encodable map.
   Future<Uint8List> insert(String collection, Map<String, dynamic> payload) =>
       _conn.insert(collection, payload);
 
-  /// Bulk-insert rows.
   Future<Uint8List> bulkInsert(
     String collection,
     List<Map<String, dynamic>> rows,
   ) =>
       _conn.bulkInsert(collection, rows);
 
-  /// Get one row by primary id.
   Future<Uint8List> get(String collection, String id) =>
       _conn.get(collection, id);
 
-  /// Delete one row by primary id.
   Future<Uint8List> delete(String collection, String id) =>
       _conn.delete(collection, id);
 
-  /// Liveness check.
   Future<void> ping() => _conn.ping();
 
-  /// Best-effort clean shutdown. Idempotent.
   Future<void> close() => _conn.close();
 }

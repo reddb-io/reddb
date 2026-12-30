@@ -1,16 +1,10 @@
-//! Execution of GRAPH and SEARCH SQL-like commands.
-//!
-//! Maps parsed `GraphCommand` and `SearchCommand` AST nodes to the existing
-//! runtime graph analytics and search methods, returning results wrapped in
-//! `RuntimeQueryResult`.
-
+use super::ask_pipeline::partial_top_k;
 use super::spatial_read::SpatialRead;
 use super::*;
 use reddb_rql::ast::GraphCommandOrderBy;
 use std::cmp::Ordering;
 
 impl RedDBRuntime {
-    /// Execute a GRAPH analytics command.
     pub fn execute_graph_command(
         &self,
         raw_query: &str,
@@ -122,9 +116,6 @@ impl RedDBRuntime {
             }
             GraphCommand::Properties { source } => {
                 if let Some(node_ref) = source {
-                    // Per-node property lookup (#423). Uses the same label
-                    // resolution as NEIGHBORHOOD/TRAVERSE so '<label>' and
-                    // '<numeric id>' both work.
                     let entity = resolve_graph_node_properties(self, node_ref)?;
                     let node_id = entity.logical_id().raw().to_string();
                     let EntityKind::GraphNode(node) = entity.kind else {
@@ -134,9 +125,6 @@ impl RedDBRuntime {
                         EntityData::Node(data) => data.properties,
                         _ => HashMap::new(),
                     };
-
-                    // Fixed columns first, then property keys in sorted order so
-                    // the schema is stable across snapshots / wire renders.
                     let mut prop_keys: Vec<&String> = props.keys().collect();
                     prop_keys.sort();
                     let mut columns: Vec<String> = Vec::with_capacity(3 + prop_keys.len());
@@ -247,8 +235,6 @@ impl RedDBRuntime {
                 order_by,
             } => {
                 let alg = parse_centrality_algorithm(algorithm)?;
-                // `limit = None` keeps historical implicit top-100 cap.
-                // `Some(0)` returns zero rows (standard SQL LIMIT 0 semantics).
                 let limit_usize = limit.map(|n| n as usize);
                 let order_needs_full_set = order_by
                     .as_ref()
@@ -308,11 +294,6 @@ impl RedDBRuntime {
                 let res =
                     self.graph_communities(alg, 1, Some(*max_iterations as usize), None, None)?;
                 let result = if *return_assignments {
-                    // Per-node node→community map (#660). Communities arrive
-                    // sorted (size desc, id asc); within each, sort nodes for a
-                    // deterministic row order. ORDER BY metrics target the
-                    // aggregate shape, so they don't apply here — only LIMIT
-                    // (row cap) is honoured.
                     let mut result =
                         UnifiedResult::with_columns(vec!["node_id".into(), "community_id".into()]);
                     let row_cap = limit.map(|n| n as usize);
@@ -421,7 +402,6 @@ impl RedDBRuntime {
                     "label".into(),
                     "score".into(),
                 ]);
-                // First row: global coefficient
                 let mut global_record = UnifiedRecord::new();
                 global_record.set("node_id", Value::text("__global__"));
                 global_record.set("label", Value::text("global_clustering"));
@@ -475,7 +455,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Execute a SEARCH command.
     pub fn execute_search_command(
         &self,
         raw_query: &str,
@@ -518,10 +497,7 @@ impl RedDBRuntime {
                             .to_string(),
                     ));
                 }
-                // If text provided, generate embedding first (semantic search)
                 let search_vector = if let Some(query_text) = text {
-                    // Embeddings follow the embeddings task pointer (ADR-0068
-                    // §5); an explicit `USING` overrides it for this query.
                     use crate::application::ports::RuntimeEntityPort;
                     let kv_getter = |key: &str| -> RedDBResult<Option<String>> {
                         match self.red_config_entry(key)? {
@@ -537,9 +513,6 @@ impl RedDBRuntime {
                         }
                         None => crate::ai::resolve_embeddings_provider(&kv_getter)?,
                     };
-                    // S3 / #711: planner-level provider gate. Runs
-                    // before the credential resolver so the resolver
-                    // audit event is not emitted when policy denies.
                     crate::runtime::ai::provider_gate::enforce(self, &provider)?;
                     let crate::ai::AiConnection { api_key, api_base } =
                         crate::ai::resolve_connection_from_runtime(&provider, None, self)?;
@@ -562,9 +535,6 @@ impl RedDBRuntime {
                 } else {
                     vector.clone()
                 };
-                // Issue #119: route through AuthorizedSearch so the
-                // candidate set is gated by `EffectiveScope.visible_collections`
-                // before any similarity score is computed.
                 let scope = self.ai_scope();
                 let results =
                     if super::statement_frame::ReadFrame::visible_collections(&scope).is_some() {
@@ -577,7 +547,6 @@ impl RedDBRuntime {
                             *min_score,
                         )?
                     } else {
-                        // Embedded / no-auth caller: keep legacy behaviour.
                         self.search_similar(collection, &search_vector, *limit, *min_score)?
                     };
                 let mut result =
@@ -619,7 +588,6 @@ impl RedDBRuntime {
                     ));
                 }
                 let collections = collection.as_ref().map(|c| vec![c.clone()]);
-                // Issue #119: gate the candidate set by visible_collections.
                 let scope = self.ai_scope();
                 let res =
                     if super::statement_frame::ReadFrame::visible_collections(&scope).is_some() {
@@ -805,23 +773,13 @@ impl RedDBRuntime {
                     ));
                 }
                 use crate::application::SearchContextInput;
-                // Issue #119: route through AuthorizedSearch so the
-                // candidate set + every expansion bucket is bounded by
-                // `EffectiveScope.visible_collections`.
                 let input = SearchContextInput {
                     query: query.clone(),
                     field: field.clone(),
-                    vector: None,
                     collections: collection.as_ref().map(|c| vec![c.clone()]),
                     graph_depth: Some(*depth),
-                    graph_max_edges: None,
-                    max_cross_refs: None,
-                    follow_cross_refs: None,
-                    expand_graph: None,
-                    global_scan: None,
-                    reindex: None,
                     limit: Some(*limit),
-                    min_score: None,
+                    ..Default::default()
                 };
                 let scope = self.ai_scope();
                 let res =
@@ -886,12 +844,6 @@ impl RedDBRuntime {
                 }
                 use crate::geo::haversine_km;
                 let read = self.spatial_read(collection, column)?;
-                // When the geo column carries an H3 index, gather candidates
-                // from a covering kRing over the disk B-tree cell ids; the
-                // ring is a provable superset of the in-radius rows, so the
-                // haversine post-filter below yields byte-identical results
-                // to the full scan. Without an H3 index, scan every row
-                // exactly as before (PRD #1574 slice 3).
                 let h3_candidates = self.h3_radius_candidate_ids(
                     collection,
                     column,
@@ -976,10 +928,6 @@ impl RedDBRuntime {
                     ));
                 }
                 let read = self.spatial_read(collection, column)?;
-                // Cover the bbox with a kRing big enough to enclose its
-                // farthest corner from the centre, scan those cells off the
-                // H3 disk index, then apply the exact bbox filter. The ring
-                // is a superset of the box, so results match the full scan.
                 let h3_candidates = self.h3_bbox_candidate_ids(
                     collection, column, *min_lat, *min_lon, *max_lat, *max_lon,
                 );
@@ -1110,8 +1058,6 @@ impl RedDBRuntime {
                     ));
                 }
                 let read = self.spatial_read(collection, column)?;
-                // Without an H3 index, and when its cells near the point hold
-                // too few rows, every row is measured.
                 let mut entities = Vec::new();
                 let mut hits = self
                     .h3_nearest_hits(&read, collection, column, *lat, *lon, *k)
@@ -1159,55 +1105,20 @@ impl RedDBRuntime {
     }
 }
 
-/// Ascending distance, with an incomputable (NaN) distance after every real one.
 fn compare_distance_km(left: f64, right: f64) -> Ordering {
     left.is_nan()
         .cmp(&right.is_nan())
         .then_with(|| left.total_cmp(&right))
 }
 
-/// Order of `(entity_id, distance_km)` hits: distance, then entity id. The id
-/// decides ties because the full scan and the H3 route read rows in different
-/// orders, and a tie at the `K` or `LIMIT` edge decides which row is returned.
 fn compare_spatial_hits(left: &(u64, f64), right: &(u64, f64)) -> Ordering {
     compare_distance_km(left.1, right.1).then_with(|| left.0.cmp(&right.0))
 }
 
-/// Entities in ascending id order, for spatial commands without a distance.
-/// Scan order is not usable: a writable segment iterates a hash map, so a
-/// `LIMIT` over it would keep a different set of rows on each route.
 fn entities_by_id(entities: &[UnifiedEntity]) -> Vec<&UnifiedEntity> {
     let mut ordered: Vec<&UnifiedEntity> = entities.iter().collect();
     ordered.sort_by_cached_key(|entity| entity.id.raw());
     ordered
-}
-
-/// Keep the top `k` items under `cmp` without a full sort when it pays off.
-/// Output is **bit-identical** to `items.sort_by(cmp); items.truncate(k)` for
-/// any input: the small-`n` branch is exactly that stable sort, and the
-/// quickselect branch appends the original index as the final tie-break so the
-/// unstable partition/sort reproduces the stable sort's first `k` elements,
-/// preserving `cmp`'s own tie-breaks and NaN/None handling. Mirrors
-/// `join_filter::ordering::top_k_records_by_order_by_with_db`.
-fn partial_top_k<T: Clone>(items: &mut Vec<T>, k: usize, cmp: impl Fn(&T, &T) -> Ordering) {
-    let n = items.len();
-    if k == 0 {
-        items.clear();
-        return;
-    }
-    if n <= k.saturating_mul(2) {
-        items.sort_by(|a, b| cmp(a, b));
-        items.truncate(k);
-        return;
-    }
-    let mut idxs: Vec<usize> = (0..n).collect();
-    idxs.select_nth_unstable_by(k - 1, |&a, &b| {
-        cmp(&items[a], &items[b]).then_with(|| a.cmp(&b))
-    });
-    idxs.truncate(k);
-    idxs.sort_by(|&a, &b| cmp(&items[a], &items[b]).then_with(|| a.cmp(&b)));
-    let orig = std::mem::take(items);
-    *items = idxs.into_iter().map(|i| orig[i].clone()).collect();
 }
 
 fn apply_graph_order_and_limit(
@@ -1228,7 +1139,6 @@ fn apply_graph_order_and_limit(
                 cmp
             }
         };
-        // Top-k only when ORDER BY is paired with a LIMIT; otherwise full sort.
         match limit {
             Some(limit) => partial_top_k(&mut result.records, limit, cmp),
             None => result.records.sort_by(|left, right| cmp(left, right)),
@@ -1309,10 +1219,6 @@ fn compare_graph_values(left: Option<&Value>, right: Option<&Value>) -> Ordering
     }
 }
 
-// =============================================================================
-// Conversion helpers for string -> enum
-// =============================================================================
-
 fn parse_direction(s: &str) -> RedDBResult<RuntimeGraphDirection> {
     match s.to_lowercase().as_str() {
         "outgoing" | "out" => Ok(RuntimeGraphDirection::Outgoing),
@@ -1382,10 +1288,6 @@ fn parse_components_mode(s: &str) -> RedDBResult<RuntimeGraphComponentsMode> {
     }
 }
 
-/// Extract (latitude, longitude) from an entity.
-///
-/// Looks for GeoPoint values in the entity data (row columns or node properties)
-/// or dedicated lat/lon fields. Returns degrees.
 pub(super) fn extract_geo_from_entity(entity: &UnifiedEntity) -> Option<(f64, f64)> {
     match &entity.data {
         EntityData::Row(row) => {
@@ -1428,13 +1330,6 @@ pub(super) fn entity_field<'a>(entity: &'a UnifiedEntity, name: &str) -> Option<
     }
 }
 
-/// Collect the entities a spatial post-filter runs over. With an H3 cover
-/// (`Some`), the collection scan is restricted to the candidate entity ids
-/// while preserving `query_all` order, so the downstream stable sort and
-/// early-LIMIT behaviour stay byte-identical to the full scan. Without a
-/// cover (`None`), every visible entity across both resident segments and
-/// paged B-tree backing is scanned in ascending `EntityId` order (`B-52`,
-/// PRD #1574 slice 3).
 fn scan_collection_with_candidates(
     store: &std::sync::Arc<crate::storage::unified::store::UnifiedStore>,
     collection: &str,
@@ -1448,9 +1343,6 @@ fn scan_collection_with_candidates(
         if ids.is_empty() {
             return Vec::new();
         }
-        // For selective H3 covers, fetch sorted candidate IDs directly across
-        // both resident overlay and paged B-tree backing in ascending EntityId
-        // order instead of scanning the full collection.
         if ids.len().saturating_mul(4) < manager.count() {
             let mut sorted_ids: Vec<EntityId> = ids.iter().copied().map(EntityId::new).collect();
             sorted_ids.sort_unstable();
@@ -1497,17 +1389,11 @@ fn scan_collection_with_candidates(
     out
 }
 
-/// Current postings and page envelopes cannot prove the absence of an
-/// older visible version. Also check for writes since an autocommit frame
-/// captured its snapshot, including those racing candidate collection.
 pub(crate) fn spatial_snapshot_requires_scan(collection: &str) -> bool {
     super::impl_core::capture_current_snapshot()
         .is_some_and(|ctx| ctx.index_is_behind(collection) || ctx.writer_began_after(collection))
 }
 
-/// Like [`scan_collection_with_candidates`], falling back to the Lazy 32-Byte
-/// 8-Sided Convex Geo Page-Envelope cache on paged `CollectionModel::Document`
-/// collections when no H3 secondary index is registered (`candidates.is_none()`).
 fn scan_collection_with_geo_fallback(
     db: &crate::storage::unified::RedDB,
     store: &std::sync::Arc<crate::storage::unified::store::UnifiedStore>,
@@ -1581,8 +1467,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Resolution of the H3 index registered on `(collection, column)`, if
-    /// the column is covered by one. `None` for any other (or no) index.
     fn h3_index_resolution(&self, collection: &str, column: &str) -> Option<u8> {
         if spatial_snapshot_requires_scan(collection)
             || !self
@@ -1603,11 +1487,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Reuse an already-maintained `IndexMethodKind::H3` secondary index for
-    /// positive spatial `Filter` predicates (`GEO_WITHIN` / `GEO_DISTANCE` /
-    /// `HAVERSINE`, including `AND` and `OR`) without re-encoding coordinates.
-    /// Returns sorted, deduplicated candidate `EntityId`s when an existing H3
-    /// index covers the predicate.
     pub(crate) fn existing_h3_filter_candidate_ids(
         &self,
         table_name: &str,
@@ -1756,9 +1635,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Map a set of H3 cell ids to the entity ids stored under them in the
-    /// disk B-tree (sorted) index via per-cell point lookups. `None` when no
-    /// cells were supplied or the column has no sorted index entry.
     fn h3_postings(&self, collection: &str, column: &str, cells: &[u64]) -> Option<Vec<EntityId>> {
         let indexes = &self.inner.index_store;
         let generation = indexes.indexed_mutation_generation_for(collection);
@@ -1797,9 +1673,6 @@ impl RedDBRuntime {
         Some(ids.into_iter().map(|id| id.raw()).collect())
     }
 
-    /// Covering-cell candidate ids for a RADIUS query, or `None` to fall
-    /// back to the full scan (no H3 index, un-encodable centre, or a cover
-    /// too large to enumerate).
     fn h3_radius_candidate_ids(
         &self,
         collection: &str,
@@ -1814,8 +1687,6 @@ impl RedDBRuntime {
         self.h3_cell_candidate_ids(collection, column, &cells)
     }
 
-    /// Covering-cell candidate ids for a BBOX query. The exact bbox filter
-    /// trims them. `None` falls back to the full scan.
     fn h3_bbox_candidate_ids(
         &self,
         collection: &str,
@@ -1831,10 +1702,6 @@ impl RedDBRuntime {
         self.h3_cell_candidate_ids(collection, column, &cells)
     }
 
-    /// Native H3 polygon-to-cells candidate ids for a WITHIN POLYGON query.
-    /// The H3 cover is only a pruning superset; exact even-odd
-    /// point-in-polygon filtering decides correctness. `None` falls back to
-    /// the full scan when there is no H3 index or the cover is too large.
     fn h3_polygon_candidate_ids(
         &self,
         collection: &str,
@@ -1850,13 +1717,6 @@ impl RedDBRuntime {
         self.h3_cell_candidate_ids(collection, column, &cells)
     }
 
-    /// Every row at most as far as the `k`-th nearest one, ties included, and
-    /// some rows farther away, each with its distance.
-    ///
-    /// Takes ring after ring around the point until `k` rows are found. The
-    /// other cells that can hold a row as near as the `k`-th are then read once.
-    /// `None` (→ full scan) when the column has no H3 index, the point is
-    /// invalid, or the rings hold fewer than `k` rows.
     fn h3_nearest_hits(
         &self,
         read: &SpatialRead<'_>,
@@ -1887,7 +1747,6 @@ impl RedDBRuntime {
                 return Some(());
             }
             let mut ids = self.h3_postings(collection, column, &cells)?;
-            // A row that moved can be under two cells.
             ids.retain(|id| rows_read.insert(*id));
             ids.sort_unstable();
             let mut to_test = Vec::new();
@@ -1914,7 +1773,6 @@ impl RedDBRuntime {
             );
             Some(())
         };
-        // Past this many rings the full scan takes over.
         const MAX_RING: u32 = 64;
         let mut ring = 0;
         while hits.len() < k {
@@ -1948,8 +1806,7 @@ mod spatial_cold_reopen_tests {
     fn spatial_ids(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
         let column = if sql == SQL { "doc_id" } else { "entity_id" };
         let mut ids = rt
-            .execute_query(sql)
-            .unwrap()
+            .exec(sql)
             .result
             .records
             .iter()
@@ -1962,7 +1819,7 @@ mod spatial_cold_reopen_tests {
     }
 
     fn seed_places(rt: &RedDBRuntime) {
-        rt.execute_query("CREATE DOCUMENT places").unwrap();
+        rt.exec("CREATE DOCUMENT places");
         let docs = (0..14)
             .map(|i| {
                 let lat = if i < 7 {
@@ -1974,10 +1831,8 @@ mod spatial_cold_reopen_tests {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("INSERT INTO places DOCUMENT VALUES {docs}"))
-            .unwrap();
-        rt.execute_query("CREATE INDEX places_loc ON places (loc) USING H3 (7)")
-            .unwrap();
+        rt.exec(&format!("INSERT INTO places DOCUMENT VALUES {docs}"));
+        rt.exec("CREATE INDEX places_loc ON places (loc) USING H3 (7)");
     }
 
     fn b168a_check_snapshot(paged: bool) {
@@ -1997,13 +1852,12 @@ mod spatial_cold_reopen_tests {
             }
             RedDBRuntime::with_options(opts).unwrap()
         } else {
-            let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+            let rt = RedDBRuntime::in_memory().unwrap();
             seed_places(&rt);
             rt
         };
         rt.stop_background_tasks_for_test();
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .unwrap();
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         let manager = rt.db().store().get_collection("places").unwrap();
         assert_eq!(manager.has_backing(), paged);
         if paged {
@@ -2013,7 +1867,6 @@ mod spatial_cold_reopen_tests {
         let read = || queries.map(|sql| spatial_ids(&rt, sql));
         let previous = current_connection_id();
         set_current_connection_id(20);
-        // A normal statement can still prune all seven out-of-window points.
         let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(BBOX)).unwrap();
         {
             let _guards = frame.install(&rt);
@@ -2031,17 +1884,14 @@ mod spatial_cold_reopen_tests {
                 .h3_nearest_hits(&rights, "places", "loc", -23.42, -46.47, 3)
                 .is_some());
         }
-        rt.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
-            .unwrap();
+        rt.exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
         let before = read();
         assert_eq!(before.each_ref().map(Vec::len), [7, 7, 3, 7, 7]);
 
         set_current_connection_id(10);
-        rt.execute_query("UPDATE places SET loc = {lat: 35.68, lon: 139.69} WHERE doc_id = 0")
-            .unwrap();
-        rt.execute_query("DELETE FROM places WHERE doc_id = 1")
-            .unwrap();
-        rt.execute_query(r#"INSERT INTO places DOCUMENT VALUES ({"doc_id":-1,"loc":{"lat":-23.4202,"lon":-46.47}})"#).unwrap();
+        rt.exec("UPDATE places SET loc = {lat: 35.68, lon: 139.69} WHERE doc_id = 0");
+        rt.exec("DELETE FROM places WHERE doc_id = 1");
+        rt.exec(r#"INSERT INTO places DOCUMENT VALUES ({"doc_id":-1,"loc":{"lat":-23.4202,"lon":-46.47}})"#);
         if paged {
             assert!(
                 !manager.scan(None, |_| true).is_empty(),
@@ -2054,9 +1904,8 @@ mod spatial_cold_reopen_tests {
 
         set_current_connection_id(20);
         assert_eq!(read(), before, "repeatable read, paged={paged}");
-        rt.execute_query("COMMIT").unwrap();
+        rt.exec("COMMIT");
         assert_eq!(read(), current, "fresh snapshot, paged={paged}");
-        // An autocommit reader may also race a publication after snapshot capture.
         {
             let _guards = frame.install(&rt);
             assert!(rt
@@ -2080,7 +1929,6 @@ mod spatial_cold_reopen_tests {
 
     #[test]
     fn spatial_hits_order_by_distance_then_id_with_nan_last() {
-        // An antipodal pair can round to a NaN distance, of either sign.
         let mut hits = vec![
             (1, -f64::NAN),
             (9, 2.0),
@@ -2113,18 +1961,14 @@ mod spatial_cold_reopen_tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-
-        // Two tight clusters far apart in São Paulo + 15 target points in NE cluster.
         let sp_nw = (-23.40_f64, -46.80_f64);
         let sp_se = (-23.70_f64, -46.45_f64);
         let pad = "x".repeat(256);
 
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
-            seed.execute_query("CREATE DOCUMENT places_unindexed")
-                .expect("create unindexed");
-            seed.execute_query("CREATE DOCUMENT places_h3")
-                .expect("create h3");
+            seed.exec("CREATE DOCUMENT places_unindexed");
+            seed.exec("CREATE DOCUMENT places_h3");
 
             for i in 0..240usize {
                 let (lat, lon) = if i < 110 {
@@ -2132,28 +1976,21 @@ mod spatial_cold_reopen_tests {
                 } else if i < 225 {
                     sp_se
                 } else {
-                    // 15 distinct points in NE cluster around (-23.42, -46.47)
                     let step = (i - 225) as f64 * 0.0005;
                     (-23.42 + step, -46.47 + step)
                 };
                 let body = format!(r#"{{"loc":{{"lat":{lat},"lon":{lon}}},"pad":"{pad}_{i}"}}"#);
-                seed.execute_query(&format!(
+                seed.exec(&format!(
                     "INSERT INTO places_unindexed DOCUMENT VALUES ({body})"
-                ))
-                .expect("insert unindexed");
-                seed.execute_query(&format!("INSERT INTO places_h3 DOCUMENT VALUES ({body})"))
-                    .expect("insert h3");
+                ));
+                seed.exec(&format!("INSERT INTO places_h3 DOCUMENT VALUES ({body})"));
             }
-            seed.execute_query("CREATE INDEX idx_places_h3_loc ON places_h3 (loc) USING H3 (7)")
-                .expect("create h3 index");
+            seed.exec("CREATE INDEX idx_places_h3_loc ON places_h3 (loc) USING H3 (7)");
             seed.checkpoint().expect("checkpoint");
         }
-
-        // Cold reopen: all persisted rows reside solely on paged B-tree leaves (0 resident).
         let mut rt = RedDBRuntime::with_options(opts).expect("cold reopen");
         rt.stop_background_tasks_for_test();
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
 
         for col in ["places_unindexed", "places_h3"] {
             let mgr = rt.db().store().get_collection(col).expect("collection");
@@ -2176,38 +2013,29 @@ mod spatial_cold_reopen_tests {
         let nearest_h3 = "SEARCH SPATIAL NEAREST -23.42 -46.47 K 5 COLLECTION places_h3 COLUMN loc";
         let radius_h3 =
             "SEARCH SPATIAL RADIUS -23.42 -46.47 2.0 COLLECTION places_h3 COLUMN loc LIMIT 50";
-
-        // 1. First-query unindexed SEARCH SPATIAL BBOX (before lazy geo envelope repeat gate).
-        let q1 = rt.execute_query(bbox_unindexed).expect("unindexed bbox q1");
+        let q1 = rt.exec(bbox_unindexed);
         assert_eq!(
             q1.result.records.len(),
             15,
             "first unindexed SEARCH SPATIAL BBOX after cold reopen must return all 15 paged rows"
         );
-        // Repeat query (with lazy geo envelope active) matches identically.
-        let q2 = rt.execute_query(bbox_unindexed).expect("unindexed bbox q2");
+        let q2 = rt.exec(bbox_unindexed);
         assert_eq!(q2.result.records.len(), 15);
-
-        // 2. H3-indexed SEARCH SPATIAL BBOX & RADIUS after cold reopen.
         let h3_bbox_cands =
             rt.h3_bbox_candidate_ids("places_h3", "loc", -23.44, -46.49, -23.40, -46.45);
         assert!(
             h3_bbox_cands.as_ref().is_some_and(|s| s.len() >= 15),
             "H3 bbox index must yield candidates after cold reopen: {h3_bbox_cands:?}"
         );
-        let h3_bbox_res = rt.execute_query(bbox_h3).expect("h3 bbox");
+        let h3_bbox_res = rt.exec(bbox_h3);
         assert_eq!(
             h3_bbox_res.result.records.len(),
             15,
             "H3 SEARCH SPATIAL BBOX after cold reopen must return all 15 paged rows"
         );
-        let h3_rad_res = rt.execute_query(radius_h3).expect("h3 radius");
+        let h3_rad_res = rt.exec(radius_h3);
         assert_eq!(h3_rad_res.result.records.len(), 15);
-
-        // 3. SEARCH SPATIAL NEAREST K 5 on BOTH unindexed and H3-indexed collections after cold reopen.
-        let nearest_u = rt
-            .execute_query(nearest_unindexed)
-            .expect("nearest unindexed");
+        let nearest_u = rt.exec(nearest_unindexed);
         assert_eq!(
             nearest_u.result.records.len(),
             5,
@@ -2219,13 +2047,12 @@ mod spatial_cold_reopen_tests {
             h3_near_cands.as_ref().is_some_and(|s| s.len() >= 5),
             "H3 NEAREST ring expansion must resolve Document geo column after cold reopen"
         );
-        let nearest_i = rt.execute_query(nearest_h3).expect("nearest h3");
+        let nearest_i = rt.exec(nearest_h3);
         assert_eq!(
             nearest_i.result.records.len(),
             5,
             "H3 SEARCH SPATIAL NEAREST after cold reopen must return 5 nearest rows"
         );
-        // Distances between unindexed and H3-indexed NEAREST must match identically.
         let dists_u: Vec<f64> = nearest_u
             .result
             .records
@@ -2245,13 +2072,10 @@ mod spatial_cold_reopen_tests {
             })
             .collect();
         assert_eq!(dists_u, dists_i);
-
-        // 4. Live overlay insert after cold reopen is visible alongside paged rows.
-        rt.execute_query(
+        rt.exec(
             r#"INSERT INTO places_h3 DOCUMENT VALUES ({"loc":{"lat":-23.4201,"lon":-46.4701},"pad":"live_overlay"})"#,
-        )
-        .expect("insert live overlay");
-        let h3_bbox_after_live = rt.execute_query(bbox_h3).expect("h3 bbox with live");
+        );
+        let h3_bbox_after_live = rt.exec(bbox_h3);
         assert_eq!(h3_bbox_after_live.result.records.len(), 16);
     }
 }

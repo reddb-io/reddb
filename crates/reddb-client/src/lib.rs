@@ -1,51 +1,4 @@
-//! Official Rust client for [RedDB](https://github.com/reddb-io/reddb).
-//!
-//! One connection-string API. Pick your backend at runtime:
-//!
-//! ```no_run
-//! use reddb_client::{Reddb, JsonValue};
-//!
-//! # async fn run() -> reddb_client::Result<()> {
-//! // Embedded: opens the engine in-process, no network.
-//! let db = Reddb::connect("memory://").await?;
-//! db.insert("users", &JsonValue::object([("name", JsonValue::string("Alice"))])).await?;
-//! let result = db.query("SELECT * FROM users").await?;
-//! println!("{} rows", result.rows.len());
-//! db.close().await?;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! Accepted URIs:
-//!
-//! | URI                       | Backend                              | Status |
-//! |---------------------------|--------------------------------------|--------|
-//! | `memory://`               | Ephemeral in-memory                  | ✅    |
-//! | `file:///abs/path`        | Embedded engine on disk              | ✅    |
-//! | `grpc://host:port`        | Remote tonic client                  | ✅    |
-//! | `red://host:port`         | Remote RedWire client (default port 5050) | ✅    |
-//! | `http://host:port`        | REST client                          | ✅    |
-//!
-//! ## Cargo features
-//!
-//! - `embedded` (default) — pulls the entire RedDB engine in-process.
-//! - `grpc` — opt-in remote client over tonic. The thin connector and
-//!   generated replies live in `reddb-grpc-proto` and do not pull in the engine.
-//! - `http` — REST client.
-//! - `redwire` — RedWire native TCP client (no engine dep).
-//!
-//! ## Internal connector
-//!
-//! The crate also hosts the REPL used by the `red` and `red_client`
-//! binaries via the [`connector`] module. The connector itself lives
-//! in `reddb-grpc-proto` and is re-exported at the crate root as
-//! [`RedDBClient`] and [`repl`] for back-compat with the previous
-//! `reddb-client-internal` crate.
-
 #![allow(clippy::unwrap_used)]
-// Legacy allow for the cast_possible_truncation ratchet (PRD #1252):
-// pre-existing truncating `as` casts (e.g. f64→u64 narrowing). The lint bites
-// on new/changed code; remove once those casts become checked conversions.
 #![allow(clippy::cast_possible_truncation)]
 #![deny(unsafe_code)]
 #![warn(missing_debug_implementations)]
@@ -85,10 +38,6 @@ pub use types::{
     KvWatchEvent, ListOptions, ListResult, QueryResult, Row, ValueOut,
 };
 
-// Back-compat re-exports for the previous `reddb-client-internal`
-// crate. Workspace consumers (`reddb-server::rpc_stdio`, the `red`
-// bin's REPL launcher, the `red_client` bin) import these paths
-// directly.
 pub use bookmark_routing::{CausalFallback, CausalReadOptions, QueryOptions, ReadConsistency};
 pub use cluster_client::ClusterHttpClient;
 pub use cluster_redwire_client::ClusterRedWireClient;
@@ -98,7 +47,6 @@ pub use connector::{
 };
 pub use remote_routing::{ClientConnectOptions, ConnectionMode, RoutingMode};
 
-/// Top-level client handle. Use [`Reddb::connect`] to get one.
 pub struct Reddb {
     transport: Option<transport::DynTransport>,
     unavailable: Option<&'static str>,
@@ -114,26 +62,16 @@ impl std::fmt::Debug for Reddb {
 }
 
 impl Reddb {
-    /// Open a connection. The backend is selected from the URI scheme.
-    ///
-    /// Supports unified routing and mode query parameters (`B-118c`):
-    /// - `mode=read-only|read-write`
-    /// - `routing=auto|direct|single-endpoint`
-    /// - `maxLagMs=<n>`
-    /// - `allowPrimaryFallback=false|true` (defaults to `false` when `mode=read-only`)
     pub async fn connect(uri: &str) -> Result<Self> {
         Ok(Self::from_transport(remote_routing::connect(uri).await?))
     }
 
-    /// Open a connection with explicit [`ClientConnectOptions`] overriding any
-    /// matching URI query parameters.
     pub async fn connect_with_options(uri: &str, options: ClientConnectOptions) -> Result<Self> {
         Ok(Self::from_transport(
             remote_routing::connect_with_options(uri, Some(options)).await?,
         ))
     }
 
-    /// Connection read/write mode configured for this handle.
     pub fn connection_mode(&self) -> ConnectionMode {
         self.transport
             .as_deref()
@@ -141,18 +79,12 @@ impl Reddb {
             .unwrap_or(ConnectionMode::ReadWrite)
     }
 
-    /// Effective routing mode after initial topology probing (for remote
-    /// connections; `None` for embedded connections).
     pub fn effective_routing_mode(&self) -> Option<RoutingMode> {
         self.transport
             .as_deref()
             .and_then(|t| t.effective_routing_mode())
     }
 
-    /// Execute a single-key query using 1-hop owner routing (or
-    /// `hot_mirror_replicas` when `mode=read-only`) on sharded clusters,
-    /// handling `0x31` `MovedRedirect` invalidation + bounded read retry while
-    /// never auto-retrying ambiguous writes.
     pub async fn query_for_key<P: IntoParams>(
         &self,
         collection: &str,
@@ -172,7 +104,6 @@ impl Reddb {
             .await
     }
 
-    /// Server JSON envelope variant of [`Self::query_for_key`] for language bindings.
     pub async fn query_for_key_json(
         &self,
         collection: &str,
@@ -231,9 +162,6 @@ impl Reddb {
     }
 
     pub async fn query(&self, sql: &str) -> Result<QueryResult> {
-        // Spec §3.1: empty SQL is a caller bug; reject locally before the
-        // request is sent so every transport (embedded, gRPC, HTTP) maps it to
-        // the same `INVALID_ARGUMENT` code.
         if sql.trim().is_empty() {
             return Err(ClientError::new(
                 ErrorCode::InvalidArgument,
@@ -243,7 +171,6 @@ impl Reddb {
         self.transport()?.query(sql).await
     }
 
-    /// Health reply from the current primary, preserving protocol metadata for bindings.
     pub async fn health_json(&self) -> Result<serde_json::Value> {
         self.transport()?.health_json().await
     }
@@ -262,7 +189,6 @@ impl Reddb {
         self.transport()?.query_with_options(sql, options).await
     }
 
-    /// Parameterized query with explicit per-request read consistency options.
     pub async fn query_with_params_and_options<P: IntoParams>(
         &self,
         sql: &str,
@@ -281,7 +207,6 @@ impl Reddb {
             .await
     }
 
-    /// Server result envelope, preserving nested JSON and integer precision for bindings.
     pub async fn query_json(
         &self,
         sql: &str,
@@ -297,7 +222,6 @@ impl Reddb {
         self.transport()?.query_json(sql, params, options).await
     }
 
-    /// Insert JSON objects without narrowing integers in native language bindings.
     pub async fn bulk_insert_json(
         &self,
         collection: &str,
@@ -319,33 +243,11 @@ impl Reddb {
         self.transport()?.bulk_insert_json(collection, rows).await
     }
 
-    /// Parameterized query — `$N` placeholders in `sql` are bound to
-    /// `params[N-1]`. Empty params is equivalent to [`Self::query`].
-    ///
-    /// Native type mapping (driver-side, [`IntoValue`]):
-    ///
-    /// | Rust                    | Engine `Value` variant |
-    /// |-------------------------|------------------------|
-    /// | `i8..i64` / `u8..u32`   | `Integer` (i64)        |
-    /// | `bool`                  | `Boolean`              |
-    /// | `f32` / `f64`           | `Float` (f64)          |
-    /// | `&str` / `String`       | `Text`                 |
-    /// | `Vec<u8>` / `&[u8]`     | `Blob`                 |
-    /// | `Vec<f32>` / `&[f32]`   | `Vector`               |
-    /// | `Option<T>`             | `Null` when `None`     |
-    /// | `serde_json::Value`     | `Json`                 |
-    /// | [`Value::Timestamp`]    | `Timestamp` (seconds)  |
-    /// | [`Value::Uuid`]         | `Uuid` (16 raw bytes)  |
-    ///
-    /// Every transport carries parameters end-to-end.
     pub async fn query_with<P: IntoParams>(&self, sql: &str, params: P) -> Result<QueryResult> {
         let values = params.into_params();
         self.transport()?.query_with(sql, &values).await
     }
 
-    /// Parameterized execution for DML statements. This is an alias for
-    /// [`Self::query_with`] because RedDB returns one query result envelope for
-    /// SELECT and DML.
     pub async fn execute_with<P: IntoParams>(&self, sql: &str, params: P) -> Result<QueryResult> {
         self.query_with(sql, params).await
     }
@@ -374,7 +276,6 @@ impl Reddb {
         QueueClient { db: self }
     }
 
-    /// Bind queue operations to one explicit queue name.
     pub fn queue_scope<'a>(&'a self, queue: &'a str) -> Result<ScopedQueueClient<'a>> {
         Ok(ScopedQueueClient {
             queue: self.queue(),
@@ -389,10 +290,6 @@ impl Reddb {
         }
     }
 
-    /// Starts a transaction on this client's connection, so it needs an
-    /// embedded or RedWire client. The server refuses it over HTTP and gRPC,
-    /// where every request has its own connection. There, send `BEGIN`, the
-    /// statements and `COMMIT` in one gRPC `BatchQuery`.
     pub async fn begin(&self) -> Result<QueryResult> {
         self.query("BEGIN").await
     }
@@ -442,7 +339,6 @@ impl Reddb {
         }
     }
 
-    /// Bind secret operations to one explicit Vault collection.
     pub fn secrets<'a>(&'a self, collection: &'a str) -> Result<VaultClient<'a>> {
         kv_collection_identifier(collection)?;
         Ok(self.vault_collection(collection))
@@ -693,15 +589,6 @@ impl<'a> QueueClient<'a> {
         })
     }
 
-    /// `QUEUE READ … WAIT <wait>` — block until a message is available
-    /// for `consumer` on `queue` (optionally scoped to `group`), the
-    /// `wait` budget elapses, or the server cancels.
-    ///
-    /// Timeout returns an empty `ListResult` — the same shape an empty
-    /// non-waiting read would produce — never an error. Cancellation
-    /// and cap rejection surface as `ClientError`s from the underlying
-    /// transport (PRD #718 slice C). `wait` must be specified — there
-    /// is no infinite-wait default.
     pub async fn read_wait(
         &self,
         queue: &str,
@@ -716,7 +603,6 @@ impl<'a> QueueClient<'a> {
         })
     }
 
-    /// Like [`Self::read_wait`], but preserves the opaque delivery handle.
     pub async fn read_wait_entries(
         &self,
         queue: &str,
@@ -745,13 +631,9 @@ impl<'a> QueueClient<'a> {
     }
 }
 
-/// Optional knobs for [`QueueClient::read_wait`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct QueueReadWaitOptions<'a> {
-    /// Consumer group. When `None`, the server uses the queue's
-    /// default fan-out group.
     pub group: Option<&'a str>,
-    /// Maximum number of messages to deliver. Defaults to 1 server-side.
     pub count: Option<u32>,
 }
 
@@ -763,7 +645,6 @@ pub struct QueueConsumerOptions<'a> {
     pub retry_delay: Option<&'a str>,
 }
 
-/// Bounded exponential backoff for transient receive failures.
 #[derive(Debug, Clone, Copy)]
 pub struct QueueReceiveBackoff {
     pub initial: std::time::Duration,
@@ -783,7 +664,6 @@ impl Default for QueueReceiveBackoff {
     }
 }
 
-/// Options for [`ScopedQueueClient::worker`].
 #[derive(Debug, Clone)]
 pub struct QueueWorkerOptions {
     pub consumer: String,
@@ -877,7 +757,6 @@ struct QueueWorkerShared {
     changed: tokio::sync::Notify,
 }
 
-/// Cloneable lifecycle handle for a running queue worker.
 #[derive(Debug, Clone)]
 pub struct QueueWorkerControl {
     shared: std::sync::Arc<QueueWorkerShared>,
@@ -908,7 +787,6 @@ impl QueueWorkerControl {
         }
     }
 
-    /// Stop receiving new deliveries and let in-flight handlers settle.
     pub fn stop(&self) {
         use std::sync::atomic::Ordering;
         self.shared.stopping.store(true, Ordering::Release);
@@ -926,7 +804,6 @@ impl QueueWorkerControl {
         self.shared.changed.notify_waiters();
     }
 
-    /// Stop immediately, cancelling in-flight handler futures by dropping them.
     pub fn abort(&self) {
         use std::sync::atomic::Ordering;
         self.shared.aborted.store(true, Ordering::Release);
@@ -1043,7 +920,6 @@ impl<'a> ScopedQueueClient<'a> {
             .await
     }
 
-    /// Refresh the visibility deadline using the queue's current lock policy.
     pub async fn extend(&self, delivery_id: &str) -> Result<QueryResult> {
         if delivery_id.is_empty() {
             return Err(ClientError::new(
@@ -1061,7 +937,6 @@ impl<'a> ScopedQueueClient<'a> {
             .await
     }
 
-    /// Build a managed at-least-once worker without starting it.
     pub fn worker(&self, options: QueueWorkerOptions) -> Result<QueueWorker<'a>> {
         sql_identifier(&options.consumer)?;
         if let Some(group) = options.group.as_deref() {
@@ -1128,10 +1003,6 @@ impl<'a> ScopedQueueClient<'a> {
         })
     }
 
-    /// Run a sequential at-least-once consumer until `stopping` becomes true.
-    ///
-    /// The caller should dedicate this connection to the consumer. A successful
-    /// handler is ACKed; a failed handler is NACKed before the error is returned.
     pub async fn consume<F, Fut>(
         &self,
         options: QueueConsumerOptions<'_>,
@@ -1188,7 +1059,6 @@ impl QueueWorker<'_> {
         self.control.status()
     }
 
-    /// Run until stopped, aborted, or the first unhandled error.
     pub async fn run<H, HF>(&self, handle: H) -> Result<()>
     where
         H: Fn(QueueMessage) -> HF + Sync,
@@ -1198,8 +1068,6 @@ impl QueueWorker<'_> {
             .await
     }
 
-    /// Run with an error hook. Returning `Ok(())` from `on_error` keeps the
-    /// worker alive; returning an error fails the worker and stops all lanes.
     pub async fn run_with_error_handler<H, HF, E, EF>(&self, handle: H, on_error: E) -> Result<()>
     where
         H: Fn(QueueMessage) -> HF + Sync,
@@ -1382,7 +1250,6 @@ impl QueueWorker<'_> {
                 on_error(error, Some(message)).await?;
             }
             HandlerOutcome::LeaseLost(error) => {
-                // Ownership is no longer certain. Never ACK or NACK this delivery.
                 on_error(error, Some(message)).await?;
             }
             HandlerOutcome::TimedOut => {
@@ -1831,9 +1698,6 @@ fn valid_duration_literal(value: &str) -> bool {
     )
 }
 
-/// ADR 0067 (#1709): a document body is emitted as an inline strict-JSON
-/// literal (`DOCUMENT VALUES ({...})`), not the removed quoted-string
-/// coercion. Callers guarantee `value` is a JSON object.
 fn json_inline_literal(value: &JsonValue) -> String {
     value.to_json_string()
 }
@@ -1939,17 +1803,10 @@ fn value_as_u64(value: &ValueOut) -> Option<u64> {
     }
 }
 
-/// Crate version (matches the engine version when published in lockstep).
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// SDK Helper Spec version this driver conforms to.
-///
-/// Spec §14 asks every official driver to expose a `helper_spec_version`
-/// constant so cross-driver CI dashboards can assert all drivers track the
-/// same contract. Rust is the reference implementation: `reddb-io-client`
-/// ≥ 1.2.0 satisfies Helper Spec v1.0 (`docs/spec/sdk-helpers.md`).
 pub const HELPER_SPEC_VERSION: &str = "1.0";
 
 #[cfg(test)]

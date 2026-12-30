@@ -1,4 +1,3 @@
-//! Durable application policies. Only the compiled predicates are cached in the runtime.
 use super::*;
 use reddb_rql::ast::{CompareOp, CreatePolicyQuery, Expr, Filter};
 use std::collections::BTreeMap;
@@ -9,8 +8,6 @@ fn definitions_key(table: &str) -> String {
 
 impl RedDBRuntime {
     fn check_rls_ddl(&self) -> RedDBResult<()> {
-        // Both `CREATE` and `DROP` can shut somebody out, so they work as long
-        // as `DELETE` does on an almost full disk.
         self.check_write(write_gate::WriteKind::Drop)?;
         if self
             .inner
@@ -28,8 +25,6 @@ impl RedDBRuntime {
         for (name, sql) in stored_definitions(&self.db().store(), table)? {
             let (mut policy, refused) = decode_definition(table, &name, &sql)?;
             if let Some(refused) = refused {
-                // An earlier version stored it. Its condition has no answer, so
-                // it admits no row.
                 policy.using = Box::new(no_row());
                 crate::telemetry::operator_event::OperatorEvent::SchemaCorruption {
                     collection: table.to_owned(),
@@ -55,8 +50,6 @@ impl RedDBRuntime {
         if let Some(refused) = refused {
             return Err(RedDBError::Query(refused));
         }
-        // Native AST callers can edit a parsed statement. A different predicate
-        // on disk and in memory would give two different authorization decisions.
         if decoded.action != policy.action
             || decoded.role != policy.role
             || decoded.target_kind != policy.target_kind
@@ -97,9 +90,6 @@ impl RedDBRuntime {
         Ok(true)
     }
 
-    // Remove grants before deleting the collection, while its independent
-    // required marker still holds. A crash cannot transfer a grant to a new
-    // collection which happens to reuse this name.
     pub(super) fn clear_dropped_rls_definitions(&self, table: &str) -> RedDBResult<()> {
         if !self.inner.rls_requires_policy.read().contains(table) {
             return Ok(());
@@ -153,7 +143,6 @@ fn no_row() -> Filter {
     }
 }
 
-/// The policy, and what is wrong with a function call in it.
 fn decode_definition(
     table: &str,
     name: &str,

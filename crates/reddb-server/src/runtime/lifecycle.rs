@@ -1,44 +1,14 @@
-//! Process lifecycle state machine (PLAN.md Phase 1 — Lifecycle Contract).
-//!
-//! Tracks where the runtime is in its boot/serve/shutdown sequence so
-//! that:
-//! * health probes can answer `/health/live`, `/health/ready`,
-//!   `/health/startup` deterministically (live: process responsive,
-//!   ready: accepting queries, startup: K8s-style "still warming up");
-//! * `WriteGate` can reject mutations once shutdown is initiated;
-//! * `POST /admin/shutdown` is idempotent — subsequent calls return
-//!   the same successful state without re-running the flush pipeline;
-//! * orchestrators see a consistent transition pattern regardless of
-//!   how shutdown was triggered (HTTP, SIGTERM, SIGINT).
-//!
-//! The state is a single `AtomicU8` in `RuntimeInner` plus a
-//! `parking_lot::RwLock<ShutdownReport>` for the optional final
-//! report. Phase transitions are monotonic — the runtime cannot move
-//! backwards through them.
-
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use parking_lot::RwLock;
 
-/// Discrete lifecycle phases. Numeric values are monotonic so an
-/// `AtomicU8` `compare_exchange` gives us atomic transitions without
-/// a mutex. Decoded via `Phase::from_u8`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Phase {
-    /// Engine is opening: WAL replay, restore-from-remote, initial
-    /// checkpoint. Reads and writes are not yet served.
     Starting = 0,
-    /// Engine is fully ready: every public surface accepts traffic.
     Ready = 1,
-    /// `/admin/drain` was called or `/admin/shutdown` is in flight.
-    /// New writes return 503; existing in-flight may finish.
     Draining = 2,
-    /// `Engine::graceful_shutdown` is running its final flush +
-    /// checkpoint + optional backup. The runtime is no longer usable
-    /// for writes.
     ShuttingDown = 3,
-    /// Shutdown completed; the process is safe to exit.
     Stopped = 4,
 }
 
@@ -64,21 +34,15 @@ impl Phase {
         }
     }
 
-    /// Whether public mutations should be allowed in this phase.
-    /// Replica/read_only checks live in `WriteGate`; this is the
-    /// orthogonal lifecycle check.
     pub fn accepts_writes(self) -> bool {
         matches!(self, Phase::Ready)
     }
 
-    /// Whether the runtime is far enough along in boot to answer
-    /// SQL queries. /health/ready follows this answer.
     pub fn accepts_queries(self) -> bool {
         matches!(self, Phase::Ready | Phase::Draining)
     }
 }
 
-/// Final report produced by a successful graceful shutdown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShutdownReport {
     pub flushed_wal: bool,
@@ -89,36 +53,19 @@ pub struct ShutdownReport {
     pub completed_at_ms: u64,
 }
 
-/// Lifecycle state wrapper held in `RuntimeInner`.
 pub struct Lifecycle {
     phase: AtomicU8,
-    /// Wall-clock millis at runtime construction. Used by /health/*
-    /// endpoints to report uptime + cold-start cost.
     started_at_ms: u64,
-    /// Wall-clock millis when the runtime entered `Ready`. 0 while
-    /// still starting. Read by `/health/ready` to expose the cold-
-    /// start window.
     ready_at_ms: AtomicU64,
-    /// PLAN.md Phase 9.1 — cold-start phase markers. Each AtomicU64
-    /// is the wall-clock unix-ms when the runtime transitioned into
-    /// the named phase. `0` until the phase fires. Operators tune
-    /// the cold-start budget by reading the deltas through the
-    /// `cold_start_phases()` accessor.
     restore_started_at_ms: AtomicU64,
     restore_ready_at_ms: AtomicU64,
     wal_replay_started_at_ms: AtomicU64,
     wal_replay_ready_at_ms: AtomicU64,
     index_warmup_started_at_ms: AtomicU64,
     index_warmup_ready_at_ms: AtomicU64,
-    /// Reason string when /health/ready returns 503. Empty when
-    /// ready or stopped. Updated under `report` write lock so
-    /// readers of the JSON status see a consistent pair of phase +
-    /// reason.
     report: RwLock<LifecycleReport>,
 }
 
-/// PLAN.md Phase 9.1 — cold-start phase snapshot. All fields are
-/// wall-clock unix-ms; `0` means the phase hasn't fired yet.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ColdStartPhases {
     pub started_at_ms: u64,
@@ -132,8 +79,6 @@ pub struct ColdStartPhases {
 }
 
 impl ColdStartPhases {
-    /// `(phase_name, duration_ms)` pairs for /metrics. Skips phases
-    /// that haven't fired or haven't completed.
     pub fn durations_ms(&self) -> Vec<(&'static str, u64)> {
         let mut out = Vec::with_capacity(4);
         if self.restore_ready_at_ms >= self.restore_started_at_ms
@@ -192,11 +137,6 @@ impl Lifecycle {
         }
     }
 
-    /// PLAN.md Phase 9.1 — mark a cold-start phase boundary. Boot
-    /// code calls these as it transitions through restore-from-
-    /// remote, WAL replay, and index warmup. Idempotent: only the
-    /// first call sets the timestamp; subsequent calls are no-ops
-    /// so a retried boot doesn't reset the gauge.
     pub fn mark_restore_started(&self) {
         let _ = self.restore_started_at_ms.compare_exchange(
             0,
@@ -246,11 +186,6 @@ impl Lifecycle {
         );
     }
 
-    /// PLAN.md Phase 9.1 — backfill phase markers with an explicit
-    /// timestamp. Used when the runtime captures the wall-clock
-    /// before Lifecycle is constructible (e.g. before storage
-    /// open) and wants to replay it into the markers afterwards.
-    /// Idempotent (only sets when current value is 0).
     pub fn set_restore_started_at_ms(&self, ms: u64) {
         let _ =
             self.restore_started_at_ms
@@ -278,8 +213,6 @@ impl Lifecycle {
         );
     }
 
-    /// Snapshot every cold-start marker in one read. Callers compute
-    /// per-phase deltas via `ColdStartPhases::durations_ms()`.
     pub fn cold_start_phases(&self) -> ColdStartPhases {
         ColdStartPhases {
             started_at_ms: self.started_at_ms,
@@ -316,17 +249,10 @@ impl Lifecycle {
         self.report.read().shutdown.clone()
     }
 
-    /// Mark a transient "still starting, here's why" reason. Called
-    /// from boot stages so /health/ready 503 carries operator-useful
-    /// context (e.g. "wal_replay", "restore_from_remote",
-    /// "initial_checkpoint").
     pub fn set_starting_reason(&self, reason: impl Into<String>) {
         self.report.write().not_ready_reason = Some(reason.into());
     }
 
-    /// Transition Starting → Ready. Idempotent: a second call leaves
-    /// the existing `ready_at_ms` untouched. Returns true if this
-    /// call effected the transition.
     pub fn mark_ready(&self) -> bool {
         let prev = self
             .phase
@@ -344,8 +270,6 @@ impl Lifecycle {
         prev
     }
 
-    /// Transition Ready → Draining (best effort — already-Stopped
-    /// runtimes stay Stopped). Idempotent.
     pub fn mark_draining(&self) {
         let _ = self.phase.compare_exchange(
             Phase::Ready as u8,
@@ -355,11 +279,6 @@ impl Lifecycle {
         );
     }
 
-    /// Transition into ShuttingDown if not already past it. Returns
-    /// true if this call started the shutdown (caller should run the
-    /// actual flush pipeline); false if shutdown was already started
-    /// or finished by someone else (caller should poll for the
-    /// existing report instead).
     pub fn begin_shutdown(&self) -> bool {
         loop {
             let current = self.phase.load(Ordering::Acquire);
@@ -378,15 +297,12 @@ impl Lifecycle {
                     {
                         return true;
                     }
-                    // raced with a concurrent transition; loop and re-check.
                 }
                 Phase::ShuttingDown | Phase::Stopped => return false,
             }
         }
     }
 
-    /// Stamp the final report and move to Stopped. Called by
-    /// `Engine::graceful_shutdown` after the flush pipeline finishes.
     pub fn finish_shutdown(&self, report: ShutdownReport) {
         self.report.write().shutdown = Some(report);
         self.phase.store(Phase::Stopped as u8, Ordering::Release);

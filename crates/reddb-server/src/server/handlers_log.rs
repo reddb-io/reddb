@@ -1,7 +1,7 @@
 use super::transport::{json_response, HttpResponse};
 use crate::json::{from_slice as json_from_slice, Map, Value as JsonValue};
 use crate::log::id::LogId;
-use crate::log::store::{LogCollection, LogCollectionConfig, LogEntry, LogRetention};
+use crate::log::store::{LogCollection, LogCollectionConfig, LogEntry};
 use crate::query_payload_render::storage_value_to_json;
 use crate::runtime::execution_context::CurrentSnapshotGuard;
 use crate::runtime::write_gate::WriteKind;
@@ -69,7 +69,6 @@ pub(crate) fn handle_log_query(
     collection: &str,
     query: &std::collections::BTreeMap<String, String>,
 ) -> HttpResponse {
-    // A read must not create the collection it names.
     if runtime.db().store().get_collection(collection).is_none() {
         return log_entries_response(&[]);
     }
@@ -186,9 +185,6 @@ fn json_to_value(v: &JsonValue) -> Value {
 fn err(msg: &str) -> JsonValue {
     let mut obj = Map::<String, JsonValue>::new();
     obj.insert("ok".to_string(), JsonValue::Bool(false));
-    // `msg` reaches us from request validation paths that may
-    // include user-supplied field names. Route through the
-    // JSON-boundary guard. ADR 0010 §3 / #178.
     obj.insert(
         "error".to_string(),
         crate::json_field::SerializedJsonField::tainted(msg),
@@ -241,8 +237,6 @@ mod tests {
         );
     }
 
-    /// B-641: an object came back as the text of a Rust structure, and so did
-    /// a list.
     #[test]
     fn objects_and_lists_come_back_as_they_were_sent() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
@@ -262,8 +256,6 @@ mod tests {
         }
     }
 
-    /// The query read entries in memory only, so after a checkpoint or a
-    /// restart it returned the entries written since then, without an error.
     #[test]
     fn b361_log_query_finds_entries_on_disk() {
         let directory = tempfile::tempdir().expect("fixture");
@@ -300,7 +292,6 @@ mod tests {
             assert_eq!(query(runtime, &[]), newest_first, "{stage}");
             assert_eq!(query(runtime, &limit(3)), newest_first[..3], "{stage}");
             assert!(query(runtime, &limit(0)).is_empty(), "{stage}");
-            // `since` reads forward, so that a reader can continue.
             let since = ("since", ids[5].to_string());
             let after: Vec<i64> = (5..count).collect();
             assert_eq!(query(runtime, &[since.clone()]), after, "{stage}");
@@ -322,9 +313,7 @@ mod tests {
         append(&runtime, 20);
         append(&runtime, 21);
         check(&runtime, 22, "disk and memory");
-        runtime
-            .execute_query("DELETE FROM events WHERE number = 21")
-            .expect("delete");
+        runtime.exec("DELETE FROM events WHERE number = 21");
         check(&runtime, 21, "deleted");
     }
 

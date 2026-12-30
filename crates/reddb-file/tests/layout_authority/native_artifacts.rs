@@ -1,14 +1,5 @@
-//! Layout-authority assertions for the native-artifact payload codecs relocated
-//! from `reddb-server` into `reddb-file` under PRD #1050 / ADR 0046:
-//! `HNSW`, `IVF1`, `RDGA`, `RDFT`, `RDDP`, and `RTBL`.
-//!
-//! `reddb-file` must own each codec's encode/decode, and the server must no
-//! longer *define* the on-disk framing (magic emission / byte walking) — only
-//! consume the codec.
-
 use crate::common::*;
 
-/// `reddb-file` declares the canonical codec surface for each relocated format.
 #[test]
 fn reddb_file_owns_native_artifact_codecs() {
     let root = repo_root();
@@ -58,7 +49,6 @@ fn reddb_file_owns_native_artifact_codecs() {
         "b\"RDGA\"",
         "b\"RDFT\"",
         "b\"RDDP\"",
-        // RDDP pins entity_id as a fixed little-endian u64.
         "pub entity_id: u64",
     ] {
         assert!(
@@ -88,9 +78,6 @@ fn reddb_file_owns_native_artifact_codecs() {
     }
 }
 
-/// The server must consume the codecs, never re-define the framing. We assert
-/// the magic-emitting / magic-matching definitions no longer live in the
-/// server engine sources.
 #[test]
 fn server_does_not_redeclare_native_artifact_payload_formats() {
     let root = repo_root();
@@ -142,8 +129,6 @@ fn server_does_not_redeclare_native_artifact_payload_formats() {
             "{label} must consume the reddb-file codec, not redeclare {forbidden:?}"
         );
     }
-
-    // Positive: the server now calls into the codec.
     assert!(
         hnsw_src.contains("reddb_file::encode_hnsw_index_frame")
             && hnsw_src.contains("reddb_file::decode_hnsw_index_frame"),
@@ -163,9 +148,6 @@ fn server_does_not_redeclare_native_artifact_payload_formats() {
             && impl_access_src.contains("reddb_file::decode_native_doc_pathvalue_frame"),
         "impl_access.rs must call the reddb-file native artifact codecs"
     );
-    // The server's `storage/schema/table.rs` shim was retired in #2164; the
-    // keystone owns the table vocabulary outright and must not carry the RTBL
-    // framing, which belongs to reddb-file's `table_def` codec.
     assert!(
         !root
             .join("crates/reddb-server/src/storage/schema/table.rs")

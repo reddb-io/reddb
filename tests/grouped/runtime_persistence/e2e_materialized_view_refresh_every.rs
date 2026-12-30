@@ -1,16 +1,4 @@
-//! Issue #583 — Analytics slice 10: ContinuousMaterializedView.
-//!
-//! End-to-end coverage for `CREATE MATERIALIZED VIEW ... REFRESH EVERY`:
-//!
-//! 1. A scheduled view tick refreshes through the background loop —
-//!    `red.materialized_views.last_refresh_at` moves forward and the
-//!    duration / row-count columns populate.
-//! 2. A refresh whose body references a missing column captures the
-//!    error in `last_error` while leaving prior content readable.
-//! 3. `DROP MATERIALIZED VIEW` cleans up the scheduled task — no
-//!    further refreshes happen, and `red.materialized_views` shows
-//!    no rows for the dropped view.
-
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -40,19 +28,8 @@ fn scheduled_refresh_ticks_view_and_updates_red_materialized_views() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
 
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE signups (id INTEGER, name TEXT)".into(),
-    })
-    .expect("create table");
-
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO signups (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')".into(),
-    })
-    .expect("insert source rows");
-
-    // Sub-second cadence so the test doesn't drag on. The background
-    // scheduler thread polls every ~50ms, so 150ms cadence gives the
-    // loop ≥1 full opportunity to fire within a reasonable wait.
+    q.exec("CREATE TABLE signups (id INTEGER, name TEXT)");
+    q.exec("INSERT INTO signups (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')");
     q.execute(ExecuteQueryInput {
         query: "CREATE MATERIALIZED VIEW daily_signups AS \
                 SELECT id FROM signups REFRESH EVERY 150 ms"
@@ -61,9 +38,6 @@ fn scheduled_refresh_ticks_view_and_updates_red_materialized_views() {
     .expect("create materialized view");
 
     wait_for_refresh(&rt, "daily_signups");
-
-    // red.materialized_views must surface the seven columns and
-    // reflect the refresh state.
     let result = q
         .execute(ExecuteQueryInput {
             query: "SELECT name, query_text, refresh_every_ms, last_refresh_at, \
@@ -96,24 +70,10 @@ fn refresh_failure_preserves_prior_content_and_records_error() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
 
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE t (id INTEGER)".into(),
-    })
-    .expect("create source");
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO t (id) VALUES (1), (2)".into(),
-    })
-    .expect("insert");
-
-    q.execute(ExecuteQueryInput {
-        query: "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t".into(),
-    })
-    .expect("create mv");
-    // Prime the cache with a successful manual refresh.
-    q.execute(ExecuteQueryInput {
-        query: "REFRESH MATERIALIZED VIEW mv".into(),
-    })
-    .expect("initial refresh");
+    q.exec("CREATE TABLE t (id INTEGER)");
+    q.exec("INSERT INTO t (id) VALUES (1), (2)");
+    q.exec("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t");
+    q.exec("REFRESH MATERIALIZED VIEW mv");
 
     let prior = rt
         .materialized_view_metadata()
@@ -122,21 +82,8 @@ fn refresh_failure_preserves_prior_content_and_records_error() {
         .expect("mv metadata");
     assert_eq!(prior.current_row_count, 2);
     assert!(prior.last_error.is_none());
-
-    // Drop the source — the next refresh body executes against a
-    // collection that no longer exists, surfacing an error.
-    q.execute(ExecuteQueryInput {
-        query: "DROP TABLE t".into(),
-    })
-    .expect("drop source");
-
-    // Manual refresh now fails. The handler captures the error
-    // into `last_error` and returns it to the caller.
-    let err = q
-        .execute(ExecuteQueryInput {
-            query: "REFRESH MATERIALIZED VIEW mv".into(),
-        })
-        .expect_err("refresh against missing source must error");
+    q.exec("DROP TABLE t");
+    let err = q.exec_err("REFRESH MATERIALIZED VIEW mv");
     let _ = err.to_string();
 
     let after = rt
@@ -148,7 +95,6 @@ fn refresh_failure_preserves_prior_content_and_records_error() {
         after.last_error.is_some(),
         "failure must populate last_error"
     );
-    // Prior row count is preserved per the acceptance criterion.
     assert_eq!(
         after.current_row_count, 2,
         "prior content must remain readable after refresh failure"
@@ -160,39 +106,18 @@ fn drop_materialized_view_cleans_up_scheduled_task() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
 
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE t (id INTEGER)".into(),
-    })
-    .expect("create");
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO t (id) VALUES (1)".into(),
-    })
-    .expect("insert");
-    q.execute(ExecuteQueryInput {
-        query: "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY 100 ms".into(),
-    })
-    .expect("create mv");
+    q.exec("CREATE TABLE t (id INTEGER)");
+    q.exec("INSERT INTO t (id) VALUES (1)");
+    q.exec("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY 100 ms");
 
     wait_for_refresh(&rt, "mv");
-    q.execute(ExecuteQueryInput {
-        query: "DROP MATERIALIZED VIEW mv".into(),
-    })
-    .expect("drop mv");
-
-    // No entry in red.materialized_views for the dropped view — and
-    // crucially the scheduler can no longer fire it because the cache
-    // slot is gone, so no leaked background work remains.
+    q.exec("DROP MATERIALIZED VIEW mv");
     let after = rt.materialized_view_metadata();
     assert!(
         after.iter().all(|m| m.name != "mv"),
         "dropped view must not remain in red.materialized_views"
     );
-
-    // Prove the scheduler processed a later cadence after DROP.
-    q.execute(ExecuteQueryInput {
-        query: "CREATE MATERIALIZED VIEW next_mv AS SELECT id FROM t REFRESH EVERY 100 ms".into(),
-    })
-    .expect("create a second scheduled view");
+    q.exec("CREATE MATERIALIZED VIEW next_mv AS SELECT id FROM t REFRESH EVERY 100 ms");
     wait_for_refresh(&rt, "next_mv");
     let still_gone = rt.materialized_view_metadata();
     assert!(

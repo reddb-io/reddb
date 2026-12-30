@@ -1,10 +1,6 @@
-//! Native canonical table-plan traversal. Hosts own read admission and effects.
 use crate::query::{logical_plan::CanonicalLogicalNode, unified::UnifiedRecord};
 use reddb_rql::ast::TableQuery;
 
-/// A scan returns already-admitted records. Native MVCC, tenancy/RLS, resource
-/// guards, index/replica paths, computed sort keys, windows and output policy
-/// stay in the host. Callback errors propagate without conversion.
 pub trait TablePlanHost {
     type Error;
     fn scan(&self, node: &CanonicalLogicalNode) -> Result<Vec<UnifiedRecord>, Self::Error>;
@@ -46,8 +42,6 @@ pub trait TablePlanHost {
     fn query_error(&self, message: String) -> Self::Error;
 }
 
-/// Existing scan pushdown bound, saturated for wide SQL values and sums.
-/// An ordered scan must retain all candidates for sorting.
 pub fn table_scan_cap(query: &TableQuery) -> Option<usize> {
     if !query.order_by.is_empty() {
         return None;

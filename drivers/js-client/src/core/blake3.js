@@ -1,11 +1,3 @@
-/**
- * Pure-JS zero-dependency BLAKE3 implementation and canonical 16,384-slot
- * hash-slot mapper (`B-118d`).
- *
- * Imports zero `node:` built-ins so it stays 100% browser-portable.
- * Byte-for-byte identical to `reddb_wire::routing::hash_shard_key_to_slot`.
- */
-
 export const HASH_SLOT_COUNT = 16384
 
 const IV = new Uint32Array([
@@ -41,12 +33,10 @@ function g(state, a, b, c, d, mx, my) {
 }
 
 function round(state, m) {
-  // Columns
   g(state, 0, 4, 8, 12, m[0], m[1])
   g(state, 1, 5, 9, 13, m[2], m[3])
   g(state, 2, 6, 10, 14, m[4], m[5])
   g(state, 3, 7, 11, 15, m[6], m[7])
-  // Diagonals
   g(state, 0, 5, 10, 15, m[8], m[9])
   g(state, 1, 6, 11, 12, m[10], m[11])
   g(state, 2, 7, 8, 13, m[12], m[13])
@@ -176,11 +166,6 @@ function chunkOutput(input, chunkOffset, chunkLen, chunkCounter) {
   }
 }
 
-/**
- * Compute the 32-byte BLAKE3 hash of `input` (`Uint8Array` or UTF-8 string).
- * @param {Uint8Array | string} input
- * @returns {Uint8Array}
- */
 export function blake3(input) {
   const bytes = typeof input === 'string'
     ? encoder.encode(input)
@@ -215,36 +200,16 @@ export function blake3(input) {
   return rootBytes32(output)
 }
 
-/**
- * Canonical 16,384-slot BLAKE3 hash-slot mapping matching
- * `reddb_wire::routing::hash_shard_key_to_slot`:
- * `u64::from_be_bytes(blake3(shard_key)[..8]) % 16_384`.
- *
- * @param {Uint8Array | string} shardKey
- * @returns {number} Integer in `0..16383`.
- */
 export function hashShardKeyToSlot(shardKey) {
   const digest = blake3(shardKey)
-  // Since 16384 = 2^14, big-endian uint64(digest[0..8]) % 16384 equals
-  // ((digest[6] << 8) | digest[7]) & 0x3fff.
   return ((digest[6] << 8) | digest[7]) & (HASH_SLOT_COUNT - 1)
 }
 
-/**
- * Big-endian 2-byte range key matching `reddb_wire::routing::hash_shard_key_to_range_key`.
- *
- * @param {Uint8Array | string} shardKey
- * @returns {Uint8Array}
- */
 export function hashShardKeyToRangeKey(shardKey) {
   const slot = hashShardKeyToSlot(shardKey)
   return Uint8Array.from([(slot >>> 8) & 0xff, slot & 0xff])
 }
 
-/**
- * Canonical cross-language golden vectors matching
- * `reddb_wire::routing::HASH_SLOT_GOLDEN_VECTORS`.
- */
 export const HASH_SLOT_GOLDEN_VECTORS = Object.freeze([
   [new Uint8Array([]), 8614],
   [encoder.encode('a'), 9299],

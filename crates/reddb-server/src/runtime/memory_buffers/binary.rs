@@ -1,5 +1,3 @@
-//! Materialized binary replies reserve metadata and output before allocation.
-
 use super::QueryBufferError;
 use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::unified::UnifiedRecord;
@@ -10,11 +8,6 @@ use reddb_wire::legacy::{
 };
 use std::sync::Arc;
 
-/// Materialized replies own their budget through framing and transport. Direct
-/// scans, command acknowledgements and error builders retain their existing
-/// allocation path; the transport charges their scratch with its final buffer.
-/// Their construction still needs admission before execution, so a committed
-/// command cannot become a late read-budget refusal.
 #[derive(Debug)]
 pub(crate) enum BinaryQueryResponse {
     Admitted(bytes::Bytes),
@@ -95,8 +88,6 @@ impl RedDBRuntime {
         let scratch_bytes = columns_count
             .checked_mul(std::mem::size_of::<ColumnResolver<'_>>())
             .ok_or(QueryBufferError::MemoryBudget)?;
-        // Declared before the vector so the allocation drops before its charge,
-        // including all early returns and unwinding paths.
         let _scratch = if admit {
             Some(
                 self.try_reserve_query_buffer(scratch_bytes)
@@ -115,8 +106,6 @@ impl RedDBRuntime {
                 .map_err(|_| QueryBufferError::MemoryBudget)?;
             columns
         } else {
-            // Commands may have already committed effects. Preserve their
-            // acknowledgement path without adding a late read-admission error.
             Vec::with_capacity(columns_count)
         };
         let mut add_column = |name| {
@@ -144,8 +133,6 @@ impl RedDBRuntime {
             "metadata stays within admission"
         );
         let schema = first.and_then(|row| row.columnar_schema());
-        // Resolve once, then reuse indexes in both passes. Neither pass clones
-        // values; the first only counts text lengths, not text bytes.
         let mut payload_len = Some(6usize);
         for column in &columns {
             payload_len = payload_len.and_then(|len| len.checked_add(2 + column.name.len()));
@@ -303,7 +290,6 @@ mod tests {
                 0
             );
         }
-        // Schema-free first rows must include their overflow column names.
         result.result.columns.clear();
         result.result.records.rotate_right(1);
         let buffer = admitted(&runtime, &result).unwrap();
@@ -314,9 +300,6 @@ mod tests {
     fn binary_metadata_admission_counts_schema_names_not_available_values() {
         let runtime = RedDBRuntime::in_memory().unwrap();
         let schema = Arc::new(vec![Arc::from("a"), Arc::from("b")]);
-        // UnifiedRecord permits missing values and surplus values. The wire
-        // still emits exactly the schema's columns, filling missing cells with
-        // Null and ignoring surplus cells, as the previous encoder did.
         for count in [0, 1, 2, 3] {
             let mut result = fixture();
             result.result.records = vec![UnifiedRecord::from_columnar(

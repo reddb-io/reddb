@@ -1,14 +1,12 @@
-//! Who may do administrator work on a server whose login is on but not
-//! required. Without a login nobody may. The administrator of a tenant may not
-//! do what reaches beyond that tenant, such as reading a file of the host. And
-//! a collection with row policies or tenancy can be changed only by an
-//! administrator without a tenant, or with an access policy.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::auth::enforcement_mode::PolicyEnforcementMode;
 use reddb_server::auth::policies::Policy;
 use reddb_server::auth::store::PrincipalRef;
 use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb_server::{RedDBOptions, RedDBRuntime, RedDBServer};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -39,7 +37,6 @@ struct Server {
     users: Arc<AuthStore>,
 }
 
-/// Runs `SETUP` as the embedder, whom no rule limits.
 fn server(login_on: bool) -> Server {
     server_with(RedDBOptions::in_memory(), login_on)
 }
@@ -74,13 +71,11 @@ fn serve(runtime: RedDBRuntime, login_on: bool) -> Server {
 }
 
 impl Server {
-    /// The `Authorization` line of a new session, or nothing.
     fn login(&self, user: User) -> String {
         let Some((tenant, role)) = user else {
             return String::new();
         };
         let name = format!("{role:?}").to_lowercase();
-        // The user exists already when a test logs in twice.
         let _ = self
             .users
             .create_user_in_tenant(tenant, &name, "password", role);
@@ -122,7 +117,6 @@ impl Server {
         assert_eq!(status, 200, "{sql}: {answer}");
     }
 
-    /// `reason` tells a refusal by the rule from a mistake in the statement.
     fn refuses(&self, login: &str, sql: &str, reason: &str) {
         let (status, answer) = self.query(login, sql);
         assert!(
@@ -131,7 +125,6 @@ impl Server {
         );
     }
 
-    /// The rows stored in `collection`, whatever the policies are.
     fn stored(&self, collection: &str) -> Option<usize> {
         self.runtime
             .scan_collection(collection, None, 100)
@@ -140,14 +133,12 @@ impl Server {
     }
 }
 
-/// A file with one row, as a path that fits in a statement.
 fn host_file(directory: &tempfile::TempDir) -> String {
     let file = directory.path().join("rows.csv");
     std::fs::write(&file, "id,v\n7,from-the-host\n").expect("file");
     file.display().to_string().replace('\\', "/")
 }
 
-/// Work that reaches beyond one tenant.
 fn server_work(file: &str) -> Vec<String> {
     let folder = file.trim_end_matches("/rows.csv");
     [
@@ -196,7 +187,6 @@ fn nobody_does_administrator_work_without_a_login() {
     }
     assert_eq!(server.stored("plain"), Some(1), "no file was loaded");
     assert!(!server.users.iam_authorization_enabled());
-    // It keeps its own tables.
     server.accepts("", "CREATE TABLE made (id INT)");
     server.accepts("", "DROP TABLE made");
 }
@@ -207,8 +197,7 @@ fn a_tenant_administrator_stays_within_the_tenant() {
     let server = server(true);
     server
         .runtime
-        .execute_query("CREATE MIGRATION planned AS CREATE TABLE migrated (id INT)")
-        .expect("migration");
+        .exec("CREATE MIGRATION planned AS CREATE TABLE migrated (id INT)");
     let work = server_work(&host_file(&directory));
     let check = |policies: bool| {
         for user in [TENANT_WRITER, TENANT_ADMINISTRATOR] {
@@ -226,26 +215,21 @@ fn a_tenant_administrator_stays_within_the_tenant() {
     assert_eq!(server.stored("plain"), Some(1), "no file was loaded");
     let administrator = server.login(ADMINISTRATOR);
     for sql in &work {
-        // A store in memory cannot do all of it, but nothing is forbidden.
         let (_, answer) = server.query(&administrator, sql);
         assert!(!answer.contains("permission denied"), "{sql}: {answer}");
     }
     assert_eq!(server.stored("plain"), Some(2), "the file was loaded");
-
-    // An access policy for everything stays within the tenant too.
     allow(&server, TENANT_ADMINISTRATOR, "all", "*", "*");
     allow(&server, TENANT_WRITER, "all", "*", "*");
     check(true);
 }
 
-/// A migration can hold anything, for every tenant.
 #[test]
 fn only_an_administrator_without_a_tenant_sees_a_migration() {
     let server = server(true);
     server
         .runtime
-        .execute_query("CREATE MIGRATION planned AS INSERT INTO plain (id, v) VALUES (9, 'marked')")
-        .expect("migration");
+        .exec("CREATE MIGRATION planned AS INSERT INTO plain (id, v) VALUES (9, 'marked')");
     let statements = [
         "EXPLAIN MIGRATION planned",
         "EXPLAIN MIGRATION *",
@@ -276,7 +260,6 @@ fn only_an_administrator_without_a_tenant_sees_a_migration() {
         }
     };
     check(false);
-    // An access policy for everything doesn't change that.
     for user in [READER, WRITER, TENANT_WRITER, TENANT_ADMINISTRATOR] {
         allow(&server, user, "all", "*", "*");
     }
@@ -284,7 +267,6 @@ fn only_an_administrator_without_a_tenant_sees_a_migration() {
     check(true);
 }
 
-/// A migration has the rights of the user who stored it, whoever applies it.
 #[test]
 fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
     let server = server(true);
@@ -304,21 +286,15 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
         ids.collect::<Option<Vec<_>>>().expect("id")
     };
     let is_user = |name: &str| server.users.get_user(None, name).is_some();
-
-    // What the writer may do, the migration does.
     server.accepts(
         &writer,
         "CREATE MIGRATION m_good AS INSERT INTO plain (id, v) VALUES (2, 'x')",
     );
     applied("APPLY MIGRATION m_good", "applied");
     assert_eq!(values("plain"), [Value::Integer(1), Value::Integer(2)]);
-
-    // Row policies hold too: this changes no row.
     server.accepts(&writer, "CREATE MIGRATION m_quiet AS DELETE FROM guarded");
     applied("APPLY MIGRATION m_quiet", "applied");
     assert_eq!(server.stored("guarded"), Some(1));
-
-    // Also inside a function and through a view that the administrator made.
     for sql in [
         "CREATE TABLE staff (id INT, v TEXT)",
         "INSERT INTO staff (id, v) VALUES (1, 'hidden')",
@@ -338,7 +314,6 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
     }
     assert_eq!(server.stored("staff"), Some(1), "through a function");
     assert_eq!(server.stored("copied"), Some(0), "through a view");
-    // The same two do it in a migration of the administrator.
     for (name, body) in [("m_chief_copy", copy), ("m_chief_wipe", "CALL wipe()")] {
         server.accepts(
             &administrator,
@@ -348,8 +323,6 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
     }
     assert_eq!(server.stored("copied"), Some(1));
     assert_eq!(server.stored("staff"), Some(0));
-
-    // What the writer may not do, it doesn't, with `*` and by name.
     let make_user = "CREATE USER mallory WITH PASSWORD 'long-password' ROLE admin";
     for (name, body) in [
         ("m_more_users", make_user.to_string()),
@@ -368,19 +341,14 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
         let by_name = format!("APPLY MIGRATION {name}");
         server.refuses(&administrator, &by_name, "permission denied");
         assert!(!is_user("mallory"), "{name}");
-        // The administrator is the administrator again.
         server.accepts(&administrator, "EXPLAIN MIGRATION m_good");
     }
     let (_, answer) = server.query(&writer, "SELECT v FROM guarded");
     assert!(!answer.contains("hidden"), "{answer}");
-
-    // An administrator's own migration may do all of it, also when another
-    // administrator applies it.
     server.accepts(
         &administrator,
         "CREATE MIGRATION m_staff AS CREATE USER carol WITH PASSWORD 'long-password' ROLE read",
     );
-    // Nobody else can start it, not even the administrator of a tenant.
     for user in [NOBODY, READER, WRITER, TENANT_WRITER, TENANT_ADMINISTRATOR] {
         let login = server.login(user);
         for sql in [
@@ -401,7 +369,6 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
     let second = format!("Authorization: Bearer {}\r\n", session.token);
     server.accepts(&second, "APPLY MIGRATION m_staff");
     assert!(is_user("carol"));
-    // The list of migrations names the user.
     let (_, answer) = server.query(
         &administrator,
         "SELECT name, author FROM red.migration.definitions WHERE name = 'm_good'",
@@ -409,8 +376,6 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
     assert!(answer.contains("write"), "{answer}");
 }
 
-/// The user of a tenant stays within the tenant, and the rights are the ones
-/// that the user still has.
 #[test]
 fn a_migration_keeps_to_the_tenant_and_the_present_rights_of_its_creator() {
     let server = server(true);
@@ -427,7 +392,6 @@ fn a_migration_keeps_to_the_tenant_and_the_present_rights_of_its_creator() {
     }
     server.accepts(&administrator, "APPLY MIGRATION m_bill");
     assert_eq!(server.stored("bills"), Some(2));
-    // Only the row of the own tenant.
     server.accepts(&administrator, "APPLY MIGRATION m_empty");
     assert_eq!(server.stored("bills"), Some(1));
     server.refuses(
@@ -436,8 +400,6 @@ fn a_migration_keeps_to_the_tenant_and_the_present_rights_of_its_creator() {
         "cannot switch tenant",
     );
     assert_eq!(server.stored("bills"), Some(1));
-
-    // Without an active account nothing runs, and the others still do.
     server.accepts(
         &tenant,
         "CREATE MIGRATION m_orphan AS CREATE TABLE t_orphan (id INT)",
@@ -461,8 +423,6 @@ fn a_migration_keeps_to_the_tenant_and_the_present_rights_of_its_creator() {
     );
     assert_eq!(server.stored("t_orphan"), None);
     assert_eq!(server.stored("t_other"), Some(0));
-
-    // A user who is no longer allowed to write.
     server.accepts(
         &writer,
         "CREATE MIGRATION m_late AS INSERT INTO plain (id) VALUES (3)",
@@ -479,16 +439,12 @@ fn a_migration_keeps_to_the_tenant_and_the_present_rights_of_its_creator() {
     assert_eq!(server.stored("plain"), Some(1));
 }
 
-/// Up to v1.62.26 nobody wrote down who stored a migration. The administrator
-/// decides about each of them.
 #[test]
 fn a_migration_without_a_creator_runs_only_by_its_name() {
     let server = server(true);
-    // Stored without a login, so it names no creator either.
     server
         .runtime
-        .execute_query("CREATE MIGRATION m_old AS CREATE TABLE made (id INT)")
-        .expect("migration");
+        .exec("CREATE MIGRATION m_old AS CREATE TABLE made (id INT)");
     let administrator = server.login(ADMINISTRATOR);
     let (status, answer) = server.query(&administrator, "APPLY MIGRATION *");
     assert!(
@@ -500,7 +456,6 @@ fn a_migration_without_a_creator_runs_only_by_its_name() {
     assert_eq!(server.stored("made"), Some(0));
 }
 
-/// Give `user` an access policy for `action` on `resource`.
 fn allow(server: &Server, user: User, id: &str, action: &str, resource: &str) {
     let (tenant, role) = user.expect("a user");
     server.login(user);
@@ -549,8 +504,6 @@ fn row_policies_and_tenancy_need_an_administrator_to_change() {
             let (_, rows) = server.query(&login, &format!("SELECT * FROM {collection}"));
             assert!(!rows.contains("hidden"), "{user:?}: {rows}");
         }
-        // These neither show nor remove a row, but no tenant extends a table
-        // of the server.
         for sql in [
             "ALTER TABLE guarded ADD COLUMN extra TEXT",
             "CREATE INDEX by_v ON guarded (v)",
@@ -562,7 +515,6 @@ fn row_policies_and_tenancy_need_an_administrator_to_change() {
                 server.accepts(&login, sql);
             }
         }
-        // Any other table is open to users without a tenant only.
         for sql in [
             "ALTER TABLE plain DROP COLUMN v",
             "TRUNCATE TABLE plain",
@@ -591,15 +543,12 @@ fn an_access_policy_opens_one_change_of_a_guarded_table() {
     let writer = server.login(WRITER);
     server.refuses(&writer, "TRUNCATE TABLE guarded", RULE);
     server.refuses(&writer, "DROP TABLE bills", RULE);
-    // The role still counts next to access policies here, but not for this.
     let chief = server.login(TENANT_ADMINISTRATOR);
     server.refuses(&chief, "DROP TABLE guarded", RULE);
     server.accepts(&writer, "DROP TABLE guarded");
     assert_eq!(server.stored("guarded"), None);
 }
 
-/// A collection with rows of every tenant needs a policy that counts for all of
-/// them.
 #[test]
 fn a_policy_within_a_tenant_opens_no_change_of_a_shared_table() {
     let server = server(true);
@@ -619,8 +568,6 @@ fn a_policy_within_a_tenant_opens_no_change_of_a_shared_table() {
         "DROP INDEX by_org ON bills",
         "TRUNCATE TABLE bills",
         "DROP TABLE bills",
-        // Nothing protects this one yet. Who sees its rows is not for a tenant
-        // to decide.
         "ALTER TABLE loose ENABLE TENANCY ON (org)",
         "ALTER TABLE loose ENABLE ROW LEVEL SECURITY",
         "CREATE POLICY mine ON loose USING (org = 'globex')",
@@ -645,7 +592,6 @@ fn a_policy_within_a_tenant_opens_no_change_of_a_shared_table() {
             server.refuses(&login, sql, "for every tenant");
         }
         assert_eq!(server.stored("bills"), Some(1), "{id}");
-        // A table that the tenant made is its own.
         server.accepts(
             &login,
             "CREATE TABLE own (id INT, org TEXT) TENANT BY (org)",
@@ -662,7 +608,6 @@ fn a_policy_within_a_tenant_opens_no_change_of_a_shared_table() {
         }
         server.users.detach_policy(user(), id).expect("detach");
     }
-    // A policy for the whole server still counts, but not against a ban.
     allow(&server, TENANT_ADMINISTRATOR, "all", "*", "*");
     let ban = r#"{"id":"ban","version":1,"statements":[{"effect":"deny","actions":["drop"],"resources":["*"],"condition":{"tenant_match":true}}]}"#;
     let ban = Policy::from_json_str(ban).expect("policy");
@@ -675,8 +620,6 @@ fn a_policy_within_a_tenant_opens_no_change_of_a_shared_table() {
     server.accepts(&login, "DROP TABLE bills");
 }
 
-/// A tenant changes no table that another tenant created, and doesn't stay the
-/// owner of a name whose table it dropped.
 #[test]
 fn a_collection_belongs_to_the_tenant_that_created_it_last() {
     const OTHER: User = Some((Some("acme"), Role::Admin));
@@ -714,7 +657,6 @@ fn a_collection_belongs_to_the_tenant_that_created_it_last() {
         server.accepts(&other, "CREATE TABLE reused (id INT, v TEXT)");
         refused(&chief, "reused");
         server.accepts(&other, "DROP TABLE reused");
-        // It belongs to the server now, not to the tenant that had the name.
         if policies {
             allow(&server, ADMINISTRATOR, "all", "*", "*");
         }
@@ -725,9 +667,6 @@ fn a_collection_belongs_to_the_tenant_that_created_it_last() {
             NO_RECORD,
         );
         server.accepts(&administrator, "DROP TABLE reused");
-
-        // A record that belongs to another collection with this name doesn't
-        // count, and doesn't make the table one without an owner either.
         server.accepts(&chief, "CREATE TABLE reused (id INT, v TEXT)");
         let store = server.runtime.db().store();
         let key = "collection_tenants.red.created.reused";
@@ -747,7 +686,6 @@ fn a_collection_belongs_to_the_tenant_that_created_it_last() {
 
 const OTHER_TENANT: User = Some((Some("acme"), Role::Admin));
 
-/// Every way to make a collection called `made`, a change of it, and its end.
 const WAYS: &[(&str, &str, &str)] = &[
     (
         "CREATE TABLE made (id INT, v TEXT)",
@@ -798,8 +736,6 @@ const WAYS: &[(&str, &str, &str)] = &[
     ("KV PUT made.a = 1", "TRUNCATE KV made", "DROP KV made"),
 ];
 
-/// Whoever makes a collection changes it, and no other tenant does, also with a
-/// policy that allows everything within that tenant.
 #[test]
 fn a_collection_belongs_to_the_tenant_that_made_it_in_any_way() {
     for &(create, change, drop) in WAYS {
@@ -828,8 +764,6 @@ fn a_collection_belongs_to_the_tenant_that_made_it_in_any_way() {
             server.accepts(&chief, change);
             server.accepts(&chief, drop);
             assert_eq!(server.stored("made"), None, "{create}");
-
-            // The server's own belongs to no tenant.
             if create.contains("source") {
                 let kind = create.split(' ').nth(1).expect("kind");
                 server.accepts(&chief, &format!("DROP {kind} source"));
@@ -846,8 +780,6 @@ fn a_collection_belongs_to_the_tenant_that_made_it_in_any_way() {
     }
 }
 
-/// The KV collection for keys that name none belongs to no tenant, whoever
-/// writes the first key. And a name that nothing has yet is free.
 #[test]
 fn what_every_tenant_shares_and_what_is_not_there_has_no_owner() {
     let server = server(true);
@@ -861,9 +793,6 @@ fn what_every_tenant_shares_and_what_is_not_there_has_no_owner() {
     server.accepts(&chief, "DROP VIEW seen");
 }
 
-/// Up to v1.62.26 queues and what a first row made had no record. Reads and
-/// writes stay as they were. A change needs a policy that names the collection,
-/// and the refusal doesn't tell whose it is.
 #[test]
 fn a_collection_without_a_record_needs_a_policy_that_names_it() {
     let server = server(true);
@@ -932,9 +861,6 @@ fn a_collection_without_a_record_needs_a_policy_that_names_it() {
     }
 }
 
-/// The definition of a materialized view names its tenant since before
-/// collections had such a record. An application that makes its views at every
-/// start keeps working after an upgrade.
 #[test]
 fn a_tenant_keeps_its_materialized_views_after_an_upgrade() {
     let server = server(true);
@@ -953,7 +879,6 @@ fn a_tenant_keeps_its_materialized_views_after_an_upgrade() {
     server.accepts(&chief, drop);
 }
 
-/// The owner is stored with the database.
 #[test]
 fn a_collection_keeps_its_tenant_after_a_restart() {
     use reddb_server::runtime::mvcc::{clear_current_tenant, set_current_tenant};
@@ -981,20 +906,14 @@ fn a_collection_keeps_its_tenant_after_a_restart() {
     }
 }
 
-/// The routes that change the definition of one collection, as listed in
-/// `server/routes/mod.rs`. A user of a tenant can call none of them for a graph
-/// of the server, whatever the policies within the tenant allow.
 #[test]
 fn no_route_changes_a_shared_collection_for_a_tenant() {
-    // A tree needs a database file.
     let directory = tempfile::tempdir().expect("directory");
     let options = RedDBOptions::persistent(directory.path().join("trees.rdb"));
     let server = server_with(options, true);
     for sql in [
         "CREATE GRAPH forest",
         "CREATE TREE org IN forest ROOT LABEL top PROPERTIES {org: 'acme'} MAX_CHILDREN 10",
-        // Let the row check pass even for the administrator without a tenant.
-        // Only the collection permission should keep a tenant from changing the tree.
         "CREATE POLICY forest_rows ON forest USING (true)",
         "ALTER TABLE forest ENABLE ROW LEVEL SECURITY",
     ] {
@@ -1058,9 +977,6 @@ fn no_route_changes_a_shared_collection_for_a_tenant() {
     }
 }
 
-/// Without `RED_ADMIN_TOKEN` the login decides who may check a ledger and who
-/// may say that a damaged one is sound again. The check marks a damaged ledger,
-/// so the role `read` is not enough for it.
 #[test]
 fn a_ledger_is_checked_with_the_right_to_read_and_cleared_by_the_administrator() {
     use reddb_server::runtime::blockchain_kind::{
@@ -1069,8 +985,7 @@ fn a_ledger_is_checked_with_the_right_to_read_and_cleared_by_the_administrator()
     let server = server(true);
     server
         .runtime
-        .execute_query("CREATE COLLECTION ledger KIND blockchain")
-        .expect("ledger");
+        .exec("CREATE COLLECTION ledger KIND blockchain");
     let store = server.runtime.db().store();
     persist_integrity_flag(&store, "ledger", true);
     let policy = |id: &str, collection: &str| {
@@ -1096,7 +1011,6 @@ fn a_ledger_is_checked_with_the_right_to_read_and_cleared_by_the_administrator()
     attach(Some("globex"), "write", "reads-plain");
     let tenant_administrator = server.login(TENANT_ADMINISTRATOR);
     attach(Some("globex"), "admin", "reads-ledger");
-    // Otherwise the role is enough to read.
     server
         .users
         .set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
@@ -1125,8 +1039,6 @@ fn a_ledger_is_checked_with_the_right_to_read_and_cleared_by_the_administrator()
     assert_eq!(is_integrity_broken_persisted(&store, "ledger"), Some(false));
 }
 
-/// A name is free again after its collection was dropped, also when another
-/// tenant had it. A primary checks the owner before it creates one.
 #[test]
 fn the_name_of_a_dropped_collection_has_no_owner() {
     use reddb_server::replication::ReplicationConfig;
@@ -1167,7 +1079,6 @@ fn the_name_of_a_dropped_collection_has_no_owner() {
                 }
                 run(create);
                 assert_eq!(owner(), tenant.map(Value::text), "{create}");
-                // It names the contract, which replicas have too.
                 let contract = runtime.db().collection_contract("reused");
                 let time = contract.expect("contract").created_at_unix_ms;
                 let record = tenant.map(|tenant| Value::text(format!("{time} {tenant}")));
@@ -1203,7 +1114,6 @@ fn only_an_administrator_without_a_tenant_changes_who_is_in_a_group() {
         server.refuses(&chief, leave, "groups belong to the whole server");
         assert_eq!(groups(), ["team"]);
         server.accepts(&administrator, leave);
-        // The rest of the account stays with the tenant.
         server.accepts(&chief, "ALTER USER globex.write CONNECTION LIMIT 5");
     }
 }
@@ -1242,7 +1152,6 @@ fn routes_that_change_the_stored_files_need_a_user_without_a_tenant() {
     assert_ne!(status, 401, "reading them does not: {answer}");
 }
 
-/// The same right as over gRPC.
 #[test]
 fn work_on_the_stored_files_needs_a_policy_where_only_policies_count() {
     let server = server(true);
@@ -1315,7 +1224,6 @@ fn projections_jobs_and_cleanup_of_the_server_need_a_user_without_a_tenant() {
         ("/serverless/warmup", "{}"),
         ("/tick", "{}"),
     ];
-    // An access policy for everything doesn't change that.
     for user in [WRITER, TENANT_WRITER, TENANT_ADMINISTRATOR] {
         allow(&server, user, "all", "*", "*");
     }
@@ -1412,14 +1320,12 @@ fn users_of_a_tenant_cannot_change_branches() {
     }
 }
 
-/// A function runs with the rights of whoever calls it.
 #[test]
 fn stored_functions_need_a_login_to_change() {
     let server = server(true);
     server
         .runtime
-        .execute_query("CREATE FUNCTION theirs() RETURNS INTEGER EFFECT PURE AS 'SELECT 1'")
-        .expect("function");
+        .exec("CREATE FUNCTION theirs() RETURNS INTEGER EFFECT PURE AS 'SELECT 1'");
     for sql in [
         "CREATE FUNCTION mine() RETURNS INTEGER EFFECT PURE AS 'SELECT 1'",
         "ALTER FUNCTION theirs() RETURNS INTEGER EFFECT PURE AS 'SELECT 2'",
@@ -1442,19 +1348,15 @@ fn stored_functions_need_a_login_to_change() {
     }
 }
 
-/// A policy counts from the moment row security is turned on, also when it is
-/// older than that.
 #[test]
 fn a_row_policy_needs_an_administrator_before_row_security_is_on() {
     const POLICY: &str = "decides who sees which rows";
     let server = server(true);
     server
         .runtime
-        .execute_query("CREATE POLICY own ON plain USING (id = 0)")
-        .expect("policy");
+        .exec("CREATE POLICY own ON plain USING (id = 0)");
     for user in [NOBODY, WRITER, TENANT_WRITER, TENANT_ADMINISTRATOR] {
         let login = server.login(user);
-        // A tenant's user is refused before that: the table isn't its own.
         let reason = match user {
             Some((Some(_), _)) => NO_RECORD,
             _ => POLICY,
@@ -1505,7 +1407,6 @@ fn functions_keep_the_chunks_of_a_protected_time_series() {
     for user in [NOBODY, WRITER, TENANT_WRITER, TENANT_ADMINISTRATOR] {
         let login = server.login(user);
         for sql in changes {
-            // A tenant sweeps its own hypertables, and this one is not its own.
             if sql.contains("SWEEP_ALL") && matches!(user, Some((Some(_), _))) {
                 server.accepts(&login, sql);
             } else {
@@ -1519,8 +1420,6 @@ fn functions_keep_the_chunks_of_a_protected_time_series() {
     }
 }
 
-/// A hypertable of somebody else does not stop the cleanup of a tenant's own
-/// ones, and the answer does not tell that it is there.
 #[test]
 fn a_tenant_sweeps_its_own_hypertables() {
     const TABLES: [&str; 3] = ["globex_ht", "acme_ht", "server_ht"];
@@ -1538,7 +1437,7 @@ fn a_tenant_sweeps_its_own_hypertables() {
     let chunks = || {
         TABLES.map(|name| {
             let sql = format!("SELECT HYPERTABLE_SHOW_CHUNKS('{name}') AS v");
-            let answer = server.runtime.execute_query(&sql).expect("chunks");
+            let answer = server.runtime.exec(&sql);
             match answer.result.records[0].get("v") {
                 Some(Value::Array(chunks)) => chunks.len(),
                 other => panic!("{name}: {other:?}"),
@@ -1557,8 +1456,6 @@ fn a_tenant_sweeps_its_own_hypertables() {
     assert_eq!(sweep(&chief), Some(1));
     assert_eq!(chunks(), [0, 1, 1]);
     assert_eq!(sweep(&chief), Some(0));
-
-    // An access policy of the administrator opens one more.
     let resource = "collection:server_ht";
     allow(&server, TENANT_ADMINISTRATOR, "sweeps", "alter", resource);
     assert_eq!(sweep(&chief), Some(1));

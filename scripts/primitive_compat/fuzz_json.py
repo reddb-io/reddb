@@ -15,10 +15,8 @@ EDGES = [
     b'"\x00"', b'"\xed\xa0\x80"', b"[1,]", b"NaN", b"Infinity", b"-Infinity",
 ]
 
-
 def reject(_):
     raise ValueError("non-finite literal")
-
 
 def unique(pairs):
     obj = dict(pairs)
@@ -26,18 +24,13 @@ def unique(pairs):
         raise ValueError("duplicate decoded key")
     return obj
 
-
 def number(token):
     try:
         return Decimal(token)
     except InvalidOperation:
-        # A mutated exponent can exceed Decimal's range. Require exact text.
         return (Decimal, token)
 
-
 def reference(raw):
-    # Decimal compares exact values across different exponent and decimal spellings.
-    # Tag booleans so Python's True == 1 cannot conceal a type change.
     def checked(value):
         if isinstance(value, str):
             value.encode("utf-8")  # reject lone surrogates, including object keys
@@ -54,7 +47,6 @@ def reference(raw):
                                   parse_constant=reject, object_pairs_hook=unique))
     except ValueError:
         return INVALID
-
 
 def document(rng, depth=0):
     kind = rng.randrange(4 if depth >= 4 else 6)
@@ -75,12 +67,10 @@ def document(rng, depth=0):
     return b"{" + b",".join(rng.choice([b'"x"', br'"\u0078"', '"键"'.encode()]) + b":" + v
                             for v in items) + b"}"
 
-
 def mutate(rng, raw):
     i = rng.randrange(len(raw) + 1)
     token = rng.choice([b"", b"\\", b'"', b"\n", b"\0", b"e", b"+", b",", rng.randbytes(1)])
     return raw[:i] + token + raw[i + rng.randrange(3):]
-
 
 def run(seed, count):
     print(f"JSON differential --seed {seed} --cases {count}", flush=True)
@@ -108,7 +98,6 @@ def run(seed, count):
                 continue
             raise AssertionError(f"{name} case {i}, input={raw!r}, output={output!r}")
     print(f"{accepted} valid and {len(cases) - accepted} invalid cases matched both APIs")
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

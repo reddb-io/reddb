@@ -1,18 +1,9 @@
-//! A file-identity writer fence, disjoint from per-operation publication locks.
-//!
-//! The reserved byte is beyond the supported artifact address space. Locking
-//! it does not allocate space or change the file. Closing the owning handle,
-//! including on process death, releases the fence.
-
 use std::fs::File;
 use std::io;
 
 #[cfg(not(target_os = "wasi"))]
 const WRITER_BYTE: u64 = 1 << 62;
 
-// WASI preview 1 exposes descriptor I/O but lacks advisory locks. The
-// browser host owns the OPFS handle exclusively and tracks locks by inode
-// and descriptor until fd_close. Publication and lifetime fences are disjoint.
 #[cfg(target_os = "wasi")]
 fn host_lock(file: &File, kind: u32) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -20,7 +11,6 @@ fn host_lock(file: &File, kind: u32) -> io::Result<()> {
     extern "C" {
         fn file_lock(fd: i32, kind: u32) -> i32;
     }
-    // SAFETY: the descriptor remains open for this synchronous host call.
     match unsafe { file_lock(file.as_raw_fd(), kind) } {
         0 => Ok(()),
         1 => Err(io::ErrorKind::WouldBlock.into()),
@@ -83,8 +73,6 @@ pub(super) fn lock_shared(file: &File) -> io::Result<()> {
     {
         windows_lock(file, 0, WRITER_BYTE, false, false)
     }
-    // Darwin flock and OFD locks share a conflict domain. Keep publication
-    // disjoint from the lifetime byte, just as on Windows.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         ofd_lock(file, 0, WRITER_BYTE, libc::F_RDLCK as _, true)
@@ -104,8 +92,6 @@ pub(super) fn try_lock_shared(file: &File) -> io::Result<()> {
     {
         windows_lock(file, 0, WRITER_BYTE, false, true)
     }
-    // Darwin flock and OFD locks share a conflict domain. Keep publication
-    // disjoint from the lifetime byte, just as on Windows.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         ofd_lock(file, 0, WRITER_BYTE, libc::F_RDLCK as _, false)
@@ -125,8 +111,6 @@ pub(super) fn lock_exclusive(file: &File) -> io::Result<()> {
     {
         windows_lock(file, 0, WRITER_BYTE, true, false)
     }
-    // Darwin flock and OFD locks share a conflict domain. Keep publication
-    // disjoint from the lifetime byte, just as on Windows.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         ofd_lock(file, 0, WRITER_BYTE, libc::F_WRLCK as _, true)
@@ -148,8 +132,6 @@ pub(super) fn unlock(file: &File) -> io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
         use windows_sys::Win32::System::IO::OVERLAPPED;
         let mut overlapped = OVERLAPPED::default();
-        // SAFETY: the synchronous file handle is live and the range exactly
-        // matches the publication lock acquired by this module.
         let result = unsafe {
             UnlockFileEx(
                 file.as_raw_handle(),
@@ -164,8 +146,6 @@ pub(super) fn unlock(file: &File) -> io::Result<()> {
         }
         Ok(())
     }
-    // Darwin flock and OFD locks share a conflict domain. Keep publication
-    // disjoint from the lifetime byte, just as on Windows.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         ofd_lock(file, 0, WRITER_BYTE, libc::F_UNLCK as _, false)
@@ -201,8 +181,6 @@ fn windows_lock(
     } else {
         0
     };
-    // SAFETY: std files use synchronous handles. OVERLAPPED only supplies the
-    // offset; it remains live until this call completes (or fails immediately).
     let result = unsafe {
         LockFileEx(
             file.as_raw_handle(),
@@ -238,9 +216,6 @@ fn ofd_lock(
     wait: bool,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    // OFD ownership survives closing unrelated read/append handles. Never
-    // fall back to process-owned F_SETLK, whose locks disappear on any close.
-    // SAFETY: zero initializes every field and padding byte of flock.
     let mut lock: libc::flock = unsafe { std::mem::zeroed() };
     lock.l_type = kind;
     lock.l_whence = libc::SEEK_SET as _;
@@ -252,7 +227,6 @@ fn ofd_lock(
         libc::F_OFD_SETLK
     };
     loop {
-        // SAFETY: file and the flock pointer stay live for this synchronous call.
         let result = unsafe { libc::fcntl(file.as_raw_fd(), command, &lock) };
         if result != -1 {
             return Ok(());

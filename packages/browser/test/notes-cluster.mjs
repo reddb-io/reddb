@@ -1,4 +1,3 @@
-// A disposable, loopback-only fixture mirroring e2e_cli_sharded_cluster.rs.
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'

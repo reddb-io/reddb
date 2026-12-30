@@ -126,11 +126,6 @@ test(
 
       await db.close()
 
-      // The same results, with the same shape, over RedWire and HTTP (the
-      // router port serves both). Each case below was broken before: a
-      // parameterized SELECT came back without `rows`, a DML statement lost
-      // `affected`, HTTP never returned `rows`, and a one-row table could come
-      // back as all NULLs through the binary frame.
       for (const scheme of ['red', 'http']) {
         const conn = await connect(`${scheme}://127.0.0.1:${port}`)
         const table = `js_shape_${scheme}`
@@ -173,7 +168,6 @@ test(
           const created = await conn.insert(`${table}_rows`, { id: 7, name: 'Linus' })
           assert.ok(created.rid != null && created.id === created.rid, `${scheme}: insert() returns rid`)
 
-          // `big` has more digits than a JavaScript number keeps.
           const rows = [{ id: 8, big: 9007199254740993n, wide: 1e20 }, { id: 9, big: 1n, wide: 0.1 + 0.2 }]
           const many = await conn.bulkInsert(`${table}_many`, rows)
           assert.equal(many.affected, 2, `${scheme}: bulkInsert() affected`)
@@ -183,7 +177,6 @@ test(
             [8, 9007199254740993n, 1e20],
             [9, 1n, 0.1 + 0.2],
           ], `${scheme}: bulkInsert() values`)
-          // Stored as numbers, and not as text.
           for (const [condition, id] of [['big > 9007199254740992', 8], ['wide > 1e19', 8], ['wide < 1', 9]]) {
             const found = await conn.query(`SELECT id FROM ${table}_many WHERE ${condition}`)
             assert.deepEqual(found.rows, [{ id }], `${scheme}: ${condition}`)

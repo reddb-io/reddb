@@ -1,96 +1,22 @@
-//! Plan cache key normalisation — Fase 4 P1 building block.
-//!
-//! Normalises a raw SQL query string into a canonical cache key
-//! by replacing literal tokens (integers, floats, strings,
-//! booleans, null) with a single `?` placeholder. Two queries
-//! that differ only in their literal values collapse to the
-//! same key.
-//!
-//! ## Why here
-//!
-//! The full parameter-binding story — `Expr::Parameter(n)` in
-//! the AST, a bind phase that substitutes concrete values
-//! before execution, cache-hit reuse of the parsed expression
-//! — requires invasive changes to every path that holds a
-//! `QueryExpr`. That's Fase 4 W3+ scope.
-//!
-//! This module is the smallest immediately-shippable piece:
-//! the normalised cache key. Today's `impl_core::execute_query`
-//! keys the plan cache by raw SQL text, so `WHERE id = 1` and
-//! `WHERE id = 2` produce different entries. Normalising the
-//! key first means both queries hit a shared entry.
-//!
-//! BUT the cached entry still contains the *old* literal
-//! values baked into its `QueryExpr`, so cache hits must
-//! re-parse the new query and discard the cached plan's
-//! AST if the literals matter for execution. The follow-up
-//! commit does exactly that — `execute_query` will compare the
-//! normalised form on lookup and re-parse when the cached
-//! plan's literals don't match the fresh query.
-//!
-//! Until that follow-up, this module is the fast-path
-//! building block: cheap tokenisation + literal stripping,
-//! producing a stable `String` the cache can use.
-//!
-//! ## Algorithm
-//!
-//! Single-pass tokenizer-lite that walks the query character
-//! by character and emits a canonical form:
-//!
-//! - Integers / floats: emit `?`
-//! - Single-quoted strings: emit `?`; double-quoted identifiers stay verbatim.
-//! - `TRUE` / `FALSE` / `NULL` keywords (case-insensitive,
-//!   word-bounded): emit `?`, except the `NULL` of `IS NULL`
-//!   and `IS NOT NULL`, which is not a value.
-//! - Everything else: copy verbatim.
-//! - Whitespace runs collapse to a single space so `SELECT  a`
-//!   and `SELECT a` produce the same key.
-//! - Keywords are uppercased so `select` and `SELECT` match.
-//!
-//! The output is a best-effort canonical form. It's not a
-//! formal parse — we only care about stable equivalence
-//! classes, not strict correctness.
-
 use std::ops::Range;
 
 use reddb_rql::lexer::{Lexer, Token};
 use reddb_types::Value;
 
-/// Normalise a raw SQL query into a cache-friendly canonical
-/// form. Stable across whitespace, case, and literal values;
-/// identical AST shapes collapse to the same output.
-///
-/// Worst case O(n) where n = input length, O(1) state. No
-/// allocation beyond the output string.
 pub fn normalize_cache_key(sql: &str) -> String {
     normalize_with(sql, |_, _| {})
 }
 
-/// Returns true when two raw SQL strings would hit the same
-/// plan cache slot. Used by diagnostic tools to verify the
-/// normalisation is doing its job.
 pub fn same_cache_key(a: &str, b: &str) -> bool {
     normalize_cache_key(a) == normalize_cache_key(b)
 }
 
-/// Fused single-pass of `normalize_cache_key` + `extract_literal_bindings`.
-///
-/// The normalize pass already identifies every literal token
-/// (byte-scan state machine — single quotes, numeric runs,
-/// TRUE/FALSE/NULL keywords). Extracting the bound `Value`
-/// alongside is strictly cheaper than running a separate `Lexer`
-/// pass, which is what `extract_literal_bindings` does today.
-///
-/// On the plan-cache HIT path (every UPDATE / repeat SELECT in a
-/// hot loop) this saves one full lex of the query text per hit.
 pub fn normalize_and_extract(sql: &str) -> (String, Vec<Value>) {
     let mut binds: Vec<Value> = Vec::new();
     let key = normalize_with(sql, |_, value| binds.push(value));
     (key, binds)
 }
 
-/// The same statement with a different value in every place, and those values.
-/// `NULL` stays, because the parser builds `NOT IN (1, NULL)` in another way.
 pub(super) fn with_other_values(sql: &str) -> (String, Vec<Value>) {
     let mut text = String::with_capacity(sql.len() * 2);
     let mut values = Vec::new();
@@ -112,8 +38,6 @@ pub(super) fn with_other_values(sql: &str) -> (String, Vec<Value>) {
                 text.push_str(&format!("{number}.5"));
                 Value::Float(number as f64 + 0.5)
             }
-            // TRUE and FALSE become numbers too: two booleans in the wrong
-            // order would look right with only two values to try.
             _ => {
                 text.push_str(&number.to_string());
                 Value::Integer(number)
@@ -125,7 +49,6 @@ pub(super) fn with_other_values(sql: &str) -> (String, Vec<Value>) {
     (text, values)
 }
 
-/// Builds the cache key and reports every literal with its place in the text.
 fn normalize_with(sql: &str, mut literal: impl FnMut(Range<usize>, Value)) -> String {
     let mut out = String::with_capacity(sql.len());
     let bytes = sql.as_bytes();
@@ -145,9 +68,6 @@ fn normalize_with(sql: &str, mut literal: impl FnMut(Range<usize>, Value)) -> St
         }
 
         if b == b'\'' {
-            // Walk the string body, honouring the SQL '' escape.
-            // Copy contiguous UTF-8 slices between escapes so multi-byte
-            // UTF-8 characters after '' are never split or widened via `as char`.
             let start = i;
             i += 1;
             let mut chunk_start = i;
@@ -479,8 +399,6 @@ mod tests {
 
     #[test]
     fn quoted_identifiers_preserved() {
-        // Double-quoted identifiers stay verbatim so
-        // "col" and "other" don't collapse.
         assert_ne!(
             normalize_cache_key(r#"SELECT "col" FROM t"#),
             normalize_cache_key(r#"SELECT "other" FROM t"#),
@@ -531,7 +449,6 @@ mod tests {
                 fb,
                 sep
             );
-            // Compare by string repr (Value doesn't derive PartialEq uniformly).
             for (a, b) in fb.iter().zip(sep.iter()) {
                 assert_eq!(format!("{a:?}"), format!("{b:?}"), "bind mismatch for {q}");
             }
@@ -565,7 +482,6 @@ mod tests {
     }
 }
 
-// Match lexer escapes without normalizing anything inside the identifier.
 fn quoted_identifier_end(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 1;
     while i < bytes.len() {
