@@ -4,8 +4,11 @@
 //! rejection, and non-evicting mesh peer relay buffering/forwarding.
 
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, TcpListener};
+use std::io;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,19 +28,118 @@ use reddb_wire::edge_sync::{
 };
 use serde_json::{json, Value};
 
+/// Loopback TCP proxy that stays bound to one ephemeral port for the full test
+/// so a killed-and-restarted node never releases its peer-visible port back to
+/// the OS pool where parallel `nextest` processes could hijack it.
+struct SwitchableProxy {
+    addr: SocketAddr,
+    target: Arc<Mutex<Option<SocketAddr>>>,
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl SwitchableProxy {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy listener");
+        let addr = listener.local_addr().expect("proxy local addr");
+        let target = Arc::new(Mutex::new(None));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let target_loop = Arc::clone(&target);
+        let shutdown_loop = Arc::clone(&shutdown);
+        let accept_thread = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if shutdown_loop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(client) = incoming else {
+                    continue;
+                };
+                let backend_addr = *target_loop.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(backend_addr) = backend_addr else {
+                    drop(client);
+                    continue;
+                };
+                thread::spawn(move || {
+                    let Ok(backend) =
+                        connect_timeout_retry_eintr(backend_addr, Duration::from_secs(5))
+                    else {
+                        drop(client);
+                        return;
+                    };
+                    let _ = client.set_nodelay(true);
+                    let _ = backend.set_nodelay(true);
+                    let (Ok(mut c_read), Ok(mut b_write)) =
+                        (client.try_clone(), backend.try_clone())
+                    else {
+                        return;
+                    };
+                    let mut b_read = backend;
+                    let mut c_write = client;
+                    let to_backend = thread::spawn(move || {
+                        let _ = io::copy(&mut c_read, &mut b_write);
+                        let _ = b_write.shutdown(Shutdown::Write);
+                    });
+                    let _ = io::copy(&mut b_read, &mut c_write);
+                    let _ = c_write.shutdown(Shutdown::Write);
+                    let _ = to_backend.join();
+                });
+            }
+        });
+        Self {
+            addr,
+            target,
+            shutdown,
+            accept_thread: Some(accept_thread),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn set_target(&self, addr: SocketAddr) {
+        *self.target.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr);
+    }
+
+    fn set_offline(&self) {
+        *self.target.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl Drop for SwitchableProxy {
+    fn drop(&mut self) {
+        self.set_offline();
+        self.shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn connect_timeout_retry_eintr(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    for tries in 0..16u8 {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted && tries + 1 < 16 => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "proxy connect interrupted repeatedly (EINTR)",
+    ))
+}
+
 struct ManagedHttpNode {
     addr: SocketAddr,
+    runtime: Option<RedDBRuntime>,
     handle: Option<StoppableHttpServer>,
 }
 
 impl ManagedHttpNode {
-    fn start(
-        db_path: &Path,
-        bind_addr: Option<SocketAddr>,
-        config: EdgeSyncServerConfig,
-        expect_custody_key: bool,
-    ) -> Self {
-        let listener = bind_listener_retry(bind_addr);
+    fn start(db_path: &Path, config: EdgeSyncServerConfig, expect_custody_key: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback listener");
         Self::start_with_listener(db_path, listener, config, expect_custody_key)
     }
 
@@ -49,12 +151,13 @@ impl ManagedHttpNode {
     ) -> Self {
         let runtime = open_persistent_runtime_retry(db_path);
         let addr = listener.local_addr().expect("bound listener local addr");
-        let server = RedDBServer::new(runtime).with_edge_sync_config(config);
+        let server = RedDBServer::new(runtime.clone()).with_edge_sync_config(config);
         let handle = server.serve_in_background_stoppable_on(listener);
         drop(server);
 
         let node = Self {
             addr,
+            runtime: Some(runtime),
             handle: Some(handle),
         };
         node.wait_ready(expect_custody_key);
@@ -94,6 +197,10 @@ impl ManagedHttpNode {
                 .stop()
                 .expect("stoppable background HTTP server exited cleanly");
         }
+        if let Some(runtime) = self.runtime.take() {
+            let _ = runtime.graceful_shutdown(false);
+            drop(runtime);
+        }
         self.addr
     }
 }
@@ -102,6 +209,10 @@ impl Drop for ManagedHttpNode {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
             let _ = handle.stop();
+        }
+        if let Some(runtime) = self.runtime.take() {
+            let _ = runtime.graceful_shutdown(false);
+            drop(runtime);
         }
     }
 }
@@ -119,21 +230,6 @@ fn open_persistent_runtime_retry(db_path: &Path) -> RedDBRuntime {
                 "failed to open persistent runtime at {}: {err}",
                 db_path.display()
             ),
-        }
-    }
-}
-
-fn bind_listener_retry(bind_addr: Option<SocketAddr>) -> TcpListener {
-    let target = bind_addr.unwrap_or_else(|| "127.0.0.1:0".parse().expect("valid loopback addr"));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match TcpListener::bind(target) {
-            Ok(listener) => return listener,
-            Err(err) if Instant::now() < deadline => {
-                let _ = err;
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => panic!("failed to bind loopback listener on {target}: {err}"),
         }
     }
 }
@@ -496,13 +592,15 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
     let journal_path = dir.path().join("device.rdej");
     let client = HttpEdgeClient::new(15_000);
 
-    let cloud = ManagedHttpNode::start(&cloud_db, None, EdgeSyncServerConfig::default(), true);
+    let cloud = ManagedHttpNode::start(&cloud_db, EdgeSyncServerConfig::default(), true);
     let cloud_key = fetch_custody_key(&client, &cloud.base_url());
     assert_eq!(cloud_key.custody_tier, "cloud");
 
-    let mut listeners = reserve_distinct_listeners(2).into_iter();
-    let (gw1_listener, gw1_addr) = listeners.next().expect("gw1 listener");
-    let (gw2_listener, gw2_addr) = listeners.next().expect("gw2 listener");
+    let gw1_proxy = SwitchableProxy::new();
+    let (gw2_listener, gw2_addr) = reserve_distinct_listeners(1)
+        .into_iter()
+        .next()
+        .expect("gw2 listener");
     let gw1_cfg = gateway_config(
         "gw-site-1",
         format!("http://{gw2_addr}"),
@@ -511,12 +609,13 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
     );
     let gw2_cfg = gateway_config(
         "gw-site-2",
-        format!("http://{gw1_addr}"),
+        gw1_proxy.base_url(),
         Some(cloud.base_url()),
         Some((cloud_key.key_id.as_str(), cloud_key.verifying_key)),
     );
 
-    let gw1 = ManagedHttpNode::start_with_listener(&gw1_db, gw1_listener, gw1_cfg.clone(), true);
+    let gw1 = ManagedHttpNode::start(&gw1_db, gw1_cfg.clone(), true);
+    gw1_proxy.set_target(gw1.addr);
     let gw2 = ManagedHttpNode::start_with_listener(&gw2_db, gw2_listener, gw2_cfg, true);
 
     let gw1_key = fetch_custody_key(&client, &gw1.base_url());
@@ -548,8 +647,8 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
         &journal_path,
     );
 
-    let killed_gw1_addr = gw1.kill();
-    assert_eq!(killed_gw1_addr, gw1_addr);
+    gw1_proxy.set_offline();
+    gw1.kill();
     verify_degraded_gw2_refusal_and_cloud_drain(
         &client,
         &gw2.base_url(),
@@ -558,7 +657,8 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
         &cloud_only_trust,
     );
 
-    let gw1_restarted = ManagedHttpNode::start(&gw1_db, Some(gw1_addr), gw1_cfg, true);
+    let gw1_restarted = ManagedHttpNode::start(&gw1_db, gw1_cfg, true);
+    gw1_proxy.set_target(gw1_restarted.addr);
     let gw1_key_after = fetch_custody_key(&client, &gw1_restarted.base_url());
     assert_eq!(gw1_key_after.authority_id, gw1_key.authority_id);
     assert_eq!(gw1_key_after.key_id, gw1_key.key_id);
@@ -584,13 +684,11 @@ fn live_gateway_drain_rejects_untrusted_rogue_cloud_without_reclaiming() {
 
     let real_cloud = ManagedHttpNode::start(
         &dir.path().join("real_cloud.rdb"),
-        None,
         EdgeSyncServerConfig::default(),
         true,
     );
     let rogue_cloud = ManagedHttpNode::start(
         &dir.path().join("rogue_cloud.rdb"),
-        None,
         EdgeSyncServerConfig::default(),
         true,
     );
@@ -742,29 +840,22 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
     let relay_db = dir.path().join("relay.rdb");
     let client = HttpEdgeClient::new(15_000);
 
-    let (cloud_listener, cloud_addr) = reserve_distinct_listeners(1)
-        .into_iter()
-        .next()
-        .expect("cloud listener");
-    let cloud = ManagedHttpNode::start_with_listener(
-        &cloud_db,
-        cloud_listener,
-        EdgeSyncServerConfig::default(),
-        true,
-    );
+    let cloud_proxy = SwitchableProxy::new();
+    let cloud = ManagedHttpNode::start(&cloud_db, EdgeSyncServerConfig::default(), true);
+    cloud_proxy.set_target(cloud.addr);
     let relay_cfg = EdgeSyncServerConfig {
         role: EdgeNodeRole::PeerRelay,
         authority_id: Some("mesh-relay-01".to_string()),
         gateway_peers: Vec::new(),
         gateway_min_quorum: 2,
-        upstream_url: Some(cloud.base_url()),
+        upstream_url: Some(cloud_proxy.base_url()),
         upstream_cloud_keys: BTreeMap::new(),
         peer_token: None,
         upstream_token: None,
         http_timeout_ms: 5_000,
         relay_max_buffered: 32,
     };
-    let relay = ManagedHttpNode::start(&relay_db, None, relay_cfg, false);
+    let relay = ManagedHttpNode::start(&relay_db, relay_cfg, false);
 
     let stream =
         StreamIdentity::new("tenant-a", "mesh-sensor-01", "telemetry", 1).expect("stream id");
@@ -783,7 +874,8 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
     assert_relay_guards(&client, &relay.base_url(), &stream, &env_b1_bytes);
 
     // Kill cloud -> relay buffers offline with non-evicting 202 and NO receipt.
-    assert_eq!(cloud.kill(), cloud_addr);
+    cloud_proxy.set_offline();
+    cloud.kill();
     let relay_endpoint = format!(
         "{}/v1/edge/streams/{}/{}/relay",
         relay.base_url(),
@@ -823,13 +915,9 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
     let (st_offline_drain, _) = post_drain(&client, &relay.base_url(), &stream, 16);
     assert_eq!(st_offline_drain, 503);
 
-    // Restart cloud -> drain forwards both buffered batches, then online forward works live.
-    let cloud_restarted = ManagedHttpNode::start(
-        &cloud_db,
-        Some(cloud_addr),
-        EdgeSyncServerConfig::default(),
-        true,
-    );
+    // Restart cloud on a fresh port -> drain forwards both buffered batches, then online forward works live.
+    let cloud_restarted = ManagedHttpNode::start(&cloud_db, EdgeSyncServerConfig::default(), true);
+    cloud_proxy.set_target(cloud_restarted.addr);
     let (st_online_drain, json_online_drain) = post_drain(&client, &relay.base_url(), &stream, 16);
     assert_eq!(
         st_online_drain, 200,
