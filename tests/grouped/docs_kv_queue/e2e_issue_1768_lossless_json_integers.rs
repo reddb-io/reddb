@@ -232,6 +232,45 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
     }
 }
 
+#[test]
+fn document_index_keeps_mixed_numeric_matches() {
+    let rt = runtime();
+    rt.execute_query("CREATE DOCUMENT mixed_numbers")
+        .expect("create collection");
+    rt.execute_query(
+        r#"INSERT INTO mixed_numbers DOCUMENT VALUES
+        ({"name":"integer","n":10}),
+        ({"name":"text","n":"10"}), ({"name":"other","n":11})"#,
+    )
+    .expect("insert mixed numeric representations");
+
+    let mut before = select_texts(
+        &rt,
+        "SELECT body.name AS label FROM mixed_numbers WHERE body.n = 10",
+        "label",
+    );
+    before.sort();
+    assert_eq!(before, vec!["integer", "text"]);
+    rt.execute_query("CREATE INDEX mixed_numbers_n ON mixed_numbers (body.n)")
+        .expect("index document numbers");
+    let mut names = select_texts(
+        &rt,
+        "SELECT body.name AS name FROM mixed_numbers WHERE body.n = 10",
+        "name",
+    );
+    names.sort();
+    assert_eq!(names, before);
+    for value in [Value::Integer(10), Value::text("10")] {
+        let page = rt
+            .execute_query_with_params(
+                "SELECT body.name AS name FROM mixed_numbers WHERE body.n = $1",
+                &[value],
+            )
+            .expect("parameterized comparison");
+        assert_eq!(page.result.records.len(), before.len());
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 64,

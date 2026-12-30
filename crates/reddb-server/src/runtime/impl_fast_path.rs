@@ -3007,6 +3007,13 @@ impl RedDBRuntime {
             return None;
         }
         let coerced = coerce_point_param(raw_param, plan.filter_col_type)?;
+        // A single document hash key can omit equivalent values such as
+        // the number 10 and the text "10". Use the same guard as regular SELECT.
+        if plan.is_document()
+            && !super::query_exec::table::document_hash_value_is_exact(coerced.as_ref())
+        {
+            return None;
+        }
         let key = encode_stack_hash_key(coerced.as_ref())?;
 
         let manager = &plan.manager;
