@@ -581,6 +581,15 @@ struct SelectedEndpoint {
     fell_back: bool,
 }
 
+fn parse_topology_range_json(
+    raw: &serde_json::Value,
+    owner_addr: String,
+    hot_mirror_replica_addrs: Vec<String>,
+) -> Result<ClusterRangeRoute> {
+    ClusterRangeRoute::from_topology_json(raw, owner_addr, hot_mirror_replica_addrs)
+        .map_err(|err| ClientError::new(ErrorCode::Protocol, err))
+}
+
 fn is_rebootstrap_error(error: &ClientError) -> bool {
     error
         .message
@@ -994,46 +1003,14 @@ impl RemoteRouter {
                 }
             }
 
-            parsed_routes.push(ClusterRangeRoute {
-                collection: r
-                    .get("collection")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                range_id: r
-                    .get("range_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                slot_start: r
-                    .get("slot_start")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as u16,
-                slot_end: r
-                    .get("slot_end")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(u64::from(reddb_wire::routing::HASH_SLOT_COUNT))
-                    as u16,
-                owner_id: r
-                    .get("owner_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                owner_addr,
-                hot_mirror_replica_addrs,
-                ownership_epoch: r
-                    .get("ownership_epoch")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(1),
-                catalog_version: r
-                    .get("catalog_version")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(1),
-                shard_column: r
-                    .get("shard_column")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("id")
-                    .to_string(),
-            });
+            let Ok(parsed_route) =
+                parse_topology_range_json(r, owner_addr, hot_mirror_replica_addrs)
+            else {
+                // Fail closed on malformed/odd-length hex bounds rather than
+                // installing a partial or corrupted routing snapshot.
+                return ProbeSummary::default();
+            };
+            parsed_routes.push(parsed_route);
         }
 
         if !parsed_routes.is_empty() {
@@ -1670,5 +1647,80 @@ impl Transport for RemoteRouter {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_topology_range_json_defaults_legacy_fields_and_decodes_ordered_hex_bounds() {
+        let legacy = serde_json::json!({
+            "collection": "orders",
+            "range_id": 1,
+            "slot_start": 0,
+            "slot_end": 8192,
+            "owner_id": "node-1",
+            "ownership_epoch": 2,
+            "catalog_version": 5,
+            "shard_column": "id"
+        });
+        let route =
+            parse_topology_range_json(&legacy, "http://127.0.0.1:8001".to_string(), Vec::new())
+                .expect("legacy range parses");
+        assert_eq!(route.shard_key_mode, "hash");
+        assert_eq!(route.lower_bound, None);
+        assert_eq!(route.upper_bound, None);
+        assert_eq!(route.logical_partition_id, None);
+
+        let ordered = serde_json::json!({
+            "collection": "telemetry",
+            "range_id": 42,
+            "shard_key_mode": "ordered",
+            "lower_bound_hex": "",
+            "upper_bound_hex": "657500008000000000000000",
+            "logical_partition_id": "eu:h0",
+            "owner_id": "node-2",
+            "ownership_epoch": 3,
+            "catalog_version": 7,
+            "shard_column": "pk"
+        });
+        let ordered_route = parse_topology_range_json(
+            &ordered,
+            "http://127.0.0.1:8002".to_string(),
+            vec!["http://127.0.0.1:8003".to_string()],
+        )
+        .expect("ordered range parses");
+        assert!(ordered_route.is_ordered());
+        assert_eq!(ordered_route.lower_bound, Some(Vec::new()));
+        assert_eq!(
+            ordered_route.upper_bound,
+            Some(vec![
+                0x65, 0x75, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+            ])
+        );
+        assert_eq!(ordered_route.logical_partition_id.as_deref(), Some("eu:h0"));
+
+        // Fail closed on odd-length or non-hex bounds.
+        let bad_odd = serde_json::json!({
+            "collection": "telemetry",
+            "shard_key_mode": "ordered",
+            "lower_bound_hex": "abc"
+        });
+        let err =
+            parse_topology_range_json(&bad_odd, "http://127.0.0.1:8002".to_string(), Vec::new())
+                .expect_err("odd-length hex must fail closed");
+        assert_eq!(err.code, ErrorCode::Protocol);
+
+        let bad_chars = serde_json::json!({
+            "collection": "telemetry",
+            "shard_key_mode": "ordered",
+            "upper_bound_hex": "not-hex!"
+        });
+        let err =
+            parse_topology_range_json(&bad_chars, "http://127.0.0.1:8002".to_string(), Vec::new())
+                .expect_err("non-hex must fail closed");
+        assert_eq!(err.code, ErrorCode::Protocol);
     }
 }

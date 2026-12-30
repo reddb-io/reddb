@@ -175,47 +175,13 @@ impl ClusterRedWireClient {
                                             .collect::<Vec<_>>()
                                     })
                                     .unwrap_or_default();
-                                routes.push(ClusterRangeRoute {
-                                    collection: r
-                                        .get("collection")
-                                        .and_then(SerdeValue::as_str)
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                    range_id: r
-                                        .get("range_id")
-                                        .and_then(SerdeValue::as_u64)
-                                        .unwrap_or(0),
-                                    slot_start: r
-                                        .get("slot_start")
-                                        .and_then(SerdeValue::as_u64)
-                                        .unwrap_or(0)
-                                        as u16,
-                                    slot_end: r
-                                        .get("slot_end")
-                                        .and_then(SerdeValue::as_u64)
-                                        .unwrap_or(16_384)
-                                        as u16,
-                                    owner_id: r
-                                        .get("owner_id")
-                                        .and_then(SerdeValue::as_str)
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                    owner_addr: normalize_redwire_addr(&rw_addr),
+                                let parsed_route = ClusterRangeRoute::from_topology_json(
+                                    r,
+                                    normalize_redwire_addr(&rw_addr),
                                     hot_mirror_replica_addrs,
-                                    ownership_epoch: r
-                                        .get("ownership_epoch")
-                                        .and_then(SerdeValue::as_u64)
-                                        .unwrap_or(1),
-                                    catalog_version: r
-                                        .get("catalog_version")
-                                        .and_then(SerdeValue::as_u64)
-                                        .unwrap_or(1),
-                                    shard_column: r
-                                        .get("shard_column")
-                                        .and_then(SerdeValue::as_str)
-                                        .unwrap_or("id")
-                                        .to_string(),
-                                });
+                                )
+                                .map_err(|err| ClientError::new(ErrorCode::Protocol, err))?;
+                                routes.push(parsed_route);
                             }
                         }
                         return Ok((routes, peers_http));
@@ -643,8 +609,12 @@ mod tests {
             .apply_topology_ranges(vec![ClusterRangeRoute {
                 collection: "orders".to_string(),
                 range_id: 1,
+                shard_key_mode: "hash".to_string(),
                 slot_start: 0,
                 slot_end: 16_384,
+                lower_bound: None,
+                upper_bound: None,
+                logical_partition_id: None,
                 owner_id: "n1".to_string(),
                 owner_addr: owner1_addr,
                 hot_mirror_replica_addrs: Vec::new(),
