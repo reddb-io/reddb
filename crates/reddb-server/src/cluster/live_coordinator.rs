@@ -712,7 +712,7 @@ impl ForwardedOriginRegionGuard {
             let trimmed = raw.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
-        let previous = FORWARDED_ORIGIN_REGION.with(|cell| cell.borrow_mut().replace(normalized));
+        let previous = FORWARDED_ORIGIN_REGION.with(|cell| cell.replace(normalized));
         Self { previous }
     }
 }

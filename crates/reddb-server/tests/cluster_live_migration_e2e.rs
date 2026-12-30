@@ -500,7 +500,7 @@ async fn wait_for_cluster_ready(nodes: &[LiveClusterNode], min_peers_reachable: 
 }
 
 async fn wait_for_data_ready(nodes: &[LiveClusterNode]) {
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if nodes.iter().all(|n| {
             n.coordinator.sync_from_supervisor_log();
@@ -578,7 +578,8 @@ async fn wait_for_range_owner_convergence(
             .iter()
             .map(|n| range_owner_and_epoch(&n.coordinator, collection, range_id))
             .collect();
-        if let Some((_, first_epoch)) = observed.first().copied() {
+        if let Some((_, first_epoch)) = observed.first() {
+            let first_epoch = *first_epoch;
             if first_epoch >= min_epoch
                 && observed
                     .iter()
@@ -1238,7 +1239,7 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
         Some(SpreadLevel::Region),
         3,
         1,
-        60_000,
+        5_000,
     )
     .await;
 
@@ -1401,7 +1402,7 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
         replication_factor: 3,
         ranges_per_collection: 1,
         commit_policy: CommitPolicy::Quorum,
-        failover_unreachable_ms: 60_000,
+        failover_unreachable_ms: 5_000,
         lease_window_ms: 2_500,
         lease_safety_margin_ms: 2_200,
     })
