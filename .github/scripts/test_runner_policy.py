@@ -62,6 +62,34 @@ class RunnerPolicy(unittest.TestCase):
         workflow['on']['push']['branches'] = ['**']
         self.assertNotEqual(self.check_workflow(workflow, 'changesets.yml').returncode, 0)
 
+    def test_manual_release_recovers_when_only_empty_changesets_remain(self):
+        job = yaml.safe_load((ROOT / '.github/workflows/changesets.yml').read_text())['jobs']['changesets']
+        steps = job['steps']
+        action = next(i for i, step in enumerate(steps) if step.get('id') == 'changesets')
+        publisher = steps[action]['with']['publish']
+        self.assertEqual(publisher, 'bash scripts/changesets-tag-release.sh')
+        recovery, = (step for step in steps[action + 1:] if step.get('run') == publisher)
+        self.assertEqual(recovery['env']['GH_TOKEN'], "${{ github.token }}")
+        script = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const [job, step] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+function recover(hasChangesets, pullRequestNumber, mode = 'pause', event = 'workflow_dispatch', ref = 'refs/heads/main') {
+  const ctx = {github: {event_name: event, ref}, vars: {AUTOMATIC_RELEASES: mode},
+               steps: {changesets: {outputs: {hasChangesets, pullRequestNumber}}}};
+  return vm.runInNewContext(job, ctx) && vm.runInNewContext(step, ctx);
+}
+assert.equal(recover('true', ''), true);
+assert.equal(recover('true', '', ''), true);
+assert.equal(recover('true', '4470'), false);
+assert.equal(recover('false', ''), false);
+assert.equal(recover('', ''), false);
+assert.equal(recover('true', '', 'on'), false);
+assert.equal(recover('true', '', 'pause', 'push'), false);
+assert.equal(recover('true', '', 'pause', 'workflow_dispatch', 'refs/heads/topic'), false);
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps([job['if'], recovery['if']]), text=True, check=True)
+
     def test_release_behaviour_is_an_isolated_ci_component(self):
         workflows = ROOT / '.github/workflows'
         self.assertFalse((workflows / 'release-behaviour.yml').exists())
