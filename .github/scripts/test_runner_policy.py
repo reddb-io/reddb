@@ -412,8 +412,10 @@ echo "{\"reason\":\"compiler-artifact\",\"fresh\":$fresh}"
             summary = Path(directory) / 'summary'
             proc = subprocess.run([sys.executable, ROOT / '.github/scripts/measure_pgo.py',
                                    sys.executable, '-c', 'raise SystemExit(101)'],
-                                  env={**os.environ, 'GITHUB_STEP_SUMMARY': str(summary)})
+                                  env={**os.environ, 'GITHUB_STEP_SUMMARY': str(summary)},
+                                  cwd=directory, stdout=subprocess.PIPE, text=True)
             self.assertEqual(proc.returncode, 101)
+            self.assertGreaterEqual(proc.stdout.count('disk sample'), 2)
             self.assertFalse(summary.exists())
 
     def test_only_arm_static_trial_keeps_pgo_dependencies(self):

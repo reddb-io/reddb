@@ -518,7 +518,7 @@ jobs:
             if [[ "${CACHE_PGO_DEPS:-false}" == true ]]; then
               PGO_GEN_TARGET="$PWD/target/pgo-gen"
               measure=(python3 .github/scripts/measure_pgo.py)
-              echo "### Native PGO trial (exact cache hit: $NATIVE_CACHE_HIT)" >> "$GITHUB_STEP_SUMMARY"
+              echo "### Native PGO trial (exact cache hit: $NATIVE_CACHE_HIT)" | tee -a "$GITHUB_STEP_SUMMARY"
             fi
             mkdir -p "$PGO_DIR"
             rustup component add llvm-tools-preview
@@ -685,7 +685,7 @@ jobs:
             if [[ -r /sys/fs/cgroup/memory.peak ]]; then
               echo "- Cgroup peak memory (MiB) $(($(cat /sys/fs/cgroup/memory.peak) / 1048576))"
             fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf "target/${{ matrix.target }}/release-pgo"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

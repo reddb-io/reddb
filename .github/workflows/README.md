@@ -272,8 +272,11 @@ GNU Linux server target. Compare two successful runs on the same commit.
 Read the native job summaries for Cargo artifact counts and seconds per pass.
 An exact cache hit alone does not show how much compilation was avoided.
 Check CPU usage and throttling, peak memory where available, and target size
-against the runner limits. Compare queue time and the last platform to finish
-before changing capacity. The trial regenerates the training data on each
+against the runner limits. Both passes log target size and filesystem free
+space every 30 seconds, including during failed builds. These samples can
+miss brief peaks and post-job cache compression. Filesystem free space
+alone does not account for pod quotas. Compare queue time and the last
+platform to finish before changing capacity. The trial regenerates the training data on each
 run, discards the optimized output directory after smoke testing and skips
 cache saves on failed jobs. Normal releases keep their previous cache keys.
 
