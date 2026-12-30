@@ -250,7 +250,7 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
         let db = runtime.db();
         let store = db.store();
         let result = super::server::run_runtime_blocking(|| {
-            let _publication = store.vault_publication_lock.lock();
+            let _publication = runtime.lock_replication_snapshot(&store)?;
             runtime.recover_transactional_replication()?;
             super::server::execute_with_pg_auth_context(auth, || {
                 runtime.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
