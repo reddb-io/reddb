@@ -3558,7 +3558,9 @@ impl StoreCommitCoordinator {
             let start = wal.current_lsn();
             if let Err(error) = wal.append_bytes_and_sync(&bytes) {
                 wal.refuse_writes(&error);
-                if batch_count > 1 {
+                // Checkpoint images and ownership records also count as batches.
+                // Only a wave containing a transaction can replay a rejected commit.
+                if batch_count > 1 && max_tx_id > 0 {
                     wal.discard_failed_wave(start).map_err(|discard| {
                         io::Error::other(format!(
                             "commit outcome unknown: {error}; failed to remove partial WAL batch: {discard}"
@@ -6349,6 +6351,26 @@ mod tests {
         assert!(wait(third).is_err());
         assert_eq!(c.primary().state.0.lock().durable_lsn, third);
         assert_eq!(c.fsync_count(), 3);
+    }
+    #[test]
+    fn strict_failed_commit_before_torn_page_ownership_is_not_replayed() {
+        let (_dir, path) = tmp_path("mixed.wal");
+        let c = open_coord(&path, Strict);
+        c.append_durable_page_ownership(po_begin(7)).unwrap();
+        let lane = c.primary();
+        let generation = c.wal_generation.load(Ordering::Acquire);
+        let start = lane.wal.lock().current_lsn();
+        let (end, _, _) = lane
+            .enqueue_actions(&[create_col("rejected")], false, generation)
+            .unwrap();
+        c.append_deferred_page_ownership_batch(&[po_reserve(7, FIRST_ALLOCATABLE_PAGE)])
+            .unwrap();
+        lane.wal
+            .lock()
+            .test_fail_flush_after((end - start) as usize + 1);
+        assert!(c.flush_lane_queue_inline(lane, end, generation).is_err());
+        drop(c);
+        assert_eq!(read_wal(&path), vec![po(po_begin(7))]);
     }
     #[test]
     fn failed_checkpoint_truncate_blocks_async_acknowledgements() {
