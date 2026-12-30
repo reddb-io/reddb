@@ -188,7 +188,7 @@ pub(super) fn compute_required_columns(db: &RedDB, query: &TableQuery) -> Option
 fn query_eligible_for_projected_decode(db: &RedDB, query: &TableQuery) -> bool {
     if is_universal_query_source(&query.table)
         || !matches!(query.source, None | Some(TableSource::Name(_)))
-        || query.expand.is_some()
+        || query.has_expansion()
         || query.sessionize.is_some()
         || super::cluster_scatter_read_scoped(&query.table)
         || crate::runtime::function_budget::stored_function_active()
@@ -855,5 +855,155 @@ mod tests {
                 Some(&Value::text("alice@example.com"))
             );
         });
+    }
+
+    #[test]
+    fn optimizer_index_hint_preserves_projected_decode_and_fast_point_lookup_projects_wide_rows() {
+        let dir = tempfile::tempdir().expect("invariant: tempdir");
+        let path = dir.path().join("hint_and_fast_proj.rdb");
+        let wide_payload = "{\"chunk\":\"0123456789abcdef\"}".repeat(4_096); // ~114 KiB
+
+        {
+            let seed = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .expect("invariant: open seed runtime");
+            exec(
+                &seed,
+                "CREATE TABLE wide_threads (\
+                    id TEXT PRIMARY KEY, \
+                    group_id TEXT, \
+                    title TEXT, \
+                    payload_json TEXT\
+                )",
+            );
+            exec(
+                &seed,
+                "CREATE INDEX idx_wt_group ON wide_threads (group_id) USING HASH",
+            );
+            for idx in 0..16 {
+                seed.execute_query_with_params(
+                    "INSERT INTO wide_threads (id, group_id, title, payload_json) VALUES ($1, $2, $3, $4)",
+                    &[
+                        Value::text(format!("thread-{idx:02}")),
+                        Value::text(if idx < 12 { "hot-group" } else { "small-group" }),
+                        Value::text(format!("Title {idx}")),
+                        Value::text(wide_payload.clone()),
+                    ],
+                )
+                .expect("invariant: insert wide thread");
+            }
+            seed.checkpoint()
+                .expect("invariant: checkpoint wide_threads");
+        }
+
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+        )
+        .expect("invariant: reopen runtime");
+        exec(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+
+        // 1. Optimizer-attached index_hint alone must NOT disable projected decode,
+        //    whereas actual graph/cross_refs expansion MUST still disable it.
+        let parsed = reddb_rql::modes::parse_multi(
+            "SELECT id, title FROM wide_threads WHERE group_id = 'hot-group'",
+        )
+        .expect("invariant: parse sql");
+        let planned = crate::storage::query::planner::QueryPlanner::new()
+            .plan(parsed)
+            .optimized;
+        let reddb_rql::ast::QueryExpr::Table(mut planned_tq) = planned else {
+            panic!("expected TableQuery");
+        };
+        assert!(
+            planned_tq
+                .expand
+                .as_ref()
+                .is_some_and(|expand| expand.index_hint.is_some() && !expand.has_expansion()),
+            "planner attaches index_hint without expansion"
+        );
+        let db = runtime.db();
+        let cols = compute_required_columns(&db, &planned_tq)
+            .expect("index_hint alone must remain eligible for projected decode");
+        assert!(cols.iter().any(|c| c == "id"));
+        assert!(cols.iter().any(|c| c == "title"));
+        assert!(cols.iter().any(|c| c == "group_id"));
+        assert!(!cols.iter().any(|c| c == "payload_json"));
+
+        planned_tq.expand.as_mut().expect("expand").graph = true;
+        assert!(
+            compute_required_columns(&db, &planned_tq).is_none(),
+            "graph expansion must opt out of projected decode"
+        );
+        planned_tq.expand.as_mut().expect("expand").graph = false;
+        planned_tq.expand.as_mut().expect("expand").cross_refs = true;
+        assert!(
+            compute_required_columns(&db, &planned_tq).is_none(),
+            "cross_refs expansion must opt out of projected decode"
+        );
+
+        // 2. Narrow single-row PK lookup and >8-row FK lookup on paged wide rows match full decode.
+        let pk_sql = "SELECT id, title FROM wide_threads WHERE id = $1";
+        let pk_proj = runtime
+            .execute_query_with_params(pk_sql, &[Value::text("thread-05")])
+            .expect("invariant: narrow pk lookup");
+        let pk_full = runtime
+            .execute_query_with_params(
+                "SELECT id, title, payload_json FROM wide_threads WHERE id = $1",
+                &[Value::text("thread-05")],
+            )
+            .expect("invariant: full pk lookup");
+        assert_eq!(pk_proj.result.records.len(), 1);
+        assert_eq!(
+            pk_proj.result.records[0].get("title"),
+            Some(&Value::text("Title 5"))
+        );
+        assert_eq!(
+            pk_full.result.records[0].get("payload_json"),
+            Some(&Value::text(wide_payload))
+        );
+
+        let fk_sql = "SELECT id, title FROM wide_threads WHERE group_id = $1";
+        let fk_proj = runtime
+            .execute_query_with_params(fk_sql, &[Value::text("hot-group")])
+            .expect("invariant: narrow multi-row fk lookup");
+        let fk_full = without_projected_decode(|| {
+            runtime
+                .execute_query_with_params(fk_sql, &[Value::text("hot-group")])
+                .expect("invariant: full fk lookup")
+        });
+        assert_eq!(fk_proj.result.records.len(), 12);
+        let mut proj_titles: Vec<_> = fk_proj
+            .result
+            .records
+            .iter()
+            .map(|r| (r.get("id").cloned(), r.get("title").cloned()))
+            .collect();
+        let mut full_titles: Vec<_> = fk_full
+            .result
+            .records
+            .iter()
+            .map(|r| (r.get("id").cloned(), r.get("title").cloned()))
+            .collect();
+        proj_titles.sort_by_key(|pair| format!("{pair:?}"));
+        full_titles.sort_by_key(|pair| format!("{pair:?}"));
+        assert_eq!(proj_titles, full_titles);
+
+        // 3. Bounded LIMIT on high-fanout (> 8 rows) paged HASH index stops early and matches full decode.
+        for limit in [1usize, 3] {
+            let lim_sql =
+                format!("SELECT id, title FROM wide_threads WHERE group_id = $1 LIMIT {limit}");
+            let lim_res = runtime
+                .execute_query_with_params(&lim_sql, &[Value::text("hot-group")])
+                .expect("invariant: bounded limit fk lookup");
+            assert_eq!(lim_res.result.records.len(), limit);
+            for rec in &lim_res.result.records {
+                let pair = (rec.get("id").cloned(), rec.get("title").cloned());
+                assert!(
+                    full_titles.contains(&pair),
+                    "returned row {pair:?} must belong to hot-group"
+                );
+            }
+        }
     }
 }

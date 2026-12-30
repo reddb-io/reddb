@@ -21,7 +21,7 @@ pub(super) fn try_execute_pushdown_aggregate(
     db: &RedDB,
     query: &TableQuery,
 ) -> RedDBResult<Option<UnifiedResult>> {
-    if query.expand.is_some() {
+    if query.has_expansion() {
         return Ok(None);
     }
     if !query.order_by.is_empty() {

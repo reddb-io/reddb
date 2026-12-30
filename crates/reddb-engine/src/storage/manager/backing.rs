@@ -1114,6 +1114,20 @@ impl SegmentManager {
             base.source.get_record(id, limit)
         })
     }
+    pub fn try_get_projected(
+        &self,
+        id: EntityId,
+        limit_bytes: usize,
+        needed_columns: &[&str],
+    ) -> Result<Option<UnifiedEntity>, StoreError> {
+        if needed_columns.is_empty() {
+            return self.try_get(id, limit_bytes);
+        }
+        let mut plan = TableRowProjectionPlan::new(needed_columns, self.column_schema());
+        self.try_get_projected_with_base(id, limit_bytes, &mut plan, None, |base, limit| {
+            base.source.get_record(id, limit)
+        })
+    }
     pub fn try_get_cold_with_metadata(
         &self,
         id: EntityId,

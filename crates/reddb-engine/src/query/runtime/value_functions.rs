@@ -318,6 +318,7 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
         "JSON_EXTRACT" => json_extract_impl(args.first()?, args.get(1)?, false),
         "JSON_EXTRACT_TEXT" => json_extract_impl(args.first()?, args.get(1)?, true),
         "JSON_PARSE" => json_parse_impl(args.first()?),
+        "JSON_REMOVE" => json_remove_impl(args.first()?, &args[1..]),
         "JSON_SET" => json_set_impl(args.first()?, args.get(1)?, args.get(2)?),
         "JSON_ARRAY_LENGTH" => json_array_length_impl(args.first()?, args.get(1)),
         "JSON_TYPE" => json_type_impl(args.first()?, args.get(1)),

@@ -679,6 +679,7 @@ impl RedDBServer {
             "metrics.scrape" => "metrics",
             "ops.backup.status" => "backup-status",
             "ops.cluster.drain.status" => "cluster-drain-status",
+            "ops.cluster.placement.advice" => "cluster-placement-advice",
             "ops.cluster.status" => "cluster-status",
             "ops.cluster.voters" => "cluster-voters",
             "ops.ec.status" => "eventual-consistency",

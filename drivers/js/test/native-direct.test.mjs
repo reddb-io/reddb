@@ -532,3 +532,50 @@ test('clean close() releases file lock and persists direct writes', nativeOpts, 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('queryDirect keeps UUID-shaped strings as TEXT for TEXT columns and coerces for UUID columns', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    await db.query('CREATE TABLE text_ids (id TEXT PRIMARY KEY, label TEXT)')
+    await db.query('CREATE INDEX idx_text_ids_id ON text_ids (id) USING HASH')
+    await db.query('CREATE TABLE uuid_ids (id UUID PRIMARY KEY, label TEXT)')
+    await db.query('CREATE INDEX idx_uuid_ids_id ON uuid_ids (id) USING HASH')
+
+    const u1 = '00112233-4455-6677-8899-aabbccddeeff'
+    const u2 = '11223344-5566-7788-99aa-bbccddeeff00'
+
+    await db.query('INSERT INTO text_ids (id, label) VALUES ($1, $2)', [u1, 'alpha'])
+    db.querySync('INSERT INTO text_ids (id, label) VALUES ($1, $2)', [u2, 'beta'])
+    await db.query('UPDATE text_ids SET label = $1 WHERE id = $2', ['alpha-2', u1])
+
+    const textHit = await db.query('SELECT id, label FROM text_ids WHERE id = $1', [u1])
+    assert.deepEqual(textHit.rows, [{ id: u1, label: 'alpha-2' }])
+    const textSyncHit = db.querySync('SELECT id, label FROM text_ids WHERE id = $1', [u2])
+    assert.deepEqual(textSyncHit.rows, [{ id: u2, label: 'beta' }])
+
+    // Native 16-byte UUID column accepts both plain UUID string and explicit {$uuid} envelope.
+    await db.query('INSERT INTO uuid_ids (id, label) VALUES ($1, $2)', [u1, 'u-alpha'])
+    await db.query('INSERT INTO uuid_ids (id, label) VALUES ($1, $2)', [{ $uuid: u2 }, 'u-beta'])
+
+    const uuidHit1 = await db.query('SELECT id, label FROM uuid_ids WHERE id = $1', [u1])
+    assert.deepEqual(uuidHit1.rows, [{ id: u1, label: 'u-alpha' }])
+    const uuidHit2 = db.querySync('SELECT id, label FROM uuid_ids WHERE id = $1', [{ $uuid: u2 }])
+    assert.deepEqual(uuidHit2.rows, [{ id: u2, label: 'u-beta' }])
+
+    // JSON_REMOVE end-to-end through queryDirect (single path, variadic paths, array shift, root '$').
+    await db.query('CREATE TABLE docs_rm (id INTEGER PRIMARY KEY, payload TEXT)')
+    await db.query(
+      'INSERT INTO docs_rm (id, payload) VALUES ($1, $2)',
+      [1, JSON.stringify({ a: 1, b: { keep: true, drop: 'x' }, arr: [10, 20, 30, 40] })],
+    )
+    const rm1 = await db.query(
+      "SELECT json_remove(payload, '$.a', '$.b.drop') AS out_doc, json_remove(payload, '$.arr[1]', '$.arr[1]') AS arr_doc, json_remove(payload, '$') AS root_rm FROM docs_rm WHERE id = $1",
+      [1],
+    )
+    assert.deepEqual(rm1.rows[0].out_doc, { b: { keep: true }, arr: [10, 20, 30, 40] })
+    assert.deepEqual(rm1.rows[0].arr_doc.arr, [10, 40])
+    assert.equal(rm1.rows[0].root_rm, null)
+  } finally {
+    await db.close()
+  }
+})

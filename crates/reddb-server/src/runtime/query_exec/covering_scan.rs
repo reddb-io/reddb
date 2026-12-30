@@ -216,7 +216,7 @@ fn query_shape_eligible(db: &RedDB, query: &TableQuery, table_name: &str) -> boo
         && query.distinct_on.is_empty()
         && query.grouping_sets.is_empty()
         && query.as_of.is_none()
-        && query.expand.is_none()
+        && !query.has_expansion()
         && query.sessionize.is_none()
         && query.having.is_none()
         && query.having_expr.is_none()

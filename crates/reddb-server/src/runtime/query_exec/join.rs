@@ -1988,7 +1988,7 @@ fn prepare_direct_side(
         && t.group_by_exprs.is_empty()
         && t.having.is_none()
         && t.having_expr.is_none()
-        && t.expand.is_none()
+        && !t.has_expansion()
         && t.as_of.is_none()
         && t.sessionize.is_none()
         && !t.distinct
@@ -2005,6 +2005,7 @@ fn prepare_direct_side(
     };
     if c.declared_model != CollectionModel::TABLE
         || c.declared_columns.is_empty()
+        || crate::runtime::virtual_columns::contract_has_virtual_generated_columns(&c)
         || c.declared_columns
             .iter()
             .any(|col| col.data_type.eq_ignore_ascii_case("secret"))

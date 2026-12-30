@@ -1704,7 +1704,7 @@ fn filtered_source_columns(
     let table = query.table.as_str();
     let alias = query.alias.as_deref().unwrap_or(table);
     if query.sessionize.is_some()
-        || query.expand.is_some()
+        || query.has_expansion()
         || query.distinct
         || !query.distinct_on.is_empty()
         || !effective_table_group_by_exprs(query).is_empty()
@@ -2068,10 +2068,7 @@ pub(crate) fn explain_table_index_policy(
 fn document_projection_allows_candidates(query: &TableQuery, projections: &[Projection]) -> bool {
     !projections_require_runtime_projection(projections)
         && query.sessionize.is_none()
-        && query
-            .expand
-            .as_ref()
-            .is_none_or(|expand| !expand.graph && !expand.cross_refs)
+        && !query.has_expansion()
 }
 
 fn can_project_filtered_documents(projections: &[Projection], order_by: &[OrderByClause]) -> bool {
@@ -2430,7 +2427,7 @@ fn try_geo_index_query(
             None | Some(reddb_rql::ast::TableSource::Name(_))
         )
         || query.as_of.is_some()
-        || query.expand.is_some()
+        || query.has_expansion()
         || query.sessionize.is_some()
         || query.having.is_some()
         || query.having_expr.is_some()
@@ -2630,7 +2627,7 @@ fn indexed_query_can_retry(
             .order_by
             .iter()
             .all(|order| order.expr.as_ref().is_none_or(indexed_pure_expr))
-        && query.expand.is_none()
+        && !query.has_expansion()
         && query.sessionize.is_none()
         && query.as_of.is_none()
 }
@@ -3661,7 +3658,7 @@ fn execute_runtime_canonical_table_query_inner(
     }
     if effective_group_by.is_empty()
         && effective_having.is_none()
-        && query.expand.is_none()
+        && !query.has_expansion()
         && query.sessionize.is_none()
         && !scatter_scoped
         && !is_universal_query_source(&query.table)
@@ -3712,7 +3709,7 @@ fn execute_runtime_canonical_table_query_inner(
             || tag_index_can_filter)
         && effective_group_by.is_empty()
         && effective_having.is_none()
-        && query.expand.is_none()
+        && !query.has_expansion()
         && !requires_runtime_projection
         && !uses_document_projection
         && !is_universal_query_source(&query.table)
@@ -4180,7 +4177,7 @@ fn execute_runtime_canonical_table_query_inner(
     if effective_filter.is_none()
         && effective_group_by.is_empty()
         && effective_having.is_none()
-        && query.expand.is_none()
+        && !query.has_expansion()
         && !requires_runtime_projection
         && !uses_document_projection
     {
@@ -5257,7 +5254,7 @@ fn global_attribute_scan_shape(query: &TableQuery, projections: &[Projection]) -
         && query.group_by_exprs.is_empty()
         && query.having.is_none()
         && query.having_expr.is_none()
-        && query.expand.is_none()
+        && !query.has_expansion()
         && !projections.iter().any(|p| {
             matches!(
                 p,

@@ -809,7 +809,7 @@ struct RuntimeHashIndex {
 const UNFENCED_ATTEMPTS: usize = 3;
 
 enum UnfencedPrep {
-    Ready(Vec<EntityId>, usize, Vec<EntityId>),
+    Ready(Vec<EntityId>, usize, Vec<EntityId>, u64),
     Retry,
     Fallback,
 }
@@ -1093,17 +1093,40 @@ impl PagedHashIndex for RuntimeHashIndex {
         runtime: &RedDBRuntime,
         manager: &SegmentManager,
         key: &[u8],
+        projected_columns: Option<&[&str]>,
+        row_limit: usize,
         visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) -> Result<Option<()>, HashIndexError> {
         const MULTI_CANDIDATE_INLINE_MAX: usize = 8;
+        const INLINE_LIMIT_MAX: usize = 64;
+        if row_limit == 0 {
+            return Ok(Some(()));
+        }
         Self::with_adaptive_limit(runtime, |limit| {
             let (_scratch, max_bytes) = self.reserve_index_probe_fast(runtime, limit)?;
             let matches = |e: &UnifiedEntity| self.matches_probe_key(e, key, max_bytes);
             let store = runtime.db().store();
+            let mut effective_projected: Vec<&str> = Vec::new();
+            if let Some(cols) = projected_columns.filter(|c| !c.is_empty()) {
+                if let Some(probe_cols) = self.projected_probe_columns(manager) {
+                    effective_projected.extend(probe_cols);
+                    for &col in cols {
+                        if !effective_projected.contains(&col) {
+                            effective_projected.push(col);
+                        }
+                    }
+                }
+            }
+            enum Step {
+                Next,
+                Stop,
+                Retry,
+                Fallback,
+            }
             'attempt: for _ in 0..UNFENCED_ATTEMPTS {
-                let (cands, untouched, retired) =
+                let (cands, untouched, retired, g) =
                     match self.prepare_unfenced(&store, manager, key)? {
-                        UnfencedPrep::Ready(c, u, r) => (c, u, r),
+                        UnfencedPrep::Ready(c, u, r, g) => (c, u, r, g),
                         UnfencedPrep::Retry => continue,
                         UnfencedPrep::Fallback => return Ok(None),
                     };
@@ -1112,35 +1135,43 @@ impl PagedHashIndex for RuntimeHashIndex {
                 }
                 let fetch = |id: EntityId,
                              is_pub: bool,
-                             on_match: &mut dyn FnMut(&UnifiedEntity) -> bool|
-                 -> Result<Option<bool>, HashIndexError> {
+                             on_match: &mut dyn FnMut(&UnifiedEntity) -> Step|
+                 -> Result<Step, HashIndexError> {
                     let mut handle = |e: &UnifiedEntity| {
                         if is_pub && e.xmax != 0 && !runtime.snapshot_manager().is_active(e.xmax) {
-                            return Ok(Some(self.overlay.is_touched(id)));
+                            return Ok(if self.overlay.is_touched(id) {
+                                Step::Retry
+                            } else {
+                                Step::Fallback
+                            });
                         }
-                        Ok((matches(e)? && !on_match(e)).then_some(false))
+                        Ok(if matches(e)? { on_match(e) } else { Step::Next })
                     };
                     if let Some(res) = manager.get_with(id, &mut handle) {
                         return res;
                     }
-                    match manager.try_get(id, max_bytes).map_err(storage_error)? {
+                    match manager
+                        .try_get_projected(id, max_bytes, &effective_projected)
+                        .map_err(storage_error)?
+                    {
                         Some(entity) => handle(&entity),
-                        None if is_pub && retired.contains(&id) => Ok(None),
-                        None if !is_pub || self.is_retired_id(id) => Ok(Some(true)),
-                        None => Ok(Some(false)),
+                        None if is_pub && retired.contains(&id) => Ok(Step::Next),
+                        None if !is_pub || self.is_retired_id(id) => Ok(Step::Retry),
+                        None => Ok(Step::Fallback),
                     }
                 };
                 if cands.len() == 1 {
                     match fetch(cands[0], untouched == 1, &mut |e| {
                         let _ = visit(e);
-                        true
+                        Step::Next
                     })? {
-                        None => return Ok(Some(())),
-                        Some(true) => continue,
-                        Some(false) => return Ok(None),
+                        Step::Next | Step::Stop => return Ok(Some(())),
+                        Step::Retry => continue,
+                        Step::Fallback => return Ok(None),
                     }
                 }
-                if cands.len() > MULTI_CANDIDATE_INLINE_MAX {
+                let bounded_stop = cands.len() > MULTI_CANDIDATE_INLINE_MAX;
+                if bounded_stop && (row_limit > INLINE_LIMIT_MAX || self.projection.is_document) {
                     return Ok(None);
                 }
                 let mut tagged: Vec<_> = cands
@@ -1148,22 +1179,47 @@ impl PagedHashIndex for RuntimeHashIndex {
                     .enumerate()
                     .map(|(i, id)| (id, i < untouched))
                     .collect();
-                tagged.sort_unstable();
-                tagged.dedup_by_key(|(id, _)| *id);
-                let (mut verified, mut bytes) = (Vec::with_capacity(tagged.len()), 0usize);
+                if !tagged.windows(2).all(|w| w[0].0 < w[1].0) {
+                    tagged.sort_unstable();
+                    tagged.dedup_by_key(|(id, _)| *id);
+                }
+                let mut verified = Vec::with_capacity(if bounded_stop {
+                    tagged.len().min(row_limit)
+                } else {
+                    tagged.len()
+                });
+                let mut bytes = 0usize;
                 for (id, is_pub) in tagged {
                     match fetch(id, is_pub, &mut |e| {
+                        if bounded_stop {
+                            match runtime
+                                .snapshot_manager()
+                                .try_autocommit_point_visible(e.xmin, e.xmax)
+                            {
+                                Some(true) => {}
+                                Some(false) => return Step::Next,
+                                None => return Step::Fallback,
+                            }
+                        }
                         bytes = bytes.saturating_add(entity_bytes(e));
                         if bytes > max_bytes {
-                            return false;
+                            return Step::Fallback;
                         }
                         verified.push(e.clone());
-                        true
+                        if bounded_stop && verified.len() >= row_limit {
+                            Step::Stop
+                        } else {
+                            Step::Next
+                        }
                     })? {
-                        None => {}
-                        Some(true) => continue 'attempt,
-                        Some(false) => return Ok(None),
+                        Step::Next => {}
+                        Step::Stop => break,
+                        Step::Retry => continue 'attempt,
+                        Step::Fallback => return Ok(None),
                     }
+                }
+                if !self.gen_matches(g) {
+                    continue 'attempt;
                 }
                 for e in &verified {
                     if !visit(e) {
@@ -1443,6 +1499,19 @@ impl RuntimeHashIndex {
             .as_deref()
             == Some(key))
     }
+    fn projected_probe_columns(&self, manager: &SegmentManager) -> Option<Vec<&str>> {
+        let proj = &self.projection;
+        if proj.is_document
+            || proj.columns.is_empty()
+            || proj.columns.iter().any(|c| c.contains('.'))
+            || manager
+                .column_schema()
+                .is_some_and(|s| s.iter().any(|c| c.eq_ignore_ascii_case("body")))
+        {
+            return None;
+        }
+        Some(proj.columns.iter().map(String::as_str).collect())
+    }
     fn probe_candidate_ids(
         &self,
         manager: &SegmentManager,
@@ -1452,18 +1521,7 @@ impl RuntimeHashIndex {
         matches: &dyn Fn(&UnifiedEntity) -> Result<bool, HashIndexError>,
         is_retired: &dyn Fn(EntityId, bool) -> bool,
     ) -> Result<ProbeOutcome, HashIndexError> {
-        let proj = &self.projection;
-        let cols: Vec<&str> = if proj.is_document
-            || proj.columns.is_empty()
-            || proj.columns.iter().any(|c| c.contains('.'))
-            || manager
-                .column_schema()
-                .is_some_and(|s| s.iter().any(|c| c.eq_ignore_ascii_case("body")))
-        {
-            Vec::new()
-        } else {
-            proj.columns.iter().map(String::as_str).collect()
-        };
+        let cols = self.projected_probe_columns(manager).unwrap_or_default();
         let mut ids = Vec::new();
         for (slice, is_pub) in [
             (&candidates[..untouched_published], true),
@@ -1605,7 +1663,7 @@ impl RuntimeHashIndex {
         if !self.gen_matches(g) {
             return Ok(UnfencedPrep::Retry);
         }
-        Ok(UnfencedPrep::Ready(cands, untouched, retired))
+        Ok(UnfencedPrep::Ready(cands, untouched, retired, g))
     }
     fn unfenced_lookup(
         &self,
@@ -1615,11 +1673,12 @@ impl RuntimeHashIndex {
         matches: &dyn Fn(&UnifiedEntity) -> Result<bool, HashIndexError>,
         read_bytes_max: usize,
     ) -> Result<Unfenced, HashIndexError> {
-        let (candidates, untouched, retired) = match self.prepare_unfenced(store, manager, key)? {
-            UnfencedPrep::Ready(c, u, r) => (c, u, r),
-            UnfencedPrep::Retry => return Ok(Unfenced::Retry),
-            UnfencedPrep::Fallback => return Ok(Unfenced::Fenced),
-        };
+        let (candidates, untouched, retired, _) =
+            match self.prepare_unfenced(store, manager, key)? {
+                UnfencedPrep::Ready(c, u, r, g) => (c, u, r, g),
+                UnfencedPrep::Retry => return Ok(Unfenced::Retry),
+                UnfencedPrep::Fallback => return Ok(Unfenced::Fenced),
+            };
         let is_retired = |id: EntityId, is_pub: bool| is_pub && retired.contains(&id);
         let outcome = self.probe_candidate_ids(
             manager,

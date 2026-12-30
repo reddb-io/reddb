@@ -82,7 +82,7 @@ impl<'a> Side<'a> {
         };
         let plain = matches!(table.source, None | Some(TableSource::Name(_)))
             && table.as_of.is_none()
-            && table.expand.is_none()
+            && !table.has_expansion()
             && table.sessionize.is_none()
             && !table.distinct
             && table.distinct_on.is_empty()

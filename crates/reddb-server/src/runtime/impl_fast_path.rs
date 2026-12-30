@@ -237,6 +237,7 @@ enum FastPointLookupSource {
         filter_col_idx: usize,
         out_col_indices: Vec<FastTableOutColumn>,
         expected_row_schema: Arc<Vec<String>>,
+        projected_columns: Vec<String>,
         projects_all: bool,
         schema_epoch: u64,
     },
@@ -2553,6 +2554,21 @@ impl RedDBRuntime {
                 .map(|c| Arc::from(c.as_str()))
                 .collect::<Vec<_>>()
                 .into();
+            let mut projected_columns = Vec::new();
+            if !projects_all && !row_schema.iter().any(|c| c.eq_ignore_ascii_case("body")) {
+                let mut needed = std::collections::BTreeSet::new();
+                needed.insert(row_schema[filter_col_idx].clone());
+                for &out_col in &out_col_indices {
+                    if let FastTableOutColumn::RowCol(ci) = out_col {
+                        needed.insert(row_schema[ci].clone());
+                    }
+                }
+                needed.insert("tenant_id".to_string());
+                needed.insert("tenant".to_string());
+                if row_schema.iter().any(|col| !needed.contains(col)) {
+                    projected_columns = needed.into_iter().collect();
+                }
+            }
             (
                 filter_col,
                 is_unique_column,
@@ -2560,6 +2576,7 @@ impl RedDBRuntime {
                     filter_col_idx,
                     out_col_indices,
                     expected_row_schema: row_schema,
+                    projected_columns,
                     projects_all,
                     schema_epoch,
                 },
@@ -2763,6 +2780,21 @@ impl RedDBRuntime {
                 }
             }
         };
+        let projected_refs: Vec<&str> = match &plan.source {
+            FastPointLookupSource::Table {
+                projected_columns, ..
+            } if !projected_columns.is_empty() => {
+                projected_columns.iter().map(String::as_str).collect()
+            }
+            _ => Vec::new(),
+        };
+        let projected_opt = (!projected_refs.is_empty()).then_some(projected_refs.as_slice());
+
+        #[cfg(all(test, not(target_family = "wasm")))]
+        let sim_hook_active = self.inner.fast_lookup_sim_hook.lock().is_some();
+        #[cfg(not(all(test, not(target_family = "wasm"))))]
+        let sim_hook_active = false;
+
         let max_attempts = if plan.is_unique_index { 4usize } else { 1usize };
         let mut records: Vec<T> = Vec::new();
         let mut scanned = 0u64;
@@ -2819,10 +2851,6 @@ impl RedDBRuntime {
                     stack_ids[..stack_len].sort_unstable();
                 }
             } else {
-                #[cfg(all(test, not(target_family = "wasm")))]
-                let sim_hook_active = self.inner.fast_lookup_sim_hook.lock().is_some();
-                #[cfg(not(all(test, not(target_family = "wasm"))))]
-                let sim_hook_active = false;
                 if use_cached_hash && !sim_hook_active {
                     let direct = plan
                         .hash_index
@@ -2830,6 +2858,8 @@ impl RedDBRuntime {
                             self,
                             manager.as_ref(),
                             key.as_bytes(),
+                            projected_opt,
+                            if plan.is_unique_index { 1 } else { row_limit },
                             |entity| {
                                 if records.len() >= row_limit {
                                     return false;
@@ -2877,51 +2907,89 @@ impl RedDBRuntime {
                     &stack_ids[..stack_len]
                 };
                 records.reserve(candidates.len().min(row_limit).min(4));
-                #[cfg(all(test, not(target_family = "wasm")))]
-                let stale_has_backing_before_loop = manager.has_backing();
-                for &id in candidates {
-                    if records.len() >= row_limit {
-                        break;
-                    }
-                    #[cfg(all(test, not(target_family = "wasm")))]
-                    let _ = self.fast_lookup_sim_arrive(Point::CandidateReady);
-                    let outcome = if let Some(outcome) = manager.get_with(id, |entity| {
-                        scanned += 1;
-                        project_entity(entity)
-                    }) {
-                        outcome
-                    } else {
-                        #[cfg(all(test, not(target_family = "wasm")))]
-                        {
-                            let _ = self.fast_lookup_sim_arrive(Point::ResidentMiss);
-                            let retry_decision =
-                                self.fast_lookup_sim_arrive(Point::BeforeBackingRetry);
-                            if retry_decision == Decision::StopBeforeNextStage
-                                && !stale_has_backing_before_loop
-                            {
-                                continue;
-                            }
-                        }
-                        match manager.try_get(id, usize::MAX) {
-                            Ok(Some(entity)) => {
+                if !sim_hook_active
+                    && !candidates.is_empty()
+                    && (candidates.len() >= 2 || !projected_refs.is_empty())
+                {
+                    let mut visit_fallback = false;
+                    if manager
+                        .try_visit_ids_projected(
+                            candidates,
+                            usize::MAX,
+                            &projected_refs,
+                            |_pos, entity_opt| {
+                                if records.len() >= row_limit {
+                                    return Ok(false);
+                                }
+                                let Some(entity) = entity_opt else {
+                                    return Ok(true);
+                                };
                                 scanned += 1;
-                                project_entity(&entity)
-                            }
-                            Ok(None) => continue,
-                            Err(_) => Err(()),
+                                match project_entity(&entity) {
+                                    Ok(Some(rec)) => {
+                                        records.push(rec);
+                                        Ok(!(plan.is_unique_index || records.len() >= row_limit))
+                                    }
+                                    Ok(None) => Ok(true),
+                                    Err(()) => {
+                                        visit_fallback = true;
+                                        Ok(false)
+                                    }
+                                }
+                            },
+                        )
+                        .is_err()
+                        || visit_fallback
+                    {
+                        fallback = true;
+                    }
+                } else {
+                    #[cfg(all(test, not(target_family = "wasm")))]
+                    let stale_has_backing_before_loop = manager.has_backing();
+                    for &id in candidates {
+                        if records.len() >= row_limit {
+                            break;
                         }
-                    };
-                    match outcome {
-                        Ok(Some(rec)) => {
-                            records.push(rec);
-                            if plan.is_unique_index {
+                        #[cfg(all(test, not(target_family = "wasm")))]
+                        let _ = self.fast_lookup_sim_arrive(Point::CandidateReady);
+                        let outcome = if let Some(outcome) = manager.get_with(id, |entity| {
+                            scanned += 1;
+                            project_entity(entity)
+                        }) {
+                            outcome
+                        } else {
+                            #[cfg(all(test, not(target_family = "wasm")))]
+                            {
+                                let _ = self.fast_lookup_sim_arrive(Point::ResidentMiss);
+                                let retry_decision =
+                                    self.fast_lookup_sim_arrive(Point::BeforeBackingRetry);
+                                if retry_decision == Decision::StopBeforeNextStage
+                                    && !stale_has_backing_before_loop
+                                {
+                                    continue;
+                                }
+                            }
+                            match manager.try_get(id, usize::MAX) {
+                                Ok(Some(entity)) => {
+                                    scanned += 1;
+                                    project_entity(&entity)
+                                }
+                                Ok(None) => continue,
+                                Err(_) => Err(()),
+                            }
+                        };
+                        match outcome {
+                            Ok(Some(rec)) => {
+                                records.push(rec);
+                                if plan.is_unique_index {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(()) => {
+                                fallback = true;
                                 break;
                             }
-                        }
-                        Ok(None) => {}
-                        Err(()) => {
-                            fallback = true;
-                            break;
                         }
                     }
                 }

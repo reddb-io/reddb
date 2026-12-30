@@ -125,6 +125,10 @@ const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
 const MIRROR_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKFILL_TIMEOUT: Duration = Duration::from_secs(120);
+const TRANSFER_PRE_CUTOVER_MAX_ROUNDS: usize = 4;
+const TRANSFER_PRE_CUTOVER_CONVERGENCE_LAG: u64 = 32;
+const _: () = assert!(TRANSFER_PRE_CUTOVER_MAX_ROUNDS > 0);
+const _: () = assert!(TRANSFER_PRE_CUTOVER_CONVERGENCE_LAG > 0);
 pub(crate) const CLUSTER_NOT_READY: &str = "waiting for cluster admission and a valid lease";
 const INTERNAL_FANOUT_GROUP_SYNC_PREFIX: &str = "--__REDDB_INTERNAL_FANOUT_GROUP_SYNC__:";
 
@@ -640,6 +644,7 @@ thread_local! {
         const { RefCell::new(None) };
     static CLUSTER_SCATTER_READ_SCOPE: RefCell<Option<ClusterScatterReadScope>> =
         const { RefCell::new(None) };
+
     #[cfg(test)]
     static LAST_CLUSTER_SCATTER_READ_OUTCOME: Cell<ClusterScatterReadOutcome> =
         const { Cell::new(ClusterScatterReadOutcome::EMPTY) };
@@ -709,6 +714,7 @@ impl ClusterScatterReadScopeGuard {
         let prev = CLUSTER_SCATTER_READ_SCOPE.with(|cell| cell.borrow_mut().replace(scope));
         Self { prev }
     }
+
     fn take_outcome(&self) -> ClusterScatterReadOutcome {
         CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
             cell.borrow()
@@ -749,6 +755,7 @@ impl ClusterReadPreference {
     pub fn uses_mirrors(self) -> bool {
         matches!(self, Self::MirrorOnly | Self::MirrorBounded { .. })
     }
+
     pub(crate) fn as_proto(self) -> (&'static str, u64) {
         match self {
             Self::OwnerStrong => ("owner_strong", 0),
@@ -756,6 +763,7 @@ impl ClusterReadPreference {
             Self::MirrorBounded { max_lag_ms } => ("mirror_bounded", max_lag_ms),
         }
     }
+
     pub(crate) fn from_proto(raw: &str, max_lag_ms: u64) -> Result<Self, String> {
         match raw.trim() {
             "" | "owner_strong" => Ok(Self::OwnerStrong),
@@ -777,6 +785,7 @@ thread_local! {
         const { Cell::new(ClusterReadContext { preference: ClusterReadPreference::OwnerStrong, read_only: false }) };
     static MIRROR_SCATTER_RANGE_SCOPE: RefCell<Option<Vec<LegRangeCut>>> =
         const { RefCell::new(None) };
+    static FORWARDED_ORIGIN_REGION: RefCell<Option<String>> = const { RefCell::new(None) };
     static OWNER_PRUNED_SCATTER_RANGE_SCOPE: RefCell<Option<Vec<LegRangeCut>>> =
         const { RefCell::new(None) };
 }
@@ -840,6 +849,34 @@ impl Drop for MirrorScatterRangeScopeGuard {
 
 fn current_mirror_scatter_cuts() -> Option<Vec<LegRangeCut>> {
     MIRROR_SCATTER_RANGE_SCOPE.with(|cell| cell.borrow().clone())
+}
+
+struct ForwardedOriginRegionGuard {
+    previous: Option<String>,
+}
+
+impl ForwardedOriginRegionGuard {
+    fn enter(origin_region: Option<String>) -> Self {
+        let normalized = origin_region.and_then(|raw| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        let previous = FORWARDED_ORIGIN_REGION.with(|cell| cell.replace(normalized));
+        Self { previous }
+    }
+}
+
+impl Drop for ForwardedOriginRegionGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        FORWARDED_ORIGIN_REGION.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+fn current_forwarded_origin_region() -> Option<String> {
+    FORWARDED_ORIGIN_REGION.with(|cell| cell.borrow().clone())
 }
 
 struct OwnerPrunedScatterRangeScopeGuard {
@@ -998,6 +1035,7 @@ impl IndexedWatermarkProvider for RuntimeIndexStoreProvider {
             .index_store_ref()
             .collection_indexed_lsn(collection)
     }
+
     fn collection_indexed_notify(&self, collection: &str) -> Arc<tokio::sync::Notify> {
         self.runtime
             .index_store_ref()
@@ -1147,6 +1185,7 @@ fn merge_vector_search_results(
     let mut columns: Vec<String> = Vec::new();
     let mut by_entity_id: HashMap<u64, UnifiedRecord> = HashMap::new();
     let mut unkeyed_records: Vec<UnifiedRecord> = Vec::new();
+
     for leg in legs {
         add_columns(&mut columns, leg.result.columns);
         for rec in leg.result.records {
@@ -1166,14 +1205,17 @@ fn merge_vector_search_results(
             }
         }
     }
+
     let mut records: Vec<UnifiedRecord> =
         by_entity_id.into_values().chain(unkeyed_records).collect();
     records.sort_by(compare_vector_ranked_records);
     records.truncate(k.max(1));
+
     let mut unified = UnifiedResult::with_columns(columns);
     for rec in records {
         unified.push(rec);
     }
+
     RuntimeQueryResult {
         query: sql.to_string(),
         mode: QueryMode::Sql,
@@ -1320,6 +1362,7 @@ impl ClusterRangeWriteScopeGuard {
         let prev = CLUSTER_RANGE_WRITE_SCOPE.with(|cell| cell.borrow_mut().replace(scope));
         Self { prev }
     }
+
     fn take_matched_ids(&mut self) -> HashSet<u64> {
         CLUSTER_RANGE_WRITE_SCOPE.with(|cell| {
             cell.borrow_mut()
@@ -1465,6 +1508,7 @@ impl ClusterPeerInfo {
             failure_domains: BTreeMap::new(),
         }
     }
+
     pub fn witness(node_id: impl Into<String>, grpc_addr: impl Into<String>) -> Self {
         Self {
             node_id: node_id.into(),
@@ -1475,18 +1519,23 @@ impl ClusterPeerInfo {
             failure_domains: BTreeMap::new(),
         }
     }
+
     pub fn with_failure_domains(mut self, failure_domains: BTreeMap<String, String>) -> Self {
         self.failure_domains = failure_domains;
         self
     }
+
     pub fn region(&self) -> Option<&str> {
         self.failure_domains
             .get(crate::cluster::failure_domain::FAILURE_DOMAIN_KEY_REGION)
-            .map(String::as_str)
+            .map(|region| region.trim())
+            .filter(|region| !region.is_empty())
     }
+
     pub fn identity(&self) -> NodeIdentity {
         node_identity_for_id(&self.node_id)
     }
+
     pub fn to_supervisor_peer(&self) -> SupervisorPeer {
         if self.is_witness {
             SupervisorPeer::witness(&self.node_id, &self.grpc_addr)
@@ -1494,6 +1543,7 @@ impl ClusterPeerInfo {
             SupervisorPeer::data(&self.node_id, &self.grpc_addr)
         }
     }
+
     pub fn preferred_client_addr(&self) -> String {
         if !self.http_addr.is_empty() {
             self.http_addr.clone()
@@ -1529,6 +1579,7 @@ impl ClusterConfig {
     fn repair_after_ms(&self) -> u64 {
         self.repair_after_ms.unwrap_or(self.failover_unreachable_ms)
     }
+
     pub fn new(
         cluster_id: impl Into<String>,
         node_id: impl Into<String>,
@@ -1556,26 +1607,32 @@ impl ClusterConfig {
             regional_failover: crate::cluster::regional_failover::RegionalFailoverConfig::default(),
         }
     }
+
     pub fn with_replication_factor(mut self, rf: usize) -> Self {
         self.replication_factor = rf.max(1);
         self
     }
+
     pub fn with_ranges_per_collection(mut self, count: usize) -> Self {
         self.ranges_per_collection = count;
         self
     }
+
     pub fn with_routing_policy(mut self, policy: RoutingPolicy) -> Self {
         self.routing_policy = policy;
         self
     }
+
     pub fn with_default_commit_policy(mut self, policy: CommitPolicy) -> Self {
         self.default_commit_policy = policy;
         self
     }
+
     pub fn with_failover_unreachable_ms(mut self, ms: u64) -> Self {
         self.failover_unreachable_ms = ms.max(120);
         self
     }
+
     pub fn with_spread_key(
         mut self,
         spread_key: crate::cluster::failure_domain::SpreadLevel,
@@ -1583,10 +1640,12 @@ impl ClusterConfig {
         self.spread_key = Some(spread_key);
         self
     }
+
     pub fn with_allow_single_node_dev(mut self, allow: bool) -> Self {
         self.allow_single_node_dev = allow;
         self
     }
+
     pub fn with_failure_domains(
         mut self,
         domains: BTreeMap<String, crate::cluster::failure_domain::FailureDomainMap>,
@@ -1599,6 +1658,7 @@ impl ClusterConfig {
         self.failure_domains = domains;
         self
     }
+
     pub fn with_regional_failover(
         mut self,
         regional_failover: crate::cluster::regional_failover::RegionalFailoverConfig,
@@ -1606,10 +1666,12 @@ impl ClusterConfig {
         self.regional_failover = regional_failover;
         self
     }
+
     pub fn validate_layout(&self, voters: Option<&BTreeSet<String>>) -> Result<(), String> {
         use crate::cluster::failure_domain::{
             validate_cluster_layout, FailureDomainMap, LayoutConstraint, MemberLayoutView,
         };
+
         let mut views = Vec::with_capacity(self.peers.len());
         for peer in &self.peers {
             let failure_domains = if let Some(fd) = self.failure_domains.get(&peer.node_id) {
@@ -1642,6 +1704,7 @@ impl ClusterConfig {
         };
         validate_cluster_layout(&views, &constraint).map_err(|err| err.to_string())
     }
+
     pub fn from_env(
         default_node_id: &str,
         default_grpc_addr: &str,
@@ -1657,9 +1720,11 @@ impl ClusterConfig {
         let sup_peers_raw = std::env::var("REDDB_SUPERVISOR_PEERS")
             .ok()
             .filter(|v| !v.trim().is_empty());
+
         if !topology_cluster && peers_raw.is_none() {
             return Ok(None);
         }
+
         let node_id = std::env::var("REDDB_NODE_ID")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -1680,6 +1745,7 @@ impl ClusterConfig {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| default_redwire_addr.to_string());
+
         let mut peers = if let Some(raw) = peers_raw {
             parse_cluster_peers(&raw)?
         } else if let Some(raw) = sup_peers_raw {
@@ -1715,6 +1781,7 @@ impl ClusterConfig {
         } else {
             peers.push(self_info);
         }
+
         let mut cfg = Self::new(
             cluster_id,
             node_id,
@@ -1723,6 +1790,7 @@ impl ClusterConfig {
             redwire_addr,
             peers,
         );
+
         if let Ok(raw) = std::env::var("REDDB_CLUSTER_REPLICATION_FACTOR") {
             if let Ok(rf) = raw.trim().parse::<usize>() {
                 cfg.replication_factor = rf.max(1);
@@ -1787,6 +1855,7 @@ impl ClusterConfig {
         }
         Ok(Some(cfg))
     }
+
     pub fn data_peers_sorted(&self) -> Vec<ClusterPeerInfo> {
         let mut out: Vec<_> = self
             .peers
@@ -1798,6 +1867,7 @@ impl ClusterConfig {
         out.dedup_by(|a, b| a.node_id == b.node_id);
         out
     }
+
     pub fn entity_id_node_tag(&self) -> u16 {
         let sorted = self.data_peers_sorted();
         if let Some(pos) = sorted.iter().position(|p| p.node_id == self.node_id) {
@@ -1964,9 +2034,11 @@ impl WireRangeOwnership {
             catalog_version: range.version().value(),
         }
     }
+
     pub fn to_range_ownership(&self) -> Result<RangeOwnership, String> {
         self.to_range_ownership_with_metadata(None, None, None)
     }
+
     pub(crate) fn to_range_ownership_with_metadata(
         &self,
         explicit_bounds: Option<RangeBounds>,
@@ -2294,9 +2366,11 @@ impl RangeMirrorState {
             || (self.last_epoch == start.previous
                 && self.applier.last_applied_lsn() < start.first_lsn)
     }
+
     fn remember_applied(&mut self, records: Vec<ChangeRecord>, req: &ClusterRangeBatchRequest) {
         self.remember_applied_for(records, &req.collection, req.range_id, req.ownership_epoch);
     }
+
     fn remember_applied_for(
         &mut self,
         records: Vec<ChangeRecord>,
@@ -2331,6 +2405,7 @@ impl RangeMirrorState {
             self.applied_tail.push_back(rec);
         }
     }
+
     fn record_owner_batch(
         &mut self,
         term: u64,
@@ -2365,6 +2440,7 @@ impl RangeMirrorState {
         self.last_term = term;
         tail
     }
+
     fn new() -> Self {
         Self {
             applier: LogicalChangeApplier::new(0),
@@ -2463,6 +2539,7 @@ async fn wait_for_mirror_acks(
     mut on_failure: impl FnMut(String),
 ) -> (usize, Option<String>) {
     use std::task::Poll;
+
     let mut acks = 0;
     let mut fence = None;
     let mut uncertain = false;
@@ -2597,10 +2674,12 @@ impl MirrorFrameEncoder {
     fn has_retained_state(&self) -> bool {
         self.zstd.is_some() || self.raw_scratch.capacity() > 0
     }
+
     fn release_idle_buffers(&mut self) {
         self.zstd = None;
         self.raw_scratch = Vec::new();
     }
+
     fn encode_batch(
         &mut self,
         record_count: u32,
@@ -2631,6 +2710,7 @@ impl MirrorFrameEncoder {
                 DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
             );
         }
+
         let input: &[u8] = if fragments.len() == 1 {
             metrics
                 .single_frag_borrowed_total
@@ -2646,6 +2726,7 @@ impl MirrorFrameEncoder {
             }
             self.raw_scratch.as_slice()
         };
+
         if self.zstd.is_none() {
             if let Ok(compressor) = zstd::bulk::Compressor::new(1) {
                 self.zstd = Some(compressor);
@@ -2658,6 +2739,7 @@ impl MirrorFrameEncoder {
                 .zstd_ctx_reused_total
                 .fetch_add(1, Ordering::Relaxed);
         }
+
         let compressed = self.zstd.as_mut().and_then(|c| c.compress(input).ok());
         let out = match compressed {
             Some(ref z) if z.len() + 4 < raw_len - (raw_len / 7) => {
@@ -2695,6 +2777,7 @@ impl MirrorFrameEncoder {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
+
         out
     }
 }
@@ -2852,6 +2935,7 @@ impl MirrorFrameShareCache {
             metrics: MirrorFrameMetrics::default(),
         }
     }
+
     fn clear(&self) {
         let mut inner = self.inner.lock();
         for slot in inner.slots.iter_mut() {
@@ -2859,9 +2943,11 @@ impl MirrorFrameShareCache {
         }
         inner.total_accounted_bytes = 0;
     }
+
     fn metrics_snapshot(&self) -> MirrorFrameMetricsSnapshot {
         self.metrics.snapshot()
     }
+
     fn evict_for_budget(
         inner: &mut MirrorFrameShareCacheInner,
         needed_bytes: usize,
@@ -2907,6 +2993,7 @@ impl MirrorFrameShareCache {
             }
         }
     }
+
     fn probe_or_claim<'a>(
         &'a self,
         key: &MirrorFrameShareKey<'_>,
@@ -2923,6 +3010,7 @@ impl MirrorFrameShareCache {
         let base = bucket * MIRROR_SHARE_WAYS;
         let mut inner = self.inner.lock();
         let mut divergent_same_range = false;
+
         for idx in base..base + MIRROR_SHARE_WAYS {
             if let Some(entry) = inner.slots[idx].as_mut() {
                 if entry.key_hash == key_hash && entry.matches(key) {
@@ -2971,6 +3059,7 @@ impl MirrorFrameShareCache {
                 }
             }
         }
+
         self.metrics
             .share_misses_total
             .fetch_add(1, Ordering::Relaxed);
@@ -2980,6 +3069,7 @@ impl MirrorFrameShareCache {
                 .fetch_add(1, Ordering::Relaxed);
         }
         Self::evict_for_budget(&mut inner, raw_len, None, &self.metrics);
+
         let mut target_idx = None;
         let mut oldest_ready = (usize::MAX, u64::MAX);
         let mut oldest_any = (base, u64::MAX);
@@ -3020,6 +3110,7 @@ impl MirrorFrameShareCache {
                 evict_idx
             }
         };
+
         inner.next_seq = inner.next_seq.wrapping_add(1);
         let claim_seq = inner.next_seq;
         let (tx, _rx) = tokio::sync::watch::channel(None);
@@ -3042,6 +3133,7 @@ impl MirrorFrameShareCache {
                 claimed_waiters: 0,
             },
         });
+
         ShareProbe::Claimed(MirrorShareClaim {
             cache: self,
             slot_idx: target_idx,
@@ -3049,6 +3141,7 @@ impl MirrorFrameShareCache {
             completed: false,
         })
     }
+
     fn complete_claim(&self, slot_idx: usize, claim_seq: u64, encoded: &[u8]) {
         let mut inner = self.inner.lock();
         let Some(entry) = inner.slots[slot_idx].as_ref() else {
@@ -3063,6 +3156,7 @@ impl MirrorFrameShareCache {
         inner.total_accounted_bytes = inner
             .total_accounted_bytes
             .saturating_sub(entry.accounted_bytes);
+
         let SharedMirrorFrameState::InFlight {
             tx,
             claimed_waiters,
@@ -3070,13 +3164,16 @@ impl MirrorFrameShareCache {
         else {
             return;
         };
+
         if claimed_waiters > 0 {
             let _ = tx.send(Some(Arc::new(encoded.to_vec())));
         }
+
         let leftover = entry.expected_consumers.saturating_sub(claimed_waiters);
         if leftover == 0 {
             return;
         }
+
         let new_accounted = entry.raw_len.saturating_add(encoded.len());
         if new_accounted > MIRROR_SHARE_CACHE_MAX_BYTES {
             return;
@@ -3090,6 +3187,7 @@ impl MirrorFrameShareCache {
         inner.total_accounted_bytes = inner.total_accounted_bytes.saturating_add(new_accounted);
         inner.slots[slot_idx] = Some(entry);
     }
+
     fn abort_claim(&self, slot_idx: usize, claim_seq: u64) {
         let mut inner = self.inner.lock();
         let matches = inner.slots[slot_idx]
@@ -3248,9 +3346,11 @@ impl SnapshotApplyGate {
             limit: AtomicUsize::new(limit.max(1)),
         }
     }
+
     fn active_count(&self) -> usize {
         self.active_count.load(Ordering::Acquire)
     }
+
     fn set_limit(&self, limit: usize) {
         let clamped = limit.max(1);
         let prev = self.limit.swap(clamped, Ordering::AcqRel);
@@ -3259,9 +3359,11 @@ impl SnapshotApplyGate {
             self.cv.notify_all();
         }
     }
+
     fn current_limit(&self) -> usize {
         self.limit.load(Ordering::Acquire)
     }
+
     fn acquire(
         &self,
         timeout: Duration,
@@ -3283,6 +3385,7 @@ impl SnapshotApplyGate {
         self.active_count.store(*active, Ordering::Release);
         Some(SnapshotApplyGuard { gate: self })
     }
+
     fn wake_all(&self) {
         let _guard = self.active.lock();
         self.cv.notify_all();
@@ -3400,6 +3503,8 @@ pub struct LiveClusterCoordinator {
     auto_sealed_archives_total: AtomicU64,
     auto_splits_total: AtomicU64,
     read_coalescer: read_coalescer::SingleFlightReadCoalescer,
+    placement_telemetry: Arc<placement_advice_live::LivePlacementTelemetryHub>,
+    last_synced_peer_rtt: Mutex<HashMap<String, (Instant, u64)>>,
     booted_at: Instant,
     #[cfg(test)]
     sim_hook: Mutex<Option<Arc<deterministic_sim::CoordinatorSimHook>>>,
@@ -3454,6 +3559,7 @@ impl LiveClusterCoordinator {
                 })
             }
         };
+
         let regional_failover_cfg = config.regional_failover;
         let coord = Arc::new(Self {
             config,
@@ -3549,6 +3655,10 @@ impl LiveClusterCoordinator {
             auto_sealed_archives_total: AtomicU64::new(0),
             auto_splits_total: AtomicU64::new(0),
             read_coalescer: read_coalescer::SingleFlightReadCoalescer::new(),
+            placement_telemetry: Arc::new(placement_advice_live::LivePlacementTelemetryHub::new(
+                now_epoch_ms(),
+            )),
+            last_synced_peer_rtt: Mutex::new(HashMap::new()),
             booted_at: Instant::now(),
             #[cfg(test)]
             sim_hook: Mutex::new(None),
@@ -3556,6 +3666,7 @@ impl LiveClusterCoordinator {
         supervisor.attach_cluster_coordinator(&coord);
         coord
     }
+
     #[cfg(test)]
     pub(crate) fn install_sim_hook(
         &self,
@@ -3563,6 +3674,7 @@ impl LiveClusterCoordinator {
     ) {
         *self.sim_hook.lock() = hook;
     }
+
     #[cfg(test)]
     pub(crate) fn sim_arrive(
         &self,
@@ -3574,6 +3686,7 @@ impl LiveClusterCoordinator {
             None => deterministic_sim::Decision::Continue,
         }
     }
+
     pub fn readiness_snapshot(&self) -> ClusterReadinessSnapshot {
         let (catalog_version, owned_ranges, mirror_ranges) = {
             let catalog = self.catalog.read();
@@ -3605,17 +3718,21 @@ impl LiveClusterCoordinator {
             start_copies_done: self.start_copies_done(),
         }
     }
+
     pub fn singleflight_read_metrics(&self) -> (u64, u64) {
         self.read_coalescer.metrics()
     }
+
     pub fn singleflight_read_telemetry(&self) -> ReadCoalescerTelemetry {
         self.read_coalescer.telemetry()
     }
+
     #[cfg(test)]
     pub(crate) fn set_local_read_coalescing_for_test(&self, enabled: bool) {
         self.read_coalescer
             .set_local_coalescing_override(Some(enabled));
     }
+
     pub fn attach_runtime(
         self: &Arc<Self>,
         runtime: RedDBRuntime,
@@ -3675,36 +3792,45 @@ impl LiveClusterCoordinator {
         runtime.attach_cluster_coordinator(Arc::clone(self));
         Ok(())
     }
+
     pub fn config(&self) -> &ClusterConfig {
         &self.config
     }
+
     pub fn cluster_id(&self) -> &ClusterId {
         &self.cluster_id
     }
+
     pub fn node_id(&self) -> &str {
         &self.config.node_id
     }
+
     pub fn local_identity(&self) -> &NodeIdentity {
         &self.local_identity
     }
+
     pub fn supervisor(&self) -> &Arc<SupervisorNode> {
         &self.supervisor
     }
+
     pub fn strict_writes(
         &self,
     ) -> &crate::cluster::live_coordinator::strict_write::StrictWriteRegistry {
         &self.strict_writes
     }
+
     pub fn op_dedup(
         &self,
     ) -> &crate::cluster::live_coordinator::strict_write::LiveOpDedupCoordinator {
         &self.op_dedup
     }
+
     pub fn single_range_txns(
         &self,
     ) -> &crate::cluster::live_coordinator::single_range_txn::SingleRangeTxnRegistry {
         &self.single_range_txns
     }
+
     pub fn configure_strict_range(
         &self,
         collection: &str,
@@ -3714,6 +3840,7 @@ impl LiveClusterCoordinator {
         self.strict_writes
             .configure_range(collection, range_id, cfg)
     }
+
     pub fn configure_colocated_collections(
         &self,
         database: &str,
@@ -3727,6 +3854,7 @@ impl LiveClusterCoordinator {
         };
         self.configure_collection_colocation(effective_db, collection, target_collection)
     }
+
     pub fn execute_manual_strict_recovery(
         &self,
         req: crate::cluster::live_coordinator::strict_recovery::StrictRecoveryRequest,
@@ -3736,6 +3864,7 @@ impl LiveClusterCoordinator {
     > {
         strict_recovery::execute_manual_strict_recovery_impl(self, req)
     }
+
     pub(super) fn retarget_strict_config_owner(
         &self,
         collection: &str,
@@ -3776,12 +3905,14 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     fn reroot_strict_spec_to_owner(
         &self,
         spec: &crate::cluster::strict_durability::StrictQuorumSpec,
         new_owner_id: &str,
     ) -> Option<crate::cluster::strict_durability::StrictQuorumSpec> {
         use crate::cluster::strict_durability::{StrictQuorumError, StrictQuorumSpec};
+
         let mut all_members: BTreeMap<String, ReplicaDescriptor> = BTreeMap::new();
         all_members.insert(
             spec.owner_id.clone(),
@@ -3800,6 +3931,7 @@ impl LiveClusterCoordinator {
                 .entry(replica.node_id.clone())
                 .or_insert_with(|| replica.clone());
         }
+
         let new_owner_region = self
             .failure_domains
             .read()
@@ -3807,7 +3939,9 @@ impl LiveClusterCoordinator {
             .map(str::to_owned)
             .or_else(|| all_members.get(new_owner_id).map(|m| m.region.clone()))
             .filter(|r| !r.trim().is_empty())?;
+
         all_members.remove(new_owner_id);
+
         let mut local_replicas = Vec::new();
         let mut remote_replicas = Vec::new();
         for (_, desc) in all_members {
@@ -3817,6 +3951,7 @@ impl LiveClusterCoordinator {
                 remote_replicas.push(desc);
             }
         }
+
         let eligible_local_count = 1usize
             + local_replicas
                 .iter()
@@ -3835,6 +3970,7 @@ impl LiveClusterCoordinator {
         if eligible_remote_count == 0 || eligible_remote_region_count == 0 {
             return None;
         }
+
         let mut candidate = StrictQuorumSpec {
             owner_id: new_owner_id.to_owned(),
             owner_region: new_owner_region,
@@ -3861,6 +3997,7 @@ impl LiveClusterCoordinator {
             Err(_) => None,
         }
     }
+
     pub(super) fn local_durability_class(&self) -> ReplicaDurabilityClass {
         if !self.supervisor.boots_data_plane()
             || self
@@ -3892,6 +4029,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     fn replica_region_for(
         &self,
         node_id: &str,
@@ -3927,6 +4065,7 @@ impl LiveClusterCoordinator {
         }
         String::new()
     }
+
     fn node_id_for_grpc_addr(&self, addr: &str) -> Option<String> {
         let peers = self.peers.read();
         peers
@@ -3934,6 +4073,7 @@ impl LiveClusterCoordinator {
             .find(|peer| same_grpc_endpoint(&peer.grpc_addr, addr))
             .map(|peer| peer.node_id.clone())
     }
+
     fn extend_strict_replica_addrs(
         &self,
         strict_cfg: &strict_write::StrictRangeWriteConfig,
@@ -3981,6 +4121,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     fn local_range_committed_lsn(&self, collection: &str, range_id: u64) -> u64 {
         self.range_committed_lsns
             .read()
@@ -3988,6 +4129,7 @@ impl LiveClusterCoordinator {
             .copied()
             .unwrap_or(0)
     }
+
     fn record_local_range_committed_lsn(
         &self,
         collection: &str,
@@ -4003,6 +4145,7 @@ impl LiveClusterCoordinator {
             *entry = committed_lsn;
         }
     }
+
     fn allocate_remote_txn_conn_id(&self) -> u64 {
         let digest = blake3::hash(self.config.node_id.as_bytes());
         let bytes = digest.as_bytes();
@@ -4013,6 +4156,7 @@ impl LiveClusterCoordinator {
             & 0x0000_7FFF_FFFF_FFFF;
         (1u64 << 63) | (node_tag << 47) | seq.max(1)
     }
+
     async fn wait_for_mirror_acks_detailed(
         &self,
         mut waiters: Vec<tokio::sync::oneshot::Receiver<MirrorAckOutcome>>,
@@ -4026,11 +4170,13 @@ impl LiveClusterCoordinator {
         Option<RedDBResult<strict_write::StrictAckVerdict>>,
     ) {
         use std::task::Poll;
+
         let mut acks = 0usize;
         let mut fence: Option<String> = None;
         let mut uncertain = false;
         let mut acked_peers: Vec<ReplicaDescriptor> = Vec::with_capacity(waiters.len());
         let mut strict_verdict: Option<RedDBResult<strict_write::StrictAckVerdict>> = None;
+
         if let Some(ref ctx) = strict_ctx {
             if waiters.is_empty() {
                 let verdict = self.strict_writes.evaluate_write_acks(
@@ -4042,6 +4188,7 @@ impl LiveClusterCoordinator {
                 return (0, None, Some(verdict));
             }
         }
+
         let replies = std::future::poll_fn(|cx| {
             let mut strict_done = false;
             waiters.retain_mut(|rx| {
@@ -4146,9 +4293,11 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     pub fn range_watermarks(&self) -> &Arc<LocalRangeWatermarkTracker> {
         &self.causal_range_watermarks
     }
+
     fn node_region_label(&self, node_id: &str) -> String {
         self.failure_domains
             .read()
@@ -4157,6 +4306,7 @@ impl LiveClusterCoordinator {
             .map(str::to_owned)
             .unwrap_or_else(|| node_id.to_owned())
     }
+
     fn record_stale_read_freshness(&self, node_id: &str, applied_lsn: u64, lag_ms: u64) {
         let catalog_version = self.catalog.read().topology_snapshot().version().value();
         let region = self.node_region_label(node_id);
@@ -4175,6 +4325,7 @@ impl LiveClusterCoordinator {
             regions,
         });
     }
+
     fn gate_local_causal_read(
         &self,
         collection: &str,
@@ -4258,23 +4409,28 @@ impl LiveClusterCoordinator {
         }
         Ok(LocalCausalGateOutcome::ProceedFresh)
     }
+
     pub fn set_routing_policy(&self, policy: RoutingPolicy) {
         *self.routing_policy.write() = policy;
     }
+
     pub fn routing_policy(&self) -> RoutingPolicy {
         *self.routing_policy.read()
     }
+
     pub fn regional_failover_config(
         &self,
     ) -> crate::cluster::regional_failover::RegionalFailoverConfig {
         *self.regional_failover_cfg.read()
     }
+
     pub fn set_regional_failover_config(
         &self,
         cfg: crate::cluster::regional_failover::RegionalFailoverConfig,
     ) {
         *self.regional_failover_cfg.write() = cfg;
     }
+
     pub fn configure_regional_strict_range(
         &self,
         collection: &str,
@@ -4285,6 +4441,7 @@ impl LiveClusterCoordinator {
             .write()
             .insert((collection.to_string(), range_id), spec);
     }
+
     pub fn regional_strict_spec(
         &self,
         collection: &str,
@@ -4295,6 +4452,7 @@ impl LiveClusterCoordinator {
             .get(&(collection.to_string(), range_id))
             .cloned()
     }
+
     pub fn regional_halt_reason(
         &self,
         collection: &str,
@@ -4305,6 +4463,7 @@ impl LiveClusterCoordinator {
             .get(&(collection.to_string(), range_id))
             .cloned()
     }
+
     pub fn clear_regional_halt(
         &self,
         collection: &str,
@@ -4314,10 +4473,12 @@ impl LiveClusterCoordinator {
             .write()
             .remove(&(collection.to_string(), range_id))
     }
+
     pub fn check_regional_strict_write_capacity(&self) {
         use crate::cluster::regional_failover::{
             StrictWriteHaltReason, MIN_SURVIVING_STRICT_DATA_REGIONS,
         };
+
         if !self
             .regional_failover_cfg
             .read()
@@ -4340,6 +4501,7 @@ impl LiveClusterCoordinator {
         let live_peers = self
             .supervisor
             .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
+
         for ((collection, range_id), spec) in entries {
             let required_data_regions = 1usize
                 .saturating_add(spec.remote_write_regions_min)
@@ -4380,15 +4542,167 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     pub fn catalog_snapshot(&self) -> ShardOwnershipCatalog {
         self.catalog.read().clone()
     }
+
     pub fn is_member_draining(&self, node_id: &str) -> bool {
         self.draining_peers.read().contains(node_id)
     }
+
     pub fn draining_peer_ids(&self) -> BTreeSet<String> {
         self.draining_peers.read().clone()
     }
+
+    pub fn placement_telemetry(&self) -> &Arc<placement_advice_live::LivePlacementTelemetryHub> {
+        &self.placement_telemetry
+    }
+
+    fn resolve_member_region(&self, node_id: &str) -> Option<String> {
+        let normalized = node_id.strip_prefix("CN=").unwrap_or(node_id).trim();
+        if normalized.is_empty() {
+            return None;
+        }
+        if let Some(region) = self.failure_domains.read().domain_value(
+            normalized,
+            crate::cluster::failure_domain::FAILURE_DOMAIN_KEY_REGION,
+        ) {
+            let trimmed = region.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        if let Some(region) = self
+            .peers
+            .read()
+            .get(normalized)
+            .and_then(ClusterPeerInfo::region)
+        {
+            return Some(region.to_owned());
+        }
+        self.config
+            .peers
+            .iter()
+            .find(|peer| peer.node_id == normalized)
+            .and_then(ClusterPeerInfo::region)
+            .map(str::to_owned)
+    }
+
+    fn local_origin_region(&self) -> String {
+        self.resolve_member_region(&self.config.node_id)
+            .unwrap_or_else(|| "default".to_owned())
+    }
+
+    fn effective_origin_region(&self) -> String {
+        current_forwarded_origin_region().unwrap_or_else(|| self.local_origin_region())
+    }
+
+    fn record_scatter_fresh_reads(&self, collection: &str, cuts: &[LegRangeCut]) {
+        if cuts.is_empty() {
+            return;
+        }
+        let origin_region = self.effective_origin_region();
+        let now_ms = now_epoch_ms();
+        for cut in cuts {
+            self.placement_telemetry.record_range_fresh_read(
+                collection,
+                cut.range_id,
+                &origin_region,
+                1,
+                now_ms,
+            );
+        }
+    }
+
+    pub fn sync_passive_rtt_from_supervisor(&self, now_ms: u64) {
+        let Some(local_region) = self.resolve_member_region(&self.config.node_id) else {
+            return;
+        };
+        let samples = self.supervisor.peer_rtt_snapshot();
+        if samples.is_empty() {
+            return;
+        }
+        let now_instant = Instant::now();
+        let mut last_synced = self.last_synced_peer_rtt.lock();
+        for (peer_id, rtt_ms, observed_at) in samples {
+            if !rtt_ms.is_finite() || rtt_ms < 0.0 {
+                continue;
+            }
+            let rtt_bits = rtt_ms.to_bits();
+            if last_synced
+                .get(&peer_id)
+                .is_some_and(|&(prev_at, prev_bits)| {
+                    prev_at == observed_at && prev_bits == rtt_bits
+                })
+            {
+                continue;
+            }
+            let age_ms = u64::try_from(
+                now_instant
+                    .saturating_duration_since(observed_at)
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
+            if age_ms > crate::cluster::demand_telemetry::DEFAULT_RTT_SAMPLE_MAX_AGE_MS {
+                continue;
+            }
+            let Some(peer_region) = self.resolve_member_region(&peer_id) else {
+                continue;
+            };
+            let sample_ts_ms = now_ms.saturating_sub(age_ms);
+            self.placement_telemetry.record_passive_peer_rtt(
+                &local_region,
+                &peer_region,
+                rtt_ms,
+                sample_ts_ms,
+                true,
+            );
+            last_synced.insert(peer_id, (observed_at, rtt_bits));
+        }
+    }
+
+    pub fn build_placement_advice_json(
+        &self,
+        collection_filter: Option<&str>,
+        now_ms: u64,
+    ) -> serde_json::Value {
+        self.sync_from_supervisor_log();
+        self.sync_passive_rtt_from_supervisor(now_ms);
+        let catalog = self.catalog_snapshot();
+        let peers = self.peers.read().clone();
+        let draining_peers = self.draining_peers.read().clone();
+        let failure_domains = self.failure_domains.read().clone();
+        let ranges = placement_advice_live::build_range_placement_states(
+            &catalog,
+            &peers,
+            &failure_domains,
+            None,
+            "default",
+        );
+        let members = placement_advice_live::build_region_capacity_views(
+            &peers,
+            &draining_peers,
+            &failure_domains,
+            None,
+        );
+        let payload = self.placement_telemetry.build_advice_json(
+            now_ms,
+            collection_filter,
+            &ranges,
+            &members,
+            None,
+        );
+        assert_eq!(
+            payload
+                .get("auto_apply")
+                .and_then(serde_json::Value::as_bool),
+            Some(false),
+            "invariant: coordinator placement advice must keep auto_apply == false"
+        );
+        payload
+    }
+
     fn remove_failure_domain(&self, node_id: &str) {
         let normalized = node_id.strip_prefix("CN=").unwrap_or(node_id);
         let remaining_peers: Vec<ClusterPeerInfo> = self
@@ -4424,14 +4738,17 @@ impl LiveClusterCoordinator {
         }
         *domains = FailureDomains::from_map(rebuilt);
     }
+
     pub fn placement_policies(
         &self,
     ) -> &RwLock<crate::cluster::placement_policy::PlacementPolicyStore> {
         &self.placement_policies
     }
+
     pub fn partition_catalog(&self) -> &RwLock<crate::cluster::partitioning::PartitionCatalog> {
         &self.partition_catalog
     }
+
     pub fn configure_database_placement_policy(
         &self,
         database: &str,
@@ -4443,6 +4760,7 @@ impl LiveClusterCoordinator {
             .map(|_| ())
             .map_err(|err| RedDBError::InvalidOperation(err.to_string()))
     }
+
     pub fn configure_collection_placement_policy(
         &self,
         database: &str,
@@ -4455,6 +4773,7 @@ impl LiveClusterCoordinator {
             .map(|_| ())
             .map_err(|err| RedDBError::InvalidOperation(err.to_string()))
     }
+
     pub fn configure_partition_placement_policy(
         &self,
         database: &str,
@@ -4468,6 +4787,7 @@ impl LiveClusterCoordinator {
             .map(|_| ())
             .map_err(|err| RedDBError::InvalidOperation(err.to_string()))
     }
+
     pub fn configure_collection_colocation(
         &self,
         database: &str,
@@ -4479,6 +4799,7 @@ impl LiveClusterCoordinator {
             .set_colocate_with(database, collection, target_collection)
             .map_err(|err| RedDBError::InvalidOperation(err.to_string()))
     }
+
     pub fn register_collection_partition_scheme(
         &self,
         collection: &str,
@@ -4512,8 +4833,10 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
+
     pub fn member_layout_views(&self) -> Vec<crate::cluster::failure_domain::MemberLayoutView> {
         use crate::cluster::failure_domain::{FailureDomainMap, MemberLayoutView};
+
         let peers = self.peers.read();
         let draining = self.draining_peers.read();
         let domains = self.failure_domains.read();
@@ -4537,6 +4860,7 @@ impl LiveClusterCoordinator {
             })
             .collect()
     }
+
     fn live_member_layout_views(&self) -> Vec<crate::cluster::failure_domain::MemberLayoutView> {
         let mut views = self.member_layout_views();
         let max_age = Duration::from_millis(self.config.failover_unreachable_ms.max(1));
@@ -4561,10 +4885,12 @@ impl LiveClusterCoordinator {
         }
         views
     }
+
     pub fn known_ddl_collections(&self) -> Vec<String> {
         self.sync_from_supervisor_log();
         self.known_ddl_sqls.read().keys().cloned().collect()
     }
+
     fn replay_missing_persisted_ddls(&self, runtime: &RedDBRuntime) {
         let ddls: Vec<(String, String)> = self
             .known_ddl_sqls
@@ -4608,21 +4934,25 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     fn no_room_for_copy(&self) -> Option<String> {
         let runtime = self.runtime_ref().ok()?;
         let answer = runtime.check_room_for_copy();
         answer.err().map(|error| error.to_string())
     }
+
     fn track_write(&self) -> ClusterWrite<'_> {
         self.active_writes.fetch_add(1, Ordering::Relaxed);
         ClusterWrite(&self.active_writes)
     }
+
     pub(crate) fn snapshot_install_active(&self) -> bool {
         if self.snapshot_apply_gate.active_count() > 0 {
             return true;
         }
         self.has_active_incomplete_snapshot_installs()
     }
+
     pub(crate) fn catalog_has_degraded_ranges(&self) -> bool {
         let Some(peers) = self.peers.try_read() else {
             return true;
@@ -4645,6 +4975,7 @@ impl LiveClusterCoordinator {
         });
         degraded
     }
+
     pub(crate) fn checkpoint_recovery_pending(&self) -> bool {
         if self.snapshot_install_active() || self.catalog_has_degraded_ranges() {
             return true;
@@ -4669,6 +5000,7 @@ impl LiveClusterCoordinator {
             })
         })
     }
+
     pub(crate) fn checkpoint_quiet_period(&self) -> Option<Duration> {
         if self.active_writes.load(Ordering::Relaxed) != 0
             || !self.supervisor.has_valid_cluster_lease()
@@ -4678,6 +5010,7 @@ impl LiveClusterCoordinator {
         }
         Some(Duration::from_millis(self.config.failover_unreachable_ms) + Duration::from_secs(1))
     }
+
     pub(crate) fn third_replica_rows(
         &self,
         collection: &str,
@@ -4723,6 +5056,7 @@ impl LiveClusterCoordinator {
             })
         }))
     }
+
     pub fn shard_column_for(&self, collection: &str) -> String {
         let column = self
             .shard_columns
@@ -4747,9 +5081,11 @@ impl LiveClusterCoordinator {
         }
         column
     }
+
     pub fn time_bucket_ns_for(&self, collection: &str) -> Option<u64> {
         self.hypertable_time_buckets.read().get(collection).copied()
     }
+
     pub fn local_node_owns_entity(
         &self,
         collection: &str,
@@ -4773,6 +5109,7 @@ impl LiveClusterCoordinator {
             .route_shard_key(&coll_id, &shard_key)
             .is_some_and(|range| range.owner() == &self.local_identity)
     }
+
     pub fn local_node_owns_collection_range(
         &self,
         collection: &str,
@@ -4793,37 +5130,48 @@ impl LiveClusterCoordinator {
             None => ranges.any(|range| range.owner() == &self.local_identity),
         }
     }
+
     pub fn peer_info(&self, node_id: &str) -> Option<ClusterPeerInfo> {
         self.peers.read().get(node_id).cloned()
     }
+
     pub fn forward_metrics(&self) -> crate::cluster::routing::ForwardMetricsSnapshot {
         self.forward_coordinator.metrics()
     }
+
     pub fn evicted_range_rows_total(&self) -> u64 {
         self.evicted_range_rows_total.load(Ordering::Relaxed)
     }
+
     pub fn healed_ranges_total(&self) -> u64 {
         self.healed_ranges_total.load(Ordering::Relaxed)
     }
+
     pub fn mirror_frame_metrics(&self) -> MirrorFrameMetricsSnapshot {
         self.mirror_frame_share_cache.metrics_snapshot()
     }
+
     pub fn distributed_agg_prune_metrics(&self) -> DistributedAggPruneMetricsSnapshot {
         self.distributed_agg_prune_metrics.snapshot()
     }
+
     pub fn document_direct_partial_agg_legs_total(&self) -> u64 {
         self.document_direct_partial_agg_legs_total
             .load(Ordering::Relaxed)
     }
+
     pub fn local_handled_total(&self) -> u64 {
         self.local_handled_requests_total.load(Ordering::Relaxed)
     }
+
     pub fn forwarded_requests_total(&self) -> u64 {
         self.forwarded_requests_total.load(Ordering::Relaxed)
     }
+
     pub fn cluster_bloom_shadow_mode(&self) -> ClusterBloomShadowMode {
         ClusterBloomShadowMode::from_u8(self.cluster_bloom_shadow_mode.load(Ordering::Acquire))
     }
+
     pub fn set_cluster_bloom_shadow_mode(&self, mode: ClusterBloomShadowMode) {
         let prev = ClusterBloomShadowMode::from_u8(
             self.cluster_bloom_shadow_mode
@@ -4838,13 +5186,16 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     pub fn cluster_bloom_shadow_metrics(&self) -> ClusterBloomShadowMetricsSnapshot {
         let enabled = self.cluster_bloom_shadow_mode() == ClusterBloomShadowMode::Shadow;
         self.cluster_bloom_shadow_metrics.snapshot(enabled)
     }
+
     pub fn render_cluster_bloom_shadow_prometheus(&self) -> String {
         self.cluster_bloom_shadow_metrics().render_prometheus()
     }
+
     fn invalidate_bloom_range(&self, collection: &str, range_id: u64) {
         let removed = self
             .cluster_bloom_cache
@@ -4856,6 +5207,7 @@ impl LiveClusterCoordinator {
                 .fetch_add(removed, Ordering::Relaxed);
         }
     }
+
     fn invalidate_bloom_collection(&self, collection: &str) {
         let removed = self
             .cluster_bloom_cache
@@ -4867,10 +5219,12 @@ impl LiveClusterCoordinator {
                 .fetch_add(removed, Ordering::Relaxed);
         }
     }
+
     pub(crate) fn clear_mirror_shippers(&self) {
         self.mirror_shippers.write().clear();
         self.mirror_frame_share_cache.clear();
     }
+
     pub(crate) fn wake_waits_of_stopped_node(&self) {
         self.catalog_applied.notify_waiters();
         self.snapshot_apply_gate.wake_all();
@@ -4880,6 +5234,7 @@ impl LiveClusterCoordinator {
             mirror.applied_cv.notify_all();
         }
     }
+
     fn wait_for_mirror(
         &self,
         mirror: &Arc<RangeMirror>,
@@ -4903,17 +5258,20 @@ impl LiveClusterCoordinator {
             MirrorWait::Woken
         }
     }
+
     fn stopped_batch_reply() -> ClusterRangeBatchReply {
         ClusterRangeBatchReply {
             error: "node stopped while the batch waited".into(),
             ..Default::default()
         }
     }
+
     fn runtime_ref(&self) -> RedDBResult<&RedDBRuntime> {
         self.runtime
             .get()
             .ok_or_else(|| RedDBError::Internal("cluster coordinator runtime not attached".into()))
     }
+
     fn block_on_cluster<F: Future>(&self, fut: F) -> RedDBResult<F::Output> {
         if let Ok(current) = tokio::runtime::Handle::try_current() {
             if matches!(
@@ -4929,6 +5287,7 @@ impl LiveClusterCoordinator {
         })?;
         Ok(handle.block_on(fut))
     }
+
     pub fn sync_from_supervisor_log(&self) {
         let latest_committed = self.supervisor.cached_control_plane_commit_index();
         let already = self.applied_cp_index.load(Ordering::Acquire);
@@ -4939,11 +5298,13 @@ impl LiveClusterCoordinator {
             self.apply_committed_entries(commit_index, &entries);
         }
     }
+
     pub fn sync_from_control_log(&self, log: &FileControlPlaneLog) {
         if let Ok(state) = log.load_state() {
             self.apply_committed_entries(state.commit_index, &state.entries);
         }
     }
+
     pub(crate) fn apply_committed_entries(
         &self,
         commit_index: u64,
@@ -4965,7 +5326,7 @@ impl LiveClusterCoordinator {
                 DurableControlPlaneKind::OwnershipTransition => {
                     if let Ok(event) = serde_json::from_slice::<ClusterCatalogEvent>(&entry.payload)
                     {
-                        self.apply_catalog_change(event, &mut evictions);
+                        self.apply_catalog_change_inner(event, true, &mut evictions);
                     }
                 }
                 DurableControlPlaneKind::MembershipChange => {
@@ -4989,12 +5350,23 @@ impl LiveClusterCoordinator {
             self.catalog_applied.notify_waiters();
         }
     }
+
     fn apply_catalog_event(&self, event: ClusterCatalogEvent) {
         let mut evictions = Evictions::new();
         self.apply_catalog_change(event, &mut evictions);
         self.schedule_evictions(evictions);
     }
+
     fn apply_catalog_change(&self, event: ClusterCatalogEvent, evictions: &mut Evictions) {
+        self.apply_catalog_change_inner(event, false, evictions);
+    }
+
+    fn apply_catalog_change_inner(
+        &self,
+        event: ClusterCatalogEvent,
+        from_committed_log: bool,
+        evictions: &mut Evictions,
+    ) {
         match event {
             ClusterCatalogEvent::EstablishCollection {
                 collection,
@@ -5108,7 +5480,7 @@ impl LiveClusterCoordinator {
                     range.range_id,
                     range.owner_id.clone(),
                 );
-                self.apply_range_updates_batch(vec![range], false, evictions);
+                self.apply_range_updates_batch(vec![range], false, false, evictions);
                 let is_current_owner = CollectionId::new(&target.0).ok().is_some_and(|cid| {
                     self.catalog
                         .read()
@@ -5124,7 +5496,7 @@ impl LiveClusterCoordinator {
                     .iter()
                     .map(|w| (w.collection.clone(), w.range_id, w.owner_id.clone()))
                     .collect();
-                self.apply_range_updates_batch(ranges, true, evictions);
+                self.apply_range_updates_batch(ranges, true, from_committed_log, evictions);
                 for (collection, range_id, owner_id) in targets {
                     let is_current_owner = CollectionId::new(&collection).ok().is_some_and(|cid| {
                         self.catalog
@@ -5234,11 +5606,16 @@ impl LiveClusterCoordinator {
                 replica_drops,
             } => {
                 if !promoted_ranges.is_empty() {
-                    self.apply_range_updates_batch(promoted_ranges, true, evictions);
+                    self.apply_range_updates_batch(
+                        promoted_ranges,
+                        true,
+                        from_committed_log,
+                        evictions,
+                    );
                     self.repair_cursor.store(0, Ordering::Relaxed);
                 }
                 if !replica_drops.is_empty() {
-                    self.apply_range_updates_batch(replica_drops, false, evictions);
+                    self.apply_range_updates_batch(replica_drops, false, false, evictions);
                 }
                 if !node_id.is_empty() {
                     tracing::warn!(
@@ -5259,14 +5636,18 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     fn apply_range_updates_batch(
         &self,
         ranges: Vec<WireRangeOwnership>,
         failover: bool,
+        from_committed_log: bool,
         evictions: &mut Evictions,
     ) {
         let mut resume_epochs = Vec::new();
+        let mut promoted_resumes = Vec::new();
         let mut release_displaced = Vec::new();
+        let mut applied_versions: Vec<(String, u64, u64)> = Vec::new();
         let mut regional_owner_changes: Vec<((String, u64), String)> = Vec::new();
         let rebalance_on_return = failover && self.supervisor.inventory_id().is_none();
         let mut partition_updates: Vec<(String, u64, String, u64)> = Vec::new();
@@ -5304,14 +5685,27 @@ impl LiveClusterCoordinator {
                                 && old.epoch().value().checked_add(1) == Some(range.ownership_epoch)
                         })
                         .map(|old| old.epoch().value());
+                    let promoted_from = prior
+                        .filter(|old| {
+                            from_committed_log
+                                && failover
+                                && previous == RangeRole::Replica
+                                && current == RangeRole::Owner
+                                && old.bounds() == entry.bounds()
+                                && old.owner() != entry.owner()
+                                && old.epoch().value().checked_add(1) == Some(range.ownership_epoch)
+                        })
+                        .map(|old| (old.epoch().value(), range.slot_end));
                     let coll_name = entry.collection().as_str().to_string();
                     let rid = entry.range_id().value();
+                    let entry_version = entry.version().value();
                     let regional_owner_id = range.owner_id.clone();
                     let new_owner_id = node_id_from_identity(entry.owner());
                     let new_epoch = entry.epoch().value();
                     if catalog.apply_update(entry).is_err() {
                         continue;
                     }
+                    applied_versions.push((coll_name.clone(), rid, entry_version));
                     if failover {
                         regional_owner_changes.push(((coll_name.clone(), rid), regional_owner_id));
                     }
@@ -5324,7 +5718,10 @@ impl LiveClusterCoordinator {
                     if current != RangeRole::NoCopy {
                         evictions.remove(&key);
                         if let Some(old_epoch) = resume_from {
-                            resume_epochs.push((key, old_epoch, range.ownership_epoch));
+                            resume_epochs.push((key.clone(), old_epoch, range.ownership_epoch));
+                        }
+                        if let Some((old_epoch, slot_end)) = promoted_from {
+                            promoted_resumes.push((key, old_epoch, slot_end));
                         }
                     } else if previous != RangeRole::NoCopy {
                         self.range_watermarks.write().remove(&key);
@@ -5407,6 +5804,28 @@ impl LiveClusterCoordinator {
                 evictions.insert(key, (range, false));
             }
         }
+        for (key, old_epoch, slot_end) in promoted_resumes {
+            let Some(mirror) = self.range_mirrors.lock().get(&key).cloned() else {
+                continue;
+            };
+            let clear_restart_fence = {
+                let state = mirror.state.lock();
+                state.resume_epoch == Some(old_epoch)
+                    && matches!(state.snapshot, SnapshotInstall::Idle)
+            };
+            if clear_restart_fence {
+                {
+                    let mut mirrors = self.range_mirrors.lock();
+                    if mirrors
+                        .get(&key)
+                        .is_some_and(|current| Arc::ptr_eq(current, &mirror))
+                    {
+                        mirrors.remove(&key);
+                    }
+                }
+                let _ = self.finish_snapshot_install(None, &key.0, key.1, slot_end);
+            }
+        }
         for (key, old_epoch, new_epoch) in resume_epochs {
             let Some(mirror) = self.range_mirrors.lock().get(&key).cloned() else {
                 continue;
@@ -5417,6 +5836,22 @@ impl LiveClusterCoordinator {
             if state.resume_epoch == Some(old_epoch) {
                 state.resume_epoch = Some(new_epoch);
                 state.resume_predecessor = Some(old_epoch);
+            }
+        }
+        if !applied_versions.is_empty() && !self.handoff_fences.lock().is_empty() {
+            if let Some(path) = self
+                .runtime
+                .get()
+                .and_then(|rt| rt.db().options().data_path.clone())
+            {
+                for (coll_name, rid, entry_version) in applied_versions {
+                    let _ = self.clear_handoff_fence_if_superseded(
+                        &path,
+                        &coll_name,
+                        rid,
+                        entry_version,
+                    );
+                }
             }
         }
         for (key, new_owner_id) in regional_owner_changes {
@@ -5449,6 +5884,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     fn schedule_evictions(&self, evictions: Evictions) {
         for (wire, displaced) in evictions.into_values() {
             if displaced && self.retain_displaced_base(&wire) {
@@ -5457,6 +5893,7 @@ impl LiveClusterCoordinator {
             self.evict_range_if_unowned(wire, self.tokio_handle.get());
         }
     }
+
     fn promotion_watermark(&self, range: &RangeOwnership, node_id: &str) -> Option<(u64, u64)> {
         let collection = range.collection().as_str();
         let rid = range.range_id().value();
@@ -5485,6 +5922,7 @@ impl LiveClusterCoordinator {
             .unwrap_or((1, 0));
         (!self.range_install_incomplete(collection, rid)).then_some(watermark)
     }
+
     pub fn local_range_watermarks_proto(&self) -> Vec<RangeWatermark> {
         self.catalog
             .read()
@@ -5506,6 +5944,7 @@ impl LiveClusterCoordinator {
             })
             .collect()
     }
+
     pub fn execute_with_read_preference<F, T>(
         &self,
         preference: ClusterReadPreference,
@@ -5518,6 +5957,7 @@ impl LiveClusterCoordinator {
         let _guard = ClusterReadContextGuard::enter(preference, read_only);
         f()
     }
+
     #[cfg(test)]
     pub fn set_mirror_lag_override_for_test(
         &self,
@@ -5537,6 +5977,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     fn mirror_readiness_for_range(
         &self,
         range: &RangeOwnership,
@@ -5562,6 +6003,7 @@ impl LiveClusterCoordinator {
             .copied();
         #[cfg(not(test))]
         let override_lag: Option<u64> = None;
+
         let lag_ms = if let Some(forced) = override_lag {
             forced
         } else if !healthy {
@@ -5581,6 +6023,7 @@ impl LiveClusterCoordinator {
                 owner_applied_lsn.saturating_sub(applied_lsn).max(1)
             }
         };
+
         ClusterTopologyMirror {
             node_id: mirror_id.to_string(),
             grpc_addr: peer.map(|p| p.grpc_addr.clone()).unwrap_or_default(),
@@ -5591,6 +6034,7 @@ impl LiveClusterCoordinator {
             healthy,
         }
     }
+
     fn mirror_eligible_for_preference(
         state: &ClusterTopologyMirror,
         pref: ClusterReadPreference,
@@ -5603,6 +6047,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     pub fn build_topology_reply(&self, filter_collection: &str) -> ClusterTopologyReply {
         self.sync_from_supervisor_log();
         let catalog = self.catalog.read();
@@ -5611,6 +6056,7 @@ impl LiveClusterCoordinator {
         let reachable_peers = self
             .supervisor
             .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
+
         let failure_domains = self.failure_domains.read();
         let peers: Vec<ClusterPeerEndpoint> = peers_map
             .values()
@@ -5627,6 +6073,7 @@ impl LiveClusterCoordinator {
             })
             .collect();
         drop(failure_domains);
+
         let mut ranges = Vec::new();
         for range in snapshot.ranges() {
             let coll_name = range.collection().as_str();
@@ -5726,6 +6173,7 @@ impl LiveClusterCoordinator {
                 has_upper_bound,
             });
         }
+
         ClusterTopologyReply {
             cluster_id: self.cluster_id.as_str().to_string(),
             supervisor_term: self.supervisor.current_term(),
@@ -5736,6 +6184,7 @@ impl LiveClusterCoordinator {
             ranges,
         }
     }
+
     fn topology_local_applied_lsn(&self, projected: &ClusterTopologyRange) -> Option<u64> {
         let collection = CollectionId::new(&projected.collection).ok()?;
         let catalog = self.catalog.read();
@@ -5752,6 +6201,7 @@ impl LiveClusterCoordinator {
             .ok()?;
         Some(lsn)
     }
+
     pub fn topology_json(&self, filter_collection: &str) -> crate::json::Value {
         let reply = self.build_topology_reply(filter_collection);
         let draining = self.draining_peers.read().clone();
@@ -5798,6 +6248,7 @@ impl LiveClusterCoordinator {
                 crate::json::Value::Object(m)
             })
             .collect();
+
         let ranges_json: Vec<crate::json::Value> = reply
             .ranges
             .iter()
@@ -5911,6 +6362,7 @@ impl LiveClusterCoordinator {
                 crate::json::Value::Object(m)
             })
             .collect();
+
         let mut root = crate::json::Map::new();
         root.insert(
             "cluster_id".into(),
@@ -5994,16 +6446,20 @@ impl LiveClusterCoordinator {
         );
         crate::json::Value::Object(root)
     }
+
     pub fn tiering_policies(&self) -> Vec<WireTieringPolicy> {
         self.sync_from_supervisor_log();
         self.tiering_policies.read().values().cloned().collect()
     }
+
     pub fn auto_sealed_archives_total(&self) -> u64 {
         self.auto_sealed_archives_total.load(Ordering::Relaxed)
     }
+
     pub fn auto_splits_total(&self) -> u64 {
         self.auto_splits_total.load(Ordering::Relaxed)
     }
+
     fn initial_replication_factor(&self, collection: &str, members: usize) -> usize {
         self.tiering_policies
             .read()
@@ -6012,6 +6468,7 @@ impl LiveClusterCoordinator {
             .map(usize::from)
             .unwrap_or_else(|| self.config.replication_factor.clamp(1, members))
     }
+
     fn is_peer_witness(&self, node_id: &str) -> bool {
         let normalized = node_id.strip_prefix("CN=").unwrap_or(node_id);
         if normalized == self.config.node_id && !self.supervisor.boots_data_plane() {
@@ -6038,6 +6495,7 @@ impl LiveClusterCoordinator {
                 && matches!(peer.kind, crate::replication::election::MemberKind::Witness)
         })
     }
+
     fn reject_witness_range_placement(&self, range: &WireRangeOwnership) -> Result<(), String> {
         if self.is_peer_witness(&range.owner_id) {
             return Err(format!(
@@ -6055,6 +6513,7 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
+
     pub(crate) async fn guard_placement_proposal(
         &self,
         payload: &[u8],
@@ -6381,6 +6840,7 @@ impl LiveClusterCoordinator {
         }
         Ok(Some(guard))
     }
+
     #[allow(clippy::too_many_arguments)]
     fn validate_proposed_collection_placement(
         &self,
@@ -6407,6 +6867,7 @@ impl LiveClusterCoordinator {
             live_views.iter().map(|v| (v.node_id.as_str(), v)).collect();
         let meta_by_id: BTreeMap<u64, &WireRangePartitionMeta> =
             range_metadata.iter().map(|m| (m.range_id, m)).collect();
+
         for r in ranges {
             self.reject_witness_range_placement(r)?;
             for holder in std::iter::once(r.owner_id.as_str())
@@ -6432,6 +6893,7 @@ impl LiveClusterCoordinator {
                 }
             }
         }
+
         let validate_range_against_policy =
             |r: &WireRangeOwnership,
              policy: &crate::cluster::placement_policy::EffectivePlacementPolicy|
@@ -6537,6 +6999,7 @@ impl LiveClusterCoordinator {
                 }
                 Ok(())
             };
+
         if let Some(anchor_name) = colocated_with {
             let anchor_id = CollectionId::new(anchor_name).map_err(|e| e.to_string())?;
             let mut anchor_ranges: Vec<RangeOwnership> = self
@@ -6595,6 +7058,7 @@ impl LiveClusterCoordinator {
             }
             return Ok(());
         }
+
         if effective_policy.is_some() || !partition_policies.is_empty() {
             for r in ranges {
                 let pid = meta_by_id
@@ -6618,6 +7082,7 @@ impl LiveClusterCoordinator {
             }
             return Ok(());
         }
+
         let rf = if cluster_spread_key.is_some() {
             self.tiering_policies
                 .read()
@@ -6668,6 +7133,7 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
+
     pub async fn set_tiering_policy(
         self: &Arc<Self>,
         mut policy: WireTieringPolicy,
@@ -6704,12 +7170,14 @@ impl LiveClusterCoordinator {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
+
     pub fn set_tiering_policy_blocking(
         self: &Arc<Self>,
         policy: WireTieringPolicy,
     ) -> RedDBResult<WireTieringPolicy> {
         self.block_on_cluster(self.set_tiering_policy(policy))?
     }
+
     pub async fn ensure_collection_placed(
         self: &Arc<Self>,
         collection: &str,
@@ -6718,6 +7186,7 @@ impl LiveClusterCoordinator {
         self.ensure_collection_placed_with_options(collection, shard_column, None)
             .await
     }
+
     pub async fn ensure_collection_placed_with_options(
         self: &Arc<Self>,
         collection: &str,
@@ -6764,6 +7233,7 @@ impl LiveClusterCoordinator {
             }
             return Ok(());
         }
+
         let colocation_root = self
             .placement_policies
             .read()
@@ -6806,6 +7276,7 @@ impl LiveClusterCoordinator {
                 )
                 .await;
         }
+
         let draining = self.draining_peers.read().clone();
         let data_peers: Vec<ClusterPeerInfo> = self
             .peers
@@ -6819,6 +7290,7 @@ impl LiveClusterCoordinator {
                 "cluster has no active non-draining data members configured".into(),
             ));
         }
+
         let member_count = data_peers.len();
         let num_ranges = if self.config.ranges_per_collection > 0 {
             self.config.ranges_per_collection
@@ -6924,6 +7396,7 @@ impl LiveClusterCoordinator {
                 catalog_version: 1,
             });
         }
+
         let event = ClusterCatalogEvent::EstablishCollection {
             collection: collection.to_string(),
             shard_column: shard_column.to_string(),
@@ -6933,6 +7406,7 @@ impl LiveClusterCoordinator {
         };
         let payload = serde_json::to_vec(&event)
             .map_err(|err| RedDBError::Internal(format!("serialize catalog event: {err}")))?;
+
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
@@ -6955,6 +7429,7 @@ impl LiveClusterCoordinator {
         self.apply_catalog_event(event);
         Ok(())
     }
+
     fn member_region(&self, node_id: &str) -> Option<String> {
         if let Some(region) = self.failure_domains.read().domain_value(
             node_id,
@@ -6976,6 +7451,7 @@ impl LiveClusterCoordinator {
             .find(|peer| peer.node_id == node_id)
             .and_then(|peer| peer.region().map(str::to_owned))
     }
+
     fn probe_reply_to_cursor_probe(
         &self,
         expected_node_id: &str,
@@ -7020,6 +7496,7 @@ impl LiveClusterCoordinator {
             gap_free: reply.gap_free,
         })
     }
+
     async fn probe_regional_range_replicas(
         &self,
         collection: &str,
@@ -7045,6 +7522,7 @@ impl LiveClusterCoordinator {
                 .entry(replica.node_id.clone())
                 .or_insert_with(|| replica.region.clone());
         }
+
         let mut probes = BTreeMap::new();
         let mut join_set = JoinSet::new();
         for (target_id, expected_region) in targets {
@@ -7089,6 +7567,7 @@ impl LiveClusterCoordinator {
                 (target_id, expected_region, res)
             });
         }
+
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok((target_id, expected_region, Ok(reply))) => {
@@ -7112,12 +7591,14 @@ impl LiveClusterCoordinator {
         }
         probes
     }
+
     fn build_regional_voters_by_region(
         &self,
         spec: &crate::cluster::strict_durability::StrictQuorumSpec,
     ) -> BTreeMap<String, Vec<(String, bool)>> {
         use crate::cluster::failure_domain::{FailureDomainMap, FAILURE_DOMAIN_KEY_REGION};
         use crate::cluster::regional_failover::supervisor_voters_by_region_from_members;
+
         let mut spec_regions: BTreeMap<&str, &str> = BTreeMap::new();
         spec_regions.insert(spec.owner_id.as_str(), spec.owner_region.as_str());
         for replica in spec
@@ -7127,6 +7608,7 @@ impl LiveClusterCoordinator {
         {
             spec_regions.insert(replica.node_id.as_str(), replica.region.as_str());
         }
+
         let mut views = self.member_layout_views();
         for view in &mut views {
             if view.failure_domains.region().is_none() {
@@ -7141,6 +7623,7 @@ impl LiveClusterCoordinator {
         }
         supervisor_voters_by_region_from_members(&views)
     }
+
     fn compute_removed_regions(
         &self,
         spec: &crate::cluster::strict_durability::StrictQuorumSpec,
@@ -7173,6 +7656,7 @@ impl LiveClusterCoordinator {
                 .or_default()
                 .insert(replica.node_id.clone());
         }
+
         let is_leader = self.supervisor.is_control_leader();
         let mut removed_regions = BTreeSet::new();
         for (region, members) in region_members {
@@ -7201,6 +7685,7 @@ impl LiveClusterCoordinator {
         }
         removed_regions
     }
+
     async fn fetch_and_validate_sibling_wal_tail(
         &self,
         collection: &str,
@@ -7222,6 +7707,7 @@ impl LiveClusterCoordinator {
             through_lsn: directive.through_lsn,
             expected_tail_hash: expected_hash_bytes,
         };
+
         let fetch_reply = if directive.from_node_id == self.config.node_id {
             self.handle_fetch_range_wal_tail(fetch_req)
         } else {
@@ -7249,6 +7735,7 @@ impl LiveClusterCoordinator {
                     )
                 })?
         };
+
         if !fetch_reply.ok {
             return Err(format!(
                 "donor `{}` rejected WAL tail fetch ({}..={}]: {}",
@@ -7286,6 +7773,7 @@ impl LiveClusterCoordinator {
                 directive.from_node_id, directive.after_lsn, directive.through_lsn
             ));
         }
+
         let decoded = decode_change_batch_binary(&fetch_reply.wal)
             .map_err(|err| format!("decode sibling WAL tail batch failed: {err}"))?;
         let expected_count = directive.through_lsn.saturating_sub(directive.after_lsn);
@@ -7336,6 +7824,7 @@ impl LiveClusterCoordinator {
         }
         Ok((fetch_reply.wal, min_rec_term.max(1)))
     }
+
     async fn execute_sibling_tail_copy(
         &self,
         range: &RangeOwnership,
@@ -7362,6 +7851,7 @@ impl LiveClusterCoordinator {
             .after_lsn
             .checked_add(1)
             .ok_or_else(|| "tail copy after_lsn overflow".to_owned())?;
+
         let batch_req = ClusterRangeBatchRequest {
             collection: collection.to_owned(),
             range_id,
@@ -7379,6 +7869,7 @@ impl LiveClusterCoordinator {
             known_committed_lsn: directive.through_lsn,
             ..Default::default()
         };
+
         let apply_reply = if directive.to_node_id == self.config.node_id {
             self.handle_replicate_range_batch(batch_req)
         } else {
@@ -7406,6 +7897,7 @@ impl LiveClusterCoordinator {
                     )
                 })?
         };
+
         if !apply_reply.accepted || apply_reply.fenced {
             return Err(format!(
                 "candidate `{}` rejected sibling WAL tail (fenced={}): {}",
@@ -7420,6 +7912,7 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
+
     pub async fn evaluate_and_execute_regional_failover_for_member(
         &self,
         dead_node_id: &str,
@@ -7450,8 +7943,10 @@ impl LiveClusterCoordinator {
         self.evaluate_and_execute_regional_failover_inner(dead_node_id)
             .await
     }
+
     async fn evaluate_and_execute_regional_failover_inner(&self, dead_node_id: &str) -> usize {
         use crate::cluster::regional_failover::RegionalFailoverController;
+
         let dead_identity = node_identity_for_id(dead_node_id);
         let regional_entries: Vec<(
             (String, u64),
@@ -7465,6 +7960,7 @@ impl LiveClusterCoordinator {
         if regional_entries.is_empty() {
             return 0;
         }
+
         let mut scratch = self.catalog.read().clone();
         let relevant_entries: Vec<_> = regional_entries
             .into_iter()
@@ -7491,6 +7987,7 @@ impl LiveClusterCoordinator {
         if relevant_entries.is_empty() {
             return 0;
         }
+
         let cfg = self.regional_failover_config();
         let round = RegionalFailoverRound {
             dead_node_id,
@@ -7501,6 +7998,7 @@ impl LiveClusterCoordinator {
                 .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms)),
             draining: self.draining_peers.read().clone(),
         };
+
         let mut prepared = Vec::new();
         for ((coll_name, range_id), spec) in relevant_entries {
             let Ok(coll_id) = CollectionId::new(&coll_name) else {
@@ -7518,6 +8016,7 @@ impl LiveClusterCoordinator {
         }
         self.commit_regional_failover_batch(prepared).await
     }
+
     async fn evaluate_regional_failover_for_range(
         &self,
         round: &RegionalFailoverRound<'_>,
@@ -7529,9 +8028,11 @@ impl LiveClusterCoordinator {
         use crate::cluster::regional_failover::{
             FailoverDecision, StrictWriteHaltReason, MIN_SURVIVING_STRICT_DATA_REGIONS,
         };
+
         struct PrecollectedProbeClient<'a> {
             probes: &'a BTreeMap<String, Result<ReplicaCursorProbe, String>>,
         }
+
         impl RecoveryProbeClient for PrecollectedProbeClient<'_> {
             fn probe_replica(
                 &self,
@@ -7544,6 +8045,7 @@ impl LiveClusterCoordinator {
                     .unwrap_or_else(|| Err(format!("replica `{node_id}` was not probed")))
             }
         }
+
         let coll_name = range.collection().as_str().to_owned();
         let range_id = range.range_id().value();
         let old_epoch = range.epoch().value();
@@ -7566,6 +8068,7 @@ impl LiveClusterCoordinator {
             round.dead_node_id,
         );
         let fail_closed_halt = build_fail_closed_halt_reason(spec, &probes, &removed_regions);
+
         if !round.cfg.automatic_regional_failover_enabled && current_owner_id != round.dead_node_id
         {
             if round.cfg.require_surviving_strict_post_loss_capacity {
@@ -7608,6 +8111,7 @@ impl LiveClusterCoordinator {
             }
             return None;
         }
+
         let permitted_owner_regions =
             collect_permitted_owner_regions(spec, round.dead_node_id, &round.draining);
         let probe_client = PrecollectedProbeClient { probes: &probes };
@@ -7638,6 +8142,7 @@ impl LiveClusterCoordinator {
                 return None;
             }
         };
+
         match plan.decision {
             FailoverDecision::Halt { reason } => {
                 tracing::warn!(
@@ -7685,6 +8190,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     async fn prepare_regional_range_promotion(
         &self,
         dead_node_id: &str,
@@ -7694,9 +8200,11 @@ impl LiveClusterCoordinator {
         input: RegionalPromotionInput<'_>,
     ) -> Option<PreparedRegionalPromotion> {
         use crate::cluster::regional_failover::build_post_failover_spec;
+
         let coll_name = range.collection().as_str().to_owned();
         let range_id = range.range_id().value();
         let key = (coll_name.clone(), range_id);
+
         if self.is_peer_witness(&input.candidate) {
             tracing::warn!(
                 target: "reddb::cluster",
@@ -7771,6 +8279,7 @@ impl LiveClusterCoordinator {
                 return None;
             }
         }
+
         let surviving_replicas = collect_surviving_strict_replicas(
             spec,
             dead_node_id,
@@ -7795,6 +8304,7 @@ impl LiveClusterCoordinator {
                 return None;
             }
         };
+
         let sealed_term = recovery.epoch_seal.sealed_term.max(1);
         match apply_regional_promotion_to_scratch(
             scratch,
@@ -7827,6 +8337,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     async fn commit_regional_failover_batch(
         &self,
         prepared: Vec<PreparedRegionalPromotion>,
@@ -7889,6 +8400,7 @@ impl LiveClusterCoordinator {
                 return promoted_count;
             }
         }
+
         for item in prepared {
             self.regional_halts
                 .write()
@@ -7896,6 +8408,7 @@ impl LiveClusterCoordinator {
         }
         0
     }
+
     fn slot_bounds_for_span(slot_start: u16, slot_end: u16) -> Result<RangeBounds, String> {
         let lower = if slot_start == 0 {
             RangeBound::Min
@@ -7909,6 +8422,7 @@ impl LiveClusterCoordinator {
         };
         RangeBounds::new(lower, upper).map_err(|err| err.to_string())
     }
+
     fn synthetic_slot_span(idx: usize, total: usize) -> (u16, u16) {
         let total_u32 = u32::try_from(total.max(1)).unwrap_or(u32::MAX);
         let idx_u32 = u32::try_from(idx).unwrap_or(0);
@@ -7929,6 +8443,7 @@ impl LiveClusterCoordinator {
             )
         }
     }
+
     fn is_ordered_partition_spec(spec: &crate::cluster::partitioning::PartitionSpec) -> bool {
         use crate::cluster::partitioning::PartitionSpec;
         match spec {
@@ -7939,6 +8454,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     fn build_partition_mappings_for_existing_ranges(
         &self,
         scheme: &crate::cluster::partitioning::CompositePartitionScheme,
@@ -8001,6 +8517,7 @@ impl LiveClusterCoordinator {
         }
         Some((built_spec, built_mappings))
     }
+
     fn build_specs_and_mappings_from_scheme(
         &self,
         scheme: &crate::cluster::partitioning::CompositePartitionScheme,
@@ -8015,9 +8532,11 @@ impl LiveClusterCoordinator {
             PartitionSpec, PhysicalRangeBinding, DEFAULT_LIST_GROUP,
         };
         use crate::cluster::placement::PlannedRangeSpec;
+
         let list_level = scheme.list_level();
         let time_level = scheme.time_range_level();
         let hash_level = scheme.hash_level();
+
         if list_level.is_none() && time_level.is_none() {
             let Some((col, bucket_count)) = hash_level else {
                 return Err(RedDBError::InvalidOperation(
@@ -8060,6 +8579,7 @@ impl LiveClusterCoordinator {
                 mappings,
             ));
         }
+
         let catalog_entries: Vec<crate::cluster::partitioning::PartitionEntry> = {
             let pc = self.partition_catalog.read();
             if pc.scheme() == scheme && !pc.is_empty() {
@@ -8097,6 +8617,7 @@ impl LiveClusterCoordinator {
                 mappings,
             ));
         }
+
         if let (Some((list_col, groups, allow_default)), None, None) =
             (list_level, time_level, hash_level)
         {
@@ -8141,6 +8662,7 @@ impl LiveClusterCoordinator {
                 mappings,
             ));
         }
+
         if let (Some((_, groups, allow_default)), None, Some((_, bucket_count))) =
             (list_level, time_level, hash_level)
         {
@@ -8198,6 +8720,7 @@ impl LiveClusterCoordinator {
                 mappings,
             ));
         }
+
         if let (None, Some((range_col, window_ns, retention_cutoff_ns)), None) =
             (list_level, time_level, hash_level)
         {
@@ -8226,6 +8749,7 @@ impl LiveClusterCoordinator {
                 vec![mapping],
             ));
         }
+
         if let Some((_, window_ns, _)) = time_level {
             let buckets = hash_level
                 .map(|(_, b)| b.clamp(1, PRODUCTION_HASH_SLOT_COUNT))
@@ -8292,10 +8816,12 @@ impl LiveClusterCoordinator {
                 mappings,
             ));
         }
+
         Err(RedDBError::InvalidOperation(
             "unsupported partition scheme configuration".to_string(),
         ))
     }
+
     #[allow(clippy::too_many_arguments)]
     async fn ensure_collection_placed_with_policy_or_partitioning(
         self: &Arc<Self>,
@@ -8311,6 +8837,7 @@ impl LiveClusterCoordinator {
         registered_scheme: Option<crate::cluster::partitioning::CompositePartitionScheme>,
     ) -> RedDBResult<()> {
         use crate::cluster::placement::{plan_collection_placement_with_policy, PlannedRangeSpec};
+
         let draining = self.draining_peers.read().clone();
         let data_peers: Vec<ClusterPeerInfo> = self
             .peers
@@ -8331,6 +8858,7 @@ impl LiveClusterCoordinator {
             member_count.max(1)
         }
         .clamp(1, usize::from(PRODUCTION_HASH_SLOT_COUNT));
+
         let (mode, planned_specs, mut target_partition_spec, mut target_partition_mappings): (
             ShardKeyMode,
             Vec<PlannedRangeSpec>,
@@ -8466,6 +8994,7 @@ impl LiveClusterCoordinator {
             }
             (ShardKeyMode::Hash, specs, None, Vec::new())
         };
+
         let policy_store = self.placement_policies.read().clone();
         let has_explicit_policy = colocation_root.is_some()
             || policy_store.database_policy("default").is_some()
@@ -8479,6 +9008,7 @@ impl LiveClusterCoordinator {
                         .is_some()
                 })
             });
+
         let live_views = self.live_member_layout_views();
         let placed_ranges: Vec<RangeOwnership> = if has_explicit_policy {
             let catalog_snapshot = self.catalog.read().clone();
@@ -8591,6 +9121,7 @@ impl LiveClusterCoordinator {
             }
             ranges
         };
+
         let total_placed = placed_ranges.len();
         let mut wire_ranges = Vec::with_capacity(total_placed);
         let mut range_metadata = Vec::with_capacity(total_placed);
@@ -8636,6 +9167,7 @@ impl LiveClusterCoordinator {
                 });
             }
         }
+
         for mapping in &mut target_partition_mappings {
             if let Some(owner_id) = placed_owner_by_id.get(&mapping.range_id) {
                 mapping.owner_id = owner_id.clone();
@@ -8645,6 +9177,7 @@ impl LiveClusterCoordinator {
         if target_partition_spec.is_some() && target_partition_mappings.is_empty() {
             target_partition_spec = None;
         }
+
         let effective_policy = if has_explicit_policy {
             Some(
                 policy_store
@@ -8667,6 +9200,7 @@ impl LiveClusterCoordinator {
                 }
             }
         }
+
         let event = ClusterCatalogEvent::EstablishPartitionedCollection {
             collection: collection.to_string(),
             shard_column: shard_column.to_string(),
@@ -8685,6 +9219,7 @@ impl LiveClusterCoordinator {
         };
         let payload = serde_json::to_vec(&event)
             .map_err(|err| RedDBError::Internal(format!("serialize catalog event: {err}")))?;
+
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
@@ -8707,6 +9242,7 @@ impl LiveClusterCoordinator {
         self.apply_catalog_event(event);
         Ok(())
     }
+
     pub async fn failover_unreachable_member(self: &Arc<Self>, dead_node_id: &str) -> usize {
         if !self.supervisor.is_control_leader() {
             return 0;
@@ -8730,6 +9266,7 @@ impl LiveClusterCoordinator {
             set: &self.failover_in_progress,
             id: dead_node_id.to_string(),
         };
+
         self.sync_from_supervisor_log();
         let live_peers = self
             .supervisor
@@ -8737,9 +9274,11 @@ impl LiveClusterCoordinator {
         if live_peers.contains(dead_node_id) {
             return 0;
         }
+
         let regional_promoted = self
             .evaluate_and_execute_regional_failover_inner(dead_node_id)
             .await;
+
         let dead_identity = node_identity_for_id(dead_node_id);
         let regional_keys: BTreeSet<(String, u64)> =
             self.regional_strict_ranges.read().keys().cloned().collect();
@@ -8780,6 +9319,7 @@ impl LiveClusterCoordinator {
         let mut promoted_wire: Vec<WireRangeOwnership> = Vec::with_capacity(owned_ranges.len());
         let mut promoted_logs = Vec::with_capacity(owned_ranges.len());
         let draining = self.draining_peers.read().clone();
+
         for range in owned_ranges {
             let coll_name = range.collection().as_str().to_string();
             let rid = range.range_id().value();
@@ -8802,6 +9342,7 @@ impl LiveClusterCoordinator {
             let mut candidates: Vec<(NodeIdentity, u64, u64)> = Vec::new();
             let mut max_term = 1u64;
             let mut max_lsn = 0u64;
+
             for replica_id in range.hot_mirror_replicas() {
                 let rep_name = node_id_from_identity(replica_id);
                 if rep_name == dead_node_id {
@@ -8820,6 +9361,7 @@ impl LiveClusterCoordinator {
                 }
                 candidates.push((replica_id.clone(), term, lsn));
             }
+
             if candidates.is_empty() {
                 continue;
             }
@@ -8840,6 +9382,7 @@ impl LiveClusterCoordinator {
                     applied_lsn: *lsn,
                 });
             }
+
             let plan = match plan_hot_mirror_failover(&inputs) {
                 Ok(plan) => plan,
                 Err(err) => {
@@ -8885,6 +9428,7 @@ impl LiveClusterCoordinator {
                 }
             }
         }
+
         if promoted_wire.is_empty() {
             return regional_promoted;
         }
@@ -8903,6 +9447,9 @@ impl LiveClusterCoordinator {
             .await;
         if matches!(reply, Ok(ref r) if r.committed) {
             self.sync_from_supervisor_log();
+            if self.supervisor.is_control_leader() {
+                let _ = self.supervisor.broadcast_heartbeat_once().await;
+            }
             {
                 let catalog = self.catalog.read();
                 promoted_logs.retain(|entry| entry.is_current(&catalog));
@@ -8926,12 +9473,14 @@ impl LiveClusterCoordinator {
             regional_promoted
         }
     }
+
     pub async fn join_member(
         self: &Arc<Self>,
         peer: ClusterPeerInfo,
     ) -> RedDBResult<ClusterTopologyReply> {
         self.join_member_with_options(peer, false).await
     }
+
     pub async fn join_member_with_options(
         self: &Arc<Self>,
         peer: ClusterPeerInfo,
@@ -8942,6 +9491,7 @@ impl LiveClusterCoordinator {
         }
         Ok(self.build_topology_reply(""))
     }
+
     pub(crate) fn join_member_for_http(
         self: &Arc<Self>,
         peer: ClusterPeerInfo,
@@ -8971,6 +9521,7 @@ impl LiveClusterCoordinator {
             Ok("scheduled")
         })?
     }
+
     async fn admit_member(
         self: &Arc<Self>,
         peer: ClusterPeerInfo,
@@ -9042,6 +9593,7 @@ impl LiveClusterCoordinator {
         self.apply_catalog_event(event);
         Ok(Some(normalized))
     }
+
     async fn prepare_joined_member(
         self: &Arc<Self>,
         normalized: &ClusterPeerInfo,
@@ -9078,6 +9630,7 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
+
     fn evict_range_if_unowned(
         &self,
         wire: WireRangeOwnership,
@@ -9130,6 +9683,7 @@ impl LiveClusterCoordinator {
             evict()
         }
     }
+
     fn evict_range_slot_rows(
         &self,
         collection: &str,
@@ -9188,6 +9742,7 @@ impl LiveClusterCoordinator {
             .map(|deleted| deleted.len())
             .map_err(|err| RedDBError::Internal(format!("reset {collection} range: {err}")))
     }
+
     pub fn evict_unowned_ranges(&self) -> usize {
         self.sync_from_supervisor_log();
         let targets: Vec<_> = {
@@ -9204,6 +9759,7 @@ impl LiveClusterCoordinator {
         }
         total
     }
+
     pub fn quarantine_local_range_rows(&self, collection: &str, range_id: u64) -> usize {
         self.sync_from_supervisor_log();
         let Ok(coll_id) = CollectionId::new(collection) else {
@@ -9256,6 +9812,7 @@ impl LiveClusterCoordinator {
             None => 0,
         }
     }
+
     pub async fn stream_range_snapshot_to_peer(
         self: &Arc<Self>,
         collection: &str,
@@ -9291,6 +9848,7 @@ impl LiveClusterCoordinator {
         self.stream_snapshot(&range, target_node_id, target_grpc_addr, false, None)
             .await
     }
+
     fn snapshot_rows(
         &self,
         store: &UnifiedStore,
@@ -9401,6 +9959,7 @@ impl LiveClusterCoordinator {
         }
         Ok(records)
     }
+
     fn scan_snapshot_range(
         &self,
         coll: &crate::storage::SegmentManager,
@@ -9439,6 +9998,7 @@ impl LiveClusterCoordinator {
         })
         .map_err(|err| RedDBError::Internal(format!("scan snapshot {collection}: {err}")))
     }
+
     fn snapshot_metadata(
         coll: &crate::storage::SegmentManager,
         id: EntityId,
@@ -9452,6 +10012,7 @@ impl LiveClusterCoordinator {
                 )
             }))
     }
+
     async fn stream_snapshot(
         &self,
         range: &RangeOwnership,
@@ -9477,6 +10038,7 @@ impl LiveClusterCoordinator {
                 .send_replicate_range_ddl_rpc(target_grpc_addr, req, timeout)
                 .await;
         }
+
         let wire_cur = WireRangeOwnership::from_range(range);
         let owner_id = wire_cur.owner_id.clone();
         let runtime = self.runtime_ref()?;
@@ -9562,6 +10124,7 @@ impl LiveClusterCoordinator {
         } else {
             capture()?
         };
+
         let total_sent = snapshot_records.len() as u64;
         let capture_ms = started.elapsed().as_millis() as u64;
         if range.owner() == &self.local_identity
@@ -9620,6 +10183,7 @@ impl LiveClusterCoordinator {
         }
         Ok((total_sent, snapshot_lsn))
     }
+
     pub async fn handle_backfill_range(
         self: &Arc<Self>,
         req: ClusterBackfillRangeRequest,
@@ -9651,6 +10215,7 @@ impl LiveClusterCoordinator {
             },
         }
     }
+
     async fn backfill_range_from_source(
         self: &Arc<Self>,
         expected: &RangeOwnership,
@@ -9760,6 +10325,7 @@ impl LiveClusterCoordinator {
         }
         Ok((reply.records_sent, reply.snapshot_lsn))
     }
+
     fn restart_probe_ready(&self, range: &RangeOwnership, replica: &str) -> bool {
         let collection = range.collection().as_str();
         let id = range.range_id().value();
@@ -9777,6 +10343,7 @@ impl LiveClusterCoordinator {
             && state.pending.is_empty()
             && matches!(state.snapshot, SnapshotInstall::Idle)
     }
+
     pub async fn reconcile_cluster_health(self: &Arc<Self>) {
         if !self.supervisor.is_control_leader() || self.supervisor.is_stopped() {
             return;
@@ -9800,6 +10367,7 @@ impl LiveClusterCoordinator {
             }
         }
         let _guard = ResetFlag(&self.reconcile_in_progress);
+
         self.sync_from_supervisor_log();
         self.check_regional_strict_write_capacity();
         let live_remote = self
@@ -9828,6 +10396,7 @@ impl LiveClusterCoordinator {
         }
         let peer_wms = self.supervisor.peer_range_watermarks();
         let local_wms = self.range_watermarks.read().clone();
+
         let ranges: Vec<RangeOwnership> = self.catalog.read().entries().cloned().collect();
         if ranges.is_empty() {
             if self.supervisor.inventory_id().is_some() {
@@ -9885,6 +10454,7 @@ impl LiveClusterCoordinator {
             if !live_set.contains(&owner_id) {
                 continue;
             }
+
             let owner_lsn = if owner_id == self.config.node_id {
                 local_wms
                     .get(&(coll_name.clone(), rid))
@@ -9896,6 +10466,7 @@ impl LiveClusterCoordinator {
                     .map(|&(_, lsn)| lsn)
                     .unwrap_or(0)
             };
+
             let target_rf = range
                 .placement()
                 .replication_factor()
@@ -10140,6 +10711,7 @@ impl LiveClusterCoordinator {
                 .await;
         }
     }
+
     fn local_range_live_row_count(
         &self,
         collection: &str,
@@ -10169,6 +10741,7 @@ impl LiveClusterCoordinator {
         .ok()?;
         Some(count)
     }
+
     async fn reconcile_tiering_and_auto_split(
         self: &Arc<Self>,
         live_set: &BTreeSet<String>,
@@ -10195,6 +10768,7 @@ impl LiveClusterCoordinator {
             let mut candidates: Vec<RangeOwnership> =
                 self.catalog.read().ranges_for(&coll_id).cloned().collect();
             candidates.sort_by_key(|r| r.range_id().value());
+
             for range in candidates {
                 if !self.supervisor.is_control_leader() {
                     break 'split_policies;
@@ -10299,6 +10873,7 @@ impl LiveClusterCoordinator {
                     })
                     .or_insert(arch);
             }
+
             let mut ranges: Vec<RangeOwnership> =
                 self.catalog.read().ranges_for(&coll_id).cloned().collect();
             ranges.sort_by_key(|r| {
@@ -10311,6 +10886,7 @@ impl LiveClusterCoordinator {
                     rid,
                 )
             });
+
             for range in ranges {
                 if !self.supervisor.is_control_leader() {
                     break 'seal_policies;
@@ -10341,6 +10917,7 @@ impl LiveClusterCoordinator {
                 } else {
                     None
                 };
+
                 if let Some(latest) = latest_by_range.get(&rid) {
                     if now_ms.saturating_sub(latest.created_at_ms) < policy.seal_interval_ms {
                         continue;
@@ -10352,10 +10929,12 @@ impl LiveClusterCoordinator {
                         continue;
                     }
                 }
+
                 let estimated_rows = local_rows.unwrap_or(owner_lsn);
                 if estimated_rows < policy.min_rows {
                     continue;
                 }
+
                 let seq = self.auto_seal_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 let safe_coll: String = policy
                     .collection
@@ -10428,6 +11007,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     pub fn archive_shards_root(&self) -> PathBuf {
         if let Ok(rt) = self.runtime_ref() {
             if let Some(data_path) = rt.db().options().data_path.as_ref() {
@@ -10443,6 +11023,7 @@ impl LiveClusterCoordinator {
                 .unwrap_or_else(|_| "node".to_string())
         ))
     }
+
     pub fn archive_shard_file_path(
         &self,
         collection: &str,
@@ -10459,6 +11040,7 @@ impl LiveClusterCoordinator {
             .join(aid)
             .join(format!("shard_{shard_index}.rds")))
     }
+
     pub fn list_range_archives(
         &self,
         filter_collection: Option<&str>,
@@ -10471,6 +11053,7 @@ impl LiveClusterCoordinator {
             .cloned()
             .collect()
     }
+
     pub fn handle_store_archive_shard(
         &self,
         req: ClusterArchiveShardStoreRequest,
@@ -10525,6 +11108,7 @@ impl LiveClusterCoordinator {
             },
         }
     }
+
     pub fn handle_fetch_archive_shard(
         &self,
         req: ClusterArchiveShardFetchRequest,
@@ -10568,6 +11152,7 @@ impl LiveClusterCoordinator {
             },
         }
     }
+
     pub fn handle_delete_archive_shard(
         &self,
         req: ClusterArchiveShardDeleteRequest,
@@ -10607,6 +11192,7 @@ impl LiveClusterCoordinator {
             },
         }
     }
+
     pub fn handle_export_range_archive(
         &self,
         req: ClusterExportRangeArchiveRequest,
@@ -10660,6 +11246,7 @@ impl LiveClusterCoordinator {
                 };
             }
         };
+
         let wire_cur = WireRangeOwnership::from_range(&range);
         let ddl_sql = self
             .known_ddl_sqls
@@ -10668,6 +11255,7 @@ impl LiveClusterCoordinator {
             .map(|(sql, _)| sql.clone())
             .unwrap_or_default();
         let cur_epoch = range.epoch().value();
+
         let range_lock = self.range_write_lock(&req.collection, req.range_id);
         let (wm_term, wm_lsn, records) = {
             let _lock = range_lock.lock();
@@ -10699,6 +11287,7 @@ impl LiveClusterCoordinator {
             };
             (term, local_lsn, records)
         };
+
         let records_count = records.len() as u64;
         let fragments = encode_change_record_fragments(&records);
         let raw_bytes = frame_change_record_fragments(
@@ -10717,6 +11306,7 @@ impl LiveClusterCoordinator {
                 };
             }
         };
+
         ClusterExportRangeArchiveReply {
             ok: true,
             records_count,
@@ -10731,6 +11321,7 @@ impl LiveClusterCoordinator {
             error: String::new(),
         }
     }
+
     async fn fetch_authoritative_range_archive(
         self: &Arc<Self>,
         collection: &str,
@@ -10749,6 +11340,7 @@ impl LiveClusterCoordinator {
                     "range {collection}/{range_id} not found in cluster catalog"
                 ))
             })?;
+
         let owner_id = node_id_from_identity(range.owner());
         let mut sources = vec![owner_id];
         for rep in range.hot_mirror_replicas() {
@@ -10757,6 +11349,7 @@ impl LiveClusterCoordinator {
                 sources.push(rid);
             }
         }
+
         let mut last_err = String::new();
         for src_id in sources {
             let req = ClusterExportRangeArchiveRequest {
@@ -10791,6 +11384,7 @@ impl LiveClusterCoordinator {
             "failed to export range archive {collection}/{range_id}: {last_err}"
         )))
     }
+
     pub async fn seal_range_to_erasure_archive(
         self: &Arc<Self>,
         collection: &str,
@@ -10805,9 +11399,11 @@ impl LiveClusterCoordinator {
                 "invalid Reed-Solomon scheme {data_shards}+{parity_shards}"
             )));
         }
+
         let exported = self
             .fetch_authoritative_range_archive(collection, range_id)
             .await?;
+
         let created_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -10843,6 +11439,7 @@ impl LiveClusterCoordinator {
             )));
         }
         let target_peers: Vec<ClusterPeerInfo> = healthy.into_iter().take(total_shards).collect();
+
         let compressed_len = exported.compressed_payload.len() as u64;
         let compressed_crc32 = crc32fast::hash(&exported.compressed_payload);
         let shards = encode_erasure_shards(
@@ -10852,6 +11449,7 @@ impl LiveClusterCoordinator {
             parity_shards,
         )
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
+
         let total_erasure_bytes: u64 = shards.iter().map(|s| s.bytes.len() as u64).sum();
         let shard_nodes: Vec<String> = target_peers.iter().map(|p| p.node_id.clone()).collect();
         let mut set = JoinSet::new();
@@ -10903,6 +11501,7 @@ impl LiveClusterCoordinator {
                 .map_err(|e| RedDBError::Internal(e.to_string()))?
                 .map_err(RedDBError::Internal)?;
         }
+
         let manifest = WireRangeArchiveManifest {
             archive_id,
             collection: collection.to_string(),
@@ -10923,6 +11522,7 @@ impl LiveClusterCoordinator {
             total_erasure_bytes,
             created_at_ms,
         };
+
         let event = ClusterCatalogEvent::RegisterArchive {
             manifest: manifest.clone(),
         };
@@ -10942,6 +11542,7 @@ impl LiveClusterCoordinator {
         self.apply_catalog_event(event);
         Ok(manifest)
     }
+
     pub fn seal_range_to_erasure_archive_blocking(
         self: &Arc<Self>,
         collection: &str,
@@ -10958,6 +11559,7 @@ impl LiveClusterCoordinator {
             archive_id,
         ))?
     }
+
     pub async fn backup_range_to_file(
         self: &Arc<Self>,
         collection: &str,
@@ -10982,6 +11584,7 @@ impl LiveClusterCoordinator {
             .unwrap_or_else(|| format!("file-{collection}-r{range_id}-{created_at_ms}"));
         let compressed_crc32 = crc32fast::hash(&exported.compressed_payload);
         let compressed_bytes_len = exported.compressed_payload.len() as u64;
+
         let header = PhysicalRangeBackupHeader {
             archive_id: archive_id.clone(),
             collection: collection.to_string(),
@@ -11013,7 +11616,9 @@ impl LiveClusterCoordinator {
         envelope.extend_from_slice(&header_json);
         envelope.extend_from_slice(&compressed_bytes_len.to_le_bytes());
         envelope.extend_from_slice(&exported.compressed_payload);
+
         write_file_atomic(backup_path, &envelope).map_err(RedDBError::Internal)?;
+
         Ok(RangeFileBackupOutcome {
             archive_id,
             collection: collection.to_string(),
@@ -11029,6 +11634,7 @@ impl LiveClusterCoordinator {
             compressed_crc32,
         })
     }
+
     pub fn backup_range_to_file_blocking(
         self: &Arc<Self>,
         collection: &str,
@@ -11043,6 +11649,7 @@ impl LiveClusterCoordinator {
             archive_id,
         ))?
     }
+
     pub async fn restore_range_from_erasure_archive(
         self: &Arc<Self>,
         archive_id: &str,
@@ -11101,12 +11708,14 @@ impl LiveClusterCoordinator {
                 }
             });
         }
+
         let mut fetched_shards = Vec::new();
         while let Some(joined) = set.join_next().await {
             if let Ok(Some(shard)) = joined {
                 fetched_shards.push(shard);
             }
         }
+
         let decoded = decode_erasure_shards(
             &fetched_shards,
             manifest.data_shards,
@@ -11115,6 +11724,7 @@ impl LiveClusterCoordinator {
             manifest.compressed_crc32,
         )
         .map_err(|err| RedDBError::Internal(format!("Reed-Solomon decode failed: {err}")))?;
+
         let coll_id = CollectionId::new(&manifest.collection)
             .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
         let archived = ArchivedRangeReplica::new(
@@ -11128,6 +11738,7 @@ impl LiveClusterCoordinator {
         let restored = archived
             .restore()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+
         let ddl_opt = if manifest.ddl_sql.is_empty() {
             None
         } else {
@@ -11151,6 +11762,7 @@ impl LiveClusterCoordinator {
         outcome.corrupt_shards_rejected = decoded.corrupt_shards_rejected;
         Ok(outcome)
     }
+
     pub fn restore_range_from_erasure_archive_blocking(
         self: &Arc<Self>,
         archive_id: &str,
@@ -11169,6 +11781,7 @@ impl LiveClusterCoordinator {
             operator_reason,
         ))?
     }
+
     pub async fn restore_range_from_file(
         self: &Arc<Self>,
         backup_path: &Path,
@@ -11220,6 +11833,7 @@ impl LiveClusterCoordinator {
                 header.compressed_crc32, computed_comp_crc
             )));
         }
+
         let coll_id = CollectionId::new(&header.collection)
             .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
         let archived = ArchivedRangeReplica::new(
@@ -11233,6 +11847,7 @@ impl LiveClusterCoordinator {
         let restored = archived
             .restore()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+
         let ddl_opt = if header.ddl_sql.is_empty() {
             None
         } else {
@@ -11251,6 +11866,7 @@ impl LiveClusterCoordinator {
         )
         .await
     }
+
     pub fn restore_range_from_file_blocking(
         self: &Arc<Self>,
         backup_path: &Path,
@@ -11269,6 +11885,7 @@ impl LiveClusterCoordinator {
             operator_reason,
         ))?
     }
+
     pub async fn delete_erasure_archive(self: &Arc<Self>, archive_id: &str) -> RedDBResult<usize> {
         self.sync_from_supervisor_log();
         let manifest = self
@@ -11349,6 +11966,7 @@ impl LiveClusterCoordinator {
                     "range {collection}/{range_id} not found in cluster catalog"
                 ))
             })?;
+
         let cur_owner_id = node_id_from_identity(range.owner());
         let primary_target_id = target_node_id
             .filter(|s| !s.trim().is_empty())
@@ -11376,14 +11994,17 @@ impl LiveClusterCoordinator {
         } else {
             ArchiveRecoveryMode::RequireFullWatermark
         };
+
         let archive_id = restored.archive_id().to_string();
         let mut decoded_records = decode_change_batch_binary(restored.seed_bytes())
             .map_err(|err| RedDBError::Internal(format!("decode restored RDCB seed: {err}")))?;
         let records_restored = decoded_records.len() as u64;
+
         let mut new_ownership_epoch = range.epoch().value();
         let mut ownership_promoted_to = None;
         let is_zero_rpo;
         let rpo_lsn;
+
         if promote_target_as_owner {
             let mut catalog_copy = self.catalog.read().clone();
             let new_replicas: Vec<NodeIdentity> = range
@@ -11417,6 +12038,7 @@ impl LiveClusterCoordinator {
                     .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
             is_zero_rpo = recovery_outcome.is_zero_rpo();
             rpo_lsn = recovery_outcome.rpo_lsn();
+
             let updated_range = catalog_copy
                 .range(&coll_id, RangeId::new(range_id))
                 .cloned()
@@ -11425,6 +12047,7 @@ impl LiveClusterCoordinator {
                 })?;
             new_ownership_epoch = updated_range.epoch().value();
             ownership_promoted_to = Some(primary_target_id.clone());
+
             let event = ClusterCatalogEvent::UpdateRange {
                 range: WireRangeOwnership::from_range(&updated_range),
             };
@@ -11541,6 +12164,7 @@ impl LiveClusterCoordinator {
                         .await;
                 }
             }
+
             for batch_req in batches.iter().cloned() {
                 let reply = if node_id == self.config.node_id {
                     self.handle_replicate_range_batch(batch_req)
@@ -11566,6 +12190,7 @@ impl LiveClusterCoordinator {
             }
             repaired_nodes.push(node_id);
         }
+
         self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
         Ok(RangeRestoreOutcome {
             archive_id,
@@ -11586,6 +12211,7 @@ impl LiveClusterCoordinator {
             corrupt_shards_rejected: 0,
         })
     }
+
     pub async fn split_range_online(
         self: &Arc<Self>,
         collection: &str,
@@ -11595,6 +12221,7 @@ impl LiveClusterCoordinator {
         self.sync_from_supervisor_log();
         let coll_id = CollectionId::new(collection)
             .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+
         let (range, max_range_id) = {
             let catalog = self.catalog.read();
             let Some(range) = catalog.range(&coll_id, RangeId::new(range_id)).cloned() else {
@@ -11630,6 +12257,7 @@ impl LiveClusterCoordinator {
             .filter(|s| !s.is_empty())
             .map(node_identity_for_id)
             .unwrap_or_else(|| range.owner().clone());
+
         let split = split_range(
             &range,
             &mid_slot.to_be_bytes(),
@@ -11638,6 +12266,7 @@ impl LiveClusterCoordinator {
             target_identity,
         )
         .map_err(|err| RedDBError::InvalidOperation(format!("split_range failed: {err}")))?;
+
         let retained_wire = WireRangeOwnership::from_range(split.retained());
         let moved_wire = WireRangeOwnership::from_range(split.moved());
         let event = ClusterCatalogEvent::SplitRange {
@@ -11671,6 +12300,7 @@ impl LiveClusterCoordinator {
         }
         Ok((retained_wire, moved_wire))
     }
+
     pub async fn rebalance_range_online(
         self: &Arc<Self>,
         collection: &str,
@@ -11680,6 +12310,7 @@ impl LiveClusterCoordinator {
         self.transfer_range(collection, range_id, new_owner_id, None)
             .await
     }
+
     pub(crate) async fn transfer_range_as_owner(
         self: &Arc<Self>,
         collection: &str,
@@ -11690,6 +12321,36 @@ impl LiveClusterCoordinator {
         self.transfer_range(collection, range_id, new_owner_id, Some(version))
             .await
     }
+
+    async fn wait_range_write_acks_drained(
+        &self,
+        range_lock: &Arc<Mutex<RangeWriteState>>,
+        collection: &str,
+        range_id: u64,
+    ) -> RedDBResult<()> {
+        let drained_notify = range_lock.lock().ack_drained_notifier();
+        let deadline = Instant::now() + MIRROR_DELIVERY_TIMEOUT;
+        loop {
+            let notified = drained_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if range_lock.lock().awaiting_acks_count() == 0 {
+                return Ok(());
+            }
+            if self.supervisor.is_stopped() {
+                return Err(RedDBError::InvalidOperation(
+                    "range changed during owner transfer".into(),
+                ));
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(RedDBError::Internal(format!(
+                    "timed out waiting for in-flight writes to drain on {collection}/{range_id}"
+                )));
+            };
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+
     async fn transfer_range(
         self: &Arc<Self>,
         collection: &str,
@@ -11713,6 +12374,7 @@ impl LiveClusterCoordinator {
                 "cannot transfer data range to draining node `{new_owner_id}`"
             )));
         }
+
         let range = {
             let catalog = self.catalog.read();
             catalog
@@ -11760,7 +12422,11 @@ impl LiveClusterCoordinator {
                 .map(WireRangeOwnership::from_range)
                 .ok_or_else(stale);
         }
+
         let term = self.supervisor.current_term();
+        let write_term = term.max(1);
+        let range_version = range.version().value();
+        let range_epoch = range.epoch().value();
         let new_owner_identity = node_identity_for_id(new_owner_id);
         let already_replica = range
             .hot_mirror_replicas()
@@ -11783,27 +12449,236 @@ impl LiveClusterCoordinator {
                 )
                 .await;
         }
-        let revision = self
-            .range_write_lock(collection, range_id)
-            .lock()
-            .handoff_revision()?;
-        let proven_lsn = self
-            .promotion_watermark(&range, &old_owner_id)
-            .zip(self.promotion_watermark(&range, new_owner_id))
-            .filter(|&((owner_term, owner_lsn), (target_term, target_lsn))| {
-                revision == 0
-                    && target_term >= owner_term
-                    && rebalance_target_proven_caught_up(already_replica, owner_lsn, target_lsn)
-            })
-            .map(|((_, lsn), _)| lsn);
-        let copied_lsn = match proven_lsn {
-            Some(lsn) => lsn,
-            None => {
-                self.backfill_range_from_source(&range, new_owner_id, None, Some(revision))
-                    .await?
-                    .1
+
+        // Phase 1 (Unlocked Base Copy):
+        // Capture source `start_lsn` and establish a complete base copy on
+        // `new_owner_id` WITHOUT arming `TransferDrainGuard` or blocking live
+        // writes on the source owner.
+        let range_lock = self.range_write_lock(collection, range_id);
+        let initial_revision = range_lock.lock().handoff_revision().ok();
+        let start_lsn = self.local_range_applied_lsn(collection, range_id);
+        let probe_timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+
+        let fast_path_lsn = if already_replica {
+            let probe = self
+                .supervisor
+                .send_probe_range_cursor_rpc(
+                    &target_peer.grpc_addr,
+                    ClusterRangeCursorProbeRequest {
+                        collection: collection.to_string(),
+                        range_id,
+                        expected_epoch: range_epoch,
+                    },
+                    probe_timeout,
+                )
+                .await
+                .map_err(|err| {
+                    RedDBError::Internal(format!(
+                        "transfer_range target `{new_owner_id}` unreachable before base copy: {err}"
+                    ))
+                })?;
+            if !probe.ok {
+                return Err(RedDBError::Internal(format!(
+                    "transfer_range target `{new_owner_id}` cursor probe failed: {}",
+                    probe.error
+                )));
             }
+            let cur_lsn = self.local_range_applied_lsn(collection, range_id);
+            let rollback_free = initial_revision.is_none_or(|rev| rev == 0);
+            let target_term_matches = probe.term > 0 && probe.term <= write_term;
+            let wal_covers_tail = if probe.applied_lsn == cur_lsn {
+                self.recovery_wal
+                    .lock()
+                    .has_tip(collection, range_id, cur_lsn)
+            } else {
+                self.recovery_wal
+                    .lock()
+                    .delta_after(
+                        collection,
+                        range_id,
+                        range_epoch,
+                        write_term,
+                        probe.applied_lsn,
+                        cur_lsn,
+                    )
+                    .is_some()
+            };
+            let exact_watermark_match = rollback_free
+                && probe.applied_lsn == cur_lsn
+                && self
+                    .promotion_watermark(&range, &old_owner_id)
+                    .zip(self.promotion_watermark(&range, new_owner_id))
+                    .is_some_and(|((owner_term, owner_lsn), (target_term, target_lsn))| {
+                        target_term >= owner_term
+                            && rebalance_target_proven_caught_up(
+                                already_replica,
+                                owner_lsn,
+                                target_lsn,
+                            )
+                    });
+            if probe.gap_free
+                && probe.applied_lsn > 0
+                && probe.applied_lsn <= cur_lsn
+                && probe.epoch == range_epoch
+                && target_term_matches
+                && (exact_watermark_match || (rollback_free && wal_covers_tail))
+            {
+                Some(probe.applied_lsn)
+            } else {
+                None
+            }
+        } else {
+            None
         };
+
+        let mut synced_lsn = match fast_path_lsn {
+            Some(lsn) => lsn,
+            None => match self
+                .backfill_range_from_source(&range, new_owner_id, None, None)
+                .await
+            {
+                Ok((_, snapshot_lsn)) => snapshot_lsn,
+                Err(err) if already_replica => {
+                    // Concurrent live writes on an already-active hot mirror may
+                    // advance the target ahead of the snapshot watermark while
+                    // snapshot chunks are in flight. Re-probe the target cursor
+                    // before failing: if it is gap-free and within RecoveryWal
+                    // reach, proceed cleanly into Phase 2 WAL catch-up.
+                    let cur_lsn = self.local_range_applied_lsn(collection, range_id);
+                    let recovered = self
+                        .supervisor
+                        .send_probe_range_cursor_rpc(
+                            &target_peer.grpc_addr,
+                            ClusterRangeCursorProbeRequest {
+                                collection: collection.to_string(),
+                                range_id,
+                                expected_epoch: range_epoch,
+                            },
+                            probe_timeout,
+                        )
+                        .await
+                        .ok()
+                        .filter(|probe| {
+                            probe.ok
+                                && probe.gap_free
+                                && probe.applied_lsn > 0
+                                && probe.applied_lsn >= start_lsn
+                                && probe.applied_lsn <= cur_lsn
+                                && probe.epoch == range_epoch
+                                && probe.term > 0
+                                && probe.term <= write_term
+                                && (probe.applied_lsn == cur_lsn
+                                    || self
+                                        .recovery_wal
+                                        .lock()
+                                        .delta_after(
+                                            collection,
+                                            range_id,
+                                            range_epoch,
+                                            write_term,
+                                            probe.applied_lsn,
+                                            cur_lsn,
+                                        )
+                                        .is_some())
+                        })
+                        .map(|probe| probe.applied_lsn);
+                    match recovered {
+                        Some(lsn) => lsn,
+                        None => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            },
+        };
+
+        // Phase 2 (Unlocked Pre-Cutover WAL Catch-Up Rounds):
+        // Replicate newly committed WAL deltas from `synced_lsn` to current
+        // source LSN while writes continue live, stopping early when the
+        // remaining lag is small (`<= TRANSFER_PRE_CUTOVER_CONVERGENCE_LAG`)
+        // or 0 new records were shipped.
+        for _round in 0..TRANSFER_PRE_CUTOVER_MAX_ROUNDS {
+            let cur_lsn = self.local_range_applied_lsn(collection, range_id);
+            if cur_lsn <= synced_lsn.saturating_add(TRANSFER_PRE_CUTOVER_CONVERGENCE_LAG) {
+                break;
+            }
+            let (delta_sent, next_synced_lsn) = self
+                .catch_up_target_via_recovery_wal(
+                    &range,
+                    new_owner_id,
+                    &target_peer.grpc_addr,
+                    term,
+                    synced_lsn,
+                    TRANSFER_PRE_CUTOVER_CONVERGENCE_LAG,
+                )
+                .await?;
+            synced_lsn = next_synced_lsn;
+            if delta_sent == 0 {
+                break;
+            }
+            let remaining_lag = self
+                .local_range_applied_lsn(collection, range_id)
+                .saturating_sub(synced_lsn);
+            if remaining_lag <= TRANSFER_PRE_CUTOVER_CONVERGENCE_LAG {
+                break;
+            }
+        }
+
+        // Phase 3 (Brief Fenced Cutover via `TransferDrainGuard`):
+        // Block ONLY new writes on `(collection, range_id)` while awaiting
+        // in-flight mirror acks (`ack_drained`), streaming the final frozen WAL
+        // tail to exact source LSN, and committing `UpdateRange`. Any failure
+        // before `fence_handoff` + `disarm` drops `drain_guard` and unfreezes
+        // source writes cleanly at the original epoch.
+        let mut drain_guard = RangeWriteState::begin_transfer_drain(&range_lock, range_version)?;
+        self.wait_range_write_acks_drained(&range_lock, collection, range_id)
+            .await?;
+        let (final_sent, final_synced_lsn) = self
+            .catch_up_target_via_recovery_wal(
+                &range,
+                new_owner_id,
+                &target_peer.grpc_addr,
+                term,
+                synced_lsn,
+                0,
+            )
+            .await?;
+        if final_sent == 0 {
+            let probe = self
+                .supervisor
+                .send_probe_range_cursor_rpc(
+                    &target_peer.grpc_addr,
+                    ClusterRangeCursorProbeRequest {
+                        collection: collection.to_string(),
+                        range_id,
+                        expected_epoch: range_epoch,
+                    },
+                    probe_timeout,
+                )
+                .await
+                .map_err(|err| {
+                    RedDBError::Internal(format!(
+                        "transfer_range target `{new_owner_id}` unreachable at cutover: {err}"
+                    ))
+                })?;
+            if !probe.ok
+                || !probe.gap_free
+                || probe.applied_lsn < final_synced_lsn
+                || (final_synced_lsn > 0 && probe.epoch != range_epoch)
+            {
+                return Err(RedDBError::Internal(format!(
+                    "transfer_range target `{new_owner_id}` not caught up at cutover \
+                     (ok={}, gap_free={}, applied_lsn={}, expected_lsn={}, epoch={}, expected_epoch={}, err={})",
+                    probe.ok,
+                    probe.gap_free,
+                    probe.applied_lsn,
+                    final_synced_lsn,
+                    probe.epoch,
+                    range_epoch,
+                    probe.error
+                )));
+            }
+        }
+
         let rf = range.placement().replication_factor().max(1);
         let target_replica_count = rf.saturating_sub(1);
         let mut new_replicas: Vec<NodeIdentity> = Vec::with_capacity(target_replica_count);
@@ -11838,6 +12713,7 @@ impl LiveClusterCoordinator {
                 }
             }
         }
+
         let updated = range.transfer_to(new_owner_identity, new_replicas);
         let updated_wire = WireRangeOwnership::from_range(&updated);
         let event = ClusterCatalogEvent::UpdateRange {
@@ -11846,8 +12722,7 @@ impl LiveClusterCoordinator {
         let payload = serde_json::to_vec(&event)
             .map_err(|err| RedDBError::Internal(format!("serialize UpdateRange: {err}")))?;
         {
-            let lock = self.range_write_lock(collection, range_id);
-            let mut state = lock.lock();
+            let mut state = range_lock.lock();
             self.sync_from_supervisor_log();
             if self.catalog.read().range(&coll_id, RangeId::new(range_id)) != Some(&range)
                 || self.supervisor.current_term() != term
@@ -11856,16 +12731,18 @@ impl LiveClusterCoordinator {
             {
                 return Err(stale());
             }
-            state.fence_handoff(
-                range.version().value(),
-                revision,
-                copied_lsn,
-                self.local_range_applied_lsn(collection, range_id),
-            )?;
+            let final_revision = state.handoff_revision()?;
+            if initial_revision.is_some_and(|init| init != final_revision) {
+                return Err(stale());
+            }
+            let current_lsn = self.local_range_applied_lsn(collection, range_id);
+            state.fence_handoff(range_version, final_revision, final_synced_lsn, current_lsn)?;
             if let Some(path) = self.runtime_ref()?.db().options().data_path.as_deref() {
-                self.persist_handoff_fence(path, collection, range_id, range.version().value())?;
+                self.persist_handoff_fence(path, collection, range_id, range_version)?;
             }
         }
+        drain_guard.disarm();
+
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
@@ -11889,6 +12766,25 @@ impl LiveClusterCoordinator {
                 if current.owner() != updated.owner() || current.epoch() != updated.epoch() {
                     return Err(stale());
                 }
+                if current.role_of(&self.local_identity) == RangeRole::Replica {
+                    let mirror = self.range_mirror_state(collection, range_id);
+                    let mut mirror_state = mirror.state.lock();
+                    mirror_state.last_epoch = mirror_state.last_epoch.max(range_epoch);
+                    mirror_state.last_term = mirror_state.last_term.max(write_term);
+                    if mirror_state.applier.last_applied_lsn() < final_synced_lsn {
+                        mirror_state
+                            .applier
+                            .set_snapshot_watermark(mirror_state.last_term, final_synced_lsn);
+                    }
+                    drop(mirror_state);
+                    self.record_local_range_watermark(
+                        collection,
+                        range_id,
+                        write_term,
+                        final_synced_lsn,
+                        range_epoch,
+                    );
+                }
                 if self.supervisor.is_control_leader() {
                     let _ = self.supervisor.broadcast_heartbeat_once().await;
                 }
@@ -11900,6 +12796,7 @@ impl LiveClusterCoordinator {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
+
     pub async fn rebalance_cluster_online(
         self: &Arc<Self>,
         filter_collection: Option<&str>,
@@ -11917,6 +12814,7 @@ impl LiveClusterCoordinator {
         if data_peers.len() < 2 {
             return Ok(Vec::new());
         }
+
         let collections: Vec<String> = {
             let catalog = self.catalog.read();
             let mut set = BTreeSet::new();
@@ -11928,6 +12826,7 @@ impl LiveClusterCoordinator {
             }
             set.into_iter().collect()
         };
+
         let mut moved_ranges = Vec::new();
         for coll_name in collections {
             let Ok(coll_id) = CollectionId::new(&coll_name) else {
@@ -11954,6 +12853,7 @@ impl LiveClusterCoordinator {
                     .split_range_online(&coll_name, widest.range_id, None)
                     .await?;
             }
+
             for _step in 0..64 {
                 self.sync_from_supervisor_log();
                 let Some((range_id, target_owner)) =
@@ -11967,16 +12867,19 @@ impl LiveClusterCoordinator {
                 moved_ranges.push(moved);
             }
         }
+
         self.rebalance_hot_mirrors(filter_collection, &data_peers, &mut moved_ranges, 64)
             .await;
         Ok(moved_ranges)
     }
+
     pub fn join_member_blocking(
         self: &Arc<Self>,
         peer: ClusterPeerInfo,
     ) -> RedDBResult<ClusterTopologyReply> {
         self.block_on_cluster(self.join_member(peer))?
     }
+
     pub fn join_member_with_options_blocking(
         self: &Arc<Self>,
         peer: ClusterPeerInfo,
@@ -11984,6 +12887,7 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<ClusterTopologyReply> {
         self.block_on_cluster(self.join_member_with_options(peer, auto_rebalance))?
     }
+
     pub fn split_range_online_blocking(
         self: &Arc<Self>,
         collection: &str,
@@ -11992,6 +12896,7 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<(WireRangeOwnership, WireRangeOwnership)> {
         self.block_on_cluster(self.split_range_online(collection, range_id, target_replica_id))?
     }
+
     pub fn rebalance_range_online_blocking(
         self: &Arc<Self>,
         collection: &str,
@@ -12000,12 +12905,14 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<WireRangeOwnership> {
         self.block_on_cluster(self.rebalance_range_online(collection, range_id, new_owner_id))?
     }
+
     pub fn rebalance_cluster_online_blocking(
         self: &Arc<Self>,
         filter_collection: Option<&str>,
     ) -> RedDBResult<Vec<WireRangeOwnership>> {
         self.block_on_cluster(self.rebalance_cluster_online(filter_collection))?
     }
+
     fn notify_install_progress(&self) {
         let (lock, cv) = &*self.install_progress;
         if let Ok(mut seq) = lock.lock() {
@@ -12013,6 +12920,7 @@ impl LiveClusterCoordinator {
             cv.notify_all();
         }
     }
+
     fn finish_snapshot_install(
         &self,
         path: Option<&std::path::Path>,
@@ -12026,6 +12934,7 @@ impl LiveClusterCoordinator {
         self.notify_install_progress();
         Ok(())
     }
+
     fn owned_range_cuts_now(&self, coll_id: &CollectionId) -> Vec<LegRangeCut> {
         let mut cuts: Vec<LegRangeCut> = self
             .catalog
@@ -12037,6 +12946,7 @@ impl LiveClusterCoordinator {
         cuts.sort_unstable();
         cuts
     }
+
     fn local_install_pending_error(&self, collection: &str, waited: Duration) -> RedDBError {
         let generation = self.collection_read_generation(collection);
         let pending_ranges: Vec<(u64, &'static str)> = CollectionId::new(collection)
@@ -12085,18 +12995,21 @@ impl LiveClusterCoordinator {
             generation.completed
         ))
     }
+
     fn require_complete_range(&self, collection: &str, range_id: RangeId) -> RedDBResult<()> {
         if self.range_install_incomplete(collection, range_id.value()) {
             return Err(RedDBError::Query(OWNER_UNAVAILABLE.into()));
         }
         Ok(())
     }
+
     fn require_complete_local_collection(&self, collection: &str) -> RedDBResult<()> {
         if self.collection_install_incomplete(collection) {
             return Err(self.local_install_pending_error(collection, Duration::ZERO));
         }
         Ok(())
     }
+
     fn wait_for_complete_local_collection(
         &self,
         collection: &str,
@@ -12130,6 +13043,7 @@ impl LiveClusterCoordinator {
         }
         Err(self.local_install_pending_error(collection, started.elapsed()))
     }
+
     fn check_read_generation(
         &self,
         name: &str,
@@ -12140,6 +13054,7 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
+
     pub fn intercept_query(
         self: &Arc<Self>,
         sql: &str,
@@ -12157,6 +13072,7 @@ impl LiveClusterCoordinator {
             local_only,
         )
     }
+
     pub fn intercept_query_with_expr(
         self: &Arc<Self>,
         sql: &str,
@@ -12192,6 +13108,7 @@ impl LiveClusterCoordinator {
         }
         Ok(result)
     }
+
     fn intercept_scoped_query(
         self: &Arc<Self>,
         statement: &str,
@@ -12220,6 +13137,7 @@ impl LiveClusterCoordinator {
             local_only,
         )
     }
+
     fn check_every_row_is_here(&self, tables: &[String]) -> RedDBResult<()> {
         let catalog = self.catalog.read();
         for table in tables {
@@ -12237,6 +13155,7 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
+
     fn check_rows_of_subqueries_are_here(
         &self,
         collection: &CollectionId,
@@ -12261,6 +13180,7 @@ impl LiveClusterCoordinator {
             });
         self.check_every_row_is_here(&runtime.tables_of_subqueries(&rest)?)
     }
+
     fn key_placed_with(
         &self,
         runtime: &RedDBRuntime,
@@ -12297,6 +13217,7 @@ impl LiveClusterCoordinator {
             primary: declared.primary_key,
         })
     }
+
     fn refused_upsert(&self, expr: Option<&QueryExpr>) -> Option<String> {
         let Some(QueryExpr::Insert(insert)) = expr else {
             return None;
@@ -12328,6 +13249,7 @@ impl LiveClusterCoordinator {
             insert.table
         ))
     }
+
     fn route_query_with_expr(
         self: &Arc<Self>,
         sql: &str,
@@ -12347,6 +13269,7 @@ impl LiveClusterCoordinator {
         if !in_transaction {
             self.clear_local_txn_tracking(connection_id);
         }
+
         let (classified, parsed_expr) = classify_cluster_query_with_expr(
             runtime,
             sql,
@@ -12437,6 +13360,7 @@ impl LiveClusterCoordinator {
                 self.check_no_column_is_denied_elsewhere(&tables)?;
             }
         }
+
         let read_pref = current_cluster_read_preference();
         let read_only_session = current_cluster_read_only() || read_pref.uses_mirrors();
         if read_only_session {
@@ -12465,6 +13389,7 @@ impl LiveClusterCoordinator {
         if !local_only {
             self.wait_for_admission(deadline)?;
         }
+
         match classified {
             ClusterStatement::LocalOnly => {
                 if let Some(QueryExpr::TransactionControl(ctrl)) = parsed_expr.as_ref() {
@@ -13042,6 +13967,7 @@ impl LiveClusterCoordinator {
                             &collection,
                         ));
                     }
+
                     let step = match decision {
                         RouteDecision::Local { range_id, epoch } => {
                             let res = if is_eligible_single_key_read {
@@ -13111,22 +14037,34 @@ impl LiveClusterCoordinator {
                                 )
                                 .map(Some)
                             };
-                            if res.is_ok() && !local_only {
-                                self.emit_single_range_trace(
-                                    &coll_id,
-                                    range_id.value(),
-                                    self.config.node_id.clone(),
-                                    epoch.value(),
-                                    if is_write {
-                                        crate::cluster::range_trace::RangeTouchKind::PointWrite
-                                    } else {
-                                        crate::cluster::range_trace::RangeTouchKind::PointRead
-                                    },
-                                );
-                            }
-                            if res.is_ok() && incoming_hops == 0 && !local_only {
-                                self.local_handled_requests_total
-                                    .fetch_add(1, Ordering::Relaxed);
+                            if res.is_ok() {
+                                if !is_write {
+                                    let origin_region = self.effective_origin_region();
+                                    self.placement_telemetry.record_range_fresh_read(
+                                        coll_id.as_str(),
+                                        range_id.value(),
+                                        &origin_region,
+                                        1,
+                                        now_epoch_ms(),
+                                    );
+                                }
+                                if !local_only {
+                                    self.emit_single_range_trace(
+                                        &coll_id,
+                                        range_id.value(),
+                                        self.config.node_id.clone(),
+                                        epoch.value(),
+                                        if is_write {
+                                            crate::cluster::range_trace::RangeTouchKind::PointWrite
+                                        } else {
+                                            crate::cluster::range_trace::RangeTouchKind::PointRead
+                                        },
+                                    );
+                                }
+                                if incoming_hops == 0 && !local_only {
+                                    self.local_handled_requests_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                             res
                         }
@@ -13271,6 +14209,7 @@ impl LiveClusterCoordinator {
                             Ok(None)
                         }
                     };
+
                     match step {
                         Ok(res) => return Ok(res),
                         Err(err)
@@ -13302,6 +14241,7 @@ impl LiveClusterCoordinator {
                         return Ok(None);
                     }
                 }
+
                 if in_transaction {
                     let grouped = self.group_insert(&coll_id, &shard_keys, 0..shard_keys.len())?;
                     if grouped.len() != 1 {
@@ -13326,6 +14266,7 @@ impl LiveClusterCoordinator {
                         local_only,
                     );
                 }
+
                 let grouped = self.group_insert(&coll_id, &shard_keys, 0..shard_keys.len())?;
                 if crate::runtime::execution_context::current_auth_identity().is_some()
                     && Self::collection_requires_client_identity(runtime, &collection)
@@ -13413,6 +14354,7 @@ impl LiveClusterCoordinator {
                         }
                     };
                 }
+
                 let batch_trace_entries: Vec<(u64, String, u64)> =
                     if !local_only && Self::range_trace_enabled() {
                         grouped
@@ -13668,6 +14610,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     fn active_cluster_snapshot_isolation(
         runtime: &RedDBRuntime,
     ) -> Option<crate::storage::transaction::IsolationLevel> {
@@ -13679,6 +14622,7 @@ impl LiveClusterCoordinator {
             _ => None,
         }
     }
+
     pub(crate) fn in_usable_transaction(&self, runtime: &RedDBRuntime) -> bool {
         runtime.transaction_characteristics().is_some()
             && !self
@@ -13686,6 +14630,7 @@ impl LiveClusterCoordinator {
                 .lock()
                 .contains(&crate::runtime::execution_context::current_connection_id())
     }
+
     pub(crate) fn has_copy_of_every_range(&self, collection: &str) -> bool {
         let Ok(id) = CollectionId::new(collection) else {
             return false;
@@ -13701,6 +14646,7 @@ impl LiveClusterCoordinator {
             })
             && !self.collection_install_incomplete(collection)
     }
+
     fn reject_cluster_snapshot_read(
         &self,
         connection_id: u64,
@@ -13897,6 +14843,14 @@ impl LiveClusterCoordinator {
                 replica_addrs,
                 needed_remote_acks,
             ))??;
+            let origin_region = self.effective_origin_region();
+            self.placement_telemetry.record_range_write(
+                coll_id.as_str(),
+                range_id.value(),
+                &origin_region,
+                1,
+                now_epoch_ms(),
+            );
             return Ok(result);
         }
         if self.supervisor.inventory_id().is_some() {
@@ -13911,6 +14865,7 @@ impl LiveClusterCoordinator {
                 return Err(RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into()));
             }
         }
+
         let stmt_type = classify_write_statement_type(sql, parsed_expr.as_ref());
         let op_dedup_payload = if crate::runtime::current_query_request_options()
             .and_then(|opts| opts.operation_id)
@@ -13920,6 +14875,7 @@ impl LiveClusterCoordinator {
         } else {
             None
         };
+
         let (mut result, bookmark) = self.execute_local_range_write_with_dedup_and_bookmark(
             coll_id,
             shard_key,
@@ -14304,12 +15260,14 @@ impl LiveClusterCoordinator {
                 coll_id, range_id
             )));
         }
+
         let coll_name = coll_id.as_str().to_string();
         let shard_col = self.shard_column_for(&coll_name);
         let time_bucket_ns = self.time_bucket_ns_for(&coll_name);
         let ordered_spec = self.ordered_partition_spec_for(&coll_name);
         let db_for_fsync = runtime.db();
         let store_for_fsync = db_for_fsync.store();
+
         let op_dedup_req: Option<(String, u64, [u8; 32])> =
             if let Some(payload_bytes) = op_dedup_payload {
                 crate::runtime::current_query_request_options()
@@ -14331,6 +15289,7 @@ impl LiveClusterCoordinator {
             } else {
                 None
             };
+
         if let Some((ref op_id, created_at_ms, payload_hash)) = op_dedup_req {
             match self.op_dedup.precheck_operation(
                 &store_for_fsync,
@@ -14378,6 +15337,7 @@ impl LiveClusterCoordinator {
                 }
             }
         }
+
         let (
             result,
             ack_waiters,
@@ -14399,6 +15359,7 @@ impl LiveClusterCoordinator {
             let store = db_snap.store();
             let format_version = store.format_version();
             let timestamp = now_epoch_ms();
+
             let mut data_records = Vec::new();
             let mut inserted_ids = Vec::new();
             let mut highest_lsn = 0u64;
@@ -14573,26 +15534,29 @@ impl LiveClusterCoordinator {
             }
             let mut waiters = Vec::new();
             let need_wait = needed_remote_acks > 0 || strict_cfg.is_some();
-            if !records.is_empty() && !replica_addrs.is_empty() {
-                let record_count = u32::try_from(records.len()).map_err(|_| {
-                    RedDBError::Internal("mirror batch record count overflow".into())
-                })?;
+            if !records.is_empty() {
                 let encoded_fragments = self.encode_for_mirrors(&records, batch_new_records);
-                let expected_peers =
-                    u8::try_from(replica_addrs.len().min(usize::from(u8::MAX))).unwrap_or(u8::MAX);
-                for addr in &replica_addrs {
-                    if let Some(rx) = self.enqueue_mirror_batch_with_receipt(
-                        &coll_name,
-                        range_id.value(),
-                        addr,
-                        term,
-                        epoch.value(),
-                        record_count,
-                        Arc::clone(&encoded_fragments),
-                        expected_peers,
-                        need_wait,
-                    ) {
-                        waiters.push(rx);
+                if !replica_addrs.is_empty() {
+                    let record_count = u32::try_from(records.len()).map_err(|_| {
+                        RedDBError::Internal("mirror batch record count overflow".into())
+                    })?;
+                    let expected_peers =
+                        u8::try_from(replica_addrs.len().min(usize::from(u8::MAX)))
+                            .unwrap_or(u8::MAX);
+                    for addr in &replica_addrs {
+                        if let Some(rx) = self.enqueue_mirror_batch_with_receipt(
+                            &coll_name,
+                            range_id.value(),
+                            addr,
+                            term,
+                            epoch.value(),
+                            record_count,
+                            Arc::clone(&encoded_fragments),
+                            expected_peers,
+                            need_wait,
+                        ) {
+                            waiters.push(rx);
+                        }
                     }
                 }
             }
@@ -14614,6 +15578,7 @@ impl LiveClusterCoordinator {
         store_for_fsync
             .complete_deferred_fsyncs(pending_local_fsyncs)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+
         if waiting {
             let strict_ctx = strict_cfg.as_ref().map(|cfg| StrictAckContext {
                 collection: &coll_name,
@@ -14641,6 +15606,7 @@ impl LiveClusterCoordinator {
                         );
                     },
                 ))?;
+
             if let Some(msg) = fenced_err {
                 if acks == 0 {
                     if !inserted_entity_ids.is_empty() {
@@ -14705,6 +15671,7 @@ impl LiveClusterCoordinator {
                 });
             }
         }
+
         check_replication_coverage(
             needed_remote_acks,
             expected,
@@ -14724,6 +15691,14 @@ impl LiveClusterCoordinator {
             self.op_dedup
                 .record_committed(&coll_name, range_id.value(), op_record);
         }
+        let origin_region = self.effective_origin_region();
+        self.placement_telemetry.record_range_write(
+            &coll_name,
+            range_id.value(),
+            &origin_region,
+            1,
+            now_epoch_ms(),
+        );
         let bookmark = if highest_range_lsn > 0 && epoch.value() > 0 {
             RangeCausalBookmark::single(
                 catalog_version,
@@ -14740,6 +15715,7 @@ impl LiveClusterCoordinator {
         };
         Ok((result, bookmark))
     }
+
     fn clear_local_txn_tracking(&self, connection_id: u64) {
         self.txn_aborted.lock().remove(&connection_id);
         self.txn_targets.lock().remove(&connection_id);
@@ -14748,6 +15724,7 @@ impl LiveClusterCoordinator {
         self.remote_txn_sessions.lock().remove(&connection_id);
         self.single_range_txns.commit_or_rollback(connection_id);
     }
+
     #[allow(clippy::too_many_arguments)]
     fn forward_remote_txn_statement(
         &self,
@@ -14808,6 +15785,7 @@ impl LiveClusterCoordinator {
         }
         decode_forward_reply_to_runtime_result(sql, reply)
     }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_txn_single_range_write(
         self: &Arc<Self>,
@@ -14861,11 +15839,13 @@ impl LiveClusterCoordinator {
             self.txn_aborted.lock().insert(connection_id);
             return Err(RedDBError::InvalidOperation(decision.to_string()));
         }
+
         self.txn_bound_ranges
             .lock()
             .entry(connection_id)
             .or_default()
             .insert(collection.to_owned(), (range.range_id(), range.epoch()));
+
         if owner_id == self.config.node_id {
             if self.remote_txn_sessions.lock().contains_key(&connection_id) {
                 self.txn_aborted.lock().insert(connection_id);
@@ -14897,7 +15877,14 @@ impl LiveClusterCoordinator {
                     range.range_id()
                 )));
             }
+            let range_lock = self.range_write_lock(collection, range.range_id().value());
             let res = {
+                let mut write_state = range_lock.lock();
+                if let Err(err) = write_state.check_transfer_fence(self, &range) {
+                    drop(write_state);
+                    self.txn_aborted.lock().insert(connection_id);
+                    return Err(err);
+                }
                 let _guard = LocalExecGuard::enter();
                 match parsed_expr {
                     Some(expr) => runtime.execute_prepared_query(sql, expr),
@@ -15004,12 +15991,14 @@ impl LiveClusterCoordinator {
             res.map(Some)
         }
     }
+
     fn rollback_local_runtime_txn(&self, runtime: &RedDBRuntime) {
         if runtime.current_xid().is_some() {
             let _guard = LocalExecGuard::enter();
             let _ = runtime.execute_query_with_params("ROLLBACK", &[]);
         }
     }
+
     #[allow(clippy::too_many_arguments)]
     fn commit_cluster_single_range_txn(
         self: &Arc<Self>,
@@ -15057,6 +16046,7 @@ impl LiveClusterCoordinator {
             self.clear_local_txn_tracking(connection_id);
             return remote_res.map(Some);
         }
+
         let bound_ranges = self
             .txn_bound_ranges
             .lock()
@@ -15077,6 +16067,7 @@ impl LiveClusterCoordinator {
             self.clear_local_txn_tracking(connection_id);
             return Ok(None);
         }
+
         let _write = self.track_write();
         let effective_policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
         let bound_list: Vec<(String, RangeId, OwnershipEpoch)> = bound_ranges
@@ -15088,6 +16079,7 @@ impl LiveClusterCoordinator {
             .map(|(coll, rid, _)| self.range_write_lock(coll, rid.value()))
             .collect();
         let mut guards: Vec<_> = lock_arcs.iter().map(|m| m.lock()).collect();
+
         struct AdmittedTxnRange {
             collection: String,
             range_id: RangeId,
@@ -15098,6 +16090,7 @@ impl LiveClusterCoordinator {
             needed_remote_acks: usize,
             strict_cfg: Option<strict_write::StrictRangeWriteConfig>,
         }
+
         let admission: RedDBResult<Vec<AdmittedTxnRange>> = (|| {
             {
                 let catalog = self.catalog.read();
@@ -15170,6 +16163,7 @@ impl LiveClusterCoordinator {
             }
             Ok(admitted)
         })();
+
         let admitted = match admission {
             Ok(admitted) => admitted,
             Err(err) => {
@@ -15179,6 +16173,7 @@ impl LiveClusterCoordinator {
                 return Err(err);
             }
         };
+
         let db_for_fsync = runtime.db();
         let store_for_fsync = db_for_fsync.store();
         let anchor_coll = admitted[0].collection.clone();
@@ -15204,6 +16199,7 @@ impl LiveClusterCoordinator {
                     },
                 )
                 .transpose()?;
+
         if let Some((ref op_id, created_at_ms, payload_hash)) = op_dedup_req {
             match self.op_dedup.precheck_operation(
                 &store_for_fsync,
@@ -15256,6 +16252,7 @@ impl LiveClusterCoordinator {
                 }
             }
         }
+
         let mut pending_quorum: Vec<(
             String,
             RangeId,
@@ -15268,6 +16265,7 @@ impl LiveClusterCoordinator {
         let mut committed_ranges: Vec<(String, u64, u64)> = Vec::new();
         let mut staged_op_dedup: Option<(String, u64, crate::cluster::op_dedup::OpDedupRecord)> =
             None;
+
         let commit_and_stage = {
             let term = self.supervisor.current_term().max(1);
             let fsync_scope = store_for_fsync.begin_deferred_fsync_scope();
@@ -15292,6 +16290,7 @@ impl LiveClusterCoordinator {
             let store = db_snap.store();
             let format_version = store.format_version();
             let timestamp = now_epoch_ms();
+
             for (idx, rinfo) in admitted.iter().enumerate() {
                 self.invalidate_bloom_range(&rinfo.collection, rinfo.range_id.value());
                 let shard_col = self.shard_column_for(&rinfo.collection);
@@ -15302,6 +16301,7 @@ impl LiveClusterCoordinator {
                     .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::CONFIG);
                 let mut members = Vec::new();
                 let mut series_tags_cache: Option<HashMap<u64, HashMap<String, String>>> = None;
+
                 for event in cdc_events.iter().filter(|e| {
                     e.collection == rinfo.collection
                         && !(is_config_coll && (e.kv.is_some() || e.entity_kind == "kv"))
@@ -15368,6 +16368,7 @@ impl LiveClusterCoordinator {
                         ..Default::default()
                     });
                 }
+
                 let include_anchor_dedup = idx == 0 && op_dedup_req.is_some();
                 if members.is_empty() && !include_anchor_dedup {
                     continue;
@@ -15462,13 +16463,14 @@ impl LiveClusterCoordinator {
                     tail_hash,
                 )?;
                 committed_ranges.push((rinfo.collection.clone(), rinfo.range_id.value(), tx_lsn));
+
                 let need_wait = rinfo.needed_remote_acks > 0 || rinfo.strict_cfg.is_some();
                 let mut waiters = Vec::with_capacity(rinfo.replica_addrs.len());
+                let encoded_fragments = self.encode_for_mirrors(&records, 1);
                 if !rinfo.replica_addrs.is_empty() {
                     let record_count = u32::try_from(records.len()).map_err(|_| {
                         RedDBError::Internal("txn mirror batch record count overflow".into())
                     })?;
-                    let encoded_fragments = self.encode_for_mirrors(&records, 1);
                     let expected_peers =
                         u8::try_from(rinfo.replica_addrs.len().min(usize::from(u8::MAX)))
                             .unwrap_or(u8::MAX);
@@ -15505,10 +16507,12 @@ impl LiveClusterCoordinator {
         };
         drop(guards);
         self.clear_local_txn_tracking(connection_id);
+
         let (commit_res, pending_local_fsyncs) = commit_and_stage;
         store_for_fsync
             .complete_deferred_fsyncs(pending_local_fsyncs)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+
         if !pending_quorum.is_empty() {
             let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
             self.block_on_cluster(async {
@@ -15575,19 +16579,30 @@ impl LiveClusterCoordinator {
                 Ok::<(), RedDBError>(())
             })??;
         }
-        for (coll, rid, lsn) in committed_ranges {
-            persist_range_committed_lsn(&store_for_fsync, &coll, rid, lsn)?;
-            self.record_local_range_committed_lsn(&coll, rid, lsn);
+
+        for (coll, rid, lsn) in &committed_ranges {
+            persist_range_committed_lsn(&store_for_fsync, coll, *rid, *lsn)?;
+            self.record_local_range_committed_lsn(coll, *rid, *lsn);
         }
         if let Some((coll, rid, op_record)) = staged_op_dedup {
             self.op_dedup.record_committed(&coll, rid, op_record);
         }
+        if !committed_ranges.is_empty() {
+            let origin_region = self.effective_origin_region();
+            let now_ms = now_epoch_ms();
+            for (coll, rid, _) in committed_ranges {
+                self.placement_telemetry
+                    .record_range_write(&coll, rid, &origin_region, 1, now_ms);
+            }
+        }
         Ok(Some(commit_res))
     }
+
     fn read_reassignment_deadline(&self) -> Instant {
         let ms = self.config.failover_unreachable_ms.saturating_mul(2);
         Instant::now() + Duration::from_millis(ms.clamp(CLUSTER_RPC_TIMEOUT_MS, 25_000))
     }
+
     async fn wait_for_read_reassignment(
         &self,
         collection: &CollectionId,
@@ -15620,6 +16635,7 @@ impl LiveClusterCoordinator {
         }
         false
     }
+
     fn collection_requires_client_identity(runtime: &RedDBRuntime, collection: &str) -> bool {
         runtime.tenant_column(collection).is_some()
             || crate::runtime::rls_injection::rls_is_enabled(runtime, collection)
@@ -15634,9 +16650,11 @@ impl LiveClusterCoordinator {
                         .any(|column| column.masking.is_some())
                 })
     }
+
     fn can_forward_client_identity(&self) -> bool {
         self.supervisor.config().shared_secret.is_some()
     }
+
     fn check_no_column_is_denied_elsewhere(&self, tables: &[String]) -> RedDBResult<()> {
         let runtime = self.runtime_ref()?;
         let has_other_owner = |table: &str| {
@@ -15655,6 +16673,7 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
+
     fn capture_forwarded_identity_snapshot(&self) -> ForwardedIdentitySnapshot {
         let pref = current_cluster_read_preference();
         let (pref_str, max_lag_ms) = pref.as_proto();
@@ -15665,12 +16684,7 @@ impl LiveClusterCoordinator {
             anonymous_request,
             read_preference: pref_str.to_string(),
             max_lag_ms,
-            origin_region: self
-                .failure_domains
-                .read()
-                .domain_value(&self.config.node_id, "region")
-                .unwrap_or_default()
-                .to_string(),
+            origin_region: self.effective_origin_region(),
             ..Default::default()
         };
         if let Some(opts) = crate::runtime::current_query_request_options() {
@@ -15915,6 +16929,7 @@ impl LiveClusterCoordinator {
                 })
             },
         );
+
         let reply = match forward_result {
             Ok(outcome) => match outcome.into_response()? {
                 Ok(reply) => reply,
@@ -15962,6 +16977,7 @@ impl LiveClusterCoordinator {
             }
             Err(err) => return Err(RedDBError::Internal(err.to_string())),
         };
+
         if !reply.moved_json.is_empty() {
             if let Ok(moved) = reddb_wire::decode_moved_redirect(&reply.moved_json) {
                 return Err(RedDBError::MovedRedirect(moved));
@@ -15970,6 +16986,7 @@ impl LiveClusterCoordinator {
         if !reply.ok {
             return Err(RedDBError::Query(reply.error));
         }
+
         decode_forward_reply_to_runtime_result(sql, reply).map(Some)
     }
     #[allow(clippy::too_many_arguments)]
@@ -15989,6 +17006,7 @@ impl LiveClusterCoordinator {
         let shard_col = self.shard_column_for(coll_name);
         let time_bucket_ns = self.time_bucket_ns_for(coll_name);
         let stmt_type = if is_delete { "delete" } else { "update" };
+
         if !local_only && incoming_hops >= 1 {
             return Err(RedDBError::Query(
                 "max cluster forwarding hops exceeded for scatter-write".to_string(),
@@ -16013,6 +17031,7 @@ impl LiveClusterCoordinator {
                     "cluster scatter-write aborted for `{coll_name}`: incomplete range keyspace coverage"
                 )));
             }
+
             let mut local_r = Vec::new();
             let mut by_owner: BTreeMap<String, Vec<LegRangeCut>> = BTreeMap::new();
             let mut all_ids = BTreeSet::new();
@@ -16036,6 +17055,7 @@ impl LiveClusterCoordinator {
                 }
             }
             local_r.sort_by_key(|(rid, _, _, _, _)| rid.value());
+
             let mut remotes = Vec::with_capacity(by_owner.len());
             if !local_only {
                 let peers = self.peers.read();
@@ -16064,6 +17084,7 @@ impl LiveClusterCoordinator {
         for &(range_id, _, _, _, _) in &local_ranges {
             self.require_complete_range(coll_name, range_id)?;
         }
+
         let ordered_spec = self.ordered_partition_spec_for(coll_name);
         let ack_timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
         let execute_local_ranges =
@@ -16130,6 +17151,7 @@ impl LiveClusterCoordinator {
                 }
                 Ok((local_affected, served, frontier))
             };
+
         if local_only {
             let (local_affected, _, local_frontier) = execute_local_ranges()?;
             let mut res = RuntimeQueryResult::dml_result(
@@ -16141,9 +17163,11 @@ impl LiveClusterCoordinator {
             res.bookmark = local_frontier.map(|bm| bm.encode_token());
             return Ok(res);
         }
+
         let (local_affected, local_served, mut frontier) = execute_local_ranges()?;
         let mut total_affected = local_affected;
         let mut covered_ranges: BTreeSet<u64> = local_served.into_iter().collect();
+
         if !remote_owners.is_empty() {
             let params_json = encode_values_json(params)?;
             let policy_str = requested_commit_policy
@@ -16199,6 +17223,7 @@ impl LiveClusterCoordinator {
                 }
                 out
             })?;
+
             for (owner_id, expected_cuts, reply_res) in remote_results {
                 let expected_rids: Vec<u64> = expected_cuts.iter().map(|c| c.range_id).collect();
                 let reply = reply_res.map_err(|err| {
@@ -16245,11 +17270,13 @@ impl LiveClusterCoordinator {
                 total_affected = total_affected.saturating_add(reply.affected);
             }
         }
+
         if covered_ranges != expected_all {
             return Err(RedDBError::Query(format!(
                 "{FORWARD_UNCERTAIN}: scatter-write covered {covered_ranges:?} of expected {expected_all:?}"
             )));
         }
+
         let mut res = RuntimeQueryResult::dml_result(
             sql.to_string(),
             total_affected,
@@ -16297,6 +17324,7 @@ impl LiveClusterCoordinator {
             None
         };
         let allow_partial = current_allow_partial_regions();
+
         let shadow_eq_pred = if self.cluster_bloom_shadow_mode() == ClusterBloomShadowMode::Shadow {
             parsed_tq
                 .as_ref()
@@ -16309,6 +17337,7 @@ impl LiveClusterCoordinator {
                 .queries_total
                 .fetch_add(1, Ordering::Relaxed);
         }
+
         let check_owned_ranges = || -> RedDBResult<()> {
             let scoped_ids = current_owner_pruned_range_ids();
             if self.collection_install_incomplete(coll_name)
@@ -16484,6 +17513,7 @@ impl LiveClusterCoordinator {
                 } else {
                     None
                 };
+
                 if let Some(raw) = private_scoped_result {
                     raw
                 } else {
@@ -16600,9 +17630,14 @@ impl LiveClusterCoordinator {
             }
             Ok(result)
         };
+
         if local_only {
-            return execute_local_leg();
+            let result = execute_local_leg()?;
+            let served_cuts = self.owned_range_cuts_now(coll_id);
+            self.record_scatter_fresh_reads(coll_name, &served_cuts);
+            return Ok(result);
         }
+
         let pruned_decision = self.plan_pruned_scatter_targets(coll_id, parsed_tq.as_ref());
         let is_pruned = pruned_decision.as_ref().is_some_and(|d| d.is_pruned);
         let trace_kind = match pruned_decision.as_ref() {
@@ -16636,6 +17671,7 @@ impl LiveClusterCoordinator {
                 notice: None,
             });
         }
+
         let sort_plan = if is_count_star || agg_spec.is_some() {
             None
         } else if let Some(ref tq) = parsed_tq {
@@ -16652,6 +17688,7 @@ impl LiveClusterCoordinator {
         let mut completed = None;
         let read_until = (!allow_partial && runtime.current_xid().is_none() && parsed_tq.is_some())
             .then(|| self.read_reassignment_deadline());
+
         enum ScatterRemoteLegOutcome {
             Served {
                 owner_id: String,
@@ -16666,6 +17703,7 @@ impl LiveClusterCoordinator {
             Reassigned,
             RetryRound,
         }
+
         let max_rounds = if allow_partial { 1usize } else { 8usize };
         let mut skip_scatter_sleep = false;
         for scatter_round in 0..max_rounds {
@@ -16759,6 +17797,7 @@ impl LiveClusterCoordinator {
                 continue;
             }
             let local_expected: Vec<u64> = local_expected_cut.iter().map(|c| c.range_id).collect();
+
             if remote_owners.is_empty() {
                 let _pruned_local_guard = is_pruned
                     .then(|| OwnerPrunedScatterRangeScopeGuard::enter(local_expected_cut.clone()));
@@ -16799,6 +17838,7 @@ impl LiveClusterCoordinator {
                     })?;
                     crate::runtime::record_query_freshness(report);
                 }
+                self.record_scatter_fresh_reads(coll_name, &local_expected_cut);
                 self.emit_multi_range_trace(coll_id, &consulted_trace_entries, trace_kind);
                 if let Some(ref spec) = agg_spec {
                     let merged = merge_partial_agg_results(sql, spec, vec![local_result])?;
@@ -17178,7 +18218,17 @@ impl LiveClusterCoordinator {
                             RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}"))
                         })?;
                 crate::runtime::record_query_freshness(report);
-                completed = Some((effective_local, remote_replies, consulted_trace_entries));
+                let completed_local_cuts = if local_ok {
+                    local_expected_cut
+                } else {
+                    Vec::new()
+                };
+                completed = Some((
+                    effective_local,
+                    remote_replies,
+                    completed_local_cuts,
+                    consulted_trace_entries,
+                ));
                 break;
             }
             let local_after_cut = self.owned_range_cuts_now(coll_id);
@@ -17206,12 +18256,18 @@ impl LiveClusterCoordinator {
             let exact = combined_cuts == expected_full_cut
                 && scatter_partition_is_exact(&local_expected, &remote_served_refs, &expected_all);
             if exact {
-                completed = Some((local_result, remote_replies, consulted_trace_entries));
+                completed = Some((
+                    local_result,
+                    remote_replies,
+                    local_expected_cut,
+                    consulted_trace_entries,
+                ));
                 break;
             }
         }
-        let (local_result, mut remote_replies, consulted_trace_entries) =
+        let (local_result, mut remote_replies, completed_local_cuts, consulted_trace_entries) =
             completed.ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
+        self.record_scatter_fresh_reads(coll_name, &completed_local_cuts);
         self.emit_multi_range_trace(coll_id, &consulted_trace_entries, trace_kind);
         let local_result = match local_result {
             Some(result) => result,
@@ -17222,6 +18278,7 @@ impl LiveClusterCoordinator {
                     .ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?,
             )?,
         };
+
         if is_count_star {
             let mut total = checked_count_star(&local_result)?;
             for reply in remote_replies {
@@ -17245,6 +18302,7 @@ impl LiveClusterCoordinator {
             merged.result.pre_serialized_json = None;
             return Ok(merged);
         }
+
         if let Some(ref spec) = agg_spec {
             let mut legs = Vec::with_capacity(1 + remote_replies.len());
             legs.push(local_result);
@@ -17253,6 +18311,7 @@ impl LiveClusterCoordinator {
             }
             return merge_partial_agg_results(sql, spec, legs);
         }
+
         let mut merged = local_result;
         for reply in remote_replies {
             let leg = decode_forward_reply_to_runtime_result(sql, reply)?;
@@ -17305,6 +18364,7 @@ impl LiveClusterCoordinator {
             spec,
         )
     }
+
     fn collection_has_exact_range_partition(&self, coll_id: &CollectionId) -> bool {
         let catalog = self.catalog.read();
         let mut ranges: Vec<(&RangeBounds, ShardKeyMode)> = catalog
@@ -17329,6 +18389,7 @@ impl LiveClusterCoordinator {
         }
         *ranges[ranges.len() - 1].0.upper() == RangeBound::Max
     }
+
     fn maybe_prune_local_partial_agg(
         &self,
         coll_id: &CollectionId,
@@ -17385,6 +18446,7 @@ impl LiveClusterCoordinator {
                 dist_telemetry_agg::DistGroupExpr::TimeBucket { ts_col: None, .. }
             )
         });
+
         let mut scan_tq = tq.clone();
         let shard_field_key = if has_default_time_bucket {
             scan_tq.columns.clear();
@@ -17444,12 +18506,14 @@ impl LiveClusterCoordinator {
         scan_tq.order_by.clear();
         scan_tq.limit = None;
         scan_tq.offset = None;
+
         let raw = runtime.execute_prepared_query(sql, QueryExpr::Table(scan_tq))?;
         let mut owned_filter = self.owned_hash_filter_for(coll_id, time_bucket_ns);
         let ordered_spec = self.ordered_partition_spec_for(coll_id.as_str());
         let scoped_ids = current_owner_pruned_range_ids();
         let catalog = self.catalog.read();
         let mut groups: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
+
         for rec in &raw.result.records {
             let owned = if let Some(ref pspec) = ordered_spec {
                 Self::encode_record_partition_routing_key(pspec, rec, &[]).is_some_and(|kb| {
@@ -17508,6 +18572,7 @@ impl LiveClusterCoordinator {
         }
         Ok(groups)
     }
+
     fn owned_hash_spans_for(&self, coll_id: &CollectionId) -> Option<Vec<(u16, u16)>> {
         let catalog = self.catalog.read();
         if catalog.shard_key_mode(coll_id) != Some(ShardKeyMode::Hash) {
@@ -17528,6 +18593,7 @@ impl LiveClusterCoordinator {
         spans.sort_unstable();
         Some(spans)
     }
+
     fn owned_hash_filter_for(
         &self,
         coll_id: &CollectionId,
@@ -17558,6 +18624,7 @@ impl LiveClusterCoordinator {
             last_u64: None,
         })
     }
+
     fn evaluate_local_bloom_shadow_proposal(
         &self,
         runtime: &RedDBRuntime,
@@ -17719,6 +18786,7 @@ impl LiveClusterCoordinator {
             BloomShadowProposal::ProposedPrunable
         }
     }
+
     fn record_bloom_shadow_leg_outcome(
         &self,
         collection: &str,
@@ -17755,6 +18823,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     fn can_use_direct_storage_scan(
         &self,
         runtime: &RedDBRuntime,
@@ -17868,6 +18937,7 @@ impl LiveClusterCoordinator {
                 DistAggItem::GroupKey { .. } => None,
             })
             .collect();
+
         let no_groups = group_cols.is_empty();
         let single_group = group_cols.len() == 1;
         let mut single_states = if no_groups {
@@ -17884,6 +18954,7 @@ impl LiveClusterCoordinator {
         let mut group_slots: Vec<Option<usize>> = vec![None; group_cols.len()];
         let mut agg_slots: Vec<Option<usize>> = vec![None; agg_specs.len()];
         let mut scan_err: Option<RedDBError> = None;
+
         coll.scan_for_each_zoned_with_stats(Some(&snapshot_ctx), &zone_preds, |entity| {
             let crate::storage::EntityData::Row(row) = &entity.data else {
                 return true;
@@ -18032,6 +19103,7 @@ impl LiveClusterCoordinator {
             }
             true
         });
+
         if let Some(err) = scan_err {
             return Err(err);
         }
@@ -18048,6 +19120,7 @@ impl LiveClusterCoordinator {
         }
         Ok(Some(groups))
     }
+
     fn can_use_direct_document_partial_agg(
         &self,
         runtime: &RedDBRuntime,
@@ -18098,6 +19171,7 @@ impl LiveClusterCoordinator {
         }
         true
     }
+
     fn try_compute_local_document_partial_agg_direct(
         &self,
         runtime: &RedDBRuntime,
@@ -18109,7 +19183,9 @@ impl LiveClusterCoordinator {
         use reddb_types::document_body_codec::{
             decode_borrowed_value_at_offset, resolve_field_offsets_last_wins, BorrowedDocValue,
         };
+
         const MAX_DIRECT_DOC_ROOT_FIELDS: usize = 24;
+
         let coll_name = coll_id.as_str();
         let generation = self.collection_read_generation(coll_name);
         if generation.pending && !self.only_displaced_installs(coll_id) {
@@ -18148,6 +19224,7 @@ impl LiveClusterCoordinator {
             root_names.push(name);
             Some(root_names.len() - 1)
         }
+
         let mut pred_slots: Vec<usize> = Vec::with_capacity(preds.len());
         for pred in &preds {
             let Some(slot) =
@@ -18204,6 +19281,7 @@ impl LiveClusterCoordinator {
                 agg_specs.push((idx, kind, slot));
             }
         }
+
         let db = runtime.db();
         let store = db.store();
         let Some(coll) = store.get_collection(coll_name) else {
@@ -18217,6 +19295,7 @@ impl LiveClusterCoordinator {
         let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
         let null_doc_owned = owned_filter
             .contains_slot(hash_shard_key_to_slot(&value_to_shard_key_bytes(&Value::Null)).value());
+
         let no_groups = group_cols.is_empty();
         let single_group = group_cols.len() == 1;
         let mut single_states = if no_groups {
@@ -18230,6 +19309,7 @@ impl LiveClusterCoordinator {
         let mut groups: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
         let mut bailed = false;
         let root_len = root_names.len();
+
         let scan_res = coll.try_scan_borrowed_documents(Some(&snapshot_ctx), usize::MAX, |item| {
             let body: &[u8] = match item {
                 BorrowedDocumentScanItem::Borrowed(doc) => doc.body,
@@ -18244,6 +19324,7 @@ impl LiveClusterCoordinator {
                     }
                 }
             };
+
             let mut offsets = [None; MAX_DIRECT_DOC_ROOT_FIELDS];
             if resolve_field_offsets_last_wins(body, None, &root_names, &mut offsets[..root_len])
                 .is_err()
@@ -18306,6 +19387,7 @@ impl LiveClusterCoordinator {
                 }
                 true
             };
+
             if no_groups {
                 single_any_row = true;
                 let states = single_states.as_mut().expect("no_groups state");
@@ -18393,9 +19475,11 @@ impl LiveClusterCoordinator {
             }
             true
         });
+
         if scan_res.is_err() || bailed || generation != self.collection_read_generation(coll_name) {
             return Ok(None);
         }
+
         if no_groups {
             if single_any_row {
                 if let Some(states) = single_states {
@@ -18435,6 +19519,7 @@ impl LiveClusterCoordinator {
             .fetch_add(1, Ordering::Relaxed);
         Ok(Some(groups))
     }
+
     fn count_local_owned_rows(
         &self,
         runtime: &RedDBRuntime,
@@ -18476,6 +19561,7 @@ impl LiveClusterCoordinator {
                 return Ok(0);
             }
         }
+
         let has_timed_visibility = db.collection_has_timed_visibility(coll_id.as_str());
         if has_timed_visibility {
             let read_now_ms = SystemTime::now()
@@ -18528,6 +19614,7 @@ impl LiveClusterCoordinator {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
             return Ok(count);
         }
+
         let mut count = 0u64;
         if let Some(mut owned_filter) = owned_hash {
             if shard_col != DOCUMENT_SHARD_COLUMN {
@@ -18582,6 +19669,7 @@ impl LiveClusterCoordinator {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
             return Ok(count);
         }
+
         let owned_ranges = owned_ordered.unwrap_or_default();
         coll.try_scan_for_each(Some(&snapshot_ctx), usize::MAX, |entity| {
             let key_opt = if let Some(ref pspec) = ordered_spec {
@@ -18599,6 +19687,7 @@ impl LiveClusterCoordinator {
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(count)
     }
+
     fn count_local_owned_filtered_rows(
         &self,
         runtime: &RedDBRuntime,
@@ -18698,6 +19787,7 @@ impl LiveClusterCoordinator {
         }
         Ok(count)
     }
+
     fn try_count_local_owned_filtered_direct(
         &self,
         runtime: &RedDBRuntime,
@@ -18728,10 +19818,12 @@ impl LiveClusterCoordinator {
         }
         let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
         let zone_preds = build_zone_preds(&preds);
+
         let mut count = 0u64;
         let mut cached_schema_ptr: usize = 0;
         let mut shard_slot: Option<usize> = None;
         let mut pred_slots: Vec<Option<usize>> = vec![None; preds.len()];
+
         coll.scan_for_each_zoned_with_stats(Some(&snapshot_ctx), &zone_preds, |entity| {
             let crate::storage::EntityData::Row(row) = &entity.data else {
                 return true;
@@ -18779,6 +19871,7 @@ impl LiveClusterCoordinator {
         });
         Ok(Some(count))
     }
+
     fn filter_result_to_owned_ranges_with_aliases(
         &self,
         result: &mut RuntimeQueryResult,
@@ -18828,6 +19921,7 @@ impl LiveClusterCoordinator {
         result.result.pre_serialized_json = None;
         Ok(())
     }
+
     fn filter_result_to_range_ids(
         &self,
         result: &mut RuntimeQueryResult,
@@ -18847,6 +19941,7 @@ impl LiveClusterCoordinator {
             &[],
         )
     }
+
     #[allow(clippy::too_many_arguments)]
     fn filter_result_to_range_ids_with_aliases(
         &self,
@@ -18898,9 +19993,11 @@ impl LiveClusterCoordinator {
         result.result.pre_serialized_json = None;
         Ok(())
     }
+
     fn range_trace_enabled() -> bool {
         crate::runtime::current_query_request_options().is_some_and(|opts| opts.range_trace)
     }
+
     fn logical_partition_id_for_range(
         &self,
         coll_id: &CollectionId,
@@ -18928,6 +20025,7 @@ impl LiveClusterCoordinator {
                     })
             })
     }
+
     fn emit_single_range_trace(
         &self,
         coll_id: &CollectionId,
@@ -18950,6 +20048,7 @@ impl LiveClusterCoordinator {
         });
         crate::runtime::record_query_range_trace(trace);
     }
+
     fn emit_multi_range_trace(
         &self,
         coll_id: &CollectionId,
@@ -18972,6 +20071,7 @@ impl LiveClusterCoordinator {
         }
         crate::runtime::record_query_range_trace(trace);
     }
+
     fn ordered_partition_spec_for(
         &self,
         collection: &str,
@@ -18983,9 +20083,11 @@ impl LiveClusterCoordinator {
             .clone();
         Self::is_ordered_partition_spec(&spec).then_some(spec)
     }
+
     fn collection_uses_ordered_partition_routing(&self, collection: &str) -> bool {
         self.ordered_partition_spec_for(collection).is_some()
     }
+
     fn project_missing_partition_columns(
         &self,
         collection: &str,
@@ -19012,6 +20114,7 @@ impl LiveClusterCoordinator {
         }
         (aliases, added)
     }
+
     fn plan_pruned_scatter_targets(
         &self,
         coll_id: &CollectionId,
@@ -19019,6 +20122,7 @@ impl LiveClusterCoordinator {
     ) -> Option<PrunedScatterDecision> {
         use crate::cluster::partitioning::ScatterPredicate;
         use crate::cluster::range_trace::RangeTouchKind;
+
         let pc = self.partition_catalog.read();
         let spec = pc.collection_spec(coll_id.as_str())?;
         let predicate = match parsed_tq {
@@ -19040,6 +20144,7 @@ impl LiveClusterCoordinator {
             is_point_like,
         })
     }
+
     fn refine_statement_for_partition_catalog(
         &self,
         classified: ClusterStatement,
@@ -19245,6 +20350,7 @@ impl LiveClusterCoordinator {
             _ => classified,
         }
     }
+
     fn encode_record_partition_routing_key(
         spec: &crate::cluster::partitioning::PartitionSpec,
         rec: &UnifiedRecord,
@@ -19267,6 +20373,7 @@ impl LiveClusterCoordinator {
         }
         encode_partition_routing_key_for_values(spec, &vals)
     }
+
     fn encode_entity_partition_routing_key(
         spec: &crate::cluster::partitioning::PartitionSpec,
         entity: &crate::storage::UnifiedEntity,
@@ -19321,6 +20428,7 @@ impl LiveClusterCoordinator {
         }
         encode_partition_routing_key_for_values(spec, &vals)
     }
+
     fn verify_mirror_cuts_now(
         &self,
         coll_id: &CollectionId,
@@ -19423,6 +20531,7 @@ impl LiveClusterCoordinator {
         let allowed_ids: BTreeSet<u64> = expected_cuts.iter().map(|c| c.range_id).collect();
         let _guard = LocalExecGuard::enter();
         let source = scatter_shard_field(&shard_col);
+
         let mut leg_plan = None;
         let mut result = if is_count_star {
             let ordered_spec = self.ordered_partition_spec_for(coll_name);
@@ -19600,6 +20709,7 @@ impl LiveClusterCoordinator {
             }
             raw
         };
+
         if !self.verify_mirror_cuts_now(coll_id, expected_cuts, read_pref) {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
@@ -19639,10 +20749,12 @@ impl LiveClusterCoordinator {
                 read_pref,
             );
         }
+
         if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
             let connection_id = crate::runtime::execution_context::current_connection_id();
             return Err(self.reject_cluster_snapshot_read(connection_id, isolation, coll_name));
         }
+
         let parsed_tq = match &parsed_expr {
             Some(QueryExpr::Table(tq)) => Some(tq.clone()),
             _ => None,
@@ -19707,6 +20819,7 @@ impl LiveClusterCoordinator {
         };
         let causal_req = parse_causal_read_requirement()?;
         let allow_partial = current_allow_partial_regions();
+
         let peers_map = self.peers.read().clone();
         let reachable_peers = self
             .supervisor
@@ -19857,12 +20970,14 @@ impl LiveClusterCoordinator {
                 "authenticated query on protected collection '{coll_name}' must target locally owned ranges"
             )));
         }
+
         let params_json = encode_values_json(params)?;
         let mut fwd_snap = self.capture_forwarded_identity_snapshot();
         let (pref_str, max_lag_ms) = read_pref.as_proto();
         fwd_snap.read_only = true;
         fwd_snap.read_preference = pref_str.to_string();
         fwd_snap.max_lag_ms = max_lag_ms;
+
         enum MirrorRemoteOutcome {
             Served {
                 mirror_id: String,
@@ -19875,6 +20990,7 @@ impl LiveClusterCoordinator {
                 reason: String,
             },
         }
+
         let local_expected: Vec<u64> = local_mirror_cuts.iter().map(|c| c.range_id).collect();
         let should_reroute_owner = |err: &RedDBError| {
             is_causal_timeout_error(err)
@@ -20040,6 +21156,7 @@ impl LiveClusterCoordinator {
                             })
                         });
                     }
+
                     let (loc, loc_failed) = if local_mirror_cuts.is_empty() {
                         (None, None)
                     } else {
@@ -20065,6 +21182,7 @@ impl LiveClusterCoordinator {
                             }
                         }
                     };
+
                     let mut served = Vec::new();
                     let mut failed = Vec::new();
                     while let Some(joined) = set.join_next().await {
@@ -20105,6 +21223,7 @@ impl LiveClusterCoordinator {
                     Err(err) => return Err(err),
                 }
             };
+
         let mut combined_cuts: Vec<LegRangeCut> = if local_result.is_some() {
             local_mirror_cuts.clone()
         } else {
@@ -20199,6 +21318,7 @@ impl LiveClusterCoordinator {
             }
         }
         self.emit_multi_range_trace(coll_id, &consulted_trace_entries, trace_kind);
+
         let local_result = match local_result {
             Some(result) => result,
             None => decode_forward_reply_to_runtime_result(
@@ -20208,6 +21328,7 @@ impl LiveClusterCoordinator {
                     .ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?,
             )?,
         };
+
         if is_count_star {
             let mut total = checked_count_star(&local_result)?;
             for reply in remote_replies {
@@ -20234,6 +21355,7 @@ impl LiveClusterCoordinator {
             merged.result.pre_serialized_json = None;
             return Ok(merged);
         }
+
         if let Some(ref spec) = agg_spec {
             let mut legs = Vec::with_capacity(1 + remote_replies.len());
             legs.push(local_result);
@@ -20242,6 +21364,7 @@ impl LiveClusterCoordinator {
             }
             return merge_partial_agg_results(sql, spec, legs);
         }
+
         let mut merged = local_result;
         for reply in remote_replies {
             let leg = decode_forward_reply_to_runtime_result(sql, reply)?;
@@ -20266,6 +21389,7 @@ impl LiveClusterCoordinator {
         merged.result.pre_serialized_json = None;
         Ok(merged)
     }
+
     fn filter_vector_result_to_range_ids(
         &self,
         runtime: &RedDBRuntime,
@@ -20316,6 +21440,7 @@ impl LiveClusterCoordinator {
         result.result.pre_serialized_json = None;
         Ok(())
     }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_local_vector_leg(
         &self,
@@ -20335,6 +21460,7 @@ impl LiveClusterCoordinator {
         let shard_col = self.shard_column_for(coll_name);
         let time_bucket_ns = self.time_bucket_ns_for(coll_name);
         let generation = self.collection_read_generation(coll_name);
+
         if is_mirror {
             if !self.verify_mirror_cuts_now(coll_id, assigned_cuts, read_pref) {
                 return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
@@ -20346,6 +21472,7 @@ impl LiveClusterCoordinator {
         {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
+
         if let Some(QueryExpr::Hybrid(ref hq)) = parsed_expr {
             let mut other_tables = crate::runtime::impl_core::collect_table_refs(&hq.structured);
             other_tables.retain(|t| t != coll_name);
@@ -20353,6 +21480,7 @@ impl LiveClusterCoordinator {
                 self.check_every_row_is_here(&other_tables)?;
             }
         }
+
         let leg_rids: Vec<u64> = assigned_cuts.iter().map(|c| c.range_id).collect();
         match self.gate_local_causal_read(
             coll_name,
@@ -20371,6 +21499,7 @@ impl LiveClusterCoordinator {
                 )));
             }
         }
+
         let covers_all_ranges = assigned_cuts.len() >= total_collection_ranges.max(1);
         let adjusted_expr = if covers_all_ranges {
             parsed_expr
@@ -20392,6 +21521,7 @@ impl LiveClusterCoordinator {
                 other => other,
             })
         };
+
         let mut result = {
             let _guard = LocalExecGuard::enter();
             match adjusted_expr {
@@ -20399,6 +21529,7 @@ impl LiveClusterCoordinator {
                 None => runtime.execute_query_with_params(sql, params)?,
             }
         };
+
         if !covers_all_ranges {
             let allowed_ids: BTreeSet<u64> = assigned_cuts.iter().map(|c| c.range_id).collect();
             self.filter_vector_result_to_range_ids(
@@ -20412,6 +21543,7 @@ impl LiveClusterCoordinator {
             result.result.records.sort_by(compare_vector_ranked_records);
             result.result.records.truncate(k.max(1));
         }
+
         if is_mirror {
             if !self.verify_mirror_cuts_now(coll_id, assigned_cuts, read_pref) {
                 return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
@@ -20429,6 +21561,7 @@ impl LiveClusterCoordinator {
         result.result.pre_serialized_json = None;
         Ok(result)
     }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_vector_search(
         self: &Arc<Self>,
@@ -20444,6 +21577,7 @@ impl LiveClusterCoordinator {
         let runtime = self.runtime_ref()?;
         let coll_name = coll_id.as_str();
         let total_collection_ranges = self.catalog.read().ranges_for(coll_id).count();
+
         if local_only {
             if read_pref.uses_mirrors() {
                 let Some(cuts) = current_mirror_scatter_cuts() else {
@@ -20476,9 +21610,11 @@ impl LiveClusterCoordinator {
                 read_pref,
             );
         }
+
         let causal_req = parse_causal_read_requirement()?;
         let allow_partial = current_allow_partial_regions();
         let params_json = encode_values_json(params)?;
+
         if read_pref.uses_mirrors() {
             let peers_map = self.peers.read().clone();
             let reachable_peers = self
@@ -20581,6 +21717,7 @@ impl LiveClusterCoordinator {
                     meta,
                 )
             };
+
             if !collection_cut_is_complete(&expected_full_cut)
                 || (local_mirror_cuts.is_empty() && remote_mirrors.is_empty())
             {
@@ -20595,17 +21732,20 @@ impl LiveClusterCoordinator {
                     "authenticated query on protected collection '{coll_name}' must target locally owned ranges"
                 )));
             }
+
             let mut fwd_snap = self.capture_forwarded_identity_snapshot();
             let (pref_str, max_lag_ms) = read_pref.as_proto();
             fwd_snap.read_only = true;
             fwd_snap.read_preference = pref_str.to_string();
             fwd_snap.max_lag_ms = max_lag_ms;
+
             let should_reroute_owner = |err: &RedDBError| {
                 is_causal_timeout_error(err)
                     && causal_req
                         .as_ref()
                         .is_some_and(|req| req.fallback == CausalFallbackMode::RouteOwner)
             };
+
             enum VectorMirrorRemoteOutcome {
                 Served {
                     mirror_id: String,
@@ -20618,6 +21758,7 @@ impl LiveClusterCoordinator {
                     reason: String,
                 },
             }
+
             let mirror_exec = self.block_on_cluster(async {
                 let mut set = JoinSet::new();
                 let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
@@ -20736,6 +21877,7 @@ impl LiveClusterCoordinator {
                         })
                     });
                 }
+
                 let (local_res, local_err) = if local_mirror_cuts.is_empty() {
                     (None, None)
                 } else {
@@ -20763,6 +21905,7 @@ impl LiveClusterCoordinator {
                         }
                     }
                 };
+
                 let mut served = Vec::new();
                 let mut failed = Vec::new();
                 while let Some(joined) = set.join_next().await {
@@ -20782,6 +21925,7 @@ impl LiveClusterCoordinator {
                 }
                 Ok::<_, RedDBError>((local_res, local_err, served, failed))
             })?;
+
             let (local_res, local_err, served_remotes, unavailable_remotes) = match mirror_exec {
                 Ok(tuple) => tuple,
                 Err(err) if should_reroute_owner(&err) => {
@@ -20800,6 +21944,7 @@ impl LiveClusterCoordinator {
                 }
                 Err(err) => return Err(err),
             };
+
             let mut legs = Vec::new();
             if allow_partial {
                 let local_ok = local_res.is_some() && !local_mirror_cuts.is_empty();
@@ -20912,6 +22057,7 @@ impl LiveClusterCoordinator {
             }
             return Ok(merge_vector_search_results(sql, legs, k, is_hybrid));
         }
+
         let (catalog_version, expected_all, expected_full_cut, local_expected_cut, remote_owners) = {
             let catalog = self.catalog.read();
             let catalog_version = catalog.topology_snapshot().version().value();
@@ -20941,6 +22087,7 @@ impl LiveClusterCoordinator {
         if !collection_cut_is_complete(&expected_full_cut) {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
+
         if remote_owners.is_empty() {
             let res = self.execute_local_vector_leg(
                 coll_id,
@@ -20975,6 +22122,7 @@ impl LiveClusterCoordinator {
             }
             return Ok(res);
         }
+
         let fwd_snap = self.capture_forwarded_identity_snapshot();
         enum VectorOwnerRemoteOutcome {
             Served {
@@ -20988,6 +22136,7 @@ impl LiveClusterCoordinator {
                 reason: String,
             },
         }
+
         let (local_res, local_err, served_remotes, unavailable_remotes) =
             self.block_on_cluster(async {
                 let mut set = JoinSet::new();
@@ -21103,6 +22252,7 @@ impl LiveClusterCoordinator {
                         })
                     });
                 }
+
                 let (loc, loc_err) = if local_expected_cut.is_empty() {
                     (None, None)
                 } else {
@@ -21130,6 +22280,7 @@ impl LiveClusterCoordinator {
                         }
                     }
                 };
+
                 let mut served = Vec::new();
                 let mut failed = Vec::new();
                 while let Some(joined) = set.join_next().await {
@@ -21149,6 +22300,7 @@ impl LiveClusterCoordinator {
                 }
                 Ok::<_, RedDBError>((loc, loc_err, served, failed))
             })??;
+
         let mut legs = Vec::new();
         if allow_partial {
             let local_ok = local_res.is_some() && !local_expected_cut.is_empty();
@@ -21257,6 +22409,7 @@ impl LiveClusterCoordinator {
         }
         Ok(merge_vector_search_results(sql, legs, k, is_hybrid))
     }
+
     async fn persist_ddl_catalog_event(
         self: &Arc<Self>,
         event: ClusterCatalogEvent,
@@ -21285,6 +22438,7 @@ impl LiveClusterCoordinator {
         self.apply_catalog_event(event);
         Ok(())
     }
+
     async fn broadcast_ddl_and_place(
         self: &Arc<Self>,
         collection: &str,
@@ -21369,6 +22523,7 @@ impl LiveClusterCoordinator {
         if remote_peers.is_empty() {
             return Ok(());
         }
+
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
         let mut set = JoinSet::new();
         for peer in remote_peers {
@@ -21388,6 +22543,7 @@ impl LiveClusterCoordinator {
         while set.join_next().await.is_some() {}
         Ok(())
     }
+
     fn reject_cluster_txn_write(
         &self,
         connection_id: u64,
@@ -21399,6 +22555,7 @@ impl LiveClusterCoordinator {
             "unsupported in sharded cluster transaction: {operation} on `{collection}` requires autocommit (explicit BEGIN/COMMIT/ROLLBACK writes are not yet supported on replicated sharded collections); issue ROLLBACK"
         ))
     }
+
     fn next_fanout_sync_seq(&self, queue: &str, group: &str) -> u64 {
         let mut seqs = self.fanout_sync_seqs.lock();
         let entry = seqs
@@ -21407,6 +22564,7 @@ impl LiveClusterCoordinator {
         *entry = entry.saturating_add(1);
         *entry
     }
+
     async fn broadcast_fanout_group_sync(
         self: &Arc<Self>,
         queue: &str,
@@ -21462,6 +22620,7 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
+
     async fn broadcast_ddl_only(
         self: &Arc<Self>,
         collection: &str,
@@ -21541,6 +22700,7 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
+
     async fn broadcast_local_select_to_peers(
         self: &Arc<Self>,
         sql: &str,
@@ -21604,6 +22764,7 @@ impl LiveClusterCoordinator {
         let caller_context = crate::runtime::execution_context::snapshot_bundle();
         let coll_id = CollectionId::new(&collection)
             .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+
         if self.catalog.read().ranges_for(&coll_id).next().is_none() {
             self.require_complete_local_collection(&collection)?;
             if runtime.db().store().get_collection(&collection).is_some() {
@@ -21626,14 +22787,17 @@ impl LiveClusterCoordinator {
                 return Ok(count as u64);
             }
         }
+
         let shard_col = self.shard_column_for(&collection);
         let time_bucket_ns = self.time_bucket_ns_for(&collection);
         let shard_col_idx = placing_column(runtime, &collection, &columns, &shard_col)
             .map_err(RedDBError::InvalidOperation)?;
+
         let mut local_groups: BTreeMap<(RangeId, OwnershipEpoch), (Vec<u8>, Vec<Vec<Value>>)> =
             BTreeMap::new();
         let mut remote_groups: BTreeMap<String, Vec<Vec<WireValue>>> = BTreeMap::new();
         let mut first_remote_redirect: Option<MovedRedirect> = None;
+
         {
             let catalog = self.catalog.read();
             for row in rows {
@@ -21678,6 +22842,7 @@ impl LiveClusterCoordinator {
                 }
             }
         }
+
         if !remote_groups.is_empty() && incoming_hops >= 2 {
             if let Some(moved) = first_remote_redirect {
                 return Err(RedDBError::MovedRedirect(moved));
@@ -21692,6 +22857,7 @@ impl LiveClusterCoordinator {
                 "authenticated binary bulk insert into tenant- or RLS-protected collection '{collection}' must target locally owned ranges"
             )));
         }
+
         let schema_arc = Arc::new(columns.clone());
         if remote_groups.is_empty() {
             return self.execute_local_bulk_insert_ranges(
@@ -21701,6 +22867,7 @@ impl LiveClusterCoordinator {
                 requested_commit_policy,
             );
         }
+
         let commit_policy_str = requested_commit_policy
             .map(CommitPolicy::detail_label)
             .unwrap_or_default();
@@ -21712,6 +22879,7 @@ impl LiveClusterCoordinator {
                 .map_err(|e| RedDBError::Internal(format!("encode remote bulk batch: {e}")))?;
             encoded_remote_batches.push((owner_id, payload));
         }
+
         self.block_on_cluster(async {
             let mut set = JoinSet::new();
             if !local_groups.is_empty() {
@@ -21798,6 +22966,7 @@ impl LiveClusterCoordinator {
         let shard_col = self.shard_column_for(&coll_name);
         let time_bucket_ns = self.time_bucket_ns_for(&coll_name);
         let ordered_spec = self.ordered_partition_spec_for(&coll_name);
+
         struct AdmittedRange {
             range_id: RangeId,
             epoch: OwnershipEpoch,
@@ -21899,6 +23068,7 @@ impl LiveClusterCoordinator {
                 combined_rows.extend(batch_rows);
             }
         }
+
         if !self.supervisor.has_valid_cluster_lease() {
             return Err(RedDBError::ReadOnly(format!(
                 "cluster owner lease expired for {coll_name} — self-fenced until quorum is restored"
@@ -21915,7 +23085,7 @@ impl LiveClusterCoordinator {
         let mut committed_ranges: Vec<(u64, u64)> = Vec::new();
         let db_for_fsync = runtime.db();
         let store_for_fsync = db_for_fsync.store();
-        let (inserted, pending_local_fsyncs) = {
+        let (inserted, pending_local_fsyncs, written_ranges) = {
             let term = self.supervisor.current_term().max(1);
             let fsync_scope = store_for_fsync.begin_deferred_fsync_scope();
             let before_cdc_lsn = runtime.cdc_current_lsn();
@@ -21928,9 +23098,11 @@ impl LiveClusterCoordinator {
             let store = db_snap.store();
             let format_version = store.format_version();
             let timestamp = now_epoch_ms();
+
             let mut per_range_records: Vec<Vec<ChangeRecord>> =
                 (0..admitted.len()).map(|_| Vec::new()).collect();
             let mut per_range_highest: Vec<u64> = vec![0u64; admitted.len()];
+
             let mut series_tags_cache: Option<HashMap<u64, HashMap<String, String>>> = None;
             for event in events {
                 if event.collection != coll_name {
@@ -21980,6 +23152,7 @@ impl LiveClusterCoordinator {
                 } else {
                     continue;
                 };
+
                 let rinfo = &admitted[target_idx];
                 let range_lsn = self.next_range_lsn(&coll_name, rinfo.range_id.value());
                 per_range_highest[target_idx] = per_range_highest[target_idx].max(range_lsn);
@@ -22012,10 +23185,13 @@ impl LiveClusterCoordinator {
                     ..Default::default()
                 });
             }
+
+            let mut written_ranges: Vec<u64> = Vec::with_capacity(admitted.len());
             for (idx, rinfo) in admitted.iter().enumerate() {
                 let highest_lsn = per_range_highest[idx];
                 let new_records = per_range_records[idx].len();
                 if highest_lsn > 0 {
+                    written_ranges.push(rinfo.range_id.value());
                     self.record_owner_commit(
                         &coll_name,
                         rinfo.range_id.value(),
@@ -22041,27 +23217,29 @@ impl LiveClusterCoordinator {
                 let records = &per_range_records[idx];
                 let need_wait = rinfo.needed_remote_acks > 0 || rinfo.strict_cfg.is_some();
                 let mut waiters = Vec::with_capacity(rinfo.replica_addrs.len());
-                if !records.is_empty() && !rinfo.replica_addrs.is_empty() {
-                    let record_count = u32::try_from(records.len()).map_err(|_| {
-                        RedDBError::Internal("bulk mirror batch record count overflow".into())
-                    })?;
+                if !records.is_empty() {
                     let encoded_fragments = self.encode_for_mirrors(records, new_records);
-                    let expected_peers =
-                        u8::try_from(rinfo.replica_addrs.len().min(usize::from(u8::MAX)))
-                            .unwrap_or(u8::MAX);
-                    for addr in &rinfo.replica_addrs {
-                        if let Some(rx) = self.enqueue_mirror_batch_with_receipt(
-                            &coll_name,
-                            rinfo.range_id.value(),
-                            addr,
-                            term,
-                            rinfo.epoch.value(),
-                            record_count,
-                            Arc::clone(&encoded_fragments),
-                            expected_peers,
-                            need_wait,
-                        ) {
-                            waiters.push(rx);
+                    if !rinfo.replica_addrs.is_empty() {
+                        let record_count = u32::try_from(records.len()).map_err(|_| {
+                            RedDBError::Internal("bulk mirror batch record count overflow".into())
+                        })?;
+                        let expected_peers =
+                            u8::try_from(rinfo.replica_addrs.len().min(usize::from(u8::MAX)))
+                                .unwrap_or(u8::MAX);
+                        for addr in &rinfo.replica_addrs {
+                            if let Some(rx) = self.enqueue_mirror_batch_with_receipt(
+                                &coll_name,
+                                rinfo.range_id.value(),
+                                addr,
+                                term,
+                                rinfo.epoch.value(),
+                                record_count,
+                                Arc::clone(&encoded_fragments),
+                                expected_peers,
+                                need_wait,
+                            ) {
+                                waiters.push(rx);
+                            }
                         }
                     }
                 }
@@ -22078,9 +23256,10 @@ impl LiveClusterCoordinator {
             }
             let pending_local_fsyncs = fsync_scope.finish();
             let inserted_u64 = u64::try_from(inserted).unwrap_or(u64::MAX);
-            (inserted_u64, pending_local_fsyncs)
+            (inserted_u64, pending_local_fsyncs, written_ranges)
         };
         drop(guards);
+
         store_for_fsync
             .complete_deferred_fsyncs(pending_local_fsyncs)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -22149,12 +23328,28 @@ impl LiveClusterCoordinator {
                 Ok::<(), RedDBError>(())
             })??;
         }
+
         for (rid, lsn) in committed_ranges {
             persist_range_committed_lsn(&store_for_fsync, &coll_name, rid, lsn)?;
             self.record_local_range_committed_lsn(&coll_name, rid, lsn);
         }
+        if !written_ranges.is_empty() {
+            let origin_region = self.effective_origin_region();
+            let now_ms = now_epoch_ms();
+            for range_id in written_ranges {
+                self.placement_telemetry.record_range_write(
+                    &coll_name,
+                    range_id,
+                    &origin_region,
+                    1,
+                    now_ms,
+                );
+            }
+        }
+
         Ok(inserted)
     }
+
     pub(crate) fn execute_metrics_write(
         self: &Arc<Self>,
         collection: &str,
@@ -22202,6 +23397,7 @@ impl LiveClusterCoordinator {
                 (false, false) => Err(RedDBError::Internal(reply.error)),
             };
         }
+
         let runtime = self.runtime_ref()?;
         let policy =
             runtime.validated_request_commit_policy(Some(self.config.default_commit_policy))?;
@@ -22232,6 +23428,7 @@ impl LiveClusterCoordinator {
         }
         res
     }
+
     pub fn handle_forward_bulk_insert(
         self: &Arc<Self>,
         req: ClusterBulkForwardRequest,
@@ -22279,6 +23476,7 @@ impl LiveClusterCoordinator {
             req.hop.min(u32::from(u8::MAX)) as u8,
         ))
     }
+
     fn bulk_reply(result: RedDBResult<u64>) -> ClusterBulkForwardReply {
         match result {
             Ok(inserted) => ClusterBulkForwardReply {
@@ -22298,12 +23496,14 @@ impl LiveClusterCoordinator {
             },
         }
     }
+
     pub fn handle_forward_query(
         self: &Arc<Self>,
         req: ClusterForwardRequest,
     ) -> ClusterForwardReply {
         self.handle_forward_query_with_auth(req, false)
     }
+
     pub fn handle_forward_query_with_auth(
         self: &Arc<Self>,
         req: ClusterForwardRequest,
@@ -22316,6 +23516,7 @@ impl LiveClusterCoordinator {
                 ..Default::default()
             };
         };
+
         let read_pref =
             match ClusterReadPreference::from_proto(&req.read_preference, req.max_lag_ms) {
                 Ok(pref) => pref,
@@ -22390,6 +23591,7 @@ impl LiveClusterCoordinator {
             || verified_identity
                 .as_ref()
                 .is_some_and(|(_, role)| !role.can_write());
+
         let (unwrapped_policy_envelope, remote_txn_conn_id) =
             match decode_remote_txn_v1(&req.commit_policy) {
                 Ok(Some((inner, conn_id))) => (inner, Some(conn_id)),
@@ -22419,6 +23621,7 @@ impl LiveClusterCoordinator {
         } else {
             CommitPolicy::parse_strict(raw_policy)
         };
+
         let build_moved_reply = |collection: &str, range: &RangeOwnership| -> ClusterForwardReply {
             let owner_id = node_id_from_identity(range.owner());
             let owner_addr = self
@@ -22661,6 +23864,9 @@ impl LiveClusterCoordinator {
                 }
             }
         }
+        let forwarded_origin_region =
+            (!req.origin_region.trim().is_empty()).then(|| req.origin_region.trim().to_owned());
+        let _origin_region_guard = ForwardedOriginRegionGuard::enter(forwarded_origin_region);
         let _conn_id_guard = remote_txn_conn_id.map(ForwardedConnectionIdGuard::enter);
         let _fwd_ctx_guard = runtime_for_guard.map(|rt| {
             ForwardedContextGuard::enter(
@@ -22708,6 +23914,7 @@ impl LiveClusterCoordinator {
             causal_fallback: (!req.causal_fallback.is_empty()).then(|| req.causal_fallback.clone()),
         };
         let _fwd_req_opts_guard = crate::runtime::QueryExecutionMetadataScope::enter(fwd_req_opts);
+
         let hop_u8 = u8::try_from(req.hop.min(u32::from(u8::MAX))).unwrap_or(u8::MAX);
         let exec =
             match self.intercept_query(&req.sql, &params, commit_policy, hop_u8, req.local_only) {
@@ -22739,6 +23946,7 @@ impl LiveClusterCoordinator {
                 }
             }
         }
+
         match exec.and_then(encode_runtime_result_to_forward_reply) {
             Ok(mut reply) => {
                 if let Some((ref coll_id, ref expected_cuts)) = expected_local_cut {
@@ -22775,6 +23983,7 @@ impl LiveClusterCoordinator {
             },
         }
     }
+
     pub fn handle_replicate_range_batch(
         &self,
         req: ClusterRangeBatchRequest,
@@ -22861,6 +24070,7 @@ impl LiveClusterCoordinator {
         } else {
             None
         };
+
         let mut decoded = Vec::with_capacity(req.change_records_json.len());
         if !req.change_records_binary.is_empty() {
             match decode_change_batch_binary(&req.change_records_binary) {
@@ -22892,6 +24102,7 @@ impl LiveClusterCoordinator {
                 }
             }
         }
+
         let receipt = (req.is_range_snapshot && !req.snapshot_final && !decoded.is_empty())
             .then(|| snapshot_batches::receipt(&mut decoded));
         let snapshot_lock = req
@@ -22979,6 +24190,7 @@ impl LiveClusterCoordinator {
             min_term: effective_min_term,
             min_ownership_epoch: effective_min_epoch,
         };
+
         let mut target_lsn = 0u64;
         let db = runtime.db();
         let _guard = LocalExecGuard::enter();
@@ -23271,6 +24483,7 @@ impl LiveClusterCoordinator {
                 }
             }
         }
+
         let mut woke_queue_waiters = false;
         let mut has_op_dedup = false;
         loop {
@@ -23369,6 +24582,7 @@ impl LiveClusterCoordinator {
                 };
             }
         }
+
         let applied = state.applier.last_applied_lsn();
         let term_seen = state.last_term.max(req.term);
         let epoch_seen = state.last_epoch.max(req.ownership_epoch);
@@ -23414,6 +24628,7 @@ impl LiveClusterCoordinator {
                 .or_insert(0);
             *entry = (*entry).max(applied);
         }
+
         ClusterRangeBatchReply {
             accepted: true,
             range_applied_lsn: applied,
@@ -23423,6 +24638,7 @@ impl LiveClusterCoordinator {
             gap_free,
         }
     }
+
     pub(crate) fn handle_replicate_range_stream_batch(
         &self,
         frames: Vec<ClusterRangeStreamFrame>,
@@ -23460,9 +24676,11 @@ impl LiveClusterCoordinator {
                     .collect();
             }
         };
+
         let local_durability_wire = durability_class_to_wire(self.local_durability_class());
         let mut acks: Vec<Option<ClusterRangeStreamAck>> = vec![None; frames.len()];
         let mut fallback_frames: Vec<(usize, ClusterRangeStreamFrame)> = Vec::new();
+
         struct DecodedStreamGroup {
             collection: String,
             range_id: u64,
@@ -23476,6 +24694,7 @@ impl LiveClusterCoordinator {
             records: Vec<ChangeRecord>,
             raw_frames: Vec<(usize, ClusterRangeStreamFrame)>,
         }
+
         let mut groups: Vec<DecodedStreamGroup> = Vec::new();
         {
             let catalog = self.catalog.read();
@@ -23510,6 +24729,7 @@ impl LiveClusterCoordinator {
                     } else {
                         (1, 1)
                     };
+
                 let decoded = if frame.change_records_binary.is_empty() {
                     Vec::new()
                 } else {
@@ -23529,6 +24749,7 @@ impl LiveClusterCoordinator {
                         }
                     }
                 };
+
                 if let Some(existing) = groups
                     .iter_mut()
                     .rev()
@@ -23574,10 +24795,12 @@ impl LiveClusterCoordinator {
                 .cmp(&b.collection)
                 .then_with(|| a.range_id.cmp(&b.range_id))
         });
+
         let mirrors: Vec<Arc<RangeMirror>> = groups
             .iter()
             .map(|g| self.range_mirror_state(&g.collection, g.range_id))
             .collect();
+
         struct StagedMirrorGroup<'a> {
             mirror: &'a Arc<RangeMirror>,
             state: parking_lot::MutexGuard<'a, RangeMirrorState>,
@@ -23593,6 +24816,7 @@ impl LiveClusterCoordinator {
             wake_queue: bool,
             has_op_dedup: bool,
         }
+
         let db = runtime.db();
         let store = db.store();
         let _local_exec = LocalExecGuard::enter();
@@ -23649,6 +24873,7 @@ impl LiveClusterCoordinator {
                         min_term: effective_min_term,
                         min_ownership_epoch: effective_min_epoch,
                     };
+
                     if group.ownership_epoch > state.last_epoch && state.last_epoch > 0 {
                         state.pending.clear();
                     }
@@ -23690,6 +24915,7 @@ impl LiveClusterCoordinator {
                     {
                         let _ = self.sim_arrive(deterministic_sim::Point::MirrorAdmitted);
                     }
+
                     let mut ready_batch: Vec<ChangeRecord> = Vec::new();
                     let mut cursor_lsn = applied_before;
                     while let Some((&next_lsn, _)) = state.pending.iter().next() {
@@ -23700,6 +24926,7 @@ impl LiveClusterCoordinator {
                         cursor_lsn = cursor_lsn.max(rec.lsn);
                         ready_batch.push(rec);
                     }
+
                     if target_lsn > 0 && cursor_lsn < target_lsn {
                         for rec in ready_batch {
                             state.pending.insert(rec.lsn, rec);
@@ -23711,6 +24938,7 @@ impl LiveClusterCoordinator {
                         fallback_frames.extend(group.raw_frames);
                         continue;
                     }
+
                     if ready_batch.is_empty() {
                         let applied = state.applier.last_applied_lsn();
                         let term_seen = state.last_term.max(group.term);
@@ -23753,6 +24981,7 @@ impl LiveClusterCoordinator {
                         }
                         continue;
                     }
+
                     let max_rec_term = ready_batch.iter().map(|r| r.term).max().unwrap_or(0);
                     match state
                         .applier
@@ -23837,6 +25066,7 @@ impl LiveClusterCoordinator {
                 }
                 fsync_scope.finish()
             };
+
             let fsync_result: Result<(), String> = {
                 #[cfg(test)]
                 {
@@ -23871,6 +25101,7 @@ impl LiveClusterCoordinator {
                         .map_err(|err| err.to_string())
                 }
             };
+
             match fsync_result {
                 Ok(()) => {
                     #[cfg(test)]
@@ -24027,8 +25258,13 @@ impl LiveClusterCoordinator {
                 gap_free: reply.gap_free,
             });
         }
+
         acks.into_iter().flatten().collect()
     }
+
+    /// Handle inbound `RedDbSupervisor::ProbeRangeCursor` RPC: return a fresh,
+    /// storage-backed cursor probe for `(req.collection, req.range_id)` without
+    /// trusting cached heartbeats (ADR 0089 Step 4/5).
     pub(crate) fn handle_probe_range_cursor(
         &self,
         req: ClusterRangeCursorProbeRequest,
@@ -24039,6 +25275,7 @@ impl LiveClusterCoordinator {
             .domain_value(&self.config.node_id, "region")
             .unwrap_or_default()
             .to_string();
+
         if req.collection.trim().is_empty() {
             return ClusterRangeCursorProbeReply {
                 ok: false,
@@ -24057,6 +25294,7 @@ impl LiveClusterCoordinator {
                 ..Default::default()
             };
         }
+
         self.sync_from_supervisor_log();
         let runtime = match self.runtime_ref() {
             Ok(rt) => rt,
@@ -24070,6 +25308,7 @@ impl LiveClusterCoordinator {
                 };
             }
         };
+
         let db = runtime.db();
         let store = db.store();
         let persisted = match store.range_cursor_with_committed_lsn(&req.collection, req.range_id) {
@@ -24084,21 +25323,25 @@ impl LiveClusterCoordinator {
                 };
             }
         };
+
         let (cursor, known_committed_lsn) = match persisted {
             Some((cursor, committed_lsn)) => (Some(cursor), committed_lsn),
             None => (None, 0),
         };
+
         let catalog_epoch = CollectionId::new(&req.collection).ok().and_then(|coll_id| {
             self.catalog
                 .read()
                 .range(&coll_id, RangeId::new(req.range_id))
                 .map(|range| range.epoch().value())
         });
+
         let watermark = self
             .range_watermarks
             .read()
             .get(&(req.collection.clone(), req.range_id))
             .copied();
+
         let mirror_gap_free = {
             let mirror = self
                 .range_mirrors
@@ -24113,10 +25356,12 @@ impl LiveClusterCoordinator {
                 None => true,
             }
         };
+
         let durable_lsn = cursor.map_or(0, |c| c.lsn);
         let wm_term = watermark.map(|(t, _, _)| t).filter(|&t| t > 0);
         let wm_applied_lsn = watermark.map_or(0, |(_, lsn, _)| lsn);
         let wm_epoch = watermark.map(|(_, _, e)| e).filter(|&e| e > 0);
+
         let epoch = cursor
             .map(|c| c.epoch)
             .filter(|&e| e > 0)
@@ -24135,8 +25380,14 @@ impl LiveClusterCoordinator {
             .unwrap_or_default();
         let gap_free =
             !self.range_install_incomplete(&req.collection, req.range_id) && mirror_gap_free;
+
         let durability_class = self.local_durability_class().as_str().to_string();
+
+        // Keep `ok: true` with this replica's actual `epoch` even when
+        // `req.expected_epoch > 0 && epoch > 0 && epoch != req.expected_epoch`
+        // so recovery/failover callers observe epoch skew without failing the probe.
         let _ = req.expected_epoch;
+
         ClusterRangeCursorProbeReply {
             ok: true,
             node_id: self.config.node_id.clone(),
@@ -24152,6 +25403,11 @@ impl LiveClusterCoordinator {
             error: String::new(),
         }
     }
+
+    /// Handle inbound `RedDbSupervisor::FetchRangeWalTail` RPC: extract and
+    /// frame a contiguous retained WAL tail `(req.after_lsn..=req.through_lsn]`
+    /// (including `from_replica` batches) for sibling catch-up before promotion
+    /// (ADR 0089 Step 5).
     pub(crate) fn handle_fetch_range_wal_tail(
         &self,
         req: ClusterFetchRangeWalTailRequest,
@@ -24187,6 +25443,7 @@ impl LiveClusterCoordinator {
                 ..Default::default()
             };
         }
+
         let expected_tail_hash_blake3 = if req.expected_tail_hash.is_empty() {
             None
         } else if let Ok(hash) = <[u8; 32]>::try_from(req.expected_tail_hash.as_slice()) {
@@ -24198,6 +25455,7 @@ impl LiveClusterCoordinator {
                 ..Default::default()
             };
         };
+
         if req.through_lsn == req.after_lsn {
             return ClusterFetchRangeWalTailReply {
                 ok: true,
@@ -24209,6 +25467,7 @@ impl LiveClusterCoordinator {
                 error: String::new(),
             };
         }
+
         let cursor_term = self
             .runtime_ref()
             .ok()
@@ -24234,6 +25493,7 @@ impl LiveClusterCoordinator {
                 (t > 0).then_some(t)
             })
             .unwrap_or(1);
+
         let build_plan = |donor_term: u64| wal_recovery::SiblingTailFetchPlan::FetchRequired {
             collection: req.collection.clone(),
             range_id: req.range_id,
@@ -24246,6 +25506,7 @@ impl LiveClusterCoordinator {
             through_lsn: req.through_lsn,
             expected_tail_hash_blake3,
         };
+
         let delta_result = {
             let wal = self.recovery_wal.lock();
             match wal.frame_sibling_tail_delta(&build_plan(initial_donor_term)) {
@@ -24258,6 +25519,7 @@ impl LiveClusterCoordinator {
                 other => other,
             }
         };
+
         match delta_result {
             Ok(Some(delta)) => ClusterFetchRangeWalTailReply {
                 ok: true,
@@ -24294,6 +25556,7 @@ impl LiveClusterCoordinator {
             },
         }
     }
+
     pub fn handle_replicate_range_ddl(&self, req: ClusterDdlSyncRequest) -> ClusterDdlSyncReply {
         if let Some(json_payload) = req.sql.strip_prefix(INTERNAL_FANOUT_GROUP_SYNC_PREFIX) {
             let payload: ReplicatedFanoutGroupSync = match serde_json::from_str(json_payload) {
@@ -24375,6 +25638,7 @@ impl LiveClusterCoordinator {
                 error: String::new(),
             };
         }
+
         let statement = parsed_definition(&req.sql);
         if !req.collection.is_empty() && !req.shard_column.is_empty() {
             self.shard_columns
@@ -24446,6 +25710,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     fn build_moved_redirect(
         &self,
         hint: &crate::cluster::routing::RoutingHint,
@@ -24462,6 +25727,7 @@ impl LiveClusterCoordinator {
         }
         moved
     }
+
     fn range_write_lock(&self, collection: &str, range_id: u64) -> Arc<Mutex<RangeWriteState>> {
         if let Some(lock) = self
             .range_write_locks
@@ -24479,6 +25745,7 @@ impl LiveClusterCoordinator {
                 .or_default(),
         )
     }
+
     fn next_range_lsn(&self, collection: &str, range_id: u64) -> u64 {
         let mut map = self.range_lsn_counters.lock();
         let existing_wm = self.local_range_applied_lsn(collection, range_id);
@@ -24516,6 +25783,7 @@ impl LiveClusterCoordinator {
         *entry += 1;
         *entry
     }
+
     fn max_peer_range_lsn(&self, collection: &str, range_id: u64) -> u64 {
         let mut max_lsn = 0u64;
         for ((peer_id, c, rid), (_term, lsn)) in self.supervisor.peer_range_watermarks() {
@@ -24525,6 +25793,7 @@ impl LiveClusterCoordinator {
         }
         max_lsn
     }
+
     fn restore_owner_range_cursor_state(
         &self,
         collection: &str,
@@ -24561,6 +25830,7 @@ impl LiveClusterCoordinator {
             state.last_term = state.last_term.max(cursor.term);
         }
     }
+
     fn recover_persisted_owner_cursors(&self, runtime: &RedDBRuntime) {
         let owned: Vec<_> = self
             .catalog
@@ -24604,6 +25874,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     pub(crate) async fn yield_background_repair(&self, collection: &str, range: u64) {
         if self.blocked_mirror_writes.load(Ordering::Acquire) == 0
             || !self.reconcile_in_progress.load(Ordering::Acquire)
@@ -24615,6 +25886,7 @@ impl LiveClusterCoordinator {
             self.repair_slots.yield_block().await;
         }
     }
+
     fn blocks_live_wal(&self, (peer, collection, range): &(String, String, u64)) -> bool {
         peer == &self.config.node_id
             && self
@@ -24623,6 +25895,7 @@ impl LiveClusterCoordinator {
                 .get(&(collection.clone(), *range))
                 .is_some_and(|m| m.waiting_for_base.load(Ordering::Relaxed) != 0)
     }
+
     fn range_mirror_state(&self, collection: &str, range_id: u64) -> Arc<RangeMirror> {
         let mut map = self.range_mirrors.lock();
         Arc::clone(
@@ -24689,6 +25962,7 @@ impl LiveClusterCoordinator {
             None
         }
     }
+
     #[allow(clippy::too_many_arguments)]
     fn enqueue_mirror_batch_with_receipt(
         &self,
@@ -24724,6 +25998,7 @@ impl LiveClusterCoordinator {
             None
         }
     }
+
     #[allow(clippy::too_many_arguments)]
     fn enqueue_mirror_batch_inner(
         &self,
@@ -24824,6 +26099,7 @@ impl LiveClusterCoordinator {
         mut rx: tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
     ) {
         const MAX_INFLIGHT_STREAM_FRAMES: usize = 64;
+
         struct MergedFrame {
             collection: String,
             range_id: u64,
@@ -24836,6 +26112,7 @@ impl LiveClusterCoordinator {
             fragments: Vec<Arc<Vec<u8>>>,
             waiters: Vec<MirrorAckSender>,
         }
+
         struct InflightBatch {
             collection: String,
             range_id: u64,
@@ -24843,6 +26120,7 @@ impl LiveClusterCoordinator {
             ownership_epoch: u64,
             waiters: Vec<MirrorAckSender>,
         }
+
         struct ActivePeerStream {
             out_tx: tokio::sync::mpsc::Sender<ClusterRangeStreamFrame>,
             inflight: Arc<Mutex<HashMap<u64, InflightBatch>>>,
@@ -24850,6 +26128,7 @@ impl LiveClusterCoordinator {
             dead_rx: tokio::sync::oneshot::Receiver<String>,
             reader_task: tokio::task::JoinHandle<()>,
         }
+
         fn fail_inflight(inflight: &Mutex<HashMap<u64, InflightBatch>>, reason: &str) {
             let drained: Vec<_> = inflight.lock().drain().collect();
             for (_, entry) in drained {
@@ -24918,6 +26197,7 @@ impl LiveClusterCoordinator {
                 MirrorAckOutcome::Failed(error)
             }
         }
+
         fn drain_and_merge(
             first: MirrorShipItem,
             rx: &mut tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
@@ -24974,6 +26254,7 @@ impl LiveClusterCoordinator {
             }
             merged
         }
+
         async fn frame_merged(
             batch: &MergedFrame,
             encoder: &mut MirrorFrameEncoder,
@@ -25060,12 +26341,14 @@ impl LiveClusterCoordinator {
                 tx.send_outcome(outcome.clone());
             }
         }
+
         handle.spawn(async move {
             let mut next_seq: u64 = 1;
             let mut active: Option<ActivePeerStream> = None;
             let mut use_unary_fallback = false;
             let mut encoder = MirrorFrameEncoder::default();
             let peer_hash = mirror_fnv1a_str(&addr);
+
             loop {
                 let first = match (active.as_mut(), encoder.has_retained_state()) {
                     (Some(stream), true) => {
@@ -25122,12 +26405,14 @@ impl LiveClusterCoordinator {
                         None => break,
                     },
                 };
+
                 if sup.is_stopped() {
                     if let Some(tx) = first.ack_tx {
                         tx.send_outcome(MirrorAckOutcome::Failed("node stopped".into()));
                     }
                     break;
                 }
+
                 let batches = drain_and_merge(first, &mut rx);
                 if use_unary_fallback {
                     for batch in batches {
@@ -25300,6 +26585,7 @@ impl LiveClusterCoordinator {
                         }
                         continue;
                     }
+
                     let seq = next_seq;
                     next_seq = next_seq.wrapping_add(1).max(1);
                     let binary = frame_merged(&batch, &mut encoder, &share_cache, peer_hash).await;
@@ -25334,6 +26620,7 @@ impl LiveClusterCoordinator {
                         broken_reason = "mirror stream send closed".to_string();
                     }
                 }
+
                 if stream_broken {
                     if let Some(old) = active.take() {
                         old.reader_task.abort();
@@ -25341,12 +26628,14 @@ impl LiveClusterCoordinator {
                     }
                 }
             }
+
             if let Some(old) = active.take() {
                 old.reader_task.abort();
                 fail_inflight(&old.inflight, "mirror shipper stopped");
             }
         });
     }
+
     fn record_owner_commit(
         &self,
         collection: &str,
@@ -25378,6 +26667,7 @@ impl LiveClusterCoordinator {
             .or_insert(0);
         *entry = (*entry).max(lsn);
     }
+
     fn epoch_start(&self, collection: &str, range_id: u64, epoch: u64) -> EpochStart {
         let mirror = self.range_mirror_state(collection, range_id);
         let start = mirror.state.lock().epoch_start;
@@ -25385,6 +26675,7 @@ impl LiveClusterCoordinator {
             .filter(|start| start.epoch == epoch)
             .unwrap_or_default()
     }
+
     fn leave_former_owner(
         &self,
         req: &ClusterRangeBatchRequest,
@@ -25421,6 +26712,7 @@ impl LiveClusterCoordinator {
         state.snapshot = SnapshotInstall::NeedsReset;
         Ok(())
     }
+
     fn record_local_range_watermark(
         &self,
         collection: &str,
@@ -25480,6 +26772,7 @@ impl LiveClusterCoordinator {
             }
         }
     }
+
     pub fn local_range_applied_lsn(&self, collection: &str, range_id: u64) -> u64 {
         self.range_watermarks
             .read()
@@ -25561,6 +26854,7 @@ fn collect_surviving_strict_replicas(
     probes: &BTreeMap<String, Result<crate::cluster::manual_recovery::ReplicaCursorProbe, String>>,
 ) -> Vec<crate::cluster::strict_durability::ReplicaDescriptor> {
     use crate::cluster::strict_durability::{ReplicaDescriptor, ReplicaDurabilityClass};
+
     let mut surviving = Vec::new();
     if spec.owner_id != dead_node_id
         && !removed_regions.contains(&spec.owner_region)
@@ -25689,6 +26983,7 @@ fn build_fail_closed_halt_reason(
     use crate::cluster::regional_failover::{
         StrictWriteHaltReason, MIN_SURVIVING_STRICT_DATA_REGIONS,
     };
+
     let required_data_regions = 1usize
         .saturating_add(spec.remote_write_regions_min)
         .max(MIN_SURVIVING_STRICT_DATA_REGIONS);
@@ -25936,6 +27231,7 @@ where
             }
         }
     }
+
     let bound_expr = if let Some(expr) = preparsed_expr {
         expr.clone()
     } else {
@@ -26986,6 +28282,7 @@ where
             None => return ClusterStatement::Unsupported(reason),
         },
     };
+
     let rows: Vec<Vec<Value>> = if !ins.values.is_empty() {
         ins.values
     } else {
@@ -27001,12 +28298,14 @@ where
             })
             .collect()
     };
+
     if rows.is_empty() {
         return ClusterStatement::Unsupported(format!(
             "unsupported distributed INSERT into `{}`: no extractable row values",
             ins.table
         ));
     }
+
     let shard_keys: Vec<Vec<u8>> = rows
         .iter()
         .filter_map(|row| {
@@ -27032,6 +28331,7 @@ where
             ins.table
         ));
     }
+
     if rows.len() == 1 {
         ClusterStatement::SingleKeyOp {
             collection: ins.table,
@@ -27302,6 +28602,7 @@ fn encode_partition_routing_key_for_values(
     use crate::cluster::partitioning::{
         encode_ordered_i64, encode_partition_key_prefix, hash_key_to_slot, PartitionSpec,
     };
+
     let lookup = |col: &str| -> Option<Option<&Value>> {
         values
             .iter()
@@ -27415,6 +28716,7 @@ fn value_to_partition_key_value_for_column(
     value: &Value,
 ) -> Option<crate::cluster::partitioning::PartitionKeyValue> {
     use crate::cluster::partitioning::{PartitionKeyValue, PartitionSpec};
+
     if matches!(value, Value::Null) {
         return None;
     }
@@ -27453,6 +28755,7 @@ fn table_query_to_scatter_predicate(
     spec: &crate::cluster::partitioning::PartitionSpec,
 ) -> crate::cluster::partitioning::ScatterPredicate {
     use crate::cluster::partitioning::ScatterPredicate;
+
     match (tq.where_expr.as_ref(), tq.filter.as_ref()) {
         (None, None) => ScatterPredicate::Unbounded,
         (Some(expr), None) => expr_to_scatter_predicate(expr, spec, 0),
@@ -27498,6 +28801,7 @@ fn expr_to_scatter_predicate(
     depth: usize,
 ) -> crate::cluster::partitioning::ScatterPredicate {
     use crate::cluster::partitioning::{ScatterPredicate, SCATTER_PREDICATE_MAX_DEPTH};
+
     let non_prunable = |reason: &str| ScatterPredicate::NonPrunable {
         reason: reason.to_owned(),
     };
@@ -27665,6 +28969,7 @@ fn filter_to_scatter_predicate(
     depth: usize,
 ) -> crate::cluster::partitioning::ScatterPredicate {
     use crate::cluster::partitioning::{ScatterPredicate, SCATTER_PREDICATE_MAX_DEPTH};
+
     let non_prunable = |reason: &str| ScatterPredicate::NonPrunable {
         reason: reason.to_owned(),
     };
@@ -27785,6 +29090,7 @@ fn extract_all_partition_eq_values(
             out.insert(col.to_owned(), val);
         }
     }
+
     fn collect_expr(
         expr: &Expr,
         spec: &crate::cluster::partitioning::PartitionSpec,
@@ -27834,6 +29140,7 @@ fn extract_all_partition_eq_values(
             _ => {}
         }
     }
+
     fn collect_filter(
         filter: &Filter,
         spec: &crate::cluster::partitioning::PartitionSpec,
@@ -27867,6 +29174,7 @@ fn extract_all_partition_eq_values(
             _ => {}
         }
     }
+
     let mut out = BTreeMap::new();
     let mut conflict = false;
     if let Some(expr) = where_expr {
@@ -27973,10 +29281,12 @@ fn plan_and_inject_scatter_sort_keys(
     {
         return Ok(None);
     }
+
     let mut explicit_aliases: HashMap<String, String> = HashMap::new();
     let mut explicit_unaliased: HashMap<String, String> = HashMap::new();
     let mut ordered_output_names: Vec<Option<String>> = Vec::new();
     let mut all_used_names: HashSet<String> = HashSet::new();
+
     if !tq.select_items.is_empty() {
         for item in &tq.select_items {
             match item {
@@ -28039,10 +29349,12 @@ fn plan_and_inject_scatter_sort_keys(
             }
         }
     }
+
     let mut keys = Vec::with_capacity(tq.order_by.len());
     let mut hidden_columns = Vec::new();
     let mut extra_select_items: Vec<SelectItem> = Vec::new();
     let mut extra_projections: Vec<Projection> = Vec::new();
+
     for (idx, clause) in tq.order_by.iter().enumerate() {
         if let Some(Expr::Literal {
             value: Value::Integer(pos),
@@ -28062,6 +29374,7 @@ fn plan_and_inject_scatter_sort_keys(
                 }
             }
         }
+
         let is_simple_column = matches!(clause.expr, None | Some(Expr::Column { .. }));
         let key_opt = order_clause_column_key(clause);
         if is_simple_column {
@@ -28092,6 +29405,7 @@ fn plan_and_inject_scatter_sort_keys(
             hidden.push('_');
         }
         all_used_names.insert(hidden.to_ascii_lowercase());
+
         if inject_into_query {
             let sort_expr = match &clause.expr {
                 Some(expr) => expr.clone(),
@@ -28119,6 +29433,7 @@ fn plan_and_inject_scatter_sort_keys(
                 }
             }
         }
+
         hidden_columns.push(hidden.clone());
         keys.push(ScatterSortKey {
             column: hidden,
@@ -28127,6 +29442,7 @@ fn plan_and_inject_scatter_sort_keys(
             nulls_first: clause.nulls_first,
         });
     }
+
     if inject_into_query {
         if !extra_select_items.is_empty() {
             tq.select_items.extend(extra_select_items);
@@ -28135,6 +29451,7 @@ fn plan_and_inject_scatter_sort_keys(
             tq.columns.extend(extra_projections);
         }
     }
+
     Ok(Some(ScatterSortPlan {
         keys,
         hidden_columns,
@@ -28240,6 +29557,7 @@ fn extract_single_chunk_bucket_from_where(
 ) -> Option<Vec<u8>> {
     let mut lower_inc: Option<u64> = None;
     let mut upper_inc: Option<u64> = None;
+
     fn visit_expr(expr: &Expr, time_col: &str, lower: &mut Option<u64>, upper: &mut Option<u64>) {
         if let Expr::BinaryOp { op, lhs, rhs, .. } = expr {
             match op {
@@ -28281,6 +29599,7 @@ fn extract_single_chunk_bucket_from_where(
             }
         }
     }
+
     fn visit_filter(
         filter: &Filter,
         time_col: &str,
@@ -28312,6 +29631,7 @@ fn extract_single_chunk_bucket_from_where(
             _ => {}
         }
     }
+
     if let Some(expr) = where_expr {
         visit_expr(expr, time_col, &mut lower_inc, &mut upper_inc);
     }
@@ -32560,6 +33880,7 @@ fn eval_direct_pred_borrowed(
     pred: &DirectColPred,
 ) -> Result<bool, reddb_types::document_body_codec::DocBodyError> {
     use reddb_types::document_body_codec::BorrowedDocValue;
+
     match pred.op {
         DirectPredOp::IsNull => Ok(matches!(val, None | Some(BorrowedDocValue::Null))),
         DirectPredOp::IsNotNull => Ok(!matches!(val, None | Some(BorrowedDocValue::Null))),
@@ -32602,11 +33923,13 @@ pub const CLUSTER_BLOOM_SHADOW_CONFIG_KEY: &str = "runtime.cluster_bloom_shadow.
 
 const CLUSTER_BLOOM_DEFAULT_MAX_ENTRIES: usize = 256;
 const CLUSTER_BLOOM_WORDS: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClusterBloomShadowMode {
     Off,
     Shadow,
 }
+
 impl ClusterBloomShadowMode {
     fn as_u8(self) -> u8 {
         match self {
@@ -32614,12 +33937,14 @@ impl ClusterBloomShadowMode {
             Self::Shadow => 1,
         }
     }
+
     fn from_u8(raw: u8) -> Self {
         match raw {
             1 => Self::Shadow,
             _ => Self::Off,
         }
     }
+
     pub fn parse_config_value(key: &str, value: &Value) -> Result<Self, String> {
         match value {
             Value::Boolean(false) => Ok(Self::Off),
@@ -32637,6 +33962,7 @@ impl ClusterBloomShadowMode {
         }
     }
 }
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClusterBloomShadowMetricsSnapshot {
     pub enabled: bool,
@@ -32647,6 +33973,7 @@ pub struct ClusterBloomShadowMetricsSnapshot {
     pub false_negatives_total: u64,
     pub invalidations_total: u64,
 }
+
 impl ClusterBloomShadowMetricsSnapshot {
     pub fn render_prometheus(&self) -> String {
         use std::fmt::Write as _;
@@ -32689,6 +34016,7 @@ impl ClusterBloomShadowMetricsSnapshot {
         out
     }
 }
+
 #[derive(Default)]
 struct ClusterBloomShadowMetrics {
     queries_total: AtomicU64,
@@ -32698,6 +34026,7 @@ struct ClusterBloomShadowMetrics {
     false_negatives_total: AtomicU64,
     invalidations_total: AtomicU64,
 }
+
 impl ClusterBloomShadowMetrics {
     fn snapshot(&self, enabled: bool) -> ClusterBloomShadowMetricsSnapshot {
         ClusterBloomShadowMetricsSnapshot {
@@ -32711,22 +34040,26 @@ impl ClusterBloomShadowMetrics {
         }
     }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BloomShadowProposal {
     Include,
     ProposedPrunable,
     UncertainInclude,
 }
+
 #[derive(Debug, Clone)]
 struct ClusterRangeBloomFilter {
     words: [u64; CLUSTER_BLOOM_WORDS],
 }
+
 impl ClusterRangeBloomFilter {
     fn new() -> Self {
         Self {
             words: [0u64; CLUSTER_BLOOM_WORDS],
         }
     }
+
     #[inline]
     fn hashes(key: &[u8]) -> (u64, u64) {
         let mut h: u64 = 0xcbf29ce484222325;
@@ -32738,12 +34071,14 @@ impl ClusterRangeBloomFilter {
         z1 = (z1 ^ (z1 >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         z1 = (z1 ^ (z1 >> 27)).wrapping_mul(0x94d049bb133111eb);
         let h1 = z1 ^ (z1 >> 31);
+
         let mut z2 = h.rotate_left(29).wrapping_add(0x517cc1b727220a95);
         z2 = (z2 ^ (z2 >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         z2 = (z2 ^ (z2 >> 27)).wrapping_mul(0x94d049bb133111eb);
         let h2 = (z2 ^ (z2 >> 31)) | 1;
         (h1, h2)
     }
+
     #[inline]
     fn insert(&mut self, key: &[u8]) {
         let bit_count = (CLUSTER_BLOOM_WORDS * 64) as u64;
@@ -32753,6 +34088,7 @@ impl ClusterRangeBloomFilter {
             self.words[bit / 64] |= 1u64 << (bit % 64);
         }
     }
+
     #[inline]
     fn might_contain(&self, key: &[u8]) -> bool {
         let bit_count = (CLUSTER_BLOOM_WORDS * 64) as u64;
@@ -32766,6 +34102,7 @@ impl ClusterRangeBloomFilter {
         true
     }
 }
+
 struct RangeBloomEntry {
     epoch: u64,
     slot_start: u16,
@@ -32773,11 +34110,13 @@ struct RangeBloomEntry {
     write_gen: u64,
     filter: ClusterRangeBloomFilter,
 }
+
 struct ClusterRangeBloomCache {
     entries: HashMap<(String, String, u64), RangeBloomEntry>,
     write_gens: HashMap<(String, u64), u64>,
     max_entries: usize,
 }
+
 impl ClusterRangeBloomCache {
     fn new(max_entries: usize) -> Self {
         Self {
@@ -32786,12 +34125,14 @@ impl ClusterRangeBloomCache {
             max_entries,
         }
     }
+
     fn current_write_gen(&self, collection: &str, range_id: u64) -> u64 {
         self.write_gens
             .get(&(collection.to_string(), range_id))
             .copied()
             .unwrap_or(0)
     }
+
     fn get_fresh(
         &self,
         collection: &str,
@@ -32808,6 +34149,7 @@ impl ClusterRangeBloomCache {
             && entry.write_gen == expected_gen)
             .then_some(entry)
     }
+
     fn insert_entry(
         &mut self,
         collection: &str,
@@ -32834,6 +34176,7 @@ impl ClusterRangeBloomCache {
         );
         evicted
     }
+
     fn invalidate_range(&mut self, collection: &str, range_id: u64) -> u64 {
         let entry_gen = self
             .write_gens
@@ -32845,6 +34188,7 @@ impl ClusterRangeBloomCache {
             .retain(|(c, _, rid), _| !(c == collection && *rid == range_id));
         (before - self.entries.len()) as u64
     }
+
     fn invalidate_collection(&mut self, collection: &str) -> u64 {
         for ((c, _), gen) in &mut self.write_gens {
             if c == collection {
@@ -32855,12 +34199,14 @@ impl ClusterRangeBloomCache {
         self.entries.retain(|(c, _, _), _| c != collection);
         (before - self.entries.len()) as u64
     }
+
     fn clear_all(&mut self) -> u64 {
         let count = self.entries.len() as u64;
         self.entries.clear();
         count
     }
 }
+
 fn canonical_bloom_value_bytes(val: &Value) -> Option<Vec<u8>> {
     match val {
         Value::Integer(i) | Value::BigInt(i) | Value::Timestamp(i) => {
@@ -32911,6 +34257,7 @@ fn extract_bloom_shadow_eq_predicate(
     }
     None
 }
+
 enum BloomEntityVal {
     MissingOrNull,
     Key(Vec<u8>),
@@ -32924,6 +34271,7 @@ fn extract_bloom_entity_value(
     use reddb_types::document_body_codec::{
         decode_borrowed_value_at_offset, resolve_field_offsets_last_wins, BorrowedDocValue,
     };
+
     match borrow_resident_document_body(entity) {
         ResidentDocBodyBorrow::Document(body) => {
             let mut offsets = [None; 1];
@@ -32963,9 +34311,11 @@ fn extract_bloom_entity_value(
         },
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn test_cluster_rt(threads: usize) -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
@@ -32973,6 +34323,7 @@ mod tests {
             .build()
             .expect("build cluster tokio runtime")
     }
+
     fn wait_coords_lsn(
         coords: &[Arc<LiveClusterCoordinator>],
         coll: &str,
@@ -32995,6 +34346,7 @@ mod tests {
             .collect();
         panic!("timeout waiting for {coll}/r{range_id} LSN >= {min_lsn}, got {lsns:?}");
     }
+
     fn wait_mirrors_for_ranges(coords: &[Arc<LiveClusterCoordinator>], coll: &str, n_ranges: u64) {
         for rid in 1..=n_ranges {
             let max_lsn = coords
@@ -33005,6 +34357,7 @@ mod tests {
             wait_coords_lsn(coords, coll, rid, max_lsn);
         }
     }
+
     struct TestGrpcCluster {
         rts: Vec<RedDBRuntime>,
         coords: Vec<Arc<LiveClusterCoordinator>>,
@@ -33014,6 +34367,7 @@ mod tests {
         addrs: Vec<String>,
         urls: Vec<String>,
     }
+
     impl TestGrpcCluster {
         fn start(
             cluster_name: &str,
@@ -33038,6 +34392,7 @@ mod tests {
                 },
             )
         }
+
         fn start_with_cfg(
             cluster_name: &str,
             node_ids: &[&str],
@@ -33052,6 +34407,7 @@ mod tests {
             use crate::replication::supervisor::{
                 SupervisorConfig, SupervisorMode, SupervisorPeer,
             };
+
             let n = node_ids.len();
             let listeners: Vec<std::net::TcpListener> = (0..n)
                 .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
@@ -33067,6 +34423,7 @@ mod tests {
             let cluster_peers: Vec<ClusterPeerInfo> = (0..n)
                 .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
                 .collect();
+
             let mut rts = Vec::with_capacity(n);
             let mut coords = Vec::with_capacity(n);
             let mut sups = Vec::with_capacity(n);
@@ -33131,6 +34488,7 @@ mod tests {
                 urls,
             }
         }
+
         fn start_3n_persistent(
             cluster_name: &str,
             paths: &[std::path::PathBuf],
@@ -33152,6 +34510,7 @@ mod tests {
                 },
             )
         }
+
         fn build_hash_ranges(
             &self,
             coll: &str,
@@ -33190,6 +34549,7 @@ mod tests {
                 })
                 .collect()
         }
+
         fn establish_collection(
             &self,
             coll: &str,
@@ -33223,6 +34583,7 @@ mod tests {
                 }
             }
         }
+
         async fn shutdown(self, checkpoint: bool) {
             for i in 0..self.rts.len() {
                 self.coords[i].clear_mirror_shippers();
@@ -33238,6 +34599,7 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn columns_of_every_server_are_in_the_answer() {
         let merge = |first: &[&str], second: &[&str]| {
@@ -33251,6 +34613,7 @@ mod tests {
         assert_eq!(merge(&["b", "a"], &["b", "a"]), ["b", "a"]);
         assert_eq!(merge(&["a", "c"], &["a", "b", "c"]), ["a", "b", "c"]);
     }
+
     #[test]
     fn replicated_mutations_need_matching_wal_coverage() {
         for (affected, captured) in [(1, 0), (12, 4)] {
@@ -33263,6 +34626,7 @@ mod tests {
         check_replication_coverage(1, 12, 12, 12).unwrap();
         check_replication_coverage(0, 1, 0, 0).unwrap();
     }
+
     fn check_native_route(ddl: &str, insert: &str, expected: &str) {
         let runtime = RedDBRuntime::in_memory().unwrap();
         runtime.exec(ddl);
@@ -33299,6 +34663,7 @@ mod tests {
         });
         assert_eq!(keys, [shard_key], "routing and WAL differ for {insert}");
     }
+
     #[test]
     fn queue_group_create_uses_ddl_and_group_seek_routes_to_owner() {
         let runtime = RedDBRuntime::in_memory().unwrap();
@@ -33318,6 +34683,7 @@ mod tests {
                 ..
             } if collection == "events"
         ));
+
         let (seek_stmt, _) = classify_cluster_query_with_expr(
             &runtime,
             "QUEUE GROUP SEEK events grp_a TO EARLIEST",
@@ -33335,6 +34701,7 @@ mod tests {
             } if collection == "events" && shard_key == b"events"
         ));
     }
+
     #[test]
     fn native_kv_uses_key_even_when_value_is_first() {
         check_native_route(
@@ -33343,6 +34710,7 @@ mod tests {
             "key",
         );
     }
+
     #[test]
     fn native_graph_routes_by_the_persisted_node_label() {
         check_native_route(
@@ -33351,6 +34719,7 @@ mod tests {
             "label",
         );
     }
+
     #[test]
     fn native_vector_ddl_and_writes_reach_the_same_range() {
         check_native_route(
@@ -33364,6 +34733,7 @@ mod tests {
             "content",
         );
     }
+
     #[test]
     fn native_document_key_survives_storage_encoding() {
         for insert in [
@@ -33373,12 +34743,14 @@ mod tests {
             check_native_route("CREATE DOCUMENT pets", insert, DOCUMENT_SHARD_COLUMN);
         }
     }
+
     #[test]
     fn native_timeseries_routes_by_metric_before_and_after_storage() {
         check_native_route("CREATE TIMESERIES latency",
             "INSERT INTO latency (metric,value,timestamp) VALUES ('request_ms',20,1796601600000000000)",
             "metric");
     }
+
     #[test]
     fn analytics_inserts_route_by_event_name_when_metric_is_omitted() {
         check_native_route(
@@ -33387,6 +34759,7 @@ mod tests {
             "metric",
         );
     }
+
     #[test]
     fn legacy_native_topology_advertises_the_actual_routing_key() {
         for (ddl, key) in [
@@ -33407,9 +34780,11 @@ mod tests {
             assert_eq!(coord.shard_column_for("kv"), key);
         }
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn http_join_distinguishes_committed_membership_from_rebalance_start() {
         use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
+
         for (attached, expected) in [(false, "not_started"), (true, "scheduled")] {
             let dir = tempfile::tempdir().unwrap();
             let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
@@ -33443,6 +34818,7 @@ mod tests {
             assert!(coord.peer_info("b").is_some());
         }
     }
+
     #[tokio::test]
     async fn overlapping_join_rebalances_wait_and_refresh_membership_before_planning() {
         let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
@@ -33459,9 +34835,11 @@ mod tests {
         assert!(queued.await.unwrap().is_empty());
         assert_eq!(peer.catalog_snapshot().range_count(), 2);
     }
+
     #[tokio::test]
     async fn managed_leader_waits_for_missing_data_peer_before_quiet_checkpoint() {
         use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
+
         let dir = tempfile::tempdir().unwrap();
         let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("checkpoint.rdb"),
@@ -33493,11 +34871,13 @@ mod tests {
         assert!(!coord.checkpoint_recovery_pending());
         assert!(coord.checkpoint_quiet_period().is_some());
     }
+
     #[tokio::test]
     async fn b37_snapshot_install_marks_receiver_repair_active_until_complete() {
         use crate::replication::supervisor::SupervisorMode;
         use crate::replication::SupervisorConfig;
         use crate::RedDBOptions;
+
         let local = ClusterPeerInfo::data("a", "a:5001", "", "");
         let runtime = RedDBRuntime::in_memory().unwrap();
         let config = SupervisorConfig::from_failover_profile(
@@ -33538,11 +34918,13 @@ mod tests {
         assert!(!coord.snapshot_install_active());
         assert!(!coord.checkpoint_recovery_pending());
     }
+
     #[tokio::test]
     async fn b37_pt2_degraded_range_marks_surviving_hot_mirror_recovery_pending() {
         use crate::replication::supervisor::SupervisorMode;
         use crate::replication::SupervisorConfig;
         use crate::RedDBOptions;
+
         let n1 = ClusterPeerInfo::data("node-1", "n1:5001", "", "");
         let n2 = ClusterPeerInfo::data("node-2", "n2:5001", "", "");
         let n3 = ClusterPeerInfo::data("node-3", "n3:5001", "", "");
@@ -33576,6 +34958,7 @@ mod tests {
         }
         assert!(!coord.supervisor.is_control_leader());
         assert!(!coord.catalog_has_degraded_ranges());
+
         let coll = CollectionId::new("items").unwrap();
         let healthy = RangeOwnership::establish(
             coll.clone(),
@@ -33641,6 +35024,7 @@ mod tests {
         assert!(!coord.catalog_has_degraded_ranges());
         assert!(!coord.checkpoint_recovery_pending());
     }
+
     #[test]
     fn owner_cursor_requires_contiguous_commits_and_current_authority() {
         let mut state = RangeMirrorState::new();
@@ -33657,9 +35041,11 @@ mod tests {
         restarted.record_owner_batch(5, 3, 281, 2);
         assert_eq!(restarted.applier.last_applied_lsn(), 0);
     }
+
     #[tokio::test]
     async fn mirror_quorum_timeout_does_not_cancel_delivery_or_report_a_definite_fence() {
         use tokio::sync::oneshot::channel;
+
         let (slow, first) = channel();
         let (fenced, second) = channel();
         fenced
@@ -33682,6 +35068,7 @@ mod tests {
         release.send(()).unwrap();
         assert!(delivery.await.unwrap());
     }
+
     #[tokio::test]
     async fn one_epoch_fence_cannot_authorize_rollback_after_another_ack_was_lost() {
         use tokio::sync::oneshot::channel;
@@ -33705,9 +35092,11 @@ mod tests {
             assert_eq!(fence.is_some(), definite);
         }
     }
+
     #[tokio::test]
     async fn mirror_quorum_accepts_any_peer_and_preserves_failures_and_fences() {
         use tokio::sync::oneshot::channel;
+
         let (slow, first) = channel();
         let (fast, second) = channel();
         fast.send(MirrorShipOutcome::Accepted).unwrap();
@@ -33716,6 +35105,7 @@ mod tests {
             wait_for_mirror_acks(vec![first, second], 1, timeout, |_| unreachable!()).await;
         assert_eq!(result, (1, None));
         assert!(slow.is_closed());
+
         let (lost, first) = channel();
         let (failed, second) = channel();
         let (fenced, third) = channel();
@@ -33738,6 +35128,7 @@ mod tests {
         assert_eq!(result, (1, Some("epoch".into())));
         assert_eq!(failures, ["timeout"]);
     }
+
     #[test]
     fn parse_cluster_peers_supports_rich_and_simple_specs() {
         let rich = parse_cluster_peers(
@@ -33750,12 +35141,14 @@ mod tests {
         assert_eq!(rich[0].redwire_addr, "127.0.0.1:7001");
         assert!(!rich[0].is_witness);
         assert!(rich[2].is_witness);
+
         let simple = parse_cluster_peers("n1=127.0.0.1:5001,w1=127.0.0.1:5002|witness")
             .expect("parse simple");
         assert_eq!(simple.len(), 2);
         assert!(!simple[0].is_witness);
         assert!(simple[1].is_witness);
     }
+
     #[test]
     fn wire_range_ownership_round_trips_bounds_epoch_and_replicas() {
         let range = RangeOwnership::establish(
@@ -33778,18 +35171,21 @@ mod tests {
             node_identity_for_id("node-3"),
             [node_identity_for_id("node-1")],
         );
+
         let wire = WireRangeOwnership::from_range(&range);
         assert_eq!(wire.slot_start, 5461);
         assert_eq!(wire.slot_end, 10922);
         assert_eq!(wire.owner_id, "node-3");
         assert_eq!(wire.ownership_epoch, 2);
         assert_eq!(wire.catalog_version, 2);
+
         let restored = wire.to_range_ownership().expect("restore");
         assert_eq!(restored.owner(), range.owner());
         assert_eq!(restored.epoch(), range.epoch());
         assert_eq!(restored.version(), range.version());
         assert_eq!(restored.bounds(), range.bounds());
     }
+
     #[test]
     fn entity_id_node_tags_are_unique_and_non_zero() {
         let peers = vec![
@@ -33805,6 +35201,7 @@ mod tests {
             ClusterConfig::new("c", "node-3", "127.0.0.1:5003", "", "", peers).entity_id_node_tag();
         assert_eq!((t1, t2, t3), (1, 2, 3));
     }
+
     #[test]
     fn lagging_active_mirror_grace_prevents_checkpoint_snapshot_storm() {
         assert_eq!(
@@ -33824,6 +35221,7 @@ mod tests {
             Duration::from_millis(9_000)
         );
     }
+
     #[test]
     fn wire_tiering_policy_validates_and_round_trips() {
         let valid = WireTieringPolicy {
@@ -33843,6 +35241,7 @@ mod tests {
         let decoded: WireTieringPolicy =
             serde_json::from_str(&encoded).expect("deserialize policy");
         assert_eq!(decoded, valid);
+
         let legacy: WireTieringPolicy =
             serde_json::from_str(r#"{"collection":"orders"}"#).expect("legacy policy");
         assert_eq!(legacy.replication_factor, None);
@@ -33886,6 +35285,7 @@ mod tests {
         };
         assert!(split_only.validate().is_ok());
     }
+
     #[test]
     fn transient_epoch_transition_error_classifier_distinguishes_rebalance_from_lease_loss() {
         assert!(is_transient_epoch_transition_error(&RedDBError::Query(
@@ -33902,6 +35302,7 @@ mod tests {
             "syntax error near FROM".to_string()
         )));
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn scatter_never_returns_a_mismatched_partition_after_retries() {
         use crate::auth::{AuthConfig, AuthStore};
@@ -33981,6 +35382,7 @@ mod tests {
         assert_eq!(extract_count_star(&count().unwrap()), Some(0));
         task.abort();
     }
+
     #[test]
     fn forwarded_native_rows_keep_nested_json_and_unsigned_time() {
         let mut result = build_count_star_result("", 1);
@@ -33998,6 +35400,7 @@ mod tests {
         assert_eq!(row.get("body").unwrap().to_json(), body.to_json());
         assert_eq!(row.get("visits").unwrap().to_json().to_string(), "[1,2]");
     }
+
     #[test]
     fn damaged_forwarding_never_looks_like_an_empty_or_partial_result() {
         assert!(decode_values_json(b"[1,").is_err());
@@ -34009,6 +35412,7 @@ mod tests {
         reply.rows_json.clear();
         assert!(decode_forward_reply_to_runtime_result("", reply).is_err());
     }
+
     #[test]
     fn count_rejects_missing_or_ambiguous_partial_results() {
         let mut result = build_count_star_result("", 0);
@@ -34020,6 +35424,7 @@ mod tests {
         let empty = decode_forward_reply_to_runtime_result("", reply).unwrap();
         assert!(checked_count_star(&empty).is_err());
     }
+
     #[test]
     fn scatter_kv_uses_the_real_key_even_when_omitted_or_shadowed() {
         let rt = RedDBRuntime::in_memory().unwrap();
@@ -34081,6 +35486,7 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn scatter_retries_after_a_local_install_finishes() {
         let rt = RedDBRuntime::in_memory().unwrap();
@@ -34125,6 +35531,7 @@ mod tests {
             assert_eq!(extract_count_star(&count(false).unwrap()), Some(2));
         });
     }
+
     #[test]
     fn scatter_partition_is_exact_rejects_overlap_double_count_and_missing_ranges() {
         let all: BTreeSet<u64> = [1, 2, 3, 4].into_iter().collect();
@@ -34134,6 +35541,7 @@ mod tests {
         assert!(!scatter_partition_is_exact(&[1], &[&[2], &[3]], &all));
         assert!(!scatter_partition_is_exact(&[1], &[&[2, 5], &[3, 4]], &all));
     }
+
     #[test]
     fn rebalance_spreads_remainders_only_when_it_improves_global_load() {
         let peers = ["n1", "n2", "n3"].map(str::to_string);
@@ -34178,6 +35586,7 @@ mod tests {
         let metrics = CollectionId::new("metrics").expect("metrics");
         assert_eq!(next_rebalance_move(&catalog, &metrics, &peers), None);
     }
+
     #[test]
     fn rebalance_target_proven_caught_up_requires_backfill_on_quorum_lag_and_fresh_splits() {
         assert!(!rebalance_target_proven_caught_up(false, 30, 30));
@@ -34186,6 +35595,7 @@ mod tests {
         assert!(rebalance_target_proven_caught_up(true, 30, 30));
         assert!(rebalance_target_proven_caught_up(true, 30, 31));
     }
+
     #[test]
     fn stack_integer_formatting_matches_std_to_string_byte_for_byte() {
         let mut buf = [0u8; 24];
@@ -34205,11 +35615,13 @@ mod tests {
             assert_eq!(fmt_u64_stack(u, &mut buf), u.to_string().as_bytes());
         }
     }
+
     pub(super) fn two_mirrored_ranges(
         runtime: RedDBRuntime,
     ) -> (Arc<LiveClusterCoordinator>, RangeOwnership, RangeOwnership) {
         mirrored_ranges_with_inventory(runtime, None, None)
     }
+
     pub(super) fn mirrored_ranges_with_inventory(
         runtime: RedDBRuntime,
         inventory: Option<String>,
@@ -34287,8 +35699,10 @@ mod tests {
             ],
             time_bucket_ns: None,
         });
+
         (coord, r0, r1)
     }
+
     #[test]
     fn catalog_replay_evicts_only_ranges_still_unowned_at_commit() {
         let rt = RedDBRuntime::in_memory().unwrap();
@@ -34310,6 +35724,7 @@ mod tests {
         let before_lower = image(&lower);
         let before_upper = image(&upper);
         assert_eq!((before_lower.len(), before_upper.len()), (2, 2));
+
         let local = peer.local_identity.clone();
         let other = node_identity_for_id("node-3");
         let removed = lower.update_replicas([other.clone()]);
@@ -34348,6 +35763,7 @@ mod tests {
         assert_eq!(image(&upper), before_upper);
         assert_eq!(peer.evicted_range_rows_total(), before_lower.len() as u64);
     }
+
     #[test]
     fn replaying_a_departure_and_its_replacement_evicts_only_the_displaced_rows() {
         let rt = RedDBRuntime::in_memory().unwrap();
@@ -34391,6 +35807,7 @@ mod tests {
         assert_eq!(rows(&upper), 2);
         assert_eq!(peer.evicted_range_rows_total(), 2);
     }
+
     #[test]
     fn delayed_eviction_preserves_staged_snapshot_before_admission_and_after_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -34467,6 +35884,7 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn repair_cursor_wraps_when_filling_a_vacancy_reorders_ranges() {
         let (_, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
@@ -34481,6 +35899,7 @@ mod tests {
         assert_eq!(order(upper.clone(), 1), [(1, 1), (0, 0)]);
         assert_eq!(order(upper, 3), [(0, 0), (1, 1)]);
     }
+
     #[test]
     fn repair_counts_live_destinations_before_catalog_vacancies() {
         let (_, range, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
@@ -34488,10 +35907,12 @@ mod tests {
         let lost = range.update_replicas([node_identity_for_id("node-3")]);
         let vacant = range.update_replicas([node_identity_for_id("node-1")]);
         assert!(repair_priority(&lost, &live) < repair_priority(&vacant, &live));
+
         let mut restored = live;
         restored.insert("node-3".to_owned());
         assert!(repair_priority(&vacant, &restored) < repair_priority(&range, &restored));
     }
+
     #[test]
     fn only_the_owner_probes_required_mirrors_during_recovery() {
         let (coord, range, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
@@ -34507,15 +35928,18 @@ mod tests {
         let remote = range.update_replicas(vec![mirror.clone()]);
         apply(&remote);
         assert!(peers(&remote, CommitPolicy::Quorum).is_empty());
+
         let local = remote.transfer_to(coord.local_identity.clone(), [mirror.clone()]);
         apply(&local);
         assert_eq!(peers(&local, CommitPolicy::Quorum), [mirror.clone()]);
         assert!(peers(&local, CommitPolicy::Local).is_empty());
         assert!(peers(&remote, CommitPolicy::Quorum).is_empty());
+
         let restored = local.update_replicas([mirror, node_identity_for_id("node-2")]);
         apply(&restored);
         assert!(peers(&restored, CommitPolicy::Quorum).is_empty());
     }
+
     #[tokio::test]
     async fn interrupted_snapshot_stays_fenced_after_restart() {
         const CHILD_DB: &str = "REDDB_TEST_INTERRUPTED_RANGE_DB";
@@ -34575,6 +35999,7 @@ mod tests {
         assert_eq!(reply.range_applied_lsn, 2);
         server.assert_local_collection_reads("kv", false);
     }
+
     #[test]
     fn paged_range_reset_deletes_only_the_replaced_slots_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -34641,6 +36066,7 @@ mod tests {
         );
         assert_eq!(count(), 0);
     }
+
     #[test]
     fn live_and_snapshot_series_use_the_receivers_tag_dictionary() {
         let source = RedDBRuntime::in_memory().unwrap();
@@ -34709,15 +36135,18 @@ mod tests {
             }
         }
     }
+
     fn mirror_replica() -> Arc<LiveClusterCoordinator> {
         mirror_replica_of(RedDBRuntime::in_memory().unwrap())
     }
+
     fn mirror_replica_of(rt: RedDBRuntime) -> Arc<LiveClusterCoordinator> {
         rt.exec(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#);
         let (coord, _, _) = two_mirrored_ranges(rt.clone());
         assert!(coord.runtime.set(rt).is_ok());
         coord
     }
+
     #[test]
     fn a_dropped_table_is_forgotten_and_a_dropped_index_is_not() {
         let coord = mirror_replica();
@@ -34752,6 +36181,7 @@ mod tests {
                 assert!(!known(), "{table:?}");
             }
         }
+
         let _guard = LocalExecGuard::enter();
         runtime.exec("CREATE QUEUE jobs FANOUT");
         runtime.exec("QUEUE GROUP CREATE jobs g");
@@ -34775,9 +36205,11 @@ mod tests {
             );
         }
     }
+
     pub(super) fn mirror_row(lsn: u64, epoch: u64) -> ChangeRecord {
         use crate::replication::cdc::change_record_from_entity;
         use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
+
         let mut entity = UnifiedEntity::new(
             EntityId::new(lsn),
             EntityKind::TableRow {
@@ -34804,6 +36236,7 @@ mod tests {
         .with_term(epoch)
         .with_range_authority(0, epoch)
     }
+
     fn mirror_batch(records: &[ChangeRecord], epoch: u64) -> ClusterRangeBatchRequest {
         ClusterRangeBatchRequest {
             collection: "kv".into(),
@@ -34817,6 +36250,7 @@ mod tests {
             ..Default::default()
         }
     }
+
     fn owner_batch(
         owner: &LiveClusterCoordinator,
         records: &[ChangeRecord],
@@ -34829,6 +36263,7 @@ mod tests {
             ..mirror_batch(records, epoch)
         }
     }
+
     #[test]
     fn a_copy_of_the_former_owner_confirms_no_row_that_it_does_not_store() {
         let owner = mirror_replica();
@@ -34865,9 +36300,11 @@ mod tests {
             };
             rows.result.records.iter().map(id).collect::<Vec<_>>()
         };
+
         let reply = peer.handle_replicate_range_batch(owner_batch(&owner, &next, 2));
         assert!(!reply.accepted && !reply.fenced, "confirmed {:?}", stored());
         assert!(peer.range_install_incomplete("kv", 0));
+
         let mut base: Vec<_> = (1..=3).map(|lsn| row(id[lsn - 1], lsn, 2)).collect();
         base.extend((4..=6).map(last));
         let copied = peer.handle_replicate_range_batch(ClusterRangeBatchRequest {
@@ -34882,6 +36319,7 @@ mod tests {
         assert!(reply.accepted, "{}", reply.error);
         assert_eq!(stored(), [&id[..3], &id[5..]].concat());
     }
+
     #[test]
     fn a_copy_that_missed_nothing_of_its_new_owner_goes_on() {
         let owner = mirror_replica();
@@ -34900,6 +36338,7 @@ mod tests {
             assert!(reply.accepted, "{held}: {}", reply.error);
         }
     }
+
     fn wait_for_missing_predecessor(
         peer: &Arc<LiveClusterCoordinator>,
     ) -> std::thread::JoinHandle<ClusterRangeBatchReply> {
@@ -34915,6 +36354,7 @@ mod tests {
         }
         ack
     }
+
     #[test]
     fn live_wal_prioritizes_only_its_blocking_mirror_until_the_base_is_ready() {
         let peer = mirror_replica();
@@ -34946,6 +36386,7 @@ mod tests {
         assert_eq!(ack.range_applied_lsn, 2);
         assert!(!peer.blocks_live_wal(&local));
     }
+
     #[test]
     fn restarting_mirror_waits_for_its_snapshot_before_acknowledging_live_wal() {
         let peer = mirror_replica();
@@ -34973,6 +36414,7 @@ mod tests {
             2
         );
     }
+
     fn reply_after_stop(
         peer: &Arc<LiveClusterCoordinator>,
         ack: std::thread::JoinHandle<ClusterRangeBatchReply>,
@@ -34993,6 +36435,7 @@ mod tests {
         assert!(peer.waiting_mirrors.lock().is_empty());
         ack
     }
+
     #[test]
     fn stopping_the_node_ends_the_wait_for_a_preceding_batch() {
         let peer = mirror_replica();
@@ -35005,6 +36448,7 @@ mod tests {
         assert!(!late.accepted && !late.fenced, "{late:?}");
         assert!(started.elapsed() < Duration::from_millis(2_500));
     }
+
     #[test]
     fn stopping_the_node_ends_the_wait_on_a_mirror_that_was_replaced() {
         let peer = mirror_replica();
@@ -35012,6 +36456,7 @@ mod tests {
         peer.range_mirrors.lock().remove(&("kv".to_owned(), 0));
         reply_after_stop(&peer, ack);
     }
+
     #[test]
     fn stopping_the_node_ends_the_wait_for_a_base_snapshot() {
         let peer = mirror_replica();
@@ -35030,6 +36475,7 @@ mod tests {
         assert!(!peer.blocks_live_wal(&local));
         assert_eq!(peer.blocked_mirror_writes.load(Ordering::Acquire), 0);
     }
+
     #[test]
     fn stopping_the_node_ends_the_wait_for_a_new_owner() {
         let peer = mirror_replica();
@@ -35058,6 +36504,7 @@ mod tests {
         assert!(!changed);
         assert!(started.elapsed() < Duration::from_secs(10));
     }
+
     #[test]
     fn newer_snapshot_cannot_acknowledge_a_waiting_write_from_an_old_epoch() {
         let peer = mirror_replica();
@@ -35076,6 +36523,7 @@ mod tests {
             "expected uncertain outcome, got {ack:?}"
         );
     }
+
     #[test]
     fn removed_mirror_cannot_publish_progress_after_waking_up() {
         let peer = mirror_replica();
@@ -35100,6 +36548,7 @@ mod tests {
         assert!(!ack.accepted && !ack.fenced);
         assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
     }
+
     #[test]
     fn a_copy_without_room_on_its_disk_confirms_nothing() {
         let folder = tempfile::tempdir().unwrap();
@@ -35123,6 +36572,7 @@ mod tests {
         };
         let first = peer.handle_replicate_range_batch(batch(1));
         assert!(first.accepted, "{}", first.error);
+
         store.set_free_disk_for_test(Some(1));
         let reply = peer.handle_replicate_range_batch(batch(2));
         assert!(!reply.accepted && !reply.fenced, "{reply:?}");
@@ -35134,6 +36584,7 @@ mod tests {
         }
         assert!(store.get("kv", EntityId::new(2)).is_none());
         assert_eq!(store.write_failure(), None, "no restart is needed");
+
         store.set_free_disk_for_test(None);
         let reply = peer.handle_replicate_range_batch(batch(2));
         assert!(reply.accepted, "{}", reply.error);
@@ -35143,6 +36594,7 @@ mod tests {
             assert!(store.get("kv", EntityId::new(id)).is_some());
         }
     }
+
     #[test]
     fn range_snapshot_must_not_erase_newer_writes() {
         let peer = mirror_replica();
@@ -35161,6 +36613,7 @@ mod tests {
         let store = peer.runtime_ref().unwrap().db().store();
         assert!(store.get("kv", EntityId::new(3)).is_some());
     }
+
     #[test]
     fn range_snapshot_reports_pending_failure_and_preserves_the_suffix() {
         let peer = mirror_replica();
@@ -35185,6 +36638,7 @@ mod tests {
             assert!(store.get("kv", EntityId::new(id)).is_some());
         }
     }
+
     #[test]
     fn range_snapshot_checks_authority_before_reset_and_restarts_after_failed_apply() {
         let peer = mirror_replica();
@@ -35220,9 +36674,11 @@ mod tests {
         assert!(peer.handle_replicate_range_batch(snapshot(row)).accepted);
         assert_eq!(peer.local_range_applied_lsn("kv", 0), 1);
     }
+
     #[test]
     fn topology_reports_only_complete_local_copies_at_the_projected_placement() {
         use crate::json::Value as Json;
+
         let peer = mirror_replica();
         let applied = || {
             let topology = peer.topology_json("kv");
@@ -35262,6 +36718,7 @@ mod tests {
         });
         assert_eq!(applied(), Json::Null);
     }
+
     #[test]
     fn retrying_an_interrupted_snapshot_does_not_rewrite_its_verified_prefix() {
         let peer = mirror_replica();
@@ -35301,6 +36758,7 @@ mod tests {
         assert!(!peer.range_install_incomplete("kv", 0));
         assert_eq!(coll.count(), 3);
     }
+
     #[test]
     fn snapshot_replay_cannot_skip_a_previously_applied_chunk_or_mix_images() {
         for changed in [false, true] {
@@ -35331,6 +36789,7 @@ mod tests {
             assert_eq!(peer.local_range_applied_lsn("kv", 0), 3);
         }
     }
+
     #[test]
     fn partial_snapshot_withdraws_even_zero_lsn_promotion_evidence() {
         let peer = mirror_replica();
@@ -35370,6 +36829,7 @@ mod tests {
         assert!(peer.handle_replicate_range_batch(finish).accepted);
         assert_eq!(advertised(), Some(2));
     }
+
     #[tokio::test]
     async fn partial_snapshot_cannot_become_a_backfill_source() {
         let peer = mirror_replica();
@@ -35386,6 +36846,7 @@ mod tests {
             .expect_err("incomplete source");
         assert!(error.to_string().contains("snapshot incomplete"));
     }
+
     #[test]
     fn completing_a_second_snapshot_invalidates_an_overlapping_read() {
         let peer = mirror_replica();
@@ -35397,6 +36858,7 @@ mod tests {
         assert!(peer.check_read_generation("kv", before).is_err());
         assert!(peer.range_install_incomplete("kv", 0));
     }
+
     #[test]
     fn split_during_snapshot_fences_both_children_and_rejects_parent_finish() {
         let peer = mirror_replica();
@@ -35422,6 +36884,7 @@ mod tests {
         assert!(peer.range_install_incomplete("kv", 2));
         assert!(!peer.range_install_incomplete("kv", 0));
     }
+
     #[test]
     fn displaced_mirror_fence_does_not_block_document_projections() {
         let rt = RedDBRuntime::in_memory().unwrap();
@@ -35474,6 +36937,7 @@ mod tests {
         apply(&removed.update_replicas([peer.local_identity.clone(), other]));
         blocked();
     }
+
     #[test]
     fn partial_snapshot_fences_only_the_affected_owner_range() {
         let peer = mirror_replica();
@@ -35527,6 +36991,7 @@ mod tests {
             .result
             .records
             .is_empty());
+
         let epoch = promote(0);
         for sql in [
             r#"SELECT id FROM "kv" WHERE id = 1"#,
@@ -35550,6 +37015,7 @@ mod tests {
         );
         assert!(matches!(result, Err(RedDBError::Query(msg)) if msg == OWNER_UNAVAILABLE));
     }
+
     #[test]
     fn incomplete_mirror_cannot_export_a_range_archive() {
         let peer = mirror_replica();
@@ -35567,6 +37033,7 @@ mod tests {
         });
         assert!(!archive.ok && archive.compressed_payload.is_empty());
     }
+
     #[test]
     fn range_snapshot_defers_live_writes_until_matching_final() {
         let peer = mirror_replica();
@@ -35612,6 +37079,7 @@ mod tests {
         assert_eq!(peer.local_range_applied_lsn("kv", 0), 2);
         assert_eq!(peer.next_range_lsn("kv", 0), 3);
     }
+
     #[test]
     fn promoted_mirror_repairs_missing_predecessor_before_acknowledging_new_write() {
         let owner = mirror_replica();
@@ -35665,6 +37133,7 @@ mod tests {
         owner.record_owner_commit("kv", 0, 2, 35, 2, &mut following);
         assert_eq!(following.len(), 1);
     }
+
     #[test]
     fn mirror_upsert_ships_the_live_successor_of_the_public_cdc_id() {
         let db = RedDBRuntime::in_memory().unwrap();
@@ -35695,6 +37164,7 @@ mod tests {
         assert_ne!(row.id.raw(), event.entity_id);
         assert_eq!(row.xmax, 0);
     }
+
     #[test]
     fn kv_put_uses_the_key_to_select_the_compressed_third_copy() {
         let dir = tempfile::tempdir().unwrap();
@@ -35744,9 +37214,11 @@ mod tests {
             "{lengths:?}"
         );
     }
+
     #[test]
     fn compressed_third_replica_selects_by_range_and_reopens_without_a_coordinator() {
         use reddb_file::native_value::ReplicaCompression::{Dense, Fast};
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("third.rdb");
         let payload = Value::text("sensor-reading:".repeat(80));
@@ -35840,6 +37312,7 @@ mod tests {
             assert_eq!(row.data.as_row().unwrap().columns[1], payload);
         }
     }
+
     #[tokio::test]
     async fn delayed_owner_proposal_cannot_override_a_committed_mirror_change() {
         let (peer, lower, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
@@ -35857,6 +37330,7 @@ mod tests {
         });
         assert!(peer.guard_placement_proposal(&payload).await.is_err());
     }
+
     #[tokio::test]
     async fn ownership_proposal_cannot_publish_an_active_backfill_target() {
         let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
@@ -35885,6 +37359,7 @@ mod tests {
             .unwrap()
             .is_some());
     }
+
     #[tokio::test]
     async fn failover_batch_checks_every_destination_before_commit() {
         let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
@@ -35914,6 +37389,7 @@ mod tests {
         drop(guard);
         assert!(peer.placement_proposal.try_lock().is_ok());
     }
+
     #[tokio::test]
     async fn delayed_backfill_rpc_cannot_reset_the_new_owner() {
         let (peer, lower, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
@@ -35943,6 +37419,7 @@ mod tests {
         assert!(reply.error.contains("current owner"), "{}", reply.error);
         assert_eq!(reply.records_sent, 0);
     }
+
     #[tokio::test]
     async fn queued_backfill_rechecks_placement_after_an_ownership_commit() {
         let (peer, lower, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
@@ -35971,6 +37448,7 @@ mod tests {
         assert!(err.to_string().contains("placement changed"), "{err}");
         assert!(peer.active_backfills.lock().is_empty());
     }
+
     #[test]
     fn only_an_idle_fenced_local_restart_can_skip_lag_observation() {
         let (peer, range, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
@@ -35994,6 +37472,7 @@ mod tests {
         mirror.state.lock().resume_epoch = None;
         assert!(!ready());
     }
+
     #[test]
     fn failover_advances_only_an_armed_probe_on_the_same_mirror_range() {
         let transition = |armed, change: fn(&mut WireRangeOwnership)| {
@@ -36033,6 +37512,7 @@ mod tests {
             Some(1)
         );
     }
+
     #[test]
     fn failover_skips_a_busy_mirror_without_waiting_for_io() {
         let (coord, lower, _) =
@@ -36054,6 +37534,7 @@ mod tests {
             .expect("failover keeps the range in the catalog");
         assert_eq!(current.epoch(), promoted.epoch());
     }
+
     #[test]
     fn failover_ranges_event_applies_atomically_across_all_promoted_ranges() {
         let runtime =
@@ -36078,6 +37559,7 @@ mod tests {
         let decoded: ClusterCatalogEvent =
             serde_json::from_slice(&encoded).expect("decode FailoverRanges");
         coord.apply_catalog_event(decoded);
+
         let cat = coord.catalog.read();
         let after0 = cat.range(&coll, RangeId::new(0)).unwrap();
         let after1 = cat.range(&coll, RangeId::new(1)).unwrap();
@@ -36086,6 +37568,7 @@ mod tests {
         assert_eq!(node_id_from_identity(after1.owner()), "node-3");
         assert_eq!(after1.epoch().value(), 2);
     }
+
     #[test]
     fn direct_storage_partial_agg_and_filtered_count_match_sql_with_mvcc_and_rf3_mirrors() {
         let peers = vec![
@@ -36153,6 +37636,7 @@ mod tests {
             ],
             time_bucket_ns: None,
         });
+
         runtime.exec("CREATE TABLE metrics (host TEXT, ts BIGINT, cpu DOUBLE, mem DOUBLE)");
         for i in 0..120i64 {
             let host = format!("srv-{:02}", i % 12);
@@ -36225,6 +37709,7 @@ mod tests {
             .expect("total owned");
         assert!(total_owned > 0 && total_owned < 108);
     }
+
     #[test]
     fn snapshot_apply_gate_bounds_concurrency_and_unblocks_on_drop() {
         let gate = Arc::new(SnapshotApplyGate::new(2));
@@ -36250,6 +37735,7 @@ mod tests {
         drop(p2);
         assert_eq!(*gate.active.lock(), 0);
     }
+
     #[test]
     fn distributed_agg_merges_approx_count_distinct_percentile_and_top_k() {
         let sql = "SELECT APPROX_COUNT_DISTINCT(tenant) AS approx_tenants, \
@@ -36297,6 +37783,7 @@ mod tests {
                 }
             }
         }
+
         let mut p1 = BTreeMap::new();
         p1.insert(Vec::new(), leg1_states);
         let mut p2 = BTreeMap::new();
@@ -36337,6 +37824,7 @@ mod tests {
         assert!(top.contains(&"hot-alpha"));
         assert!(top.contains(&"hot-beta"));
     }
+
     #[test]
     fn snapshot_apply_gate_lets_waiters_go_when_the_node_stops() {
         let gate = SnapshotApplyGate::new(1);
@@ -36355,6 +37843,7 @@ mod tests {
         });
         assert!(started.elapsed() < Duration::from_secs(10));
     }
+
     #[test]
     fn snapshot_apply_gate_set_limit_updates_capacity_and_wakes_waiters() {
         let gate = SnapshotApplyGate::new(1);
@@ -36379,6 +37868,7 @@ mod tests {
             "fourth slot should block while limit=3"
         );
     }
+
     #[test]
     fn b09_readiness_snapshot_reflects_incomplete_snapshot_installs() {
         let installs = snapshot_installs::SnapshotInstalls::default();
@@ -36397,6 +37887,7 @@ mod tests {
         assert_eq!(installs.incomplete_count(), 1);
         assert!(installs.were_all_finished());
     }
+
     #[tokio::test]
     async fn replicate_range_stream_batch_coalesces_multi_range_into_single_fsync_and_fences_stale_epoch(
     ) {
@@ -36407,6 +37898,7 @@ mod tests {
         let rt = RedDBRuntime::with_options(opts).expect("open mirror runtime");
         rt.exec("CREATE TABLE m_a (id INT PRIMARY KEY, v TEXT)");
         rt.exec("CREATE TABLE m_b (id INT PRIMARY KEY, v TEXT)");
+
         let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
             "n2",
             "http://127.0.0.1:19992",
@@ -36425,6 +37917,7 @@ mod tests {
         coord
             .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
             .expect("attach runtime");
+
         let store = rt.db().store();
         let fmt = store.format_version();
         let make_rec = |coll: &str, range_id: u64, epoch: u64, lsn: u64, eid: u64| {
@@ -36464,6 +37957,7 @@ mod tests {
                 ..Default::default()
             }
         };
+
         let f1 = ClusterRangeStreamFrame {
             seq: 10,
             collection: "m_a".into(),
@@ -36494,6 +37988,7 @@ mod tests {
             change_records_binary: encode_change_batch_binary(&[make_rec("m_b", 2, 2, 1, 2001)]),
             ..Default::default()
         };
+
         let fsyncs_before = store.wal_fsync_count();
         let acks = coord.handle_replicate_range_stream_batch(vec![f1, f2, f3]);
         let fsyncs_after = store.wal_fsync_count();
@@ -36578,6 +38073,7 @@ mod tests {
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await;
         });
+
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let mut ack_stream = sup
             .open_replicate_range_stream(
@@ -36627,6 +38123,7 @@ mod tests {
         drop(tx);
         srv.abort();
     }
+
     #[test]
     fn cluster_zero_parse_fast_path_executes_param_insert_and_point_lookup_with_cdc() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -36655,6 +38152,7 @@ mod tests {
                 is_write: true,
             } if collection == "fp_cluster" && shard_key == b"42"
         ));
+
         let select_param_sql = "SELECT id, val FROM fp_cluster WHERE id = $1";
         let (stmt, expr) = classify_cluster_query_with_expr(
             &rt,
@@ -36676,6 +38174,7 @@ mod tests {
                 is_write: false,
             } if collection == "fp_cluster" && shard_key == b"42"
         ));
+
         let select_lit_sql = "SELECT id, val FROM fp_cluster WHERE id = 42";
         let (stmt, expr) = classify_cluster_query_with_expr(
             &rt,
@@ -36720,6 +38219,7 @@ mod tests {
         handle
             .block_on(coord.ensure_collection_placed("fp_cluster", "id"))
             .expect("place collection");
+
         let cdc_before = rt.cdc_current_lsn();
         let ins_res = coord
             .intercept_query_with_expr(
@@ -36744,6 +38244,7 @@ mod tests {
                 .any(|e| e.collection == "fp_cluster" && e.operation == ChangeOperation::Insert),
             "fast-path cluster insert must still emit CDC for mirror replication"
         );
+
         let sel_param = coord
             .intercept_query_with_expr(select_param_sql, &[Value::BigInt(42)], None, None, 0, false)
             .expect("cluster fast param select")
@@ -36753,6 +38254,7 @@ mod tests {
             sel_param.result.records[0].get("val"),
             Some(&Value::text("hello"))
         );
+
         let sel_lit = coord
             .intercept_query_with_expr(select_lit_sql, &[], None, None, 0, false)
             .expect("cluster fast literal select")
@@ -36763,11 +38265,13 @@ mod tests {
             Some(&Value::text("hello"))
         );
     }
+
     struct B32MirrorOracle {
         durable_contiguous: HashMap<(String, u64), u64>,
         min_authority: HashMap<(String, u64), (u64, u64)>,
         incomplete: std::collections::HashSet<(String, u64)>,
     }
+
     impl B32MirrorOracle {
         fn new() -> Self {
             Self {
@@ -36776,6 +38280,7 @@ mod tests {
                 incomplete: std::collections::HashSet::new(),
             }
         }
+
         fn set_incomplete(&mut self, coll: &str, range_id: u64, flag: bool) {
             let key = (coll.to_string(), range_id);
             if flag {
@@ -36784,6 +38289,7 @@ mod tests {
                 self.incomplete.remove(&key);
             }
         }
+
         fn note_durable_sync(
             &mut self,
             coll: &str,
@@ -36799,6 +38305,7 @@ mod tests {
             auth.0 = auth.0.max(term);
             auth.1 = auth.1.max(epoch);
         }
+
         fn check_ack_and_watermark(
             &self,
             coll: &str,
@@ -36809,6 +38316,7 @@ mod tests {
             let key = (coll.to_string(), range_id);
             let durable = self.durable_contiguous.get(&key).copied().unwrap_or(0);
             let (min_term, min_epoch) = self.min_authority.get(&key).copied().unwrap_or((0, 0));
+
             if self.incomplete.contains(&key) {
                 if ack.accepted {
                     return Err(format!(
@@ -36823,12 +38331,14 @@ mod tests {
                     ));
                 }
             }
+
             if ack.accepted && ack.range_applied_lsn > durable {
                 return Err(format!(
                     "B-32 oracle violation on {coll}/{range_id}: positive ACK seq={} reported applied_lsn={} > durable_contiguous={durable}",
                     ack.seq, ack.range_applied_lsn
                 ));
             }
+
             if let Some((wm_term, wm_lsn, wm_epoch)) = observed_watermark {
                 if wm_lsn > durable {
                     return Err(format!(
@@ -36844,6 +38354,7 @@ mod tests {
             Ok(())
         }
     }
+
     fn build_b32_mirror_fixture(
         path: &std::path::Path,
         create_tables: bool,
@@ -36877,6 +38388,7 @@ mod tests {
             .is_ok());
         (rt, coord)
     }
+
     fn make_b32_record(
         fmt: u32,
         coll: &str,
@@ -36922,12 +38434,14 @@ mod tests {
             ..Default::default()
         }
     }
+
     #[tokio::test]
     async fn m18_b32_mirror_retry_durability_history_replay_and_reopen() {
         use deterministic_sim::{
             CoordinatorSimHook, Decision, Point, ReplaySchedule, Schedule, ScriptedSchedule,
             SimConfig, Step,
         };
+
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("m18_b32.rdb");
         let (rt, coord) = build_b32_mirror_fixture(&path, true);
@@ -37111,6 +38625,7 @@ mod tests {
             Arc::clone(&schedule) as Arc<dyn deterministic_sim::Schedule>,
         );
         coord.install_sim_hook(Some(Arc::clone(&hook)));
+
         let f_a2 = ClusterRangeStreamFrame {
             seq: 20,
             collection: "m_a".into(),
@@ -37273,6 +38788,7 @@ mod tests {
             "idempotent retry after SyncedBeforePublish reopen must not duplicate rows"
         );
     }
+
     #[tokio::test]
     async fn m18_b32_negative_control_pre_sync_watermark_advance_trips_oracle() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -37321,6 +38837,7 @@ mod tests {
             "unexpected oracle error: {err2}"
         );
     }
+
     #[test]
     fn b45_kv_incr_decr_and_cas_classify_as_single_key_writes() {
         let runtime = RedDBRuntime::in_memory().unwrap();
@@ -37370,6 +38887,7 @@ mod tests {
             "system collection KV INCR must remain LocalOnly"
         );
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b45_three_node_cluster_replicates_kv_incr_decr_cas_and_replaces_prior_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -37453,6 +38971,7 @@ mod tests {
             r7.result.records[0].get("current"),
             Some(&Value::text("holder-a"))
         );
+
         let live_kv_count = |rt: &RedDBRuntime| -> usize {
             let mut live = 0usize;
             rt.db()
@@ -37546,10 +39065,12 @@ mod tests {
                 node_ids[idx]
             );
         }
+
         for task in servers {
             task.abort();
         }
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b54_set_config_durability_mode_broadcasts_strictly_durability_keys_and_eliminates_quorum_fsyncs(
     ) {
@@ -37559,6 +39080,7 @@ mod tests {
         use crate::replication::supervisor::SupervisorMode;
         use crate::replication::{FailoverProfile, SupervisorConfig, SupervisorPeer};
         use std::net::TcpListener;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let node_ids = ["n1", "n2", "n3"];
         let rt_check = RedDBRuntime::in_memory().expect("in-memory rt");
@@ -37593,6 +39115,7 @@ mod tests {
             matches!(local_stmt, ClusterStatement::LocalOnly),
             "non-durability SET CONFIG must remain strictly LocalOnly"
         );
+
         let cluster = TestGrpcCluster::start_with_cfg(
             "b54-cluster",
             &node_ids,
@@ -37624,6 +39147,7 @@ mod tests {
         let runtimes = cluster.rts;
         let coords = cluster.coords;
         let servers = cluster.servers;
+
         let exec = |node_idx: usize, sql: String| {
             let coord = Arc::clone(&coords[node_idx]);
             tokio::task::spawn_blocking(move || coord.intercept_query(&sql, &[], None, 0, false))
@@ -37729,10 +39253,12 @@ mod tests {
                 );
             }
         }
+
         for task in servers {
             task.abort();
         }
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b45b_execute_local_range_write_skips_vanished_cross_range_insert_and_fails_closed() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -37821,10 +39347,12 @@ mod tests {
         .expect("follow-up KV INCR must succeed cleanly")
         .expect("intercepted");
         assert_eq!(res.result.records[0].get("value"), Some(&Value::Integer(1)));
+
         for task in servers {
             task.abort();
         }
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn b45b_multi_range_concurrent_kv_incr_and_ttl_never_poison_mirrors() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -37943,10 +39471,12 @@ mod tests {
                 node_ids[idx]
             );
         }
+
         for task in servers {
             task.abort();
         }
     }
+
     #[test]
     fn b66_local_hot_eligible_read_executes_directly_under_8_readers_and_beats_coalesced() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -37955,6 +39485,7 @@ mod tests {
         let rt = RedDBRuntime::with_options(opts).expect("open runtime");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE TABLE b66_hot (id INT PRIMARY KEY, v INT)");
+
         let handle = tokio::runtime::Runtime::new().expect("tokio rt");
         let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
             "n1",
@@ -37978,6 +39509,7 @@ mod tests {
         handle
             .block_on(coord.ensure_collection_placed("b66_hot", "id"))
             .expect("place collection");
+
         coord
             .intercept_query(
                 "INSERT INTO b66_hot (id, v) VALUES (1, 777)",
@@ -38012,6 +39544,7 @@ mod tests {
             h.join().expect("direct reader joined");
         }
         let _direct_elapsed = direct_t0.elapsed();
+
         let t_direct = coord.singleflight_read_telemetry();
         let expected_reads = (N_READERS * READS_PER_READER) as u64;
         assert!(!t_direct.local_coalescing_enabled);
@@ -38046,6 +39579,7 @@ mod tests {
         );
         let t_after_update = coord.singleflight_read_telemetry();
         assert_eq!(t_after_update.local_direct, expected_reads + 1);
+
         let now_res = coord
             .intercept_query(
                 "SELECT NOW(), v FROM b66_hot WHERE id = 1",
@@ -38094,6 +39628,7 @@ mod tests {
             (N_READERS * 64) as u64
         );
     }
+
     #[test]
     fn b66_owner_change_epoch_bump_and_incomplete_range_fence_direct_local_reads() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -38101,6 +39636,7 @@ mod tests {
         let opts = crate::api::RedDBOptions::persistent(&path);
         let rt = RedDBRuntime::with_options(opts).expect("open runtime");
         rt.exec("CREATE TABLE b66_fence (id INT PRIMARY KEY, v INT)");
+
         let handle = tokio::runtime::Runtime::new().expect("tokio rt");
         let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
             "n1",
@@ -38131,6 +39667,7 @@ mod tests {
             .attach_runtime(rt.clone(), handle.handle().clone())
             .expect("attach runtime");
         rt.attach_cluster_coordinator(Arc::clone(&coord));
+
         let coll = CollectionId::new("b66_fence").expect("coll");
         let initial_range = RangeOwnership::establish(
             coll.clone(),
@@ -38225,6 +39762,7 @@ mod tests {
             "transferred range must not execute direct local read"
         );
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b66_remote_forward_path_still_coalesces_waves_under_burst_contention() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -38288,6 +39826,7 @@ mod tests {
         for h in handles {
             h.await.expect("fwd worker joined");
         }
+
         let fwd_tel = coords[1].singleflight_read_telemetry();
         let owner_tel = coords[0].singleflight_read_telemetry();
         let total_fwd_reads = 1u64 + (N_FWD_READERS * ITERS) as u64;
@@ -38350,10 +39889,12 @@ mod tests {
             }
             assert_eq!(fresh.len(), N_FWD_READERS * ITERS, "node {node}: {sql}");
         }
+
         for task in servers {
             task.abort();
         }
     }
+
     #[test]
     fn b69_count_star_and_agg_spec_classification_invariants() {
         let parse_tq = |sql: &str| match parse_multi(sql).expect("parse sql") {
@@ -38363,9 +39904,11 @@ mod tests {
         let tq_star = parse_tq("SELECT COUNT(*) FROM orders");
         assert!(is_count_star_query(&tq_star));
         assert_eq!(count_star_output_name(Some(&tq_star)), "count(*)");
+
         let tq_star_alias = parse_tq("SELECT COUNT(*) AS n FROM orders");
         assert!(is_count_star_query(&tq_star_alias));
         assert_eq!(count_star_output_name(Some(&tq_star_alias)), "n");
+
         let tq_star_lim = parse_tq("SELECT COUNT(*) AS n FROM orders LIMIT 1 OFFSET 1");
         assert!(is_count_star_query(&tq_star_lim));
         assert_eq!(count_star_output_name(Some(&tq_star_lim)), "n");
@@ -38380,6 +39923,7 @@ mod tests {
                 ..
             }] if col == "amount"
         ));
+
         let tq_null = parse_tq("SELECT COUNT(NULL) FROM orders");
         assert!(!is_count_star_query(&tq_null));
         let spec_null = extract_distributed_agg_spec(&tq_null).expect("COUNT(NULL) spec");
@@ -38391,6 +39935,7 @@ mod tests {
                 ..
             }]
         ));
+
         let tq_lit = parse_tq("SELECT COUNT(1) FROM orders");
         assert!(!is_count_star_query(&tq_lit));
         let spec_lit = extract_distributed_agg_spec(&tq_lit).expect("COUNT(1) spec");
@@ -38402,6 +39947,7 @@ mod tests {
                 ..
             }]
         ));
+
         let tq_mixed = parse_tq("SELECT COUNT(NULL), COUNT(amount), SUM(amount) FROM orders");
         assert!(!is_count_star_query(&tq_mixed));
         let spec_mixed = extract_distributed_agg_spec(&tq_mixed).expect("mixed spec");
@@ -38439,6 +39985,7 @@ mod tests {
                 nulls_first: true,
             }]
         );
+
         let tq_ord_alias = parse_tq(
             "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY total DESC LIMIT 1",
         );
@@ -38477,6 +40024,7 @@ mod tests {
             DistributedAggPlan::NotAggregate
         ));
     }
+
     #[test]
     fn b69_malformed_partial_agg_legs_fail_closed() {
         let sql = "SELECT tenant_id, COUNT(*) AS n, COUNT(amount) AS nn, SUM(amount) AS total, \
@@ -38486,6 +40034,7 @@ mod tests {
             panic!("expected TableQuery");
         };
         let spec = extract_distributed_agg_spec(&tq).expect("agg spec");
+
         let make_leg = |rows: &[(i64, Option<i64>)]| {
             let mut partials: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
             for &(tenant, amount) in rows {
@@ -38531,12 +40080,14 @@ mod tests {
         let mut null_si = leg2.clone();
         null_si.result.records[0].set("__si_3", Value::Null);
         assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), null_si]).is_err());
+
         let mut bad_sint = leg2.clone();
         bad_sint.result.records[0].set("__sint_3", Value::Integer(1));
         assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), bad_sint]).is_err());
         let mut missing_g = leg2.clone();
         missing_g.result.records[0].remove_column("__g_0");
         assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), missing_g]).is_err());
+
         let mut extra_field = leg2.clone();
         extra_field.result.records[0].set("__unexpected", Value::Integer(1));
         assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), extra_field]).is_err());
@@ -38603,6 +40154,7 @@ mod tests {
             "corrupt sketch payload must fail closed"
         );
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b69_standalone_vs_one_owner_and_3n_rf3_cluster_agg_parity() {
         use crate::auth::{AuthConfig, AuthStore};
@@ -38611,6 +40163,7 @@ mod tests {
             SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
         };
         use crate::replication::FailoverProfile;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let n_ranges: u16 = 3;
         let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
@@ -38637,6 +40190,7 @@ mod tests {
             (ids_n3[0], 2, Some(15)),
             (ids_n3[1], 2, Some(25)),
         ];
+
         let seed_table = |rt: &RedDBRuntime| {
             let _guard = LocalExecGuard::enter();
             rt.exec("CREATE TABLE orders (id INT PRIMARY KEY, tenant_id INT, amount INT)");
@@ -38719,6 +40273,7 @@ mod tests {
         cluster.establish_collection("orders", "id", None, n_ranges, 3, false);
         let coords3 = cluster.coords.clone();
         let servers = cluster.servers;
+
         let run_coord = |coord: Arc<LiveClusterCoordinator>, sql: &str| {
             let sql_owned = sql.to_string();
             tokio::task::spawn_blocking(move || {
@@ -38727,6 +40282,7 @@ mod tests {
                     .map(|opt| opt.expect("query intercepted by cluster coordinator"))
             })
         };
+
         let ordered_values = |res: &RuntimeQueryResult| -> Vec<Vec<Value>> {
             res.result
                 .records
@@ -38853,6 +40409,7 @@ mod tests {
                 Some(&["tid", "total"]),
             ),
         ];
+
         for &(sql, ref expected_rows, expected_cols) in parity_queries {
             let st_res = standalone.exec(sql);
             let one_res = run_coord(Arc::clone(&one_coord), sql)
@@ -38863,12 +40420,14 @@ mod tests {
                 .await
                 .expect("join 3n")
                 .unwrap_or_else(|e| panic!("3N RF=3 cluster failed for `{sql}`: {e}"));
+
             let st_vals = ordered_values(&st_res);
             let one_vals = ordered_values(&one_res);
             let c3_vals = ordered_values(&c3_res);
             assert_eq!(st_vals, *expected_rows, "standalone mismatch for `{sql}`");
             assert_eq!(one_vals, *expected_rows, "1-owner mismatch for `{sql}`");
             assert_eq!(c3_vals, *expected_rows, "3N RF=3 mismatch for `{sql}`");
+
             if let Some(cols) = expected_cols {
                 let expected_vec: Vec<String> = cols.iter().map(|s| (*s).to_string()).collect();
                 assert_eq!(
@@ -38912,10 +40471,12 @@ mod tests {
                 );
             }
         }
+
         for task in servers {
             task.abort();
         }
     }
+
     fn b63_make_fragments(
         seed: u64,
         count: usize,
@@ -38961,10 +40522,12 @@ mod tests {
             .collect();
         (count as u32, frags)
     }
+
     fn b63_reference_frame(count: u32, frags: &[Arc<Vec<u8>>]) -> Vec<u8> {
         let slices: Vec<&[u8]> = frags.iter().map(|f| f.as_slice()).collect();
         frame_change_record_fragments(count, &slices, DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD)
     }
+
     #[test]
     fn b63_frame_mirror_batch_matches_reference_byte_for_byte_and_bypasses_tiny_and_oversize() {
         let cache = MirrorFrameShareCache::new();
@@ -39006,6 +40569,7 @@ mod tests {
         let out_short = frame_mirror_batch_parts(&key_short, 2, &mut enc, &cache, peer_a);
         assert_eq!(out_short, b63_reference_frame(c_short, &f_short));
         assert!(!enc.has_retained_state());
+
         let exact_below = vec![Arc::new(vec![
             b'a';
             DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD - 1
@@ -39088,6 +40652,7 @@ mod tests {
         assert_eq!(enc.raw_scratch.capacity(), before_cap);
         assert_eq!(cache.metrics_snapshot().oversize_fallback_total, 1);
     }
+
     #[test]
     fn b63_encoder_bounds_zstd_context_scratch_ram_and_releases_on_idle() {
         let metrics = MirrorFrameMetrics::default();
@@ -39130,6 +40695,7 @@ mod tests {
         assert!(enc.zstd.is_none());
         assert_eq!(enc.raw_scratch.capacity(), 0);
     }
+
     #[test]
     fn b63_identical_ordered_arc_pin_sharing_and_divergent_peer_isolation() {
         let cache = MirrorFrameShareCache::new();
@@ -39160,6 +40726,7 @@ mod tests {
         assert_eq!(out_a, gold);
         assert!(cache.inner.lock().total_accounted_bytes > 0);
         assert_eq!(Arc::strong_count(&frags[0]), 3);
+
         let out_b = frame_mirror_batch_parts(&key_b, 2, &mut enc_b, &cache, peer_b);
         assert_eq!(out_b, gold);
         assert!(
@@ -39182,6 +40749,7 @@ mod tests {
         let mut swapped = frags.clone();
         swapped.swap(0, 1);
         let cloned_arc: Vec<Arc<Vec<u8>>> = frags.iter().map(|f| Arc::new((**f).clone())).collect();
+
         let divergent_cases: Vec<(&str, &str, u64, u64, u64, u32, &[Arc<Vec<u8>>])> = vec![
             ("collection", "orders_other", 7, 4, 9, cnt, &frags),
             ("range_id", "orders", 8, 4, 9, cnt, &frags),
@@ -39283,10 +40851,12 @@ mod tests {
         assert_eq!(cache.metrics_snapshot().share_candidates_total, cand_before);
         assert_eq!(cache.inner.lock().total_accounted_bytes, 0);
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b63_live_three_node_rf3_replication_converges_with_zstd_reuse_and_dead_peer_isolation()
     {
         use crate::api::DurabilityMode;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let node_ids = ["n1", "n2", "n3"];
         let cluster = TestGrpcCluster::start_with_cfg(
@@ -39320,8 +40890,10 @@ mod tests {
         let coords = cluster.coords;
         let sups = cluster.sups;
         let servers = cluster.servers;
+
         let leader_idx = 0usize;
         let leader_coord = Arc::clone(&coords[leader_idx]);
+
         let exec = |coord: Arc<LiveClusterCoordinator>, sql: String| async move {
             tokio::task::spawn_blocking(move || coord.intercept_query(&sql, &[], None, 0, false))
                 .await
@@ -39370,6 +40942,7 @@ mod tests {
                 .expect("incompressible insert")
                 .expect("intercepted noise");
         }
+
         let expected_total = 12 + 6 * 36 + 6;
         for _ in 0..80 {
             let counts: Vec<usize> = runtimes
@@ -39397,6 +40970,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+
         let mut node_rows: Vec<Vec<(i64, String)>> = Vec::new();
         for (i, rt) in runtimes.iter().enumerate() {
             let _g = LocalExecGuard::enter();
@@ -39479,6 +41053,7 @@ mod tests {
             }
         }
         assert_eq!(leader_keys.len(), 4);
+
         let started = Instant::now();
         for id in &leader_keys {
             let sql = format!(
@@ -39502,6 +41077,7 @@ mod tests {
             .get("c")
             .cloned();
         assert_eq!(surv_count, Some(Value::Integer(4)));
+
         for i in 0..3 {
             coords[i].clear_mirror_shippers();
             assert_eq!(
@@ -39517,6 +41093,7 @@ mod tests {
             servers[i].abort();
         }
     }
+
     #[test]
     fn b70_pruning_planner_invariants_and_negative_controls() {
         let parse_tq = |sql: &str| -> TableQuery {
@@ -39577,6 +41154,7 @@ mod tests {
             plan_local_agg_topk_prune(&tq_lim0, &spec_lim0, "tenant_id", true),
             Some(LocalAggTopKPruneMode::OneOwnerPerGroup { keep_k: 0 })
         );
+
         let mut spec_overflow = spec_one.clone();
         spec_overflow.offset = Some(u64::MAX);
         spec_overflow.limit = Some(1);
@@ -39585,6 +41163,7 @@ mod tests {
             None,
             "offset + limit u64 overflow must disable pruning"
         );
+
         let tq_no_limit = parse_tq(
             "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY total DESC",
         );
@@ -39593,6 +41172,7 @@ mod tests {
             plan_local_agg_topk_prune(&tq_no_limit, &spec_no_limit, "tenant_id", true),
             None
         );
+
         let tq_having = parse_tq(
             "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id HAVING SUM(amount) > 10 ORDER BY total DESC LIMIT 5",
         );
@@ -39640,6 +41220,7 @@ mod tests {
             ),
             0
         );
+
         let mut large_map: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
         for i in 0..1_200i64 {
             let mut st = spec_one.init_states();
@@ -39670,6 +41251,7 @@ mod tests {
             assert_eq!(a.get("total"), e.get("total"));
         }
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b70_live_3n_rf3_one_owner_and_split_group_ordered_topk_parity_and_negative_controls() {
         use crate::auth::{AuthConfig, AuthStore};
@@ -39678,6 +41260,7 @@ mod tests {
             SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
         };
         use crate::replication::FailoverProfile;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let n_ranges: u16 = 3;
         let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
@@ -39744,12 +41327,14 @@ mod tests {
         by_id_rows.push((next_id_for_owner(2), None, Some(29)));
         by_id_rows.push((next_id_for_owner(0), Some(500), None));
         by_id_rows.push((next_id_for_owner(1), Some(500), None));
+
         let seed_tables = |rt: &RedDBRuntime| {
             let _guard = LocalExecGuard::enter();
             rt.exec(
                 "CREATE TABLE orders_by_tenant (id INT PRIMARY KEY, tenant_id INT, amount INT)",
             );
             rt.exec("CREATE TABLE orders_by_id (id INT PRIMARY KEY, tenant_id INT, amount INT)");
+
             let insert_chunks = |table: &str, rows: &[(i64, Option<i64>, Option<i64>)]| {
                 for chunk in rows.chunks(50) {
                     let vals: Vec<String> = chunk
@@ -39801,6 +41386,7 @@ mod tests {
         let coords3 = cluster.coords.clone();
         let sups3 = cluster.sups.clone();
         let servers = cluster.servers;
+
         let run_coord = |coord: Arc<LiveClusterCoordinator>, sql: &str, local_only: bool| {
             let s = sql.to_string();
             tokio::task::spawn_blocking(move || {
@@ -40043,6 +41629,7 @@ mod tests {
             0,
             "LIMIT 0 must prune local partials down to 0 rows"
         );
+
         let having_err = run_coord(
             Arc::clone(&coords3[0]),
             "SELECT tenant_id, SUM(amount) AS total FROM orders_by_tenant GROUP BY tenant_id HAVING SUM(amount) > 0 ORDER BY total DESC LIMIT 5",
@@ -40064,6 +41651,7 @@ mod tests {
             servers[i].abort();
         }
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn b69b_unaliased_distributed_agg_column_name_parity_matches_standalone() {
         use crate::auth::{AuthConfig, AuthStore};
@@ -40072,6 +41660,7 @@ mod tests {
             SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
         };
         use crate::replication::FailoverProfile;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let seed_table = |rt: &RedDBRuntime| {
             let _guard = LocalExecGuard::enter();
@@ -40088,6 +41677,7 @@ mod tests {
         ))
         .expect("open standalone");
         seed_table(&standalone);
+
         let paths3: Vec<std::path::PathBuf> = (0..3)
             .map(|i| dir.path().join(format!("c3-n{i}.rdb")))
             .collect();
@@ -40099,10 +41689,12 @@ mod tests {
         let coords = cluster.coords.clone();
         let sups = cluster.sups.clone();
         let servers = cluster.servers;
+
         let run_coord = |coord: Arc<LiveClusterCoordinator>, sql: &str| {
             let q = sql.to_string();
             tokio::task::spawn_blocking(move || coord.intercept_query(&q, &[], None, 0, false))
         };
+
         let extract_rows = |res: &RuntimeQueryResult| -> Vec<Vec<(String, String)>> {
             res.result
                 .records
@@ -40123,6 +41715,7 @@ mod tests {
                 })
                 .collect()
         };
+
         let cases: &[(&str, &[&str])] = &[
             ("SELECT COUNT(*) FROM orders", &["count(*)"]),
             ("SELECT COUNT(amount) FROM orders", &["count(amount)"]),
@@ -40169,6 +41762,7 @@ mod tests {
                 &["tid", "n", "total"],
             ),
         ];
+
         for &(sql, expected_cols) in cases {
             let st = standalone.exec(sql);
             let expected_vec: Vec<String> =
@@ -40194,12 +41788,14 @@ mod tests {
                 );
             }
         }
+
         for i in 0..3 {
             coords[i].clear_mirror_shippers();
             sups[i].stop();
             servers[i].abort();
         }
     }
+
     #[test]
     fn b82_exhaustive_cluster_statement_classifier_blocks_silent_local_only_mutations() {
         let rt = RedDBRuntime::in_memory().expect("in-memory rt");
@@ -40327,16 +41923,20 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn b82_live_3n_rf3_secondary_key_update_delete_document_and_table_parity_and_reopen() {
         use crate::runtime::query_request::{
             ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
         };
+
         let dir = tempfile::tempdir().expect("tempdir");
         let db_paths: Vec<PathBuf> = (0..3)
             .map(|i| dir.path().join(format!("b82-n{i}.rdb")))
             .collect();
+
         let cluster_rt = test_cluster_rt(6);
+
         cluster_rt.block_on(async {
         let n_ranges: u16 = 6;
         let cluster = TestGrpcCluster::start_3n_persistent("b82-3n", &db_paths, false);
@@ -40351,6 +41951,7 @@ mod tests {
         ] {
             cluster.establish_collection(coll, shard_col, Some(sql), n_ranges, 3, false);
         }
+
         let rts_bg = cluster.rts.clone();
         let coords_bg = cluster.coords.clone();
         tokio::task::spawn_blocking(move || {
@@ -40474,6 +42075,7 @@ mod tests {
                 r#"INSERT INTO dist_docs DOCUMENT VALUES ({"id":"mvcc-keep","doc_id":902,"tag":"mvcc","score":1,"note":"nonce-A","theme":"light"})"#,
             )
             .expect("insert mvcc-keep");
+
             assert_eq!(
                 exec_sql(
                     0,
@@ -40550,6 +42152,7 @@ mod tests {
             )
             .expect("table literal secondary update");
             assert_eq!(tu1.affected_rows, 6);
+
             let tu2 = exec_prep(
                 0,
                 "UPDATE orders SET score = $1, nonce = $2 WHERE tenant = $3",
@@ -40561,6 +42164,7 @@ mod tests {
             )
             .expect("table prepared secondary update");
             assert_eq!(tu2.affected_rows, 6);
+
             let td1 = exec_prep(
                 2,
                 "DELETE FROM orders WHERE tenant = $1",
@@ -40568,6 +42172,7 @@ mod tests {
             )
             .expect("table prepared secondary delete");
             assert_eq!(td1.affected_rows, 6);
+
             for rid in 1..=u64::from(n_ranges) {
                 let max_lsn = coords_bg
                     .iter()
@@ -40580,12 +42185,15 @@ mod tests {
             let err_shard_mod = exec_sql(0, "UPDATE orders SET id = 9999 WHERE tenant = 101")
                 .expect_err("modifying shard_col must fail closed");
             assert!(err_shard_mod.to_string().to_ascii_lowercase().contains("unsupported"));
+
             let err_limit = exec_sql(1, "UPDATE orders SET score = 1 WHERE tenant = 101 LIMIT 1")
                 .expect_err("LIMIT on scatter update must fail closed");
             assert!(err_limit.to_string().to_ascii_lowercase().contains("unsupported"));
+
             let err_trunc = exec_sql(2, "TRUNCATE TABLE orders")
                 .expect_err("TRUNCATE must fail closed");
             assert!(err_trunc.to_string().to_ascii_lowercase().contains("unsupported"));
+
             exec_sql(0, "BEGIN").expect("begin txn");
             let err_txn = exec_sql(0, "UPDATE orders SET score = 1 WHERE tenant = 101")
                 .expect_err("scatter update in txn must fail closed");
@@ -40597,6 +42205,7 @@ mod tests {
         cluster.shutdown(true).await;
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
+
         let dump_query = |rt: &RedDBRuntime, sql: &str, cols: &[&str]| -> Vec<String> {
             let mut rows: Vec<String> = rt
                 .exec(sql)
@@ -40617,6 +42226,7 @@ mod tests {
             rows.sort();
             rows
         };
+
         let mut cold_bench = Vec::new();
         let mut cold_dist = Vec::new();
         let mut cold_mvcc = Vec::new();
@@ -40646,6 +42256,7 @@ mod tests {
             ));
             rt.graceful_shutdown(true).expect("shutdown reopened");
         }
+
         assert_eq!(
             cold_bench[0],
             vec!["101|977".to_string(), "103|888".to_string()],
@@ -40659,6 +42270,7 @@ mod tests {
             cold_bench[2], cold_bench[0],
             "bench_docs n2 != n0 after reopen"
         );
+
         assert_eq!(
             cold_dist[0].len(),
             6,
@@ -40677,6 +42289,7 @@ mod tests {
             cold_dist[2], cold_dist[0],
             "dist_docs n2 != n0 after reopen"
         );
+
         assert_eq!(
             cold_mvcc[0],
             vec!["mvcc-keep|902|nonce-C|dark|3".to_string()],
@@ -40690,6 +42303,7 @@ mod tests {
             cold_mvcc[2], cold_mvcc[0],
             "mvcc chain n2 != n0 after reopen"
         );
+
         assert_eq!(
             cold_orders[0].len(),
             12,
@@ -40718,14 +42332,18 @@ mod tests {
             "orders n2 != n0 after reopen"
         );
     }
+
     #[test]
     fn b81a_live_3n_create_drop_index_propagates_maintains_reopens_and_errors_on_peer_failure() {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let db_paths: Vec<PathBuf> = (0..3)
             .map(|i| dir.path().join(format!("b81a-n{i}.rdb")))
             .collect();
+
         let cluster_rt = test_cluster_rt(6);
+
         cluster_rt.block_on(async {
         let cluster = TestGrpcCluster::start_3n_persistent("b81a-3n", &db_paths, false);
         cluster.establish_collection(
@@ -40736,6 +42354,7 @@ mod tests {
             3,
             true,
         );
+
         let rts_bg = cluster.rts.clone();
         let coords_bg = cluster.coords.clone();
         tokio::task::spawn_blocking(move || {
@@ -40853,6 +42472,7 @@ mod tests {
             rt.graceful_shutdown(true).expect("shutdown reopened");
         }
     }
+
     #[test]
     fn b81b_indexed_doc_scatter_uses_hash_index_without_exposing_body() {
         let rt = RedDBRuntime::in_memory().unwrap();
@@ -40860,6 +42480,7 @@ mod tests {
         rt.exec("CREATE COLLECTION bench_docs KIND document");
         rt.exec("CREATE INDEX idx_doc_id ON bench_docs (doc_id) USING HASH");
         rt.exec("CREATE INDEX idx_score ON bench_docs (score) USING BTREE");
+
         let mut owned_doc_id: Option<i64> = None;
         let mut mirrored_doc_id: Option<i64> = None;
         let mut owned_in_score_band = 0usize;
@@ -40893,6 +42514,7 @@ mod tests {
         rt.exec(&format!(
             r#"INSERT INTO bench_docs DOCUMENT VALUES ({{"id":"{expired_id}","doc_id":{expired_doc_id},"region":"us-east","score":7777}}) WITH EXPIRES AT 1"#
         ));
+
         let (coord, _lower, _upper) = two_mirrored_ranges(rt.clone());
         assert!(coord.runtime.set(rt).is_ok());
         let coll = CollectionId::new("bench_docs").unwrap();
@@ -40927,6 +42549,7 @@ mod tests {
             ],
             time_bucket_ns: None,
         });
+
         let assert_no_private_leak = |res: &RuntimeQueryResult, expected_cols: &[&str]| {
             assert_eq!(res.result.columns, expected_cols);
             for col in &res.result.columns {
@@ -41044,15 +42667,18 @@ mod tests {
             "TTL-expired owned doc must be excluded on scatter read"
         );
     }
+
     #[test]
     fn b81b_live_3n_rf3_balanced_and_missing_id_doc_lookup_parity_and_reopen() {
         use crate::runtime::query_request::{
             ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
         };
+
         let dir = tempfile::tempdir().expect("tempdir");
         let db_paths: Vec<PathBuf> = (0..3)
             .map(|i| dir.path().join(format!("b81b_node_{i}.rdb")))
             .collect();
+
         let cluster_rt = test_cluster_rt(6);
         cluster_rt.block_on(async {
             let cluster = TestGrpcCluster::start_3n_persistent("b81b-3n", &db_paths, false);
@@ -41067,6 +42693,7 @@ mod tests {
                     true,
                 );
             }
+
             let rts_bg = cluster.rts.clone();
             let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
@@ -41112,6 +42739,7 @@ mod tests {
                     .expect("insert dist doc");
                 }
                 assert_eq!(owners_hit.len(), 3, "dist_docs must span all 3 owners");
+
                 for i in 1..=24i64 {
                     exec(
                         (i as usize) % 3,
@@ -41124,6 +42752,7 @@ mod tests {
                 }
                 wait_mirrors("dist_docs");
                 wait_mirrors("bench_docs");
+
                 let assert_clean_lookup = |res: &RuntimeQueryResult, doc_id: i64, score: i64| {
                     assert_eq!(res.result.columns, vec!["doc_id", "region", "score"]);
                     assert_eq!(res.result.records.len(), 1);
@@ -41153,6 +42782,7 @@ mod tests {
                         )
                         .expect("dist literal lookup");
                         assert_clean_lookup(&lit, target, target * 10);
+
                         let prep = exec_params(
                             ingress,
                             "SELECT doc_id, region, score FROM dist_docs WHERE doc_id = $1",
@@ -41180,14 +42810,17 @@ mod tests {
                 let del = exec(2, "DELETE FROM dist_docs WHERE doc_id = 15")
                     .expect("delete dist doc 15");
                 assert_eq!(del.affected_rows, 1);
+
                 let upd_anon = exec(2, "UPDATE bench_docs SET score = 8888 WHERE doc_id = 12")
                     .expect("update bench doc 12");
                 assert_eq!(upd_anon.affected_rows, 1);
                 let del_anon = exec(0, "DELETE FROM bench_docs WHERE doc_id = 24")
                     .expect("delete bench doc 24");
                 assert_eq!(del_anon.affected_rows, 1);
+
                 wait_mirrors("dist_docs");
                 wait_mirrors("bench_docs");
+
                 for ingress in 0..3 {
                     let s7 = exec(
                         ingress,
@@ -41201,6 +42834,7 @@ mod tests {
                     )
                     .expect("select deleted dist 15");
                     assert!(s15.result.records.is_empty());
+
                     let b12 = exec(
                         ingress,
                         "SELECT doc_id, region, score FROM bench_docs WHERE doc_id = 12",
@@ -41235,6 +42869,7 @@ mod tests {
                 d15.result.records.is_empty(),
                 "node-{i} dist_docs 15 deleted"
             );
+
             let b12 = rt.exec("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = 12");
             assert_eq!(b12.result.records.len(), 1, "node-{i} bench_docs 12");
             assert_eq!(b12.result.columns, vec!["doc_id", "region", "score"]);
@@ -41250,16 +42885,20 @@ mod tests {
             rt.graceful_shutdown(true).expect("shutdown reopened");
         }
     }
+
     #[test]
     fn b85_live_3n_rf3_explicit_txn_writes_fail_closed_without_mirror_leaks_and_reopen() {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let db_paths: Vec<PathBuf> = (0..3)
             .map(|i| dir.path().join(format!("b85_node_{i}.rdb")))
             .collect();
+
         let cluster_rt = test_cluster_rt(6);
         cluster_rt.block_on(async {
             let cluster = TestGrpcCluster::start_3n_persistent("b85-3n", &db_paths, false);
+
             let collections: [(&str, &str, &str); 5] = [
                 ("bench_kv", "CREATE KV bench_kv", "key"),
                 (
@@ -41278,6 +42917,7 @@ mod tests {
             for (coll, create_sql, shard_col) in collections {
                 cluster.establish_collection(coll, shard_col, Some(create_sql), 3, 3, true);
             }
+
             let rts_bg = cluster.rts.clone();
             let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
@@ -41349,6 +42989,7 @@ mod tests {
                     ));
                     exec(ingress, "ROLLBACK").expect("rollback single-range write");
                 }
+                // Cross-range and non-colocated SQL transactions must fail closed.
                 let orders_cid = CollectionId::new("orders").expect("orders cid");
                 let r1 = coords_bg[0]
                     .catalog
@@ -41385,6 +43026,7 @@ mod tests {
                     "expected abort-only error on COMMIT after cross-range, got: {commit_err}"
                 );
                 exec(0, "ROLLBACK").expect("rollback cross-range");
+
                 exec(0, "BEGIN").expect("begin non-colocated");
                 exec(0, "UPDATE orders SET score = 88 WHERE id = 1")
                     .expect("first collection write in non-colocated test");
@@ -41481,6 +43123,7 @@ mod tests {
                 .collect();
             kv_pairs.sort();
             assert_eq!(kv_pairs, expected_kv, "node-{i} KV diverged after reopen");
+
             let mut order_rows: Vec<String> = rt
                 .exec("SELECT id, score FROM orders")
                 .result
@@ -41500,6 +43143,7 @@ mod tests {
                 vec!["1=10".to_string(), "3=30".to_string()],
                 "node-{i} orders diverged"
             );
+
             let doc_rows = rt.exec("SELECT doc_id, score FROM bench_docs");
             assert_eq!(doc_rows.result.records.len(), 1, "node-{i} bench_docs len");
             assert_eq!(
@@ -41509,6 +43153,7 @@ mod tests {
                     .display_string(),
                 "101"
             );
+
             for qname in ["events_fanout", "events_work"] {
                 let len_res = rt.exec(&format!("QUEUE LEN {qname}"));
                 assert_eq!(
@@ -41523,13 +43168,16 @@ mod tests {
             rt.graceful_shutdown(true).expect("shutdown reopened");
         }
     }
+
     #[test]
     fn b86_live_3n_rf3_fanout_ack_holes_volatile_durable_groups_seek_and_reopen() {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let db_paths: Vec<PathBuf> = (0..3)
             .map(|i| dir.path().join(format!("b86_node_{i}.rdb")))
             .collect();
+
         let queues: [(&str, &str); 6] = [
             ("q_ack_owner", "CREATE QUEUE q_ack_owner FANOUT"),
             (
@@ -41547,6 +43195,7 @@ mod tests {
             ),
             ("q_seek", "CREATE QUEUE q_seek FANOUT"),
         ];
+
         let mut durable_hole_owner_idx = 0usize;
         let cluster_rt = test_cluster_rt(6);
         cluster_rt.block_on(async {
@@ -41556,6 +43205,7 @@ mod tests {
             for (qname, create_sql) in queues {
                 cluster.establish_collection(qname, "name", Some(create_sql), 3, 3, true);
             }
+
             let owner_of = move |qname: &str| -> usize {
                 let slot = hash_shard_key_to_slot(qname.as_bytes()).value();
                 if slot < stride {
@@ -41567,6 +43217,7 @@ mod tests {
                 }
             };
             durable_hole_owner_idx = owner_of("q_hole_durable");
+
             let rts_bg = cluster.rts.clone();
             let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
@@ -41809,9 +43460,11 @@ mod tests {
                 })
                 .collect()
             };
+
         for (i, path) in db_paths.iter().enumerate() {
             let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
                 .expect("reopen b86 standalone");
+
             assert_eq!(
                 read_payloads(&rt, "q_ack_owner", "grp", "bob"),
                 vec!["p1", "p2", "p3"],
@@ -41837,6 +43490,7 @@ mod tests {
                 vec!["p0", "p1", "p2", "p3"],
                 "node-{i} q_hole_volatile untouched"
             );
+
             let durable_hole_got = read_payloads(&rt, "q_hole_durable", "grp", "bob");
             assert!(
                 !durable_hole_got.iter().any(|p| p == "p1"),
@@ -41860,6 +43514,7 @@ mod tests {
                 vec!["p0", "p1", "p2", "p3"],
                 "node-{i} q_hole_durable untouched"
             );
+
             assert_eq!(
                 read_payloads(&rt, "q_hole_filled", "grp", "bob"),
                 vec!["p2", "p3"],
@@ -41870,9 +43525,11 @@ mod tests {
                 vec!["p3"],
                 "node-{i} q_seek grp"
             );
+
             rt.graceful_shutdown(true).expect("shutdown reopened");
         }
     }
+
     #[test]
     fn b75a_local_install_pending_typed_error_verifiable_wait_and_returning_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -41884,6 +43541,7 @@ mod tests {
         rt.exec("KV PUT bench_kv.keep_0 = 'v1'");
         rt.exec("KV PUT bench_kv.keep_4 = 'v2'");
         rt.exec("KV PUT bench_kv.keep_6 = 'v0'");
+
         let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
         let mut cfg = peer.config.clone();
         cfg.failover_unreachable_ms = 250;
@@ -41913,6 +43571,7 @@ mod tests {
             .snapshot_installs
             .begin(None, "bench_kv", mirror_wire.range_id, mirror_wire.slot_end)
             .expect("begin pending mirror install");
+
         let list_variants = [
             "KV LIST bench_kv PREFIX keep_",
             "KV LIST bench_kv PREFIX keep_ LIMIT 1",
@@ -41957,6 +43616,7 @@ mod tests {
                 .expect("intercepted local pure read");
             assert_eq!(first.result.records.len(), 3);
         });
+
         for (idx, sql) in list_variants.iter().enumerate() {
             let res = coord
                 .intercept_query(sql, &[], None, 0, false)
@@ -41968,19 +43628,23 @@ mod tests {
                 assert_eq!(res.result.records.len(), 1);
             }
         }
+
         let _ = coll;
     }
+
     #[test]
     fn b75b_forward_query_rejects_unchecked_stale_future_missing_and_aba_cuts() {
         let rt = RedDBRuntime::in_memory().expect("in-memory rt");
         rt.exec("CREATE KV bench_kv");
         rt.exec("KV PUT bench_kv.keep_0 = 'v1'");
+
         let (peer, _, _) = two_mirrored_ranges(rt.clone());
         let mut cfg = peer.config.clone();
         cfg.node_id = "n1".to_string();
         cfg.grpc_advertise_addr = "http://127.0.0.1:50001".to_string();
         let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&peer.supervisor));
         assert!(coord.runtime.set(rt).is_ok());
+
         let coll = CollectionId::new("bench_kv").expect("coll");
         let n1 = node_identity_for_id("n1");
         let n2 = node_identity_for_id("n2");
@@ -42026,6 +43690,7 @@ mod tests {
             time_bucket_ns: None,
             ranges: ranges.clone(),
         });
+
         let cut_epoch1 = coord.owned_range_cuts_now(&coll);
         assert_eq!(cut_epoch1.len(), 2);
         assert_eq!(
@@ -42041,12 +43706,14 @@ mod tests {
         r1_b.ownership_epoch = 2;
         r1_b.catalog_version = 2;
         coord.apply_catalog_event(ClusterCatalogEvent::UpdateRange { range: r1_b });
+
         let mut r1_a2 = ranges[0].clone();
         r1_a2.owner_id = "n1".into();
         r1_a2.hot_mirror_replicas = vec!["n2".into(), "n3".into()];
         r1_a2.ownership_epoch = 3;
         r1_a2.catalog_version = 3;
         coord.apply_catalog_event(ClusterCatalogEvent::UpdateRange { range: r1_a2 });
+
         let cut_epoch3 = coord.owned_range_cuts_now(&coll);
         assert_eq!(
             cut_epoch3
@@ -42055,6 +43722,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(1, 3), (4, 1)]
         );
+
         let sql = "SELECT key, value FROM bench_kv";
         let r_zero = coord.handle_forward_query(ClusterForwardRequest {
             sql: sql.into(),
@@ -42118,6 +43786,7 @@ mod tests {
             !r_bounds.ok,
             "mismatched slot bounds must fail: {r_bounds:?}"
         );
+
         let r_wrong_owner = coord.handle_forward_query(ClusterForwardRequest {
             sql: sql.into(),
             collection: "bench_kv".into(),
@@ -42130,6 +43799,7 @@ mod tests {
             !r_wrong_owner.ok,
             "wrong owner cut must fail: {r_wrong_owner:?}"
         );
+
         let r_bad_ver = coord.handle_forward_query(ClusterForwardRequest {
             sql: sql.into(),
             collection: "bench_kv".into(),
@@ -42173,9 +43843,11 @@ mod tests {
         assert_eq!(served_owner, "n1");
         assert_eq!(served_cuts, cut_epoch3);
     }
+
     #[test]
     fn b94_live_3n_rf3_config_delete_replicates_tombstone_across_all_ingress_and_reopen() {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let db_paths: Vec<std::path::PathBuf> = (0..3)
             .map(|i| dir.path().join(format!("b94_node_{i}.rdb")))
@@ -42185,10 +43857,12 @@ mod tests {
             ("region", "Sul", 1usize, 2usize),
             ("tier", "gold", 2usize, 1usize),
         ];
+
         let cluster_rt = test_cluster_rt(4);
         cluster_rt.block_on(async {
             let cluster = TestGrpcCluster::start_3n_persistent("b94-3n", &db_paths, false);
             cluster.establish_collection("items", "key", Some("CREATE CONFIG items"), 3, 3, true);
+
             let rts_bg = cluster.rts.clone();
             let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
@@ -42199,6 +43873,7 @@ mod tests {
                         .unwrap_or_else(|e| panic!("node-{node} `{sql}` failed: {e}"))
                 };
                 let wait_mirrors = || wait_mirrors_for_ranges(&coords_bg, "items", 3);
+
                 for (key, val, put_via, del_via) in cases {
                     exec(put_via, &format!("PUT CONFIG items {key} = '{val}'"));
                     wait_mirrors();
@@ -42276,6 +43951,7 @@ mod tests {
             reopened.graceful_shutdown(true).expect("shutdown reopened");
         }
     }
+
     #[test]
     fn b81c_live_3n_rf3_document_groupby_direct_parity_resident_and_paged() {
         use crate::auth::{AuthConfig, AuthStore};
@@ -42285,6 +43961,7 @@ mod tests {
         };
         use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         fn extract_rows(res: &RuntimeQueryResult) -> Vec<Vec<(String, Value)>> {
             res.result
                 .records
@@ -42298,6 +43975,7 @@ mod tests {
                 })
                 .collect()
         }
+
         for paged in [false, true] {
             let dir = tempfile::tempdir().expect("tempdir");
             let db_paths: Vec<PathBuf> = (0..3)
@@ -42307,6 +43985,7 @@ mod tests {
             standalone.exec("SET CONFIG runtime.result_cache.enabled = false");
             standalone.exec("CREATE COLLECTION docs KIND document");
             standalone.exec("CREATE COLLECTION empty_docs KIND document");
+
             let cluster_rt = test_cluster_rt(6);
             cluster_rt.block_on(async {
                 let cluster = TestGrpcCluster::start_3n_persistent("b81c-3n", &db_paths, paged);
@@ -42321,6 +44000,7 @@ mod tests {
                         true,
                     );
                 }
+
                 let rts_bg = cluster.rts.clone();
                 let coords_bg = cluster.coords.clone();
                 let st_bg = standalone.clone();
@@ -42380,6 +44060,7 @@ mod tests {
                             rt.checkpoint().expect("paged checkpoint");
                         }
                     }
+
                     let direct_queries = [
                         "SELECT category, COUNT(*) AS cnt, COUNT(score) AS scored, SUM(score) AS sum_s, AVG(score) AS avg_s, MIN(score) AS min_s, MAX(score) AS max_s FROM docs WHERE tier < 9 GROUP BY category ORDER BY category ASC",
                         "SELECT category, COUNT(*) AS cnt, SUM(score) AS total FROM docs WHERE tier >= 1 AND tier < 9 AND score > 20 GROUP BY category ORDER BY total DESC, category ASC LIMIT 3",
@@ -42388,6 +44069,7 @@ mod tests {
                         "SELECT category, COUNT(*) AS cnt, SUM(score) AS s FROM empty_docs GROUP BY category ORDER BY category ASC",
                         "SELECT COUNT(*) AS n, SUM(score) AS s FROM empty_docs",
                     ];
+
                     for sql in direct_queries {
                         let st_res = st_bg.exec(sql);
                         for ingress in 0..3 {
@@ -42444,6 +44126,7 @@ mod tests {
             cluster_rt.shutdown_timeout(Duration::from_secs(2));
         }
     }
+
     #[test]
     fn b81c_anonymous_idless_docs_single_owner_and_mvcc_update_delete_parity() {
         use crate::auth::{AuthConfig, AuthStore};
@@ -42453,6 +44136,7 @@ mod tests {
         };
         use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         fn extract_rows(res: &RuntimeQueryResult) -> Vec<Vec<(String, Value)>> {
             res.result
                 .records
@@ -42466,6 +44150,7 @@ mod tests {
                 })
                 .collect()
         }
+
         for paged in [false, true] {
             let dir = tempfile::tempdir().expect("tempdir");
             let db_paths: Vec<PathBuf> = (0..3)
@@ -42475,6 +44160,7 @@ mod tests {
             standalone.exec("SET CONFIG runtime.result_cache.enabled = false");
             standalone.exec("CREATE COLLECTION anon_docs KIND document");
             standalone.exec("CREATE COLLECTION mvcc_docs KIND document");
+
             let cluster_rt = test_cluster_rt(6);
             cluster_rt.block_on(async {
                 let cluster = TestGrpcCluster::start_3n_persistent("b81c-anon", &db_paths, paged);
@@ -42489,6 +44175,7 @@ mod tests {
                         true,
                     );
                 }
+
                 let rts_bg = cluster.rts.clone();
                 let coords_bg = cluster.coords.clone();
                 let st_bg = standalone.clone();
@@ -42608,6 +44295,7 @@ mod tests {
             cluster_rt.shutdown_timeout(Duration::from_secs(2));
         }
     }
+
     #[test]
     fn b74e1_integer_last_key_memo_matches_unmemoized_ownership_1_to_1() {
         let span_layouts: &[Vec<(u16, u16)>] = &[
@@ -42677,6 +44365,7 @@ mod tests {
         }
         assert!(total_checks >= 4_000, "expected >= 4000 oracle checks");
     }
+
     #[test]
     fn b84d_default_off_and_config_validation_rejects_prune() {
         let rt = RedDBRuntime::in_memory().expect("in-memory rt");
@@ -42748,13 +44437,16 @@ mod tests {
         }
         rt.detach_cluster_coordinator();
     }
+
     #[test]
     fn b84d_live_3n_shadow_bloom_zero_false_negatives_mutations_and_uncertain_drills() {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let db_paths: Vec<PathBuf> = (0..3)
             .map(|i| dir.path().join(format!("b84d_node_{i}.rdb")))
             .collect();
+
         let cluster_rt = test_cluster_rt(6);
         cluster_rt.block_on(async {
             let stride = PRODUCTION_HASH_SLOT_COUNT / 3;
@@ -42766,6 +44458,7 @@ mod tests {
                 rt.exec("CREATE INDEX idx_items_tag ON items (tag) USING HASH");
             }
             let coll_id = CollectionId::new("items").unwrap();
+
             let rts_bg = cluster.rts.clone();
             let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
@@ -42819,6 +44512,7 @@ mod tests {
                     r_cnt.result.records[0].get("n"),
                     Some(&Value::Integer(14))
                 );
+
                 let m_shadow = sum_metrics();
                 assert!(m_shadow.enabled);
                 assert_eq!(m_shadow.queries_total, 4);
@@ -42840,6 +44534,7 @@ mod tests {
                     inv_after > inv_before,
                     "INSERT/UPDATE/DELETE must invalidate cached range Bloom filters (before={inv_before}, after={inv_after})"
                 );
+
                 let after_ins = exec(0, "SELECT id FROM items WHERE tag = 'absent_key'");
                 assert_eq!(after_ins.result.records.len(), 1);
                 let after_upd = exec(1, "SELECT id FROM items WHERE tag = 'updated_tag'");
@@ -42900,6 +44595,7 @@ mod tests {
                 );
                 let r_after_epoch = exec(1, "SELECT id FROM items WHERE tag = 'dup_all'");
                 assert_eq!(r_after_epoch.result.records.len(), 13);
+
                 assert_eq!(
                     sum_metrics().false_negatives_total,
                     0,
@@ -42912,6 +44608,7 @@ mod tests {
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
     }
+
     #[test]
     fn b96_owner_restart_preserves_monotonic_lsn_and_replicates_updates_deletes_to_mirrors() {
         use crate::auth::{AuthConfig, AuthStore};
@@ -42921,6 +44618,7 @@ mod tests {
         };
         use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let node_ids = ["n0", "n1", "n2"];
         let db_paths: Vec<PathBuf> = node_ids
@@ -42928,11 +44626,13 @@ mod tests {
             .enumerate()
             .map(|(i, id)| dir.path().join(format!("{id}_{i}.rdb")))
             .collect();
+
         let cluster_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .expect("tokio rt");
+
         let (
             upd_doc_a,
             del_doc_a,
@@ -42946,6 +44646,7 @@ mod tests {
             let mut listeners = Vec::new();
             let mut addrs = Vec::new();
             let mut urls = Vec::new();
+
             for _ in 0..3 {
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
                 let addr = listener.local_addr().expect("addr").to_string();
@@ -42953,12 +44654,14 @@ mod tests {
                 addrs.push(addr);
                 listeners.push(listener);
             }
+
             let sup_peers: Vec<SupervisorPeer> = (0..3)
                 .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
                 .collect();
             let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
                 .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
                 .collect();
+
             let open_rt_retry = |db_path: &std::path::Path| -> RedDBRuntime {
                 let mut last_err = None;
                 for _ in 0..50 {
@@ -42973,6 +44676,7 @@ mod tests {
                 }
                 panic!("open rt {}: {:?}", db_path.display(), last_err);
             };
+
             let spawn_node = |idx: usize,
                               listener: std::net::TcpListener,
                               db_path: &std::path::Path,
@@ -43021,6 +44725,7 @@ mod tests {
                 });
                 (rt, coord, sup, server)
             };
+
             let mut rts: Vec<Option<RedDBRuntime>> = Vec::new();
             let mut coords: Vec<Option<Arc<LiveClusterCoordinator>>> = Vec::new();
             let mut sups: Vec<Option<Arc<SupervisorNode>>> = Vec::new();
@@ -43033,6 +44738,7 @@ mod tests {
                 sups.push(Some(sup));
                 servers.push(Some(server));
             }
+
             let create_doc_sql = "CREATE DOCUMENT bench_docs";
             let create_tbl_sql = "CREATE TABLE bench_tbl (id INT PRIMARY KEY, score INT)";
             for rt in rts.iter().flatten() {
@@ -43074,6 +44780,7 @@ mod tests {
                     })
                     .collect()
             };
+
             let doc_ev = ClusterCatalogEvent::EstablishCollection {
                 collection: "bench_docs".into(),
                 shard_column: DOCUMENT_SHARD_COLUMN.into(),
@@ -43137,6 +44844,7 @@ mod tests {
                 "expected >=4 tbl rows on n1 ranges, got {}",
                 n1_tbl_ids.len()
             );
+
             let rts_p1: Vec<_> = rts.iter().map(|r| r.as_ref().unwrap().clone()).collect();
             let coords_p1: Vec<_> = coords.iter().map(|c| Arc::clone(c.as_ref().unwrap())).collect();
             tokio::task::spawn_blocking(move || {
@@ -43241,6 +44949,7 @@ mod tests {
             coords[2].as_ref().unwrap().clear_mirror_shippers();
             sups[0].as_ref().unwrap().evict_peer_channel(&urls[1]);
             sups[2].as_ref().unwrap().evict_peer_channel(&urls[1]);
+
             let listener_1 = std::net::TcpListener::bind(&addrs[1]).expect("rebind n1");
             let (rt1, coord1, sup1, srv1) =
                 spawn_node(1, listener_1, &db_paths[1], &addrs[1], &urls[1]);
@@ -43313,6 +45022,7 @@ mod tests {
                 .expect("third doc in r5");
             let upd_tbl_id = n1_tbl_ids[0].0;
             let del_tbl_id = n1_tbl_ids[1].0;
+
             let rts_p3: Vec<_> = rts.iter().map(|r| r.as_ref().unwrap().clone()).collect();
             let coords_p3: Vec<_> = coords.iter().map(|c| Arc::clone(c.as_ref().unwrap())).collect();
             tokio::task::spawn_blocking(move || {
@@ -43434,6 +45144,7 @@ mod tests {
             )
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
+
         for (idx, path) in db_paths.iter().enumerate() {
             let standalone = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
                 .expect("standalone reopen");
@@ -43453,6 +45164,7 @@ mod tests {
                 r_a.result.records[0].get("tag"),
                 Some(&Value::text("post_restart_a"))
             );
+
             let r_b = standalone.exec(&format!(
                 "SELECT score, tag FROM bench_docs WHERE doc_id = {upd_doc_b}"
             ));
@@ -43469,6 +45181,7 @@ mod tests {
                 r_b.result.records[0].get("tag"),
                 Some(&Value::text("post_restart_b"))
             );
+
             let d_a = standalone.exec(&format!(
                 "SELECT doc_id FROM bench_docs WHERE doc_id = {del_doc_a}"
             ));
@@ -43483,6 +45196,7 @@ mod tests {
                 d_b.result.records.is_empty(),
                 "node {idx} resurrected deleted doc {del_doc_b}"
             );
+
             let total_docs = standalone.exec("SELECT COUNT(*) AS cnt FROM bench_docs");
             assert_eq!(
                 total_docs.result.records[0].get("cnt"),
@@ -43511,6 +45225,7 @@ mod tests {
                 d_sec.result.records.is_empty(),
                 "node {idx} resurrected secondary-key deleted doc {sec_del_doc}"
             );
+
             let t_u = standalone.exec(&format!(
                 "SELECT score FROM bench_tbl WHERE id = {upd_tbl_id}"
             ));
@@ -43527,6 +45242,7 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn b96_stale_owner_without_persisted_cursor_fails_closed_and_advances_floor_from_mirror_reply()
     {
@@ -43537,6 +45253,7 @@ mod tests {
         };
         use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let node_ids = ["n0", "n1", "n2"];
         let db_paths: Vec<PathBuf> = node_ids
@@ -43544,15 +45261,18 @@ mod tests {
             .enumerate()
             .map(|(i, id)| dir.path().join(format!("{id}_{i}.rdb")))
             .collect();
+
         let cluster_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .expect("tokio rt");
+
         let target_id = cluster_rt.block_on(async {
             let mut listeners = Vec::new();
             let mut addrs = Vec::new();
             let mut urls = Vec::new();
+
             for _ in 0..3 {
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
                 let addr = listener.local_addr().expect("addr").to_string();
@@ -43560,12 +45280,14 @@ mod tests {
                 addrs.push(addr);
                 listeners.push(listener);
             }
+
             let sup_peers: Vec<SupervisorPeer> = (0..3)
                 .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
                 .collect();
             let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
                 .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
                 .collect();
+
             let open_rt_retry = |db_path: &std::path::Path| -> RedDBRuntime {
                 let mut last_err = None;
                 for _ in 0..50 {
@@ -43580,6 +45302,7 @@ mod tests {
                 }
                 panic!("open rt {}: {:?}", db_path.display(), last_err);
             };
+
             let spawn_node = |idx: usize,
                               listener: std::net::TcpListener,
                               db_path: &std::path::Path,
@@ -43628,6 +45351,7 @@ mod tests {
                 });
                 (rt, coord, sup, server)
             };
+
             let mut rts: Vec<Option<RedDBRuntime>> = Vec::new();
             let mut coords: Vec<Option<Arc<LiveClusterCoordinator>>> = Vec::new();
             let mut sups: Vec<Option<Arc<SupervisorNode>>> = Vec::new();
@@ -43640,6 +45364,7 @@ mod tests {
                 sups.push(Some(sup));
                 servers.push(Some(server));
             }
+
             let create_sql = "CREATE TABLE items (id INT PRIMARY KEY, val INT)";
             for rt in rts.iter().flatten() {
                 let _guard = LocalExecGuard::enter();
@@ -43704,6 +45429,7 @@ mod tests {
             }
             assert!(n1_keys.len() >= 4);
             let target_id = n1_keys[0];
+
             let rts_seed: Vec<_> = rts.iter().map(|r| r.as_ref().unwrap().clone()).collect();
             let coords_seed: Vec<_> = coords
                 .iter()
@@ -43735,6 +45461,7 @@ mod tests {
             })
             .await
             .expect("join seed");
+
             let pre_lsn = coords[1]
                 .as_ref()
                 .unwrap()
@@ -43766,6 +45493,7 @@ mod tests {
             coords[2].as_ref().unwrap().clear_mirror_shippers();
             sups[0].as_ref().unwrap().evict_peer_channel(&urls[1]);
             sups[2].as_ref().unwrap().evict_peer_channel(&urls[1]);
+
             let listener_1 = std::net::TcpListener::bind(&addrs[1]).expect("rebind n1");
             let (rt1, coord1, sup1, srv1) =
                 spawn_node(1, listener_1, &db_paths[1], &addrs[1], &urls[1]);
@@ -43812,6 +45540,7 @@ mod tests {
                         vec![],
                     ))
                     .expect("post-floor-advance update must succeed");
+
                 let deadline = Instant::now() + Duration::from_secs(10);
                 loop {
                     let lsns: Vec<u64> = coords_drill
@@ -43850,6 +45579,7 @@ mod tests {
             target_id
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
+
         for (idx, path) in db_paths.iter().enumerate() {
             let standalone = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
                 .expect("standalone reopen");
@@ -43862,6 +45592,7 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn b104_paged_3n_count_star_across_single_and_all_owner_restarts_doc_table_and_ttl() {
         use crate::auth::{AuthConfig, AuthStore};
@@ -43871,6 +45602,7 @@ mod tests {
         };
         use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let node_ids = ["n0", "n1", "n2"];
         let db_paths: Vec<PathBuf> = node_ids
@@ -43878,15 +45610,18 @@ mod tests {
             .enumerate()
             .map(|(i, id)| dir.path().join(format!("b104_{id}_{i}.rdb")))
             .collect();
+
         let cluster_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .expect("tokio rt");
+
         let addrs_for_phase3 = cluster_rt.block_on(async {
             let mut listeners = Vec::new();
             let mut addrs = Vec::new();
             let mut urls = Vec::new();
+
             for _ in 0..3 {
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
                 let addr = listener.local_addr().expect("addr").to_string();
@@ -43894,12 +45629,14 @@ mod tests {
                 addrs.push(addr);
                 listeners.push(listener);
             }
+
             let sup_peers: Vec<SupervisorPeer> = (0..3)
                 .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
                 .collect();
             let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
                 .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
                 .collect();
+
             let open_paged_rt_retry = |db_path: &std::path::Path| -> RedDBRuntime {
                 let mut last_err = None;
                 for _ in 0..50 {
@@ -43916,6 +45653,7 @@ mod tests {
                 }
                 panic!("open paged rt {}: {:?}", db_path.display(), last_err);
             };
+
             let spawn_node = |idx: usize,
                               listener: std::net::TcpListener,
                               db_path: &std::path::Path,
@@ -43964,6 +45702,7 @@ mod tests {
                 });
                 (rt, coord, sup, server)
             };
+
             let mut rts: Vec<Option<RedDBRuntime>> = Vec::new();
             let mut coords: Vec<Option<Arc<LiveClusterCoordinator>>> = Vec::new();
             let mut sups: Vec<Option<Arc<SupervisorNode>>> = Vec::new();
@@ -43976,6 +45715,7 @@ mod tests {
                 sups.push(Some(sup));
                 servers.push(Some(server));
             }
+
             let create_doc_sql = "CREATE DOCUMENT bench_docs";
             let create_tbl_sql = "CREATE TABLE bench_tbl (id INT PRIMARY KEY, score INT)";
             for rt in rts.iter().flatten() {
@@ -44017,6 +45757,7 @@ mod tests {
                     })
                     .collect()
             };
+
             let doc_ev = ClusterCatalogEvent::EstablishCollection {
                 collection: "bench_docs".into(),
                 shard_column: DOCUMENT_SHARD_COLUMN.into(),
@@ -44128,6 +45869,7 @@ mod tests {
             })
             .await
             .expect("join seed");
+
             let verify_counts = |rts_v: Vec<RedDBRuntime>, expected: i64, phase: &'static str| {
                 tokio::task::spawn_blocking(move || {
                     let reg = PreparedRegistry::new();
@@ -44179,6 +45921,7 @@ mod tests {
                     }
                 })
             };
+
             verify_counts(
                 rts.iter().map(|r| r.as_ref().unwrap().clone()).collect(),
                 60,
@@ -44206,6 +45949,7 @@ mod tests {
                 coords[peer].as_ref().unwrap().clear_mirror_shippers();
                 sups[peer].as_ref().unwrap().evict_peer_channel(&urls[1]);
             }
+
             let listener_1 = std::net::TcpListener::bind(&addrs[1]).expect("rebind n1");
             let (rt1, coord1, sup1, srv1) =
                 spawn_node(1, listener_1, &db_paths[1], &addrs[1], &urls[1]);
@@ -44285,6 +46029,7 @@ mod tests {
             })
             .await
             .expect("join mutations");
+
             verify_counts(
                 rts.iter().map(|r| r.as_ref().unwrap().clone()).collect(),
                 58,
@@ -44333,6 +46078,7 @@ mod tests {
                 .collect();
             let create_doc_sql = "CREATE DOCUMENT bench_docs";
             let create_tbl_sql = "CREATE TABLE bench_tbl (id INT PRIMARY KEY, score INT)";
+
             let mut rts = Vec::new();
             let mut coords = Vec::new();
             let mut sups = Vec::new();
@@ -44428,6 +46174,7 @@ mod tests {
                 coords.push(coord);
                 sups.push(sup);
             }
+
             let rts_v = rts.clone();
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
@@ -44476,6 +46223,7 @@ mod tests {
         });
         cluster_rt_2.shutdown_timeout(Duration::from_secs(2));
     }
+
     fn with_scatter_order_cluster(
         data_dir: Option<&std::path::Path>,
         run: impl FnOnce(
@@ -44485,6 +46233,7 @@ mod tests {
     ) {
         let node_ids = ["n0", "n1", "n2"];
         let cluster_rt = test_cluster_rt(4);
+
         cluster_rt.block_on(async {
             let cluster = TestGrpcCluster::start(
                 "b104b-3n",
@@ -44521,6 +46270,7 @@ mod tests {
                 3,
                 true,
             );
+
             run(cluster.rts.clone(), cluster.coords.clone())
                 .await
                 .expect("scatter test");
@@ -44528,9 +46278,11 @@ mod tests {
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
     }
+
     #[test]
     fn b104b_distributed_order_by_hidden_sort_keys_and_desc_nulls_parity() {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         let dir = tempfile::tempdir().expect("tempdir");
         with_scatter_order_cluster(Some(dir.path()), |rts_bg, _| {
             tokio::task::spawn_blocking(move || {
@@ -44560,6 +46312,7 @@ mod tests {
                         ))
                         .expect("seed tbl");
                 }
+
                 for node in 0..3 {
                     let doc_with = QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(
@@ -44666,6 +46419,7 @@ mod tests {
                         &[34, 35, 36],
                         "DESC NULLS LAST must place NULLs last"
                     );
+
                     let nulls_first = QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(
                             "SELECT id FROM bench_tbl ORDER BY score DESC NULLS FIRST, id ASC",
@@ -44710,6 +46464,7 @@ mod tests {
                         Some("grp_null"),
                         "node {node} GROUP BY ORDER BY SUM(score) DESC NULLS LAST must place NULL group LAST, got {gb_last_grps:?}"
                     );
+
                     let gb_first = QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(
                             "SELECT grp, SUM(score) AS total FROM bench_tbl GROUP BY grp ORDER BY SUM(score) DESC NULLS FIRST, grp ASC",
@@ -44738,11 +46493,13 @@ mod tests {
             })
         });
     }
+
     #[test]
     fn b113_prometheus_metrics_exposes_cluster_routing_and_direct_doc_agg() {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
         use crate::server::RedDBServer;
         use reddb_types::Value;
+
         fn scrape_metric(rt: &RedDBRuntime, name: &str) -> u64 {
             let resp = RedDBServer::new(rt.clone()).handle_metrics();
             assert_eq!(resp.status, 200);
@@ -44763,11 +46520,14 @@ mod tests {
             }
             panic!("metric `{name}` not found in /metrics:\n{body}");
         }
+
         let dir = tempfile::tempdir().expect("tempdir");
         let db_paths: Vec<std::path::PathBuf> = (0..3)
             .map(|i| dir.path().join(format!("b113_n{i}.rdb")))
             .collect();
+
         let cluster_rt = test_cluster_rt(4);
+
         cluster_rt.block_on(async {
             let cluster = TestGrpcCluster::start(
                 "b113-3n",
@@ -44797,6 +46557,7 @@ mod tests {
                 3,
                 true,
             );
+
             let rts_bg = cluster.rts.clone();
             let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
@@ -44804,6 +46565,7 @@ mod tests {
                 let mut n0_owned_ids = Vec::new();
                 let mut n1_owned_ids = Vec::new();
                 let coll_id = CollectionId::new("b113_tbl").unwrap();
+
                 for id in 1i64..=36 {
                     let key = value_to_shard_key_bytes(&Value::Integer(id));
                     let owner = coords_bg[0]
@@ -44931,13 +46693,16 @@ mod tests {
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
     }
+
     #[test]
     fn b109b_cluster_3n_repeatable_read_and_serializable_fail_closed_without_downgrade() {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let db_paths: Vec<PathBuf> = (0..3)
             .map(|i| dir.path().join(format!("b109b_node_{i}.rdb")))
             .collect();
+
         let cluster_rt = test_cluster_rt(6);
         cluster_rt.block_on(async {
             let cluster = TestGrpcCluster::start_3n_persistent("b109b-3n", &db_paths, false);
@@ -44955,6 +46720,7 @@ mod tests {
             ] {
                 cluster.establish_collection(coll, shard_col, Some(create_sql), 3, 3, true);
             }
+
             let rts_bg = cluster.rts.clone();
             let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
@@ -45004,6 +46770,7 @@ mod tests {
                         )
                     })
                     .expect("at least one key must be remote from node 0");
+
                 let scatter_queries = [
                     "SELECT id, score FROM b109b_orders ORDER BY id ASC",
                     "SELECT COUNT(*) AS c FROM b109b_orders",
@@ -45056,6 +46823,7 @@ mod tests {
                     let auto_cnt = exec(ingress, "SELECT COUNT(*) AS c FROM b109b_orders")
                         .expect("autocommit count");
                     assert_eq!(auto_cnt.result.records[0].get("c"), Some(&Value::Integer(12)));
+
                     exec(ingress, "BEGIN ISOLATION LEVEL READ COMMITTED").expect("begin rc");
                     let rc_sel = exec(ingress, scatter_queries[0]).expect("rc select");
                     assert_eq!(rc_sel.result.records.len(), 12);
@@ -45074,6 +46842,7 @@ mod tests {
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
     }
+
     #[test]
     fn b118b_topology_mirror_readiness_and_hot_mirror_reads() {
         use crate::auth::{AuthConfig, AuthStore};
@@ -45081,11 +46850,13 @@ mod tests {
         use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorPeer};
         use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         let cluster_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .expect("tokio rt");
+
         cluster_rt.block_on(async {
             let listeners: Vec<std::net::TcpListener> = (0..3)
                 .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
@@ -45102,11 +46873,13 @@ mod tests {
             let sup_peers: Vec<SupervisorPeer> = (0..3)
                 .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
                 .collect();
+
             let mut rts = Vec::new();
             let mut coords = Vec::new();
             let mut sups = Vec::new();
             let mut servers = Vec::new();
             let stride = PRODUCTION_HASH_SLOT_COUNT / 3;
+
             for (i, listener) in listeners.into_iter().enumerate() {
                 let rt = RedDBRuntime::in_memory().expect("open memory");
                 let mut cfg = SupervisorConfig::from_failover_profile(
@@ -45158,6 +46931,7 @@ mod tests {
             for s in &sups {
                 s.start_background_loop(&tokio::runtime::Handle::current());
             }
+
             let create_sql = "CREATE TABLE b118b_items (id INT PRIMARY KEY, grp INT, amount INT)";
             for rt in &rts {
                 let _guard = LocalExecGuard::enter();
@@ -45206,6 +46980,7 @@ mod tests {
                     .write()
                     .insert("b118b_items".into(), (create_sql.into(), "id".into()));
             }
+
             let rts_bg = rts.clone();
             let coords_bg = coords.clone();
             tokio::task::spawn_blocking(move || {
@@ -45300,6 +47075,7 @@ mod tests {
                 }
                 let mirrored_id = local_mirror_id_on_n1.expect("key mirrored on n1");
                 let owned_id = local_owned_id_on_n1.expect("key owned by n1");
+
                 let local_cuts: Vec<_> = coords_bg[0]
                     .catalog
                     .read()
@@ -45389,12 +47165,14 @@ mod tests {
                     assert_eq!(page.result.columns, ["id"]);
                     let ids = page.result.records.iter().map(|r| r.get("id").cloned()).collect::<Vec<_>>();
                     assert_eq!(ids, [16, 15, 14].map(|id| Some(Value::Integer(id))));
+
                     let cnt = coords_bg[0]
                         .execute_with_read_preference(pref, true, || {
                             exec(0, "SELECT COUNT(*) AS c FROM b118b_items")
                         })
                         .expect("mirror scatter count");
                     assert_eq!(cnt.result.records[0].get("c"), Some(&Value::Integer(18)));
+
                     let grp = coords_bg[0]
                         .execute_with_read_preference(pref, true, || {
                             exec(
@@ -45508,6 +47286,7 @@ mod tests {
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
     }
+
     #[test]
     fn b118b_verified_forward_identity_preserves_rls_masking_and_fails_closed_unauth() {
         use crate::auth::{AuthConfig, AuthStore, Role};
@@ -45519,11 +47298,13 @@ mod tests {
             set_current_auth_principal, set_current_tenant,
         };
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         let cluster_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .expect("tokio rt");
+
         cluster_rt.block_on(async {
             let listeners: Vec<std::net::TcpListener> = (0..3)
                 .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
@@ -45540,11 +47321,13 @@ mod tests {
             let sup_peers: Vec<SupervisorPeer> = (0..3)
                 .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
                 .collect();
+
             let mut rts = Vec::new();
             let mut coords = Vec::new();
             let mut sups = Vec::new();
             let mut servers = Vec::new();
             let stride = PRODUCTION_HASH_SLOT_COUNT / 3;
+
             for (i, listener) in listeners.into_iter().enumerate() {
                 let auth_store = Arc::new(AuthStore::new(AuthConfig {
                     enabled: true,
@@ -45595,6 +47378,7 @@ mod tests {
                 coords.push(coord);
                 sups.push(sup);
             }
+
             let create_sql = "CREATE TABLE b118b_secret_orders (id INT PRIMARY KEY, tenant_id TEXT, email TEXT MASKED WITH (FUNCTION = 'email()'), score INT)";
             for rt in &rts {
                 let _guard = LocalExecGuard::enter();
@@ -45651,6 +47435,7 @@ mod tests {
                     (create_sql.into(), "id".into()),
                 );
             }
+
             let rts_bg = rts.clone();
             let coords_bg = coords.clone();
             tokio::task::spawn_blocking(move || {
@@ -45680,6 +47465,7 @@ mod tests {
                 );
                 set_current_tenant("acme".to_string());
                 set_anonymous_request(false);
+
                 let alice_rows = exec(
                     0,
                     "SELECT id, tenant_id, email, score FROM b118b_secret_orders ORDER BY id",
@@ -45763,6 +47549,7 @@ mod tests {
                     admin_point.result.records[0].get("email"),
                     Some(&Value::text(format!("user{remote_acme_id}@acme.example.com")))
                 );
+
                 clear_current_auth_identity();
                 clear_current_tenant();
                 set_anonymous_request(false);
@@ -45839,6 +47626,7 @@ mod tests {
                 {
                     use crate::auth::{policies::Policy, store::PrincipalRef, UserId};
                     use crate::runtime::execution_context::RequestPeerGuard;
+
                     for rt in &rts_bg {
                         let store = rt.auth_store().expect("auth store");
                         store
@@ -46043,6 +47831,7 @@ mod tests {
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
     }
+
     #[test]
     fn b122_topk_budget_fail_closed_controls() {
         let parse_tq = |sql: &str| -> TableQuery {
@@ -46059,6 +47848,7 @@ mod tests {
             scatter_leg_topk_budget(&tq, Some(&plan), tq.limit),
             Some(10)
         );
+
         let mut tq_off =
             parse_tq("SELECT id, score FROM t ORDER BY score DESC, id ASC LIMIT 10 OFFSET 40");
         let plan_off = plan_and_inject_scatter_sort_keys(&mut tq_off, false)
@@ -46076,6 +47866,7 @@ mod tests {
         );
         assert_eq!(scatter_leg_topk_budget(&tq, None, tq.limit), None);
         assert!(parse_multi("SELECT id FROM t ORDER BY id FETCH FIRST 5 ROWS WITH TIES").is_err());
+
         let any = parse_tq("SELECT id FROM t WHERE score > 3 LIMIT 5 OFFSET 7");
         assert_eq!(scatter_leg_topk_budget(&any, None, any.limit), Some(12));
         for bad_sql in [
@@ -46099,9 +47890,11 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn b122_3n_rf3_scatter_topk_pushdown_parity_and_leg_row_cap() {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
         with_scatter_order_cluster(None, |rts, coords| {
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
@@ -46130,6 +47923,7 @@ mod tests {
                         ),
                     );
                 }
+
                 for (coll, id) in [("bench_tbl", "id"), ("bench_docs", "doc_id")] {
                     let cid = CollectionId::new(coll).expect("collection");
                     let pairs = |result: &UnifiedResult| {
@@ -46229,6 +48023,7 @@ mod tests {
             })
         });
     }
+
     #[tokio::test]
     async fn probe_range_cursor_and_fetch_wal_tail_survive_crash_reopen_with_exact_digest() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -46268,12 +48063,14 @@ mod tests {
                 .is_ok());
             (rt, coord)
         };
+
         let (rt, coord) = open_fixture(true);
         let fmt = rt.db().store().format_version();
         let r1 = make_b32_record(fmt, "m_a", 1, 2, 3, 1, 1001);
         let r2 = make_b32_record(fmt, "m_a", 1, 2, 3, 2, 1002);
         let r3 = make_b32_record(fmt, "m_a", 1, 2, 3, 3, 1003);
         let expected_tail_hash = crate::replication::logical::range_position_hash(&r3).to_vec();
+
         let acks = coord.handle_replicate_range_stream_batch(vec![ClusterRangeStreamFrame {
             seq: 1,
             collection: "m_a".into(),
@@ -46291,6 +48088,8 @@ mod tests {
             acks[0]
         );
         assert_eq!(acks[0].range_applied_lsn, 3);
+
+        // Durably persist v2 committed_lsn watermark below applied_lsn.
         let persisted_committed = rt
             .db()
             .store()
@@ -46301,6 +48100,9 @@ mod tests {
             .store()
             .sync_control_metadata()
             .expect("sync range cursor v2");
+
+        // 1. Live cursor probe before crash reports exact durable cursor, region,
+        //    durability_class, and tolerates expected_epoch skew without failing.
         let probe = coord.handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
             collection: "m_a".into(),
             range_id: 1,
@@ -46317,6 +48119,7 @@ mod tests {
         assert_eq!(probe.known_committed_lsn, 2);
         assert_eq!(probe.tail_hash_blake3, expected_tail_hash);
         assert!(probe.gap_free);
+
         let skewed_probe = coord.handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
             collection: "m_a".into(),
             range_id: 1,
@@ -46324,6 +48127,9 @@ mod tests {
         });
         assert!(skewed_probe.ok);
         assert_eq!(skewed_probe.epoch, 3);
+
+        // 2. gap_free drops to false when snapshot install is incomplete or an
+        //    out-of-order pending record is buffered in range_mirror_state.
         coord
             .snapshot_installs
             .begin(None, "m_a", 1, 1)
@@ -46362,6 +48168,9 @@ mod tests {
             .lock()
             .pending
             .remove(&5);
+
+        // 3. FetchRangeWalTail serves exact framed sibling delta from retained
+        //    `from_replica` batches (1..=3], slicing the straddling coalesced batch.
         let tail = coord.handle_fetch_range_wal_tail(ClusterFetchRangeWalTailRequest {
             collection: "m_a".into(),
             range_id: 1,
@@ -46380,6 +48189,8 @@ mod tests {
         let eids: Vec<u64> = decoded.iter().map(|r| r.entity_id).collect();
         assert_eq!(lsns, vec![2, 3]);
         assert_eq!(eids, vec![1002, 1003]);
+
+        // Zero-delta fast path and fail-closed validation checks.
         let noop = coord.handle_fetch_range_wal_tail(ClusterFetchRangeWalTailRequest {
             collection: "m_a".into(),
             range_id: 1,
@@ -46393,6 +48204,7 @@ mod tests {
         assert_eq!(noop.first_lsn, 3);
         assert_eq!(noop.last_lsn, 3);
         assert!(noop.wal.is_empty());
+
         let bad_hash_len = coord.handle_fetch_range_wal_tail(ClusterFetchRangeWalTailRequest {
             collection: "m_a".into(),
             range_id: 1,
@@ -46407,6 +48219,7 @@ mod tests {
             bad_hash_len.error,
             "expected_tail_hash must be 0 or 32 bytes"
         );
+
         let hash_mismatch = coord.handle_fetch_range_wal_tail(ClusterFetchRangeWalTailRequest {
             collection: "m_a".into(),
             range_id: 1,
@@ -46417,6 +48230,7 @@ mod tests {
         });
         assert!(!hash_mismatch.ok);
         assert!(!hash_mismatch.needs_snapshot);
+
         let beyond_tip = coord.handle_fetch_range_wal_tail(ClusterFetchRangeWalTailRequest {
             collection: "m_a".into(),
             range_id: 1,
@@ -46427,8 +48241,13 @@ mod tests {
         });
         assert!(!beyond_tip.ok);
         assert!(beyond_tip.needs_snapshot);
+
+        // 4. Simulate crash + persistent reopen: durable cursor survives with
+        //    identical digest and committed_lsn, while lost in-memory RecoveryWal
+        //    fails closed with `needs_snapshot = true`.
         drop(coord);
         drop(rt);
+
         let (_rt2, coord2) = open_fixture(false);
         let reopened_probe = coord2.handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
             collection: "m_a".into(),
@@ -46450,6 +48269,7 @@ mod tests {
         assert_eq!(reopened_probe.known_committed_lsn, 2);
         assert_eq!(reopened_probe.tail_hash_blake3, expected_tail_hash);
         assert!(reopened_probe.gap_free);
+
         let post_crash_tail = coord2.handle_fetch_range_wal_tail(ClusterFetchRangeWalTailRequest {
             collection: "m_a".into(),
             range_id: 1,
@@ -46461,6 +48281,7 @@ mod tests {
         assert!(!post_crash_tail.ok);
         assert!(post_crash_tail.needs_snapshot);
     }
+
     #[test]
     fn probe_durability_classes_validation_and_topology_proto_additive_fields() {
         let make_coord = |rt: RedDBRuntime, region_spec: &str| {
@@ -46486,6 +48307,8 @@ mod tests {
             assert!(coord.runtime.set(rt).is_ok());
             coord
         };
+
+        // In-memory runtime reports `in_memory` and rejects empty collection / zero range_id.
         let mem_rt = RedDBRuntime::in_memory().expect("in_memory runtime");
         let mem_coord = make_coord(mem_rt, "n2=region=us-east-1:zone=az-1");
         assert!(
@@ -46514,6 +48337,8 @@ mod tests {
         assert!(mem_probe.ok);
         assert_eq!(mem_probe.durability_class, "in_memory");
         assert_eq!(mem_probe.region, "us-east-1");
+
+        // Persistent Async runtime reports `async_wal`.
         let dir = tempfile::tempdir().expect("tempdir");
         let async_opts = crate::api::RedDBOptions::persistent(dir.path().join("async.rdb"))
             .with_durability_mode(crate::api::DurabilityMode::Async);
@@ -46527,6 +48352,9 @@ mod tests {
         assert!(async_probe.ok);
         assert_eq!(async_probe.durability_class, "async_wal");
         assert_eq!(async_probe.region, "ap-south-1");
+
+        // Topology proto populates peer `region_id`, range explicit bounds + flags +
+        // `logical_partition_id`, and watermark `indexed_lsn`.
         let explicit = RangeBounds::new(
             RangeBound::key(b"a".to_vec()),
             RangeBound::key(b"m".to_vec()),
@@ -46559,6 +48387,7 @@ mod tests {
                 .expect("apply bounded range");
             catalog.apply_update(open_range).expect("apply open range");
         }
+
         let topo = mem_coord.build_topology_reply("");
         let peer = topo
             .peers
@@ -46566,6 +48395,7 @@ mod tests {
             .find(|p| p.node_id == "n2")
             .expect("peer n2 present");
         assert_eq!(peer.region_id, "us-east-1");
+
         let orders_range = topo
             .ranges
             .iter()
@@ -46576,6 +48406,7 @@ mod tests {
         assert_eq!(orders_range.lower_bound, b"a".to_vec());
         assert_eq!(orders_range.upper_bound, b"m".to_vec());
         assert_eq!(orders_range.logical_partition_id, "eu:p0");
+
         let events_range = topo
             .ranges
             .iter()
@@ -46586,8 +48417,423 @@ mod tests {
         assert!(events_range.lower_bound.is_empty());
         assert!(events_range.upper_bound.is_empty());
         assert!(events_range.logical_partition_id.is_empty());
+
         let watermarks = mem_coord.local_range_watermarks_proto();
         assert!(!watermarks.is_empty());
         assert!(watermarks.iter().all(|wm| wm.indexed_lsn == 0));
+    }
+
+    #[test]
+    fn coordinator_syncs_passive_rtt_and_builds_dry_run_placement_advice() {
+        let rt = RedDBRuntime::in_memory().expect("invariant: in-memory runtime initializes");
+        let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+            "us-1",
+            "http://127.0.0.1:19981",
+            vec![
+                crate::replication::supervisor::SupervisorPeer::data(
+                    "us-1",
+                    "http://127.0.0.1:19981",
+                ),
+                crate::replication::supervisor::SupervisorPeer::data(
+                    "eu-1",
+                    "http://127.0.0.1:19982",
+                ),
+            ],
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+        let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let domains = crate::cluster::failure_domain::FailureDomainMap::parse_cluster_env(
+            "us-1=region=us-east:host=h1;eu-1=region=eu-west:host=h2",
+        )
+        .expect("invariant: test failure domains parse");
+        let peers = vec![
+            ClusterPeerInfo::data("us-1", "127.0.0.1:19981", "127.0.0.1:18981", ""),
+            ClusterPeerInfo::data("eu-1", "127.0.0.1:19982", "127.0.0.1:18982", ""),
+        ];
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new(
+                "test-placement-advice",
+                "us-1",
+                "127.0.0.1:19981",
+                "127.0.0.1:18981",
+                "",
+                peers,
+            )
+            .with_failure_domains(domains),
+            Arc::clone(&sup),
+        );
+        assert!(coord.runtime.set(rt).is_ok());
+
+        let orders = CollectionId::new("orders").expect("invariant: valid collection id");
+        let range = RangeOwnership::establish(
+            orders.clone(),
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            RangeBounds::full(),
+            node_identity_for_id("us-1"),
+            [node_identity_for_id("eu-1")],
+            PlacementMetadata::with_replication_factor(2),
+        );
+        let before_version = range.version().value();
+        coord
+            .catalog
+            .write()
+            .apply_update(range)
+            .expect("invariant: install test range");
+
+        // Verify origin_region propagates onto ClusterForwardRequest (tag 24).
+        let snap = coord.capture_forwarded_identity_snapshot();
+        let mut fwd = ClusterForwardRequest::default();
+        snap.apply_to(&mut fwd);
+        assert_eq!(fwd.origin_region, "us-east");
+        {
+            let _guard = ForwardedOriginRegionGuard::enter(Some("eu-west".to_owned()));
+            let nested = coord.capture_forwarded_identity_snapshot();
+            let mut nested_req = ClusterForwardRequest::default();
+            nested.apply_to(&mut nested_req);
+            assert_eq!(nested_req.origin_region, "eu-west");
+        }
+
+        // Feed passive RTT via SupervisorNode (zero extra probe RPCs) and multi-window demand.
+        let base_ms = now_epoch_ms();
+        let t0 = base_ms;
+        let t1 = base_ms.saturating_add(60_000);
+        let t2 = base_ms.saturating_add(120_000);
+        let eval_ms = base_ms.saturating_add(180_000);
+        sup.record_peer_rtt_ms("eu-1", 90.0);
+        coord.sync_passive_rtt_from_supervisor(t0);
+        // Repeat sync with unchanged supervisor sample must be idempotent.
+        coord.sync_passive_rtt_from_supervisor(t0);
+        for ts in [t0, t1, t2] {
+            coord
+                .placement_telemetry()
+                .record_range_write("orders", 1, "eu-west", 600, ts);
+            coord
+                .placement_telemetry()
+                .record_range_fresh_read("orders", 1, "eu-west", 300, ts);
+            coord
+                .placement_telemetry()
+                .record_range_write("orders", 1, "us-east", 50, ts);
+        }
+
+        let advice = coord.build_placement_advice_json(Some("orders"), eval_ms);
+        let advice_repeat = coord.build_placement_advice_json(Some("orders"), eval_ms);
+        assert_eq!(advice.to_string(), advice_repeat.to_string());
+        assert_eq!(
+            advice.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            advice.get("mode").and_then(serde_json::Value::as_str),
+            Some("dry_run")
+        );
+        assert_eq!(
+            advice
+                .get("auto_apply")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            advice
+                .get("auto_apply_enabled")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            advice
+                .get("constraints_honored")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            advice
+                .get("rtt_matrix")
+                .and_then(|m| m.get("mode"))
+                .and_then(serde_json::Value::as_str),
+            Some("passive_only")
+        );
+        let recs = advice
+            .get("recommendations")
+            .and_then(serde_json::Value::as_array)
+            .expect("invariant: advice includes recommendations");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            recs[0]
+                .get("recommended_owner_region")
+                .and_then(serde_json::Value::as_str),
+            Some("eu-west")
+        );
+        assert_eq!(
+            recs[0]
+                .get("recommended_owner_id")
+                .and_then(serde_json::Value::as_str),
+            Some("eu-1")
+        );
+
+        // Dry-run advice must never mutate live catalog ownership or version.
+        let after = coord
+            .catalog_snapshot()
+            .range(&orders, RangeId::new(1))
+            .cloned()
+            .expect("invariant: range still present");
+        assert_eq!(after.owner(), &node_identity_for_id("us-1"));
+        assert_eq!(after.version().value(), before_version);
+    }
+
+    #[tokio::test]
+    async fn restarted_replica_promoted_to_owner_clears_restart_fence_and_preserves_durable_install_fence(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("n2.rdb");
+        let peers = vec![
+            ClusterPeerInfo::data("n1", "http://127.0.0.1:19981", "", ""),
+            ClusterPeerInfo::data("n2", "http://127.0.0.1:19982", "", ""),
+            ClusterPeerInfo::data("n3", "http://127.0.0.1:19983", "", ""),
+        ];
+        let sup_peers: Vec<_> = peers
+            .iter()
+            .map(ClusterPeerInfo::to_supervisor_peer)
+            .collect();
+
+        let make_wire = |collection: &str, range_id: u64, owner: &str, replicas: &[&str], epoch| {
+            WireRangeOwnership {
+                collection: collection.to_owned(),
+                range_id,
+                shard_key_mode: "hash".to_owned(),
+                slot_start: 0,
+                slot_end: PRODUCTION_HASH_SLOT_COUNT,
+                owner_id: owner.to_owned(),
+                hot_mirror_replicas: replicas.iter().map(|s| (*s).to_owned()).collect(),
+                replication_factor: 3,
+                ownership_epoch: epoch,
+                catalog_version: epoch,
+            }
+        };
+
+        // Seed control log on n2 with committed EstablishCollection entries (indices 1..=3)
+        // where n2 is Replica for `orders/1`, `ledger/2`, and `metrics/3`, PLUS an uncommitted
+        // FailoverRanges entry (index 4, commit_index still 3) promoting `orders/1` & `ledger/2`.
+        // `metrics/3` is NOT promoted before restart — it tests Case B where the leader persisted
+        // a FailoverRanges entry and replicates+commits it to n2 after restart.
+        // Write a durable on-disk incomplete install ONLY for `ledger/2`.
+        let orders_init = make_wire("orders", 1, "n1", &["n2", "n3"], 1);
+        let ledger_init = make_wire("ledger", 2, "n1", &["n2", "n3"], 1);
+        let metrics_init = make_wire("metrics", 3, "n1", &["n2", "n3"], 1);
+        let orders_failover = make_wire("orders", 1, "n2", &["n3"], 2);
+        let ledger_failover = make_wire("ledger", 2, "n2", &["n3"], 2);
+        let metrics_failover = make_wire("metrics", 3, "n2", &["n3"], 2);
+        let cp_kind = u32::from(DurableControlPlaneKind::OwnershipTransition.as_u8());
+        {
+            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&db_path))
+                .expect("seed runtime");
+            let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                "n2",
+                "http://127.0.0.1:19982",
+                sup_peers.clone(),
+                crate::replication::FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+            let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+            let establish_orders = ClusterCatalogEvent::EstablishCollection {
+                collection: "orders".into(),
+                shard_column: "id".into(),
+                shard_key_mode: "hash".into(),
+                time_bucket_ns: None,
+                ranges: vec![orders_init],
+            };
+            let establish_ledger = ClusterCatalogEvent::EstablishCollection {
+                collection: "ledger".into(),
+                shard_column: "id".into(),
+                shard_key_mode: "hash".into(),
+                time_bucket_ns: None,
+                ranges: vec![ledger_init],
+            };
+            let establish_metrics = ClusterCatalogEvent::EstablishCollection {
+                collection: "metrics".into(),
+                shard_column: "id".into(),
+                shard_key_mode: "hash".into(),
+                time_bucket_ns: None,
+                ranges: vec![metrics_init],
+            };
+            let failover_evt = ClusterCatalogEvent::FailoverRanges {
+                ranges: vec![orders_failover, ledger_failover],
+            };
+            let hb_reply =
+                sup.handle_heartbeat(reddb_grpc_proto::supervisor::SupervisorHeartbeatRequest {
+                    leader_id: "n1".into(),
+                    leader_addr: "http://127.0.0.1:19981".into(),
+                    term: 1,
+                    control_plane_commit_index: 3,
+                    control_plane_entries: vec![
+                        reddb_grpc_proto::supervisor::SupervisorControlPlaneEntry {
+                            index: 1,
+                            term: 1,
+                            kind: cp_kind,
+                            payload: serde_json::to_vec(&establish_orders)
+                                .expect("serialize establish orders"),
+                        },
+                        reddb_grpc_proto::supervisor::SupervisorControlPlaneEntry {
+                            index: 2,
+                            term: 1,
+                            kind: cp_kind,
+                            payload: serde_json::to_vec(&establish_ledger)
+                                .expect("serialize establish ledger"),
+                        },
+                        reddb_grpc_proto::supervisor::SupervisorControlPlaneEntry {
+                            index: 3,
+                            term: 1,
+                            kind: cp_kind,
+                            payload: serde_json::to_vec(&establish_metrics)
+                                .expect("serialize establish metrics"),
+                        },
+                        reddb_grpc_proto::supervisor::SupervisorControlPlaneEntry {
+                            index: 4,
+                            term: 1,
+                            kind: cp_kind,
+                            payload: serde_json::to_vec(&failover_evt).expect("serialize failover"),
+                        },
+                    ],
+                    ..Default::default()
+                });
+            assert!(hb_reply.accepted, "seed heartbeat must be accepted");
+
+            let seed_coord = LiveClusterCoordinator::new(
+                ClusterConfig::new(
+                    "test-restart-fence",
+                    "n2",
+                    "http://127.0.0.1:19982",
+                    "",
+                    "",
+                    peers.clone(),
+                ),
+                Arc::clone(&sup),
+            );
+            seed_coord
+                .snapshot_installs
+                .begin(
+                    Some(db_path.as_path()),
+                    "ledger",
+                    2,
+                    PRODUCTION_HASH_SLOT_COUNT,
+                )
+                .expect("persist durable install fence for ledger/2");
+            let _ = rt.graceful_shutdown(false);
+        }
+
+        // Reopen runtime and attach coordinator: `orders/1` and `metrics/3` get in-memory-only
+        // restart fences with `resume_epoch = Some(1)`, whereas `ledger/2` reloads its durable
+        // on-disk incomplete install fence (`resume_epoch = None`).
+        let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&db_path))
+            .expect("reopen runtime");
+        let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+            "n2",
+            "http://127.0.0.1:19982",
+            sup_peers,
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+        let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new(
+                "test-restart-fence",
+                "n2",
+                "http://127.0.0.1:19982",
+                "",
+                "",
+                peers,
+            ),
+            Arc::clone(&sup),
+        );
+        coord
+            .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+            .expect("attach restarted runtime");
+
+        assert!(
+            coord.range_install_incomplete("orders", 1),
+            "restarted Replica orders/1 must carry in-memory restart fence before failover"
+        );
+        assert!(
+            coord.range_install_incomplete("metrics", 3),
+            "restarted Replica metrics/3 must carry in-memory restart fence before failover"
+        );
+        assert!(
+            coord.range_install_incomplete("ledger", 2),
+            "restarted Replica ledger/2 must carry durable incomplete install fence"
+        );
+
+        // Commit index 4 (Case A: pre-restart uncommitted entry on follower disk) AND append+commit
+        // index 5 (Case B: leader-only pre-restart entry replicated after follower reboot).
+        let (commit_before, entries) = sup
+            .control_log_entries()
+            .expect("read persisted control log");
+        assert_eq!(commit_before, 3);
+        assert_eq!(entries.len(), 4);
+        let mut proto_entries: Vec<_> = entries
+            .into_iter()
+            .map(
+                |e| reddb_grpc_proto::supervisor::SupervisorControlPlaneEntry {
+                    index: e.index,
+                    term: e.term,
+                    kind: u32::from(e.kind.as_u8()),
+                    payload: e.payload,
+                },
+            )
+            .collect();
+        let metrics_failover_evt = ClusterCatalogEvent::FailoverRanges {
+            ranges: vec![metrics_failover],
+        };
+        proto_entries.push(reddb_grpc_proto::supervisor::SupervisorControlPlaneEntry {
+            index: 5,
+            term: 2,
+            kind: cp_kind,
+            payload: serde_json::to_vec(&metrics_failover_evt).expect("serialize metrics failover"),
+        });
+        let commit_reply =
+            sup.handle_heartbeat(reddb_grpc_proto::supervisor::SupervisorHeartbeatRequest {
+                leader_id: "n3".into(),
+                leader_addr: "http://127.0.0.1:19983".into(),
+                term: 2,
+                control_plane_commit_index: 5,
+                control_plane_entries: proto_entries,
+                ..Default::default()
+            });
+        assert!(
+            commit_reply.accepted,
+            "post-restart commit heartbeat must be accepted"
+        );
+        coord.sync_from_supervisor_log();
+
+        assert!(
+            !coord.range_install_incomplete("orders", 1),
+            "Case A: promoting restarted clean Replica orders/1 to Owner must clear its restart fence"
+        );
+        assert!(
+            !coord.range_install_incomplete("metrics", 3),
+            "Case B: promoting restarted clean Replica metrics/3 via post-restart Raft commit must clear its restart fence"
+        );
+        assert!(
+            coord
+                .range_mirrors
+                .lock()
+                .get(&("orders".to_owned(), 1))
+                .is_none(),
+            "promoted Owner orders/1 should drop its stale mirror state"
+        );
+        assert!(
+            coord
+                .range_mirrors
+                .lock()
+                .get(&("metrics".to_owned(), 3))
+                .is_none(),
+            "promoted Owner metrics/3 should drop its stale mirror state"
+        );
+        assert!(
+            coord.range_install_incomplete("ledger", 2),
+            "durable on-disk incomplete install fence must NOT be cleared on failover promotion"
+        );
+        sup.stop();
+        rt.detach_cluster_coordinator();
+        let _ = rt.graceful_shutdown(false);
     }
 }

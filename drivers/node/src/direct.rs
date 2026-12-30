@@ -66,6 +66,7 @@ pub(crate) fn analyze_sql(sql: &str) -> SqlFlags {
     let (keyword_buf, keyword_len) = leading_sql_keyword(sql);
     let keyword = &keyword_buf[..keyword_len];
     let (uses_user_placeholders, has_multi_statement, has_star) = scan_sql_tokens(sql);
+
     let leading_session_scoped = matches!(
         keyword,
         b"BEGIN"
@@ -80,6 +81,7 @@ pub(crate) fn analyze_sql(sql: &str) -> SqlFlags {
             | b"USE"
             | b"RESET"
     );
+
     SqlFlags {
         uses_user_placeholders,
         session_scoped: leading_session_scoped || has_multi_statement,
@@ -113,6 +115,7 @@ fn leading_sql_keyword(sql: &str) -> ([u8; 16], usize) {
         }
         break;
     }
+
     let mut buffer = [0u8; 16];
     let mut count = 0;
     while index < bytes.len() && (bytes[index].is_ascii_alphabetic() || bytes[index] == b'_') {
@@ -132,6 +135,7 @@ fn scan_sql_tokens(sql: &str) -> (bool, bool, bool) {
     let mut seen_semicolon = false;
     let mut has_multi_statement = false;
     let mut has_star = false;
+
     while index < bytes.len() {
         let byte = bytes[index];
         if byte.is_ascii_whitespace() {
@@ -153,9 +157,11 @@ fn scan_sql_tokens(sql: &str) -> (bool, bool, bool) {
             index = (index + 2).min(bytes.len());
             continue;
         }
+
         if seen_semicolon && byte != b';' {
             has_multi_statement = true;
         }
+
         match byte {
             b'\'' => {
                 index += 1;
@@ -206,6 +212,7 @@ fn scan_sql_tokens(sql: &str) -> (bool, bool, bool) {
             }
         }
     }
+
     (has_placeholder, has_multi_statement, has_star)
 }
 
@@ -313,6 +320,7 @@ impl CachedPlanEntry {
             || matches!(self.fast_select, FastSelectSlot::Unresolved)
             || matches!(self.fast_insert, FastInsertSlot::Unresolved)
     }
+
     pub(crate) fn fast_select_token(&self) -> Option<&(dyn Any + Send + Sync)> {
         match &self.fast_select {
             FastSelectSlot::Compiled { epoch, token } if *epoch == self.ddl_epoch => {
@@ -321,6 +329,7 @@ impl CachedPlanEntry {
             _ => None,
         }
     }
+
     pub(crate) fn fast_insert_token(&self) -> Option<&(dyn Any + Send + Sync)> {
         match &self.fast_insert {
             FastInsertSlot::Compiled { epoch, token } if *epoch == self.ddl_epoch => {
@@ -343,9 +352,11 @@ impl PlanCache {
             access_tick: AtomicU64::new(1),
         }
     }
+
     pub(crate) fn get_or_resolve(&self, runtime: &RedDBRuntime, sql: &str) -> Arc<CachedPlanEntry> {
         let current_epoch = runtime.ddl_epoch();
         let tick = self.access_tick.fetch_add(1, Ordering::Relaxed);
+
         if let Ok(guard) = self.entries.read() {
             if let Some(entry) = guard.get(sql) {
                 if !entry.needs_refresh(current_epoch) {
@@ -354,6 +365,7 @@ impl PlanCache {
                 }
             }
         }
+
         let flags = analyze_sql(sql);
         let fast_select = resolve_fast_select_slot(runtime, sql, flags, current_epoch);
         let fast_insert = resolve_fast_insert_slot(runtime, sql, flags, current_epoch);
@@ -372,8 +384,10 @@ impl PlanCache {
                 guard.insert(Arc::from(sql), Arc::clone(&entry));
             }
         }
+
         entry
     }
+
     pub(crate) fn clear(&self) {
         if let Ok(mut guard) = self.entries.write() {
             guard.clear();
@@ -413,6 +427,7 @@ impl PreparedTable {
             next_id: AtomicU32::new(1),
         }
     }
+
     pub(crate) fn prepare(
         &self,
         runtime: &RedDBRuntime,
@@ -421,11 +436,13 @@ impl PreparedTable {
     ) -> Result<u32> {
         let flags = analyze_sql(sql);
         let prepared = registry.prepare(runtime, sql).map_err(map_runtime_error)?;
+
         let ddl_epoch = registry
             .ddl_epoch(prepared.id)
             .unwrap_or_else(|| runtime.ddl_epoch());
         let fast_select = resolve_fast_select_slot(runtime, sql, flags, ddl_epoch);
         let fast_insert = resolve_fast_insert_slot(runtime, sql, flags, ddl_epoch);
+
         let stmt_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let handle = Arc::new(PreparedHandle {
             sql: sql.to_string(),
@@ -436,6 +453,7 @@ impl PreparedTable {
             fast_select,
             fast_insert,
         });
+
         let mut guard = self
             .handles
             .write()
@@ -443,6 +461,7 @@ impl PreparedTable {
         guard.insert(stmt_id, handle);
         Ok(stmt_id)
     }
+
     pub(crate) fn get_fresh(
         &self,
         runtime: &RedDBRuntime,
@@ -462,12 +481,14 @@ impl PreparedTable {
                 )
             })?
         };
+
         let needs_reprepare = existing.ddl_epoch != current_epoch;
         let needs_fast_resolve = matches!(existing.fast_select, FastSelectSlot::Unresolved)
             || matches!(existing.fast_insert, FastInsertSlot::Unresolved);
         if !needs_reprepare && !needs_fast_resolve {
             return Ok(existing);
         }
+
         let (new_prepared_id, new_param_count, new_epoch) = if needs_reprepare {
             let prepared = registry
                 .prepare(runtime, &existing.sql)
@@ -483,10 +504,12 @@ impl PreparedTable {
                 existing.ddl_epoch,
             )
         };
+
         let fast_select =
             resolve_fast_select_slot(runtime, &existing.sql, existing.flags, new_epoch);
         let fast_insert =
             resolve_fast_insert_slot(runtime, &existing.sql, existing.flags, new_epoch);
+
         let updated = Arc::new(PreparedHandle {
             sql: existing.sql.clone(),
             flags: existing.flags,
@@ -496,6 +519,7 @@ impl PreparedTable {
             fast_select,
             fast_insert,
         });
+
         let mut guard = self
             .handles
             .write()
@@ -517,6 +541,7 @@ impl PreparedTable {
             ))
         }
     }
+
     pub(crate) fn release(&self, registry: &PreparedRegistry, stmt_id: u32) -> Result<bool> {
         let mut guard = self
             .handles
@@ -530,6 +555,7 @@ impl PreparedTable {
             None => Ok(false),
         }
     }
+
     pub(crate) fn clear(&self, registry: &PreparedRegistry) {
         if let Ok(mut guard) = self.handles.write() {
             for (_, handle) in guard.drain() {
@@ -663,14 +689,17 @@ pub(crate) fn decode_js_params(
     if !is_array {
         return Err(reddb_error("INVALID_PARAMS", "'params' must be an array"));
     }
+
     let mut count: u32 = 0;
     check_status!(unsafe { sys::napi_get_array_length(env, raw, &mut count) })?;
     if count == 0 {
         return Ok(Vec::new());
     }
+
     let count_usize = usize::try_from(count).expect("invariant: u32 fits in usize");
     let mut out = Vec::with_capacity(count_usize);
     let mut object_proto_cache: Option<sys::napi_value> = None;
+
     for index in 0..count {
         let mut elem = ptr::null_mut();
         check_status!(unsafe { sys::napi_get_element(env, raw, index, &mut elem) })?;
@@ -689,14 +718,7 @@ fn decode_single_param(
         ValueType::Boolean => Ok(Value::Boolean(napi_get_bool(env, val)?)),
         ValueType::Number => Ok(decode_js_number(napi_get_f64(env, val)?)),
         ValueType::BigInt => decode_js_bigint(env, val),
-        ValueType::String => {
-            let text = napi_get_string(env, val)?;
-            if let Some(uuid_bytes) = try_parse_uuid_str(&text) {
-                Ok(Value::Uuid(uuid_bytes))
-            } else {
-                Ok(Value::text(text))
-            }
-        }
+        ValueType::String => Ok(Value::text(napi_get_string(env, val)?)),
         ValueType::Object => decode_js_object_param(env, val, object_proto_cache),
         other => Err(reddb_error(
             "UNSUPPORTED_PARAM",
@@ -730,6 +752,7 @@ fn decode_js_bigint(env: sys::napi_env, val: sys::napi_value) -> Result<Value> {
     if lossless {
         return Ok(Value::Integer(signed_val));
     }
+
     let mut unsigned_val: u64 = 0;
     check_status!(unsafe {
         sys::napi_get_value_bigint_uint64(env, val, &mut unsigned_val, &mut lossless)
@@ -737,6 +760,7 @@ fn decode_js_bigint(env: sys::napi_env, val: sys::napi_value) -> Result<Value> {
     if lossless {
         return Ok(Value::UnsignedInteger(unsigned_val));
     }
+
     Err(reddb_error(
         "UNSUPPORTED_PARAM",
         "integer value is outside i64/u64 range",
@@ -785,6 +809,7 @@ fn decode_js_object_param(
             "cannot encode query parameter of type object",
         ));
     }
+
     let json_obj = js_plain_object_to_json(env, val, object_proto_cache, 0)?;
     let param = ParamValue::decode_json(&json_obj)
         .map_err(|message| reddb_error("INVALID_PARAMS", message))?;
@@ -797,6 +822,7 @@ fn decode_typedarray_param(env: sys::napi_env, val: sys::napi_value) -> Result<V
     let mut data = ptr::null_mut();
     let mut arraybuffer = ptr::null_mut();
     let mut byte_offset: usize = 0;
+
     check_status!(unsafe {
         sys::napi_get_typedarray_info(
             env,
@@ -808,6 +834,7 @@ fn decode_typedarray_param(env: sys::napi_env, val: sys::napi_value) -> Result<V
             &mut byte_offset,
         )
     })?;
+
     match array_type {
         sys::TypedarrayType::uint8_array | sys::TypedarrayType::uint8_clamped_array => {
             if length == 0 {
@@ -907,6 +934,7 @@ fn is_plain_js_object(
             proto
         }
     };
+
     let mut val_proto = ptr::null_mut();
     check_status!(unsafe { sys::napi_get_prototype(env, val, &mut val_proto) })?;
     let mut equal = false;
@@ -926,6 +954,7 @@ fn js_value_to_json(
             format!("JSON parameter exceeds maximum nesting depth of {JSON_BRIDGE_MAX_DEPTH}"),
         ));
     }
+
     match napi_typeof(env, val)? {
         ValueType::Undefined | ValueType::Null => Ok(JsonValue::Null),
         ValueType::Boolean => Ok(JsonValue::Bool(napi_get_bool(env, val)?)),
@@ -987,6 +1016,7 @@ fn js_plain_object_to_json(
             format!("JSON parameter exceeds maximum nesting depth of {JSON_BRIDGE_MAX_DEPTH}"),
         ));
     }
+
     let mut keys_array = ptr::null_mut();
     check_status!(unsafe {
         sys::napi_get_all_property_names(
@@ -998,8 +1028,10 @@ fn js_plain_object_to_json(
             &mut keys_array,
         )
     })?;
+
     let mut key_count: u32 = 0;
     check_status!(unsafe { sys::napi_get_array_length(env, keys_array, &mut key_count) })?;
+
     let mut map = JsonMap::new();
     for index in 0..key_count {
         let mut js_key = ptr::null_mut();
@@ -1011,6 +1043,7 @@ fn js_plain_object_to_json(
                 "superseded exact-number envelope",
             ));
         }
+
         let mut prop_val = ptr::null_mut();
         check_status!(unsafe { sys::napi_get_property(env, obj, js_key, &mut prop_val) })?;
         let prop_type = napi_typeof(env, prop_val)?;
@@ -1023,6 +1056,7 @@ fn js_plain_object_to_json(
         let converted = js_value_to_json(env, prop_val, object_proto_cache, depth + 1)?;
         map.insert(key_str, converted);
     }
+
     Ok(JsonValue::Object(map))
 }
 
@@ -1030,43 +1064,6 @@ fn single_key_json(key: &str, value: JsonValue) -> JsonValue {
     let mut map = JsonMap::new();
     map.insert(key.to_string(), value);
     JsonValue::Object(map)
-}
-
-fn try_parse_uuid_str(text: &str) -> Option<[u8; 16]> {
-    let bytes = text.as_bytes();
-    if bytes.len() != 36
-        || bytes[8] != b'-'
-        || bytes[13] != b'-'
-        || bytes[18] != b'-'
-        || bytes[23] != b'-'
-    {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    let mut out_idx = 0;
-    let mut src_idx = 0;
-    while src_idx < 36 {
-        if src_idx == 8 || src_idx == 13 || src_idx == 18 || src_idx == 23 {
-            src_idx += 1;
-            continue;
-        }
-        let hi = hex_nibble(bytes[src_idx])?;
-        let lo = hex_nibble(bytes[src_idx + 1])?;
-        out[out_idx] = (hi << 4) | lo;
-        out_idx += 1;
-        src_idx += 2;
-    }
-    Some(out)
-}
-
-#[inline]
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 pub(crate) fn outcome_to_napi<'env>(
@@ -1107,8 +1104,10 @@ fn build_fast_select_result(
     }
     let mut col_order: Vec<usize> = (0..columns.len()).collect();
     col_order.sort_by(|&a, &b| columns[a].as_ref().cmp(columns[b].as_ref()));
+
     let js_col_keys = create_hoisted_keys(env, col_order.iter().map(|&idx| columns[idx].as_ref()))?;
     let columns_array = create_array_from_values(env, &js_col_keys)?;
+
     let rows_array = create_array(env, rows.len())?;
     for (row_idx, row_values) in rows.iter().enumerate() {
         let row_obj = create_object(env)?;
@@ -1119,6 +1118,7 @@ fn build_fast_select_result(
         }
         set_element(env, rows_array, row_idx, row_obj)?;
     }
+
     build_result_envelope(env, "select", 0, columns_array, rows_array)
 }
 
@@ -1133,13 +1133,16 @@ fn build_runtime_query_result(
     if let Some(first_schema) = uniform_columnar_schema(records) {
         let mut col_order: Vec<usize> = (0..first_schema.len()).collect();
         col_order.sort_by(|&a, &b| first_schema[a].as_ref().cmp(first_schema[b].as_ref()));
+
         let has_duplicate_col = col_order
             .windows(2)
             .any(|pair| first_schema[pair[0]].as_ref() == first_schema[pair[1]].as_ref());
+
         if !has_duplicate_col {
             let js_col_keys =
                 create_hoisted_keys(env, col_order.iter().map(|&idx| first_schema[idx].as_ref()))?;
             let columns_array = create_array_from_values(env, &js_col_keys)?;
+
             let rows_array = create_array(env, records.len())?;
             for (row_idx, record) in records.iter().enumerate() {
                 let row_obj = create_object(env)?;
@@ -1150,6 +1153,7 @@ fn build_runtime_query_result(
                 }
                 set_element(env, rows_array, row_idx, row_obj)?;
             }
+
             return build_result_envelope(
                 env,
                 result.statement_type,
@@ -1167,12 +1171,14 @@ fn build_runtime_query_result(
         set_element(env, columns_array, idx, js_key)?;
         key_map.insert(name.as_str(), js_key);
     }
+
     let rows_array = create_array(env, records.len())?;
     let mut fields: Vec<(&str, &Value)> = Vec::new();
     for (row_idx, record) in records.iter().enumerate() {
         fields.clear();
         fields.extend(record.iter_fields().map(|(k, v)| (k.as_ref(), v)));
         fields.sort_by(|a, b| a.0.cmp(b.0));
+
         let row_obj = create_object(env)?;
         for &(key, value) in &fields {
             let js_key = match key_map.get(key) {
@@ -1184,6 +1190,7 @@ fn build_runtime_query_result(
         }
         set_element(env, rows_array, row_idx, row_obj)?;
     }
+
     build_result_envelope(
         env,
         result.statement_type,
@@ -1222,6 +1229,7 @@ fn build_result_envelope(
     let js_statement = create_string(env, statement)?;
     #[allow(clippy::cast_precision_loss)]
     let js_affected = create_f64(env, affected_rows as f64)?;
+
     set_c_named_property(env, envelope, KEY_STATEMENT, js_statement)?;
     set_c_named_property(env, envelope, KEY_AFFECTED, js_affected)?;
     set_c_named_property(env, envelope, KEY_COLUMNS, columns)?;
@@ -1317,6 +1325,7 @@ fn json_value_to_napi(
             format!("JSON result exceeds maximum nesting depth of {JSON_BRIDGE_MAX_DEPTH}"),
         ));
     }
+
     match value {
         JsonValue::Null => create_null(env),
         JsonValue::Bool(b) => create_bool(env, *b),

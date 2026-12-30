@@ -154,6 +154,7 @@ const FINDS_NOTHING: &[&str] = &[
     "JSON_EXTRACT_TEXT('{}', '$.a')",
     "JSON_EXTRACT_PATH_TEXT('{}', 'a')",
     "JSONB_EXTRACT_PATH_TEXT('{}', 'a')",
+    "JSON_REMOVE('{}', '$')",
     "JSON_SET('[]', '$[4294967296]', n)",
     "JSON_TYPE('{}', '$.a')",
     "KV('red.config', 'none')",

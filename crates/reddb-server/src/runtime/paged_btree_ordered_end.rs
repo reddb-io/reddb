@@ -35,6 +35,9 @@ pub(in crate::runtime) struct OrderedEnd {
     revision: u64,
     budget: PostingBudget,
     range: Range,
+    prefix: Vec<u8>,
+    prefix_columns: usize,
+    prefix_families: Vec<ScopedFamily>,
     ascending: bool,
     pub(in crate::runtime) start_at_limit: bool,
     pub(in crate::runtime) unmatched_max: usize,
@@ -183,21 +186,46 @@ impl OrderedEnd {
             return Ok(Walk::Refused);
         }
         let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
+        let prefix_len = self.prefix.len();
+        if prefix_len > 0 && RuntimeBtreeIndex::has_unfiled_row(&published, &mut posting)? {
+            return Ok(Walk::Refused);
+        }
+        let mut prefix_first = Vec::with_capacity(prefix_len + 1);
+        prefix_first.extend_from_slice(&self.prefix);
+        prefix_first.push(FIRST_VALUE[0]);
+        let prefix_upper_owned = (prefix_len > 0)
+            .then(|| successor(self.prefix.clone()))
+            .flatten();
+        let prefix_upper: Bound<&[u8]> = prefix_upper_owned
+            .as_deref()
+            .map(Excluded)
+            .unwrap_or(Unbounded);
+        let null_lower: Bound<&[u8]> = if prefix_len == 0 {
+            Unbounded
+        } else {
+            Included(self.prefix.as_slice())
+        };
+
         let mut family = published
-            .ordered_range(Included(FIRST_VALUE), Unbounded)?
+            .ordered_range(Included(prefix_first.as_slice()), prefix_upper)?
             .next_posting(&mut posting)?
-            .map(|_| posting[0]);
+            .and_then(|(length, _)| posting.get(..length)?.get(prefix_len).copied());
         if family.is_some_and(|family| !SORTED_FAMILIES.contains(&family)) {
             return Ok(Walk::Refused);
         }
         if let Some(family) = family {
-            let mut others = published.ordered_range(Included(&[family + 1]), Unbounded)?;
+            let mut next_family = Vec::with_capacity(prefix_len + 1);
+            next_family.extend_from_slice(&self.prefix);
+            next_family.push(family + 1);
+            let mut others =
+                published.ordered_range(Included(next_family.as_slice()), prefix_upper)?;
             if others.next_posting(&mut posting)?.is_some() {
                 return Ok(Walk::Refused);
             }
         }
         if !self.nulls_last {
-            let mut nulls = published.ordered_range(Unbounded, Excluded(FIRST_VALUE))?;
+            let mut nulls =
+                published.ordered_range(null_lower, Excluded(prefix_first.as_slice()))?;
             if nulls.next_posting(&mut posting)?.is_some() {
                 return Ok(Walk::Refused);
             }
@@ -223,25 +251,33 @@ impl OrderedEnd {
             return Ok(Walk::Refused);
         }
         if !self.nulls_last {
-            if !self.filtered && self.index.misses_rows(&[0]) {
+            if !self.filtered && self.index.misses_rows(&[self.prefix_columns]) {
                 return Ok(Walk::Refused);
             }
             let mut nulls = overlay
                 .postings
-                .range::<[u8], _>((Unbounded, Excluded(FIRST_VALUE)));
+                .range::<[u8], _>((null_lower, Excluded(prefix_first.as_slice())));
             if nulls.next().is_some() {
                 return Ok(Walk::Refused);
             }
         }
         let mut values = overlay
             .postings
-            .range::<[u8], _>((Included(FIRST_VALUE), Unbounded));
+            .range::<[u8], _>((Included(prefix_first.as_slice()), prefix_upper));
         for (key, _) in [values.next(), values.next_back()].into_iter().flatten() {
-            if *family.get_or_insert(key[0]) != key[0] || !SORTED_FAMILIES.contains(&key[0]) {
+            let Some(&tag) = key.get(prefix_len) else {
+                return Ok(Walk::Refused);
+            };
+            if *family.get_or_insert(tag) != tag || !SORTED_FAMILIES.contains(&tag) {
                 return Ok(Walk::Refused);
             }
         }
-        let compared = self.range.families.first().map(|scope| scope.family);
+        let compared = self
+            .range
+            .families
+            .iter()
+            .find(|scope| scope.prefix.len() == prefix_len)
+            .map(|scope| scope.family);
         if compared.is_some_and(|compared| family.is_some_and(|family| family != compared)) {
             return Ok(Walk::Refused);
         }
@@ -282,16 +318,19 @@ impl OrderedEnd {
         let mut range = Range {
             lower: self.range.lower.clone(),
             upper: self.range.upper.clone(),
-            families: Vec::new(),
-            matched_columns: 1,
-            order_start: 0,
+            families: self.prefix_families.clone(),
+            matched_columns: self.prefix_columns + 1,
+            order_start: self.prefix_columns,
             range_column: true,
-            may_lack: Vec::new(),
+            may_lack: self.range.may_lack.clone(),
         };
         let Some(last) = last else {
             return Ok(Walk::Range(range, true));
         };
-        if !sorts_alone(&last) {
+        let Some(order_key) = last.get(prefix_len..) else {
+            return Ok(Walk::Refused);
+        };
+        if !sorts_alone(order_key) {
             return Ok(Walk::Refused);
         }
         if self.ascending {
@@ -377,6 +416,42 @@ impl RuntimeBtreeIndex {
     }
 }
 
+fn exact_prefix_bytes(prefix_cols: &[String], filter: &Filter) -> Option<Vec<u8>> {
+    let leaves = conjuncts(filter)?;
+    let mut prefix = Vec::new();
+    for column in prefix_cols {
+        let (key, _) = leaves
+            .iter()
+            .find_map(|leaf| exact_prefix_bound(column, leaf))?;
+        if prefix.len() + key.len() + 1 > SECONDARY_KEY_BYTES_MAX {
+            return None;
+        }
+        prefix.extend_from_slice(&key);
+    }
+    Some(prefix)
+}
+
+fn filter_leaves_all_covered(
+    filter: &Filter,
+    prefix_cols: &[String],
+    order_col: &str,
+    order_filtered: bool,
+) -> bool {
+    let Some(leaves) = conjuncts(filter) else {
+        return false;
+    };
+    let mut used_prefix = vec![false; prefix_cols.len()];
+    leaves.iter().all(|leaf| {
+        if let Some(pos) = prefix_cols.iter().enumerate().find_map(|(pos, col)| {
+            (!used_prefix[pos] && exact_prefix_bound(col, leaf).is_some()).then_some(pos)
+        }) {
+            used_prefix[pos] = true;
+            return true;
+        }
+        order_filtered && Range::from_filter(leaf).is_some_and(|(col, _)| col == order_col)
+    })
+}
+
 impl IndexStore {
     pub(in crate::runtime) fn highest_whole_number(
         &self,
@@ -417,22 +492,90 @@ impl IndexStore {
         if !self.has_paged_btrees.load(Ordering::Acquire) {
             return None;
         }
-        let index = self
+        struct Candidate {
+            index: Arc<RuntimeBtreeIndex>,
+            prefix: Vec<u8>,
+            prefix_columns: usize,
+            range: Option<Range>,
+            order_filtered: bool,
+        }
+        let chosen = self
             .paged_btrees
             .read()
             .values()
-            .filter(|index| {
-                index.collection == collection
-                    && index.projection.columns == [column]
-                    && !index.projection.is_document
-                    && !index
+            .filter_map(|index| {
+                if index.collection != collection
+                    || index.projection.is_document
+                    || index.projection.columns.last().map(String::as_str) != Some(column)
+                    || index
                         .projection
-                        .uuid_columns
+                        .columns
                         .iter()
-                        .any(|name| name == column)
+                        .any(|col| index.projection.uuid_columns.iter().any(|uuid| uuid == col))
+                {
+                    return None;
+                }
+                let prefix_columns = index.projection.columns.len() - 1;
+                if prefix_columns == 0 {
+                    let range = filter
+                        .and_then(|filter| Range::for_index(&index.projection.columns, filter))
+                        .filter(|range| range.range_column);
+                    let order_filtered = range.is_some();
+                    if !order_filtered && filter_columns.contains(column) {
+                        return None;
+                    }
+                    return Some(Candidate {
+                        index: Arc::clone(index),
+                        prefix: Vec::new(),
+                        prefix_columns: 0,
+                        range,
+                        order_filtered,
+                    });
+                }
+                let filter = filter?;
+                let range = Range::for_index(&index.projection.columns, filter)?;
+                if range.order_start != prefix_columns {
+                    return None;
+                }
+                let order_filtered = range.range_column;
+                if !order_filtered && filter_columns.contains(column) {
+                    return None;
+                }
+                let prefix =
+                    exact_prefix_bytes(&index.projection.columns[..prefix_columns], filter)?;
+                let prefix_may_lack: Vec<usize> = range
+                    .may_lack
+                    .iter()
+                    .copied()
+                    .filter(|&pos| pos < prefix_columns)
+                    .collect();
+                if !prefix_may_lack.is_empty() && index.misses_rows(&prefix_may_lack) {
+                    return None;
+                }
+                Some(Candidate {
+                    index: Arc::clone(index),
+                    prefix,
+                    prefix_columns,
+                    range: Some(range),
+                    order_filtered,
+                })
             })
-            .min_by(|left, right| left.name.cmp(&right.name))
-            .cloned()?;
+            .min_by(|left, right| {
+                right
+                    .prefix_columns
+                    .cmp(&left.prefix_columns)
+                    .then_with(|| right.order_filtered.cmp(&left.order_filtered))
+                    .then_with(|| left.index.name.cmp(&right.index.name))
+            })?;
+
+        let Candidate {
+            index,
+            prefix,
+            prefix_columns,
+            range,
+            order_filtered,
+        } = chosen;
+
         if let Some(filter) = filter {
             let others: Vec<_> = self
                 .registry
@@ -440,10 +583,15 @@ impl IndexStore {
                 .values()
                 .filter(|other| {
                     other.collection == collection
-                        && other
-                            .columns
-                            .iter()
-                            .any(|name| name != column && filter_columns.contains(name))
+                        && other.name != index.name
+                        && other.columns.iter().any(|name| {
+                            filter_columns.contains(name)
+                                && !index
+                                    .projection
+                                    .columns
+                                    .iter()
+                                    .any(|covered| covered == name)
+                        })
                 })
                 .map(|other| other.name.clone())
                 .collect();
@@ -460,16 +608,25 @@ impl IndexStore {
                 }
             }
         }
-        let range = filter
-            .and_then(|filter| Range::for_index(&index.projection.columns, filter))
-            .filter(|range| range.range_column);
-        let filtered = range.is_some();
-        if !filtered && filter_columns.contains(column) {
-            return None;
-        }
-        let nulls_excluded = range
+
+        let filtered = order_filtered;
+        let prefix_len = prefix.len();
+        let prefix_families: Vec<ScopedFamily> = range
             .as_ref()
-            .is_some_and(|range| range.families.is_empty());
+            .map(|r| {
+                r.families
+                    .iter()
+                    .filter(|scope| scope.prefix.len() < prefix_len)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let nulls_excluded = order_filtered
+            && range.as_ref().is_some_and(|r| {
+                r.families
+                    .iter()
+                    .all(|scope| scope.prefix.len() < prefix_len)
+            });
         let mut range = range.unwrap_or(Range {
             lower: Unbounded,
             upper: Unbounded,
@@ -479,20 +636,41 @@ impl IndexStore {
             range_column: true,
             may_lack: Vec::new(),
         });
-        if let Unbounded = range.lower {
-            range.lower = Included(FIRST_VALUE.to_vec());
+        range.may_lack.retain(|&pos| pos < prefix_columns);
+        if prefix_columns == 0 {
+            if let Unbounded = range.lower {
+                range.lower = Included(FIRST_VALUE.to_vec());
+            }
+        } else if !order_filtered {
+            let mut first_value = Vec::with_capacity(prefix_len + 1);
+            first_value.extend_from_slice(&prefix);
+            first_value.push(FIRST_VALUE[0]);
+            range.lower = Included(first_value);
         }
         let revision = index.overlay.read().revision;
-        let start_at_limit = !ascending
-            && match filter {
-                None => true,
-                Some(Filter::Compare {
-                    op: CompareOp::Lt, ..
-                }) => filtered,
-                _ => false,
-            };
-        let residual =
-            filter.is_some() && !(filtered && filter_columns.iter().all(|name| name == column));
+        let (residual, start_at_limit) = if prefix_columns == 0 {
+            let start_at_limit = !ascending
+                && match filter {
+                    None => true,
+                    Some(Filter::Compare {
+                        op: CompareOp::Lt, ..
+                    }) => filtered,
+                    _ => false,
+                };
+            let residual =
+                filter.is_some() && !(filtered && filter_columns.iter().all(|name| name == column));
+            (residual, start_at_limit)
+        } else {
+            let all_covered = filter.is_some_and(|f| {
+                filter_leaves_all_covered(
+                    f,
+                    &index.projection.columns[..prefix_columns],
+                    column,
+                    order_filtered,
+                )
+            });
+            (!all_covered, !ascending && all_covered)
+        };
         let unmatched_max = if residual {
             manager.count() / ROWS_PER_LOOKUP_WITHOUT_MATCH
         } else {
@@ -513,6 +691,9 @@ impl IndexStore {
             },
             index,
             range,
+            prefix,
+            prefix_columns,
+            prefix_families,
             ascending,
             start_at_limit,
             unmatched_max,

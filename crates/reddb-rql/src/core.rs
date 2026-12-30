@@ -828,7 +828,23 @@ pub struct ExpandOptions {
     pub index_hint: Option<reddb_types::index_hint::IndexHint>,
 }
 
+impl ExpandOptions {
+    /// Returns true when graph or cross-reference row expansion is requested.
+    /// An optimizer-attached `index_hint` alone does not expand rows.
+    #[inline]
+    pub fn has_expansion(&self) -> bool {
+        self.graph || self.cross_refs
+    }
+}
+
 impl TableQuery {
+    #[inline]
+    pub fn has_expansion(&self) -> bool {
+        self.expand
+            .as_ref()
+            .is_some_and(ExpandOptions::has_expansion)
+    }
+
     pub fn new(table: &str) -> Self {
         Self {
             table: table.to_string(),

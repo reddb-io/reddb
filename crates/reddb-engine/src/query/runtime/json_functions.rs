@@ -371,6 +371,71 @@ pub(super) fn json_set_impl(input: &Value, path: &Value, new_value: &Value) -> O
     Some(Value::Json(json.to_string_compact().into_bytes()))
 }
 
+pub(super) fn json_remove_impl(input: &Value, paths: &[Value]) -> Option<Value> {
+    if input.is_null() {
+        return Some(Value::Null);
+    }
+    let mut json = value_to_json(input)?;
+    let mut parsed_paths = Vec::with_capacity(paths.len());
+    for path in paths {
+        if path.is_null() {
+            continue;
+        }
+        let Value::Text(path_str) = path else {
+            return None;
+        };
+        parsed_paths.push(parse_json_path(path_str)?);
+    }
+    for steps in &parsed_paths {
+        if steps.is_empty() {
+            return Some(Value::Null);
+        }
+        remove_json_path(&mut json, steps, 0);
+    }
+    Some(Value::Json(json.to_string_compact().into_bytes()))
+}
+
+fn remove_json_path(node: &mut crate::json::Value, steps: &[JsonPathStep<'_>], idx: usize) {
+    if idx > JSON_LITERAL_MAX_DEPTH as usize {
+        return;
+    }
+    let Some((head, tail)) = steps.get(idx..).and_then(|slice| slice.split_first()) else {
+        return;
+    };
+    if tail.is_empty() {
+        match (head, node) {
+            (JsonPathStep::Field(name), crate::json::Value::Object(map)) => {
+                map.remove(*name);
+            }
+            (JsonPathStep::Index(i), crate::json::Value::Array(arr)) => {
+                if let Ok(index) = usize::try_from(*i) {
+                    if index < arr.len() {
+                        arr.remove(index);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    match (head, node) {
+        (JsonPathStep::Field(name), crate::json::Value::Object(map)) => {
+            if let Some(child) = map.get_mut(*name) {
+                remove_json_path(child, steps, idx + 1);
+            }
+        }
+        (JsonPathStep::Index(i), crate::json::Value::Array(arr)) => {
+            if let Some(child) = usize::try_from(*i)
+                .ok()
+                .and_then(|index| arr.get_mut(index))
+            {
+                remove_json_path(child, steps, idx + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn grow_json_array(
     array: &mut Vec<crate::json::Value>,
     index: u64,
@@ -490,6 +555,83 @@ mod tests {
         assert_eq!(
             json_array_length_impl(&Value::Null, None),
             Some(Value::Null)
+        );
+    }
+
+    #[test]
+    fn sqlite_json_remove_semantics() {
+        let doc = Value::text(r#"{"a":1,"b":{"x":10,"y":20},"arr":[10,20,30,40]}"#);
+        let parse_out = |value: Option<Value>| -> crate::json::Value {
+            match value {
+                Some(Value::Json(bytes)) => {
+                    crate::json::from_slice(&bytes).expect("valid compact json")
+                }
+                other => panic!("expected Value::Json, got {other:?}"),
+            }
+        };
+
+        let removed_multi = parse_out(json_remove_impl(
+            &doc,
+            &[Value::text("$.a"), Value::text("$.b.x")],
+        ));
+        assert!(removed_multi.get("a").is_none());
+        assert!(removed_multi["b"].get("x").is_none());
+        assert_eq!(removed_multi["b"]["y"].as_i64(), Some(20));
+
+        // Sequential removal shifts array indices just like SQLite.
+        let removed_arr = parse_out(json_remove_impl(
+            &Value::text("[10,20,30,40]"),
+            &[Value::text("$[1]"), Value::text("$[1]")],
+        ));
+        assert_eq!(removed_arr.to_string_compact(), "[10,40]");
+
+        // Zero paths or missing/wide/null paths keep the JSON intact.
+        assert_eq!(
+            parse_out(json_remove_impl(&Value::text(r#"{"k":1}"#), &[])).to_string_compact(),
+            r#"{"k":1}"#
+        );
+        assert_eq!(
+            parse_out(json_remove_impl(
+                &Value::text(r#"{"k":1}"#),
+                &[
+                    Value::Null,
+                    Value::text("$.missing.nested"),
+                    Value::text("$[4294967296]"),
+                ],
+            ))
+            .to_string_compact(),
+            r#"{"k":1}"#
+        );
+
+        // Removing the root '$' or passing NULL input yields NULL.
+        assert_eq!(
+            json_remove_impl(&Value::text(r#"{"k":1}"#), &[Value::text("$")]),
+            Some(Value::Null)
+        );
+        assert_eq!(
+            json_remove_impl(&Value::Null, &[Value::text("$.k")]),
+            Some(Value::Null)
+        );
+
+        // Invalid JSON, non-text path, or malformed path errors (None).
+        assert_eq!(
+            json_remove_impl(&Value::text("not-json"), &[Value::text("$.k")]),
+            None
+        );
+        assert_eq!(
+            json_remove_impl(&Value::text(r#"{"k":1}"#), &[Value::Integer(1)]),
+            None
+        );
+        assert_eq!(
+            json_remove_impl(&Value::text(r#"{"k":1}"#), &[Value::text("$.a[")]),
+            None
+        );
+        assert_eq!(
+            json_remove_impl(
+                &Value::text(r#"{"k":1}"#),
+                &[Value::text("$"), Value::text("$.a[")]
+            ),
+            None
         );
     }
 }

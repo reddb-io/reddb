@@ -638,7 +638,7 @@ fn build_eligible_dedupe_key(
         || UncachedResults::active()
         || crate::runtime::function_budget::stored_function_active()
         || is_universal_entity_source(&query.table)
-        || query.expand.is_some()
+        || query.has_expansion()
         || query.sessionize.is_some()
         || query.limit_param.is_some()
         || query.offset_param.is_some()

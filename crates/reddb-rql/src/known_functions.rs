@@ -193,6 +193,7 @@ const MAY_BE_NULL: &[&str] = &[
     "JSON_EXTRACT_TEXT",
     "JSON_EXTRACT_PATH_TEXT",
     "JSONB_EXTRACT_PATH_TEXT",
+    "JSON_REMOVE",
     "JSON_SET",
     "JSON_TYPE",
     "KV",
@@ -314,6 +315,7 @@ fn argument_count(name: &str) -> Option<(usize, usize)> {
         "TIME_BUCKET_GAPFILL" | "LOCF" | "INTERPOLATE" => return Some((1, 1)),
         "JSON_ARRAY" | "JSON_OBJECT" => return None,
         "JSON_ARRAY_LENGTH" | "JSON_TYPE" => return Some((1, 2)),
+        "JSON_REMOVE" => return Some((1, usize::MAX)),
         "JSON_BUILD_ARRAY" | "JSON_BUILD_OBJECT" => return Some((0, usize::MAX)),
         "JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT" => return Some((2, usize::MAX)),
         "JSONB_TYPEOF" => return Some((1, 1)),
@@ -595,6 +597,9 @@ mod tests {
             "SELECT JSON_TYPE(raw, '$.a') FROM t",
             "SELECT JSON_ARRAY_LENGTH(raw) FROM t",
             "SELECT JSON_ARRAY_LENGTH(raw, '$.items') FROM t",
+            "SELECT JSON_REMOVE(raw) FROM t",
+            "SELECT JSON_REMOVE(raw, '$.a') FROM t",
+            "SELECT JSON_REMOVE(raw, '$.a', '$.b[0]') FROM t",
         ] {
             assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql).err());
         }
@@ -605,6 +610,7 @@ mod tests {
             "SELECT JSON_ARRAY_LENGTH(raw, '$.items', 1) FROM t",
             "SELECT JSON_VALID() FROM t",
             "SELECT JSON_VALID(raw, 1) FROM t",
+            "SELECT JSON_REMOVE() FROM t",
         ] {
             assert!(parse(sql).is_err());
         }
