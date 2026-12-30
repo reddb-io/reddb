@@ -2307,15 +2307,20 @@ async fn cross_range_write_transaction_rejected_explicitly() {
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(&rt0, "BEGIN").expect("begin 1");
-        let single_err = exec_sql(
+        exec_sql(
             &rt0,
             &format!("INSERT INTO ledger (id, delta) VALUES ({k1}, 10)"),
         )
-        .expect_err("explicit BEGIN write on sharded collection must fail closed");
-        let single_msg = single_err.to_string().to_ascii_lowercase();
+        .expect("single-range BEGIN write on sharded collection should succeed");
+        let second_range_err = exec_sql(
+            &rt0,
+            &format!("INSERT INTO ledger (id, delta) VALUES ({k2}, -10)"),
+        )
+        .expect_err("second statement targeting a different range must fail closed");
+        let second_msg = second_range_err.to_string().to_ascii_lowercase();
         assert!(
-            single_msg.contains("unsupported") && single_msg.contains("transaction"),
-            "expected explicit unsupported cluster transaction error, got: {single_msg}"
+            second_msg.contains("cross-range") || second_msg.contains("rejected"),
+            "expected explicit cross-range cluster transaction rejection, got: {second_msg}"
         );
         let commit_err = exec_sql(&rt0, "COMMIT")
             .expect_err("COMMIT after rejected cluster transaction write must fail closed");
@@ -2333,10 +2338,10 @@ async fn cross_range_write_transaction_rejected_explicitly() {
             &format!("INSERT INTO ledger (id, delta) VALUES ({k1}, 10), ({k2}, -10)"),
         )
         .expect_err("cross-writer write inside BEGIN transaction must be rejected");
-        let msg = err.to_string();
+        let msg = err.to_string().to_ascii_lowercase();
         assert!(
-            msg.contains("cross-range write transaction spans") && msg.contains("unsupported"),
-            "expected explicit WriteTransactionReject::CrossRange message, got: {msg}"
+            msg.contains("cross-range") && msg.contains("spans 2 ranges"),
+            "expected explicit cross-range rejection message, got: {msg}"
         );
         exec_sql(&rt0, "ROLLBACK").expect("rollback 2");
         let count_res = exec_sql(&rt0, "SELECT COUNT(*) FROM ledger").expect("count ledger");
@@ -6079,6 +6084,8 @@ async fn every_write_reaches_all_rows_or_is_refused() {
 
         let (port, runtime, name) = (node.http_port, node.runtime.clone(), table.clone());
         let kept = rids[4];
+        let cross_k1 = keys_owned_by(&node.coordinator, &table, "node-1", 906, 1)[0];
+        let cross_k2 = keys_owned_by(&node.coordinator, &table, "node-2", 906, 1)[0];
         tokio::task::spawn_blocking(move || {
             for (method, path, body) in direct_http_writes(&name, kept) {
                 let (status, _, text) = http_request(port, method, &path, Some(body));
@@ -6093,10 +6100,13 @@ async fn every_write_reaches_all_rows_or_is_refused() {
                 "COPY: {refused:?}"
             );
             pg.run("BEGIN").expect("BEGIN");
-            for id in 906..=909 {
-                let refused = pg.run(&format!("INSERT INTO {name} (id, v) VALUES ({id}, 'x')"));
-                assert!(refused.is_err(), "a write in a transaction: {refused:?}");
-            }
+            let refused = pg.run(&format!(
+                "INSERT INTO {name} (id, v) VALUES ({cross_k1}, 'x'), ({cross_k2}, 'x')"
+            ));
+            assert!(
+                refused.is_err(),
+                "a cross-range write in a transaction: {refused:?}"
+            );
             pg.run("ROLLBACK").expect("ROLLBACK");
             pg.run(&format!("INSERT INTO {name} (id, v) VALUES (30, 'd')"))
                 .expect("INSERT after a refused transaction");
