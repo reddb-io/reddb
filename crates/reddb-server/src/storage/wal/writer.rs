@@ -4,6 +4,118 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+const ALIGNED_WAL_MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+struct AlignedWalBuf {
+    ptr: *mut u8,
+    cap: usize,
+}
+
+#[cfg(target_os = "linux")]
+// SAFETY: `AlignedWalBuf` uniquely owns its 4 KiB-aligned allocation and is only
+// mutated through `&mut self`.
+unsafe impl Send for AlignedWalBuf {}
+
+#[cfg(target_os = "linux")]
+impl AlignedWalBuf {
+    fn new() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            cap: 0,
+        }
+    }
+
+    fn copy_aligned(&mut self, bytes: &[u8]) -> io::Result<&[u8]> {
+        let len = bytes.len();
+        debug_assert_eq!(len % reddb_file::WAL_DIRECT_SECTOR_BYTES, 0);
+        if len == 0 {
+            return Ok(&[]);
+        }
+        if self.cap < len {
+            self.free();
+            let new_cap = len
+                .next_multiple_of(reddb_file::WAL_DIRECT_SECTOR_BYTES)
+                .max(64 * 1024);
+            let layout =
+                std::alloc::Layout::from_size_align(new_cap, reddb_file::WAL_DIRECT_SECTOR_BYTES)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+            // SAFETY: `new_cap > 0` and alignment is a power of two (4096).
+            let ptr = unsafe { std::alloc::alloc(layout) };
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            self.ptr = ptr;
+            self.cap = new_cap;
+        }
+        // SAFETY: `self.ptr` is valid for `self.cap >= len` bytes and does not
+        // alias `bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr, len);
+            Ok(std::slice::from_raw_parts(self.ptr, len))
+        }
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        if self.cap > ALIGNED_WAL_MAX_RETAINED_BYTES {
+            self.free();
+        }
+    }
+
+    fn free(&mut self) {
+        if !self.ptr.is_null() && self.cap > 0 {
+            if let Ok(layout) =
+                std::alloc::Layout::from_size_align(self.cap, reddb_file::WAL_DIRECT_SECTOR_BYTES)
+            {
+                // SAFETY: `self.ptr` was allocated with `layout` in `copy_aligned`.
+                unsafe {
+                    std::alloc::dealloc(self.ptr, layout);
+                }
+            }
+        }
+        self.ptr = std::ptr::null_mut();
+        self.cap = 0;
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AlignedWalBuf {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn o_direct_env_disabled() -> bool {
+    matches!(
+        std::env::var("REDDB_WAL_O_DIRECT")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn try_open_direct_dsync(path: &Path, fs_profile: &reddb_file::FsProfile) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if o_direct_env_disabled()
+        || fs_profile.is_volatile
+        || !matches!(
+            fs_profile.kind,
+            reddb_file::FsKind::Ext4 | reddb_file::FsKind::Xfs
+        )
+    {
+        return None;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_DIRECT | libc::O_DSYNC)
+        .open(path)
+        .ok()
+}
 pub const WAL_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +315,12 @@ pub struct WalWriter<V: Vfs = StdVfs> {
     fua_effective: bool,
     prealloc_target_bytes: Option<u64>,
     io_uring: Option<reddb_file::IoUringWalHandle>,
+    buffered_async: Option<V::File>,
+    has_unsynced_buffered_writes: bool,
+    #[cfg(target_os = "linux")]
+    direct_dsync: Option<std::fs::File>,
+    #[cfg(target_os = "linux")]
+    aligned_buf: AlignedWalBuf,
     cursor_desynced: bool,
     #[cfg(test)]
     last_sync_method: Option<WalSyncMethod>,
@@ -412,6 +530,12 @@ impl<V: Vfs> WalWriter<V> {
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        let direct_dsync = if preallocated_v4 && fua_effective && raw.raw_fd().is_some() {
+            try_open_direct_dsync(path, &fs_profile)
+        } else {
+            None
+        };
         let file = VfsBufWriter::with_capacity(WAL_BUFFER_BYTES, raw);
 
         let mut writer = Self {
@@ -436,6 +560,12 @@ impl<V: Vfs> WalWriter<V> {
             fua_effective,
             prealloc_target_bytes,
             io_uring,
+            buffered_async: None,
+            has_unsynced_buffered_writes: false,
+            #[cfg(target_os = "linux")]
+            direct_dsync,
+            #[cfg(target_os = "linux")]
+            aligned_buf: AlignedWalBuf::new(),
             cursor_desynced: false,
             #[cfg(test)]
             last_sync_method: None,
@@ -504,6 +634,16 @@ impl<V: Vfs> WalWriter<V> {
         self.preallocated_v4
     }
 
+    pub(crate) fn sector_align_waves(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.preallocated_v4 && self.direct_dsync.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
     pub fn fs_profile(&self) -> &reddb_file::FsProfile {
         &self.fs_profile
     }
@@ -526,6 +666,7 @@ impl<V: Vfs> WalWriter<V> {
     pub(crate) fn rename_to(&mut self, destination: &Path) -> io::Result<()> {
         self.vfs.rename(&self.path, destination)?;
         self.path = destination.to_path_buf();
+        self.buffered_async = None;
         Ok(())
     }
 
@@ -688,6 +829,43 @@ impl<V: Vfs> WalWriter<V> {
         Ok(record_lsn)
     }
 
+    /// Write pre-encoded WAL bytes immediately into the OS kernel page cache
+    /// without issuing `fsync`/`O_DSYNC` (so committed `everysec` records
+    /// survive `SIGKILL` while the background flusher issues periodic `fdatasync`).
+    pub fn append_bytes_to_os_cache(&mut self, bytes: &[u8]) -> io::Result<u64> {
+        self.file.check_write_error()?;
+        let record_lsn = self.current_lsn;
+        if bytes.is_empty() {
+            return Ok(record_lsn);
+        }
+        let needed_end = record_lsn.saturating_add(bytes.len() as u64);
+        self.ensure_v4_capacity(needed_end)?;
+        self.file.flush()?;
+        if self.file.get_ref().is_write_through() {
+            if self.buffered_async.is_none() {
+                self.buffered_async = Some(self.open_buffered()?);
+            }
+            let result = {
+                let buffered = self
+                    .buffered_async
+                    .as_mut()
+                    .expect("buffered_async opened above");
+                buffered
+                    .seek(SeekFrom::Start(record_lsn))
+                    .and_then(|_| self.file.fault.write_all(buffered, bytes))
+            };
+            self.file.record_write_result(result)?;
+            self.cursor_desynced = true;
+        } else {
+            self.resync_cursor_if_needed()?;
+            self.file.write_all(bytes)?;
+            self.file.flush()?;
+        }
+        self.current_lsn = needed_end;
+        self.has_unsynced_buffered_writes = true;
+        self.ensure_preallocated()?;
+        Ok(record_lsn)
+    }
     pub fn append_bytes_and_sync(&mut self, bytes: &[u8]) -> io::Result<u64> {
         self.file.check_write_error()?;
         if bytes.is_empty() {
@@ -696,6 +874,7 @@ impl<V: Vfs> WalWriter<V> {
         }
         #[cfg(target_os = "linux")]
         {
+            use std::os::unix::fs::FileExt;
             let record_lsn = self.current_lsn;
             let needed_end = record_lsn.saturating_add(bytes.len() as u64);
             let use_large_v4_shortcut = self.preallocated_v4
@@ -706,6 +885,45 @@ impl<V: Vfs> WalWriter<V> {
             let fault_armed = self.file.has_test_fault();
             #[cfg(not(test))]
             let fault_armed = false;
+
+            if self.direct_dsync.is_some()
+                && !self.has_unsynced_buffered_writes
+                && !use_large_v4_shortcut
+                && !fault_armed
+                && self.file.is_buf_empty()
+                && record_lsn % (reddb_file::WAL_DIRECT_SECTOR_BYTES as u64) == 0
+                && bytes.len() % reddb_file::WAL_DIRECT_SECTOR_BYTES == 0
+            {
+                self.ensure_v4_capacity(needed_end)?;
+                self.ensure_preallocated_for(needed_end)?;
+                let aligned = self.aligned_buf.copy_aligned(bytes)?;
+                let direct_res = self
+                    .direct_dsync
+                    .as_ref()
+                    .expect("direct_dsync checked above")
+                    .write_all_at(aligned, record_lsn);
+                self.aligned_buf.shrink_if_oversized();
+                match direct_res {
+                    Ok(()) => {
+                        self.current_lsn = needed_end;
+                        self.durable_lsn = needed_end;
+                        self.cursor_desynced = true;
+                        self.mark_sync_complete(WalSyncMethod::WriteThrough, needed_end);
+                        return Ok(record_lsn);
+                    }
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+                        ) =>
+                    {
+                        self.direct_dsync = None;
+                    }
+                    Err(err) => {
+                        self.file.record_write_result(Err(err))?;
+                    }
+                }
+            }
 
             if self.io_uring.is_some()
                 && !use_large_v4_shortcut
@@ -774,6 +992,7 @@ impl<V: Vfs> WalWriter<V> {
         self.file.record_write_result(result)?;
         self.current_lsn = valid_lsn;
         self.durable_lsn = valid_lsn;
+        self.has_unsynced_buffered_writes = false;
         self.mark_sync_complete(WalSyncMethod::All, valid_lsn);
         Ok(())
     }
@@ -797,6 +1016,7 @@ impl<V: Vfs> WalWriter<V> {
         self.file.get_ref().sync_all()?;
         self.current_lsn = valid_lsn;
         self.durable_lsn = valid_lsn;
+        self.has_unsynced_buffered_writes = false;
         self.last_synced_size = self.preallocated_to.max(valid_lsn);
         self.prealloc_metadata_dirty = false;
         self.cursor_desynced = false;
@@ -840,9 +1060,18 @@ impl<V: Vfs> WalWriter<V> {
     }
 
     fn next_sync_method_for_end(&self, end_lsn: u64) -> WalSyncMethod {
-        if self.fs_profile.is_volatile
-            || (self.preallocated_v4 && self.fua_effective && end_lsn <= self.synced_vdl_len)
-        {
+        if self.fs_profile.is_volatile {
+            WalSyncMethod::WriteThrough
+        } else if self.has_unsynced_buffered_writes {
+            if !self.prealloc_metadata_dirty
+                && (end_lsn <= self.last_synced_size
+                    || (self.preallocated_v4 && end_lsn <= self.synced_vdl_len))
+            {
+                WalSyncMethod::Data
+            } else {
+                WalSyncMethod::All
+            }
+        } else if self.preallocated_v4 && self.fua_effective && end_lsn <= self.synced_vdl_len {
             WalSyncMethod::WriteThrough
         } else if !self.prealloc_metadata_dirty && end_lsn <= self.last_synced_size {
             WalSyncMethod::Data
@@ -853,10 +1082,22 @@ impl<V: Vfs> WalWriter<V> {
 
     fn mark_sync_complete(&mut self, method: WalSyncMethod, lsn: u64) {
         match method {
-            WalSyncMethod::WriteThrough | WalSyncMethod::Data => {}
+            WalSyncMethod::WriteThrough => {
+                if self.fs_profile.is_volatile && lsn >= self.current_lsn {
+                    self.has_unsynced_buffered_writes = false;
+                }
+            }
+            WalSyncMethod::Data => {
+                if lsn >= self.current_lsn {
+                    self.has_unsynced_buffered_writes = false;
+                }
+            }
             WalSyncMethod::All => {
                 self.last_synced_size = self.preallocated_to.max(lsn);
                 self.prealloc_metadata_dirty = false;
+                if lsn >= self.current_lsn {
+                    self.has_unsynced_buffered_writes = false;
+                }
             }
         }
         #[cfg(test)]
@@ -915,6 +1156,7 @@ impl<V: Vfs> WalWriter<V> {
 
         self.current_lsn = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         self.durable_lsn = reddb_file::WAL_FILE_HEADER_BYTES as u64;
+        self.has_unsynced_buffered_writes = false;
         self.last_synced_size = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         self.prealloc_metadata_dirty = false;
         self.cursor_desynced = false;
@@ -1973,6 +2215,91 @@ mod tests {
             let decoded: Vec<WalRecord> =
                 reader.iter().map(|item| item.expect("decode").1).collect();
             assert_eq!(decoded, vec![r1, r2, r3, r4]);
+        }
+    }
+
+    #[test]
+    fn test_append_bytes_to_os_cache_tracks_unsynced_frontier_and_syncs_cleanly() {
+        for (tag, preallocated) in [("legacy", false), ("v4", true)] {
+            let (_guard, path) = temp_wal(&format!("append_os_cache_{tag}"));
+            let mut w = if preallocated {
+                WalWriter::open_preallocated(&path).expect("open v4")
+            } else {
+                WalWriter::open(&path).expect("open legacy")
+            };
+            let r1 = WalRecord::Begin { tx_id: 201 };
+            let r2 = WalRecord::Commit { tx_id: 201 };
+            let r3 = WalRecord::Begin { tx_id: 202 };
+
+            let mut wave1 = r1.encode();
+            wave1.extend_from_slice(&r2.encode());
+            let start1 = w
+                .append_bytes_to_os_cache(&wave1)
+                .expect("append_bytes_to_os_cache wave1");
+            assert_eq!(start1, reddb_file::WAL_FILE_HEADER_BYTES as u64);
+            assert_eq!(w.current_lsn(), start1 + wave1.len() as u64);
+            // OS page-cache write MUST NOT advance durable_lsn before fdatasync.
+            assert_eq!(w.durable_lsn(), reddb_file::WAL_FILE_HEADER_BYTES as u64);
+            assert!(w.has_unsynced_buffered_writes);
+
+            // Even BEFORE fdatasync, a fresh reader (simulating SIGKILL recovery)
+            // MUST already observe wave1 in the OS page cache.
+            let pre_sync: Vec<WalRecord> = crate::storage::wal::WalReader::open(&path)
+                .expect("open pre-sync reader")
+                .iter()
+                .map(|item| item.expect("decode pre-sync").1)
+                .collect();
+            assert_eq!(pre_sync, vec![r1.clone(), r2.clone()]);
+
+            // Capture an off-lock sync token for wave1. On non-volatile storage,
+            // unsynced buffered writes MUST NOT report WriteThrough!
+            let sync1 = w
+                .drain_for_group_sync()
+                .expect("drain_for_group_sync wave1");
+            if !w.fs_profile.is_volatile {
+                assert_ne!(
+                    sync1.method,
+                    WalSyncMethod::WriteThrough,
+                    "unsynced OS page-cache writes must require explicit fdatasync/fsync"
+                );
+            }
+
+            // Simulate a concurrent foreground writer appending wave2 while
+            // background fdatasync for wave1 is still running off-lock.
+            let wave2 = r3.encode();
+            let _start2 = w
+                .append_bytes_to_os_cache(&wave2)
+                .expect("append_bytes_to_os_cache wave2");
+
+            // Finishing sync1 must publish sync1.lsn WITHOUT clearing
+            // `has_unsynced_buffered_writes` because wave2 arrived past sync1.lsn!
+            sync1.sync().expect("sync1 off-lock");
+            w.mark_durable(&sync1);
+            assert_eq!(w.durable_lsn(), start1 + wave1.len() as u64);
+            assert!(
+                w.has_unsynced_buffered_writes,
+                "mark_durable for earlier frontier must preserve unsynced flag for newer wave2"
+            );
+
+            // Now sync through wave2 -> durable_lsn catches up and flag clears.
+            let sync2 = w
+                .drain_for_group_sync()
+                .expect("drain_for_group_sync wave2");
+            if !w.fs_profile.is_volatile {
+                assert_ne!(sync2.method, WalSyncMethod::WriteThrough);
+            }
+            sync2.sync().expect("sync2 off-lock");
+            w.mark_durable(&sync2);
+            assert_eq!(w.durable_lsn(), w.current_lsn());
+            assert!(!w.has_unsynced_buffered_writes);
+
+            drop(w);
+            let post_sync: Vec<WalRecord> = crate::storage::wal::WalReader::open(&path)
+                .expect("open post-sync reader")
+                .iter()
+                .map(|item| item.expect("decode post-sync").1)
+                .collect();
+            assert_eq!(post_sync, vec![r1, r2, r3]);
         }
     }
 }

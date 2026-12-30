@@ -108,7 +108,7 @@ impl WalRecord {
         reader: &mut R,
         format_version: u8,
     ) -> io::Result<Option<(WalRecordAuthority, WalRecord)>> {
-        Ok(decode_main_wal_record_frame_with_authority(
+        let Some((authority, frame)) = decode_main_wal_record_frame_with_authority(
             reader,
             format_version,
             WalRecordAuthority {
@@ -116,7 +116,10 @@ impl WalRecord {
                 ownership_epoch: None,
             },
         )?
-        .map(|(authority, frame)| (authority, WalRecord::from_file_frame(frame))))
+        else {
+            return Ok(None);
+        };
+        Ok(Some((authority, WalRecord::from_file_frame(frame))))
     }
 }
 
@@ -284,6 +287,10 @@ impl WalRecord {
                 operands,
             },
             MainWalRecordFrame::Checkpoint { lsn } => WalRecord::Checkpoint { lsn },
+            MainWalRecordFrame::Padding { .. } => WalRecord::TxCommitBatch {
+                tx_id: 0,
+                actions: Vec::new(),
+            },
         }
     }
 }

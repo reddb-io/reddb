@@ -108,6 +108,21 @@ impl UnifiedStore {
                 continue;
             }
             let keys = Self::new_derived_btree(pager)?;
+            if self
+                .get_collection(name)
+                .is_some_and(|manager| manager.skips_key_lookup())
+            {
+                next.insert(
+                    name.clone(),
+                    PublishedKeyIndex {
+                        indexed: false,
+                        source: Arc::downgrade(data),
+                        tree: keys,
+                        secondary,
+                    },
+                );
+                continue;
+            }
             let source = PagedCollection::new(Arc::clone(data));
             let mut cursor = source.scan()?;
             let mut indexed = true;
