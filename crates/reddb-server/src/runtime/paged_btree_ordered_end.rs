@@ -1498,8 +1498,10 @@ impl IndexStore {
         let Some(segments) = build_covering_segments(&bounds, mode) else {
             return Ok(None);
         };
-        let rows_max = crate::runtime::materialization_limit::max_materialized_rows(db)?;
 
+        // A streaming fallback does not need a materialization ceiling. Read
+        // it only once a usable covering scan is about to buffer rows.
+        let rows_max = crate::runtime::materialization_limit::max_materialized_rows(db)?;
         let col_count = provider.projection.columns.len();
         let index_schema: Arc<Vec<Arc<str>>> = Arc::new(
             provider
@@ -1516,7 +1518,7 @@ impl IndexStore {
             } => Some(order_col_start),
             CoveringMode::UnorderedRange | CoveringMode::UnalignedRange => None,
         };
-        let initial_cap = top.unwrap_or(64).min(1_024);
+        let initial_cap = top.unwrap_or(64).min(1_024).min(rows_max);
         let mut accepted: Vec<CoveringKeyRow> = Vec::with_capacity(initial_cap);
         let mut decoded_buf: Vec<Value> = Vec::with_capacity(col_count);
         let mut boundary_tie_value: Option<Value> = None;

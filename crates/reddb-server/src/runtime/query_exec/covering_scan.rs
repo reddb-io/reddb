@@ -673,6 +673,34 @@ mod tests {
     }
 
     #[test]
+    fn covering_range_respects_the_current_materialization_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_path, runtime) = build_large_payload_threads_fixture(&dir, 16);
+        let sql = "SELECT id FROM threads WHERE updated_at >= 1700000000";
+
+        // A covering scan buffers results. When the ceiling drops below the
+        // range size, fall back to the ordinary scan without losing rows.
+        for (limit, expected_hits) in [(16, 1), (1, 0)] {
+            run(
+                &runtime,
+                &format!("SET CONFIG stream.executor.max_materialized_rows = {limit}"),
+            );
+            let before = COVERING_READS.with(Cell::get);
+            let rows = query_tuples(&runtime, sql, &["id"]);
+            assert_eq!(COVERING_READS.with(Cell::get) - before, expected_hits);
+            let mut ids: Vec<_> = rows
+                .into_iter()
+                .map(|row| match row[0] {
+                    Some(Value::Integer(id)) => id,
+                    _ => panic!("unexpected id: {row:?}"),
+                })
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, (1..=16).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     fn clean_covering_ordered_end_and_range_scans_perform_zero_heap_fetches() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (_path, runtime) = build_large_payload_threads_fixture(&dir, 400);
