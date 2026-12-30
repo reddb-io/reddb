@@ -5214,7 +5214,11 @@ mod tests {
                 if seen.is_empty() {
                     m.force_seal().unwrap();
                     m.insert(node(2000)).unwrap();
-                    m.update(node_e("graph", 900, "updated")).unwrap();
+                    let mut updated = node(900);
+                    if let EntityKind::GraphNode(n) = &mut updated.kind {
+                        n.label = "updated".into();
+                    }
+                    m.update(updated).unwrap();
                 }
                 for e in batch {
                     if e.id.raw() == 900 {

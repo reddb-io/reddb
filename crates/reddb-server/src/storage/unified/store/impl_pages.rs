@@ -536,7 +536,7 @@ fn encode_catalog_roots<'a>(
     roots: impl ExactSizeIterator<Item = (&'a str, u32)>,
 ) -> Vec<u8> {
     let mut meta = Vec::with_capacity(4096);
-    rf::encode_native_paged_metadata_header(
+    reddb_file::encode_native_paged_metadata_header(
         &mut meta,
         rf::NativePagedMetadataHeader {
             format_version,
@@ -544,7 +544,7 @@ fn encode_catalog_roots<'a>(
         },
     );
     for (name, root_page) in roots {
-        rf::encode_native_paged_collection_root(&mut meta, name, root_page);
+        reddb_file::encode_native_paged_collection_root(&mut meta, name, root_page);
     }
     meta
 }
@@ -557,8 +557,8 @@ fn existing_overflow_chain(pager: &Pager) -> Result<Vec<u32>, PagerError> {
     if bytes.len() < HEADER_SIZE + META_V3_PAGE1_HEADER {
         return Ok(Vec::new());
     }
-    let Some(hdr) =
-        rf::decode_native_metadata_overflow_header(&bytes[HEADER_SIZE..]).map_err(|e| {
+    let Some(hdr) = reddb_file::decode_native_metadata_overflow_header(&bytes[HEADER_SIZE..])
+        .map_err(|e| {
             PagerError::InvalidDatabase(format!("invalid metadata overflow header: {e}"))
         })?
     else {
@@ -577,10 +577,11 @@ fn existing_overflow_chain(pager: &Pager) -> Result<Vec<u32>, PagerError> {
             ov.page_type()? != PageType::Overflow,
             PagerError::InvalidDatabase("invalid metadata overflow page type".into())
         );
-        let nn =
-            rf::decode_native_metadata_overflow_continuation_header(&ov.as_bytes()[HEADER_SIZE..])
-                .map_err(|e| PagerError::InvalidDatabase(e.to_string()))?
-                .next_overflow_page_id;
+        let nn = reddb_file::decode_native_metadata_overflow_continuation_header(
+            &ov.as_bytes()[HEADER_SIZE..],
+        )
+        .map_err(|e| PagerError::InvalidDatabase(e.to_string()))?
+        .next_overflow_page_id;
         pages.push(next);
         next = nn;
     }
@@ -691,7 +692,7 @@ fn build_meta_page1_with_overflow(
     for i in 0..chunks.len() {
         let next = ovs.get(i + 1).map_or(0, Page::page_id);
         let buf = ovs[i].as_bytes_mut();
-        rf::encode_native_metadata_overflow_continuation_header(
+        reddb_file::encode_native_metadata_overflow_continuation_header(
             &mut buf[HEADER_SIZE..HEADER_SIZE + META_V3_OVERFLOW_HEADER],
             rf::NativeMetadataOverflowContinuationHeader {
                 next_overflow_page_id: next,
@@ -701,12 +702,12 @@ fn build_meta_page1_with_overflow(
         .map_err(|e| PagerError::InvalidDatabase(e.to_string()))?;
         buf[HEADER_SIZE + 8..HEADER_SIZE + 8 + chunks[i].len()].copy_from_slice(chunks[i]);
     }
-    let format_version = rf::decode_native_paged_metadata_header(meta_data)
+    let format_version = reddb_file::decode_native_paged_metadata_header(meta_data)
         .ok()
         .flatten()
         .map_or(0, |h| h.format_version);
     let buf = page1.as_bytes_mut();
-    rf::encode_native_metadata_overflow_header(
+    reddb_file::encode_native_metadata_overflow_header(
         &mut buf[HEADER_SIZE..HEADER_SIZE + META_V3_PAGE1_HEADER],
         rf::NativeMetadataOverflowHeader {
             format_version,
@@ -763,7 +764,7 @@ fn read_meta_payload(pager: &Pager) -> Result<Option<Vec<u8>>, StoreError> {
     if bytes.len() < HEADER_SIZE + 4 {
         return Ok(Some(bytes.get(HEADER_SIZE..).unwrap_or(&[]).to_vec()));
     }
-    let Some(hdr) = rf::decode_native_metadata_overflow_header(&bytes[HEADER_SIZE..])
+    let Some(hdr) = reddb_file::decode_native_metadata_overflow_header(&bytes[HEADER_SIZE..])
         .map_err(|e| page_err(1, e))?
     else {
         verify_catalog_digest(pager, digest.finish()).map_err(|e| page_err(meta.page_id(), e))?;
@@ -804,8 +805,9 @@ fn read_meta_payload(pager: &Pager) -> Result<Option<Vec<u8>>, StoreError> {
             ob.len() < HEADER_SIZE + META_V3_OVERFLOW_HEADER,
             page_integrity(next, None, "metadata overflow continuation is truncated")
         );
-        let cont = rf::decode_native_metadata_overflow_continuation_header(&ob[HEADER_SIZE..])
-            .map_err(|e| page_err(next, e))?;
+        let cont =
+            reddb_file::decode_native_metadata_overflow_continuation_header(&ob[HEADER_SIZE..])
+                .map_err(|e| page_err(next, e))?;
         let take = (cont.chunk_bytes as usize)
             .min(total - payload.len())
             .min(META_V3_OVERFLOW_PAYLOAD_CAP);
@@ -1000,7 +1002,7 @@ impl UnifiedStore {
         }
         roots.sort_unstable();
         roots.dedup();
-        rf::encode_native_paged_retired_trees(metadata, &roots).map_err(ser_err)?;
+        reddb_file::encode_native_paged_retired_trees(metadata, &roots).map_err(ser_err)?;
         let retired_ms = lap();
         let mut proofs = pp::CatalogProofs::new();
         if publishes_proofs {
@@ -1055,7 +1057,8 @@ impl UnifiedStore {
             .into_iter()
             .filter(|id| !released.contains(id))
             .collect();
-        rf::encode_native_paged_deferred_pages(metadata, &retained_pages).map_err(ser_err)?;
+        reddb_file::encode_native_paged_deferred_pages(metadata, &retained_pages)
+            .map_err(ser_err)?;
         let active_epoch = self.ownership_active_epoch.load(Ordering::Acquire);
         let catalog_epoch = if active_epoch == 0 {
             self.ownership_catalog_epoch.load(Ordering::Acquire)
@@ -1472,7 +1475,7 @@ impl UnifiedStore {
                 } else {
                     collection.as_str()
                 };
-                rf::encode_native_paged_cross_ref(
+                reddb_file::encode_native_paged_cross_ref(
                     meta_data,
                     source_id.raw(),
                     target_id.raw(),
@@ -2259,14 +2262,15 @@ impl UnifiedStore {
         }
         let mut pos = 0;
         let mut format_version = STORE_VERSION_V1;
-        let collection_count =
-            if let Some(hdr) = rf::decode_native_paged_metadata_header(content).map_err(ser_err)? {
-                format_version = hdr.format_version;
-                pos += rf::METADATA_HEADER_BYTES;
-                hdr.collection_count as usize
-            } else {
-                read_u32_le(content, &mut pos)
-            };
+        let collection_count = if let Some(hdr) =
+            reddb_file::decode_native_paged_metadata_header(content).map_err(ser_err)?
+        {
+            format_version = hdr.format_version;
+            pos += rf::METADATA_HEADER_BYTES;
+            hdr.collection_count as usize
+        } else {
+            read_u32_le(content, &mut pos)
+        };
         self.set_format_version(format_version);
         if pos > content.len() {
             return Ok(CatalogLoadOutcome::default());
@@ -2274,7 +2278,7 @@ impl UnifiedStore {
         if resume.is_none() {
             let (mut roots, mut root_pos) = (HashMap::new(), pos);
             for _ in 0..collection_count {
-                let root = rf::decode_native_paged_collection_root(content, &mut root_pos)
+                let root = reddb_file::decode_native_paged_collection_root(content, &mut root_pos)
                     .map_err(|e| page_err(1, e))?;
                 crate::bail_if!(
                     roots.insert(root.collection, root.root_page).is_some(),
@@ -2312,7 +2316,7 @@ impl UnifiedStore {
             .unwrap_or(0)
             / 2;
         for _ in 0..collection_count {
-            let root = rf::decode_native_paged_collection_root(content, &mut pos)
+            let root = reddb_file::decode_native_paged_collection_root(content, &mut pos)
                 .map_err(|e| page_err(1, e))?;
             let (root_page, stored_name) = (root.root_page, root.collection);
             if ignored_collections.contains(&stored_name) {
@@ -2554,7 +2558,7 @@ impl UnifiedStore {
         if format_version >= STORE_VERSION_V2 && pos + 4 <= content.len() {
             let cross_ref_count = read_u32_le(content, &mut pos);
             for _ in 0..cross_ref_count {
-                let Ok(xref) = rf::decode_native_paged_cross_ref(content, &mut pos) else {
+                let Ok(xref) = reddb_file::decode_native_paged_cross_ref(content, &mut pos) else {
                     break;
                 };
                 let (source_id, target_id) =
@@ -2584,7 +2588,8 @@ impl UnifiedStore {
                 }
             }
         }
-        let retired = rf::decode_native_paged_retired_trees(content, &mut pos).map_err(ser_err)?;
+        let retired =
+            reddb_file::decode_native_paged_retired_trees(content, &mut pos).map_err(ser_err)?;
         let already_retired: HashSet<_> = retired.iter().copied().collect();
         let mut live_roots: HashSet<_> = self
             .btree_indices
@@ -2632,7 +2637,7 @@ impl UnifiedStore {
             page_integrity(1, None, "unowned or aliased tree generation proof")
         );
         let deferred =
-            rf::decode_native_paged_deferred_pages(content, &mut pos).map_err(ser_err)?;
+            reddb_file::decode_native_paged_deferred_pages(content, &mut pos).map_err(ser_err)?;
         crate::bail_if!(
             deferred
                 .iter()
@@ -4395,7 +4400,7 @@ mod checkpoint_work_tests {
         let pager = s.pager.as_ref().unwrap();
         let write_hdr = |total_payload_bytes, next_overflow_page_id| {
             let mut m = Page::new(PageType::Header, 1);
-            rf::encode_native_metadata_overflow_header(
+            reddb_file::encode_native_metadata_overflow_header(
                 &mut m.as_bytes_mut()[HEADER_SIZE..],
                 rf::NativeMetadataOverflowHeader {
                     format_version: STORE_VERSION_V11,
@@ -4422,7 +4427,7 @@ mod checkpoint_work_tests {
         assert!(read_meta_payload(pager).is_err());
         let mut cyc = pager.allocate_page(PageType::Overflow).unwrap();
         let cid = cyc.page_id();
-        rf::encode_native_metadata_overflow_continuation_header(
+        reddb_file::encode_native_metadata_overflow_continuation_header(
             &mut cyc.as_bytes_mut()[HEADER_SIZE..],
             rf::NativeMetadataOverflowContinuationHeader {
                 next_overflow_page_id: cid,
@@ -5333,12 +5338,12 @@ mod checkpoint_work_tests {
         resume
             .collections
             .insert(FIXTURE_CANONICAL.to_string(), can);
-        let hdr = rf::decode_native_paged_metadata_header(&meta)
+        let hdr = reddb_file::decode_native_paged_metadata_header(&meta)
             .unwrap()
             .unwrap();
         let (mut pos, mut replaced) = (rf::METADATA_HEADER_BYTES, false);
         for _ in 0..hdr.collection_count {
-            let root = rf::decode_native_paged_collection_root(&meta, &mut pos).unwrap();
+            let root = reddb_file::decode_native_paged_collection_root(&meta, &mut pos).unwrap();
             if root.collection == FIXTURE_CANONICAL {
                 meta[pos - 4..pos].copy_from_slice(&leg.root_page.to_le_bytes());
                 replaced = true;

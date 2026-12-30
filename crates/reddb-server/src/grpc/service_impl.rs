@@ -16,8 +16,8 @@ use crate::replication::{
 };
 use reddb_rql::ast::{AskQuery, PolicyAction};
 use reddb_wire::replication::{
-    BaseBackupChunk, BaseBackupManifestChunk, CatchupMode, CatchupModeReply, WalStreamAck,
-    WalStreamAckReply, WalStreamChunk, WalStreamOpen, WalStreamRecord,
+    BaseBackupChunk, CatchupMode, CatchupModeReply, WalStreamAck, WalStreamAckReply,
+    WalStreamChunk, WalStreamOpen, WalStreamRecord,
 };
 use std::collections::VecDeque;
 
@@ -209,7 +209,7 @@ fn attach_basebackup_snapshot_fields(
     chunk.basebackup_chunks = manifest
         .chunks
         .iter()
-        .map(|p| BaseBackupManifestChunk {
+        .map(|p| reddb_wire::replication::BaseBackupManifestChunk {
             ordinal: p.ordinal,
             snapshot_offset: p.snapshot_offset,
             bytes: p.bytes,
@@ -2735,7 +2735,8 @@ impl RedDb for GrpcRuntime {
             rt.ack_primary_replica_lsn_from_rpc(&acked, &id, applied, durable, errs, div)
         })
         .await?;
-        ok_payload_bytes(WalStreamAckReply::from_ack(&ack).encode_json())
+        let reply = WalStreamAckReply::from_ack(&ack);
+        ok_payload_bytes(reply.encode_json())
     }
     async fn replication_snapshot(&self, r: EmptyReq) -> PayloadRes {
         let meta = r.metadata();
@@ -2805,7 +2806,10 @@ impl RedDb for GrpcRuntime {
                         }
                         _ => None,
                     };
-                    let mut chunk = BaseBackupChunk::new(replica_id.clone(), slot_restart_lsn);
+                    let mut chunk = reddb_wire::replication::BaseBackupChunk::new(
+                        replica_id.clone(),
+                        slot_restart_lsn,
+                    );
                     chunk.snapshot_lsn = Some(piece.snapshot_lsn);
                     chunk.snapshot_checksum = piece.checksum.map(u64::from);
                     attach_basebackup_snapshot_fields(
