@@ -30,6 +30,9 @@ use reddb_wire::legacy::WireValue;
 use reddb_wire::redwire::{
     decode_bulk_binary_payload, encode_bulk_binary_payload, BulkBinaryFlavor,
 };
+use reddb_wire::replication::range_bookmark::{
+    decode_bookmark_compat, DecodedBookmark, RangeBookmarkEntry, RangeCausalBookmark,
+};
 use reddb_wire::replication::{
     decode_change_batch_binary, encode_change_batch_binary, encode_change_record_fragments,
     frame_change_record_fragments, ChangeOperation, ChangeRecord, RangeAuthority,
@@ -62,9 +65,17 @@ use crate::cluster::ownership::{
 };
 use crate::cluster::ownership_force::{ForceTransitionCapability, OperatorReason};
 use crate::cluster::ownership_transition::{CatchUpEvidence, CommitWatermark};
+use crate::cluster::range_causal_wait::{
+    CausalReadTimeoutPolicy, CausalReadWaitError, CausalReadWaitOutcome, IndexedWatermarkProvider,
+    LocalRangeWatermarkTracker, RangeCausalWaiter, RangeReadinessProbe, RangeWatermarkSnapshot,
+};
 use crate::cluster::routing::{
     ForwardCoordinator, RedirectReason, RequestOperation, RouteDecision, RoutedRequest,
     RoutingPolicy,
+};
+use crate::cluster::scatter_partial::{
+    build_scatter_report, OmittedPartition, PartialReadReport, ReadCompleteness,
+    RegionFreshnessStatus,
 };
 use crate::cluster::slot::{hash_shard_key_to_slot, HashSlot, PRODUCTION_HASH_SLOT_COUNT};
 use crate::replication::logical::{
@@ -135,6 +146,8 @@ pub(crate) const LOCAL_INSTALL_PENDING: &str = "LOCAL_INSTALL_PENDING";
 pub(crate) const OWNER_UNAVAILABLE: &str = "range owner unavailable before dispatch";
 pub(crate) const MIRROR_QUORUM_UNAVAILABLE: &str = "insufficient hot mirrors for write quorum";
 pub(crate) const FORWARD_UNCERTAIN: &str = "forwarded query outcome unknown after dispatch";
+pub const CAUSAL_BOOKMARK_TIMEOUT: &str = "cluster causal bookmark timeout";
+const DEFAULT_BOOKMARK_WAIT_TIMEOUT_MS: u64 = 2_000;
 const CATALOG_SYNC_WAIT_MS: u64 = 3_000;
 const LEG_CUT_V1_PREFIX: &str = "__reddb_leg_cut_v1:";
 const LEG_CUT_ANY_PREFIX: &str = "__reddb_leg_cut_v";
@@ -833,6 +846,12 @@ struct ForwardedIdentitySnapshot {
     read_preference: String,
     max_lag_ms: u64,
     client_ip: String,
+    allow_partial_regions: bool,
+    min_bookmark: String,
+    bookmark_wait_timeout_ms: u64,
+    causal_fallback: String,
+    operation_id: String,
+    operation_created_at_ms: u64,
     origin_region: String,
 }
 
@@ -847,7 +866,217 @@ impl ForwardedIdentitySnapshot {
         req.read_preference = self.read_preference.clone();
         req.max_lag_ms = self.max_lag_ms;
         req.client_ip = self.client_ip.clone();
+        req.allow_partial_regions = self.allow_partial_regions;
+        req.min_bookmark = self.min_bookmark.clone();
+        req.bookmark_wait_timeout_ms = self.bookmark_wait_timeout_ms;
+        req.causal_fallback = self.causal_fallback.clone();
+        req.operation_id = self.operation_id.clone();
+        req.operation_created_at_ms = self.operation_created_at_ms;
         req.origin_region = self.origin_region.clone();
+    }
+}
+
+struct RuntimeIndexStoreProvider {
+    runtime: RedDBRuntime,
+}
+
+impl IndexedWatermarkProvider for RuntimeIndexStoreProvider {
+    fn collection_indexed_lsn(&self, collection: &str) -> u64 {
+        self.runtime
+            .index_store_ref()
+            .collection_indexed_lsn(collection)
+    }
+
+    fn collection_indexed_notify(&self, collection: &str) -> Arc<tokio::sync::Notify> {
+        self.runtime
+            .index_store_ref()
+            .collection_indexed_notify(collection)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CausalFallbackMode {
+    RouteOwner,
+    FailClosed,
+    ServeStale,
+}
+
+#[derive(Debug, Clone)]
+struct CausalReadRequirement {
+    raw_bookmark: String,
+    decoded: DecodedBookmark,
+    wait_timeout_ms: u64,
+    fallback: CausalFallbackMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalCausalGateOutcome {
+    ProceedFresh,
+    RouteToOwner,
+    ProceedStale { observed: RangeWatermarkSnapshot },
+}
+
+fn parse_causal_read_requirement() -> RedDBResult<Option<CausalReadRequirement>> {
+    let Some(opts) = crate::runtime::current_query_request_options() else {
+        return Ok(None);
+    };
+    let Some(raw_bookmark) = opts.min_bookmark else {
+        return Ok(None);
+    };
+    let decoded = decode_bookmark_compat(&raw_bookmark)
+        .map_err(|err| RedDBError::Query(format!("invalid min_bookmark: {err}")))?;
+    let wait_timeout_ms = opts
+        .bookmark_wait_timeout_ms
+        .unwrap_or(DEFAULT_BOOKMARK_WAIT_TIMEOUT_MS)
+        .min(crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS);
+    let fallback = match opts.causal_fallback.as_deref() {
+        None | Some("") | Some("wait_then_forward") | Some("route_owner") => {
+            CausalFallbackMode::RouteOwner
+        }
+        Some("fail_closed") | Some("fail") => CausalFallbackMode::FailClosed,
+        Some("serve_stale") => CausalFallbackMode::ServeStale,
+        Some(other) => {
+            return Err(RedDBError::Query(format!(
+                "invalid causal_fallback '{other}'; expected 'wait_then_forward', 'route_owner', 'fail_closed', 'fail', or 'serve_stale'"
+            )));
+        }
+    };
+    Ok(Some(CausalReadRequirement {
+        raw_bookmark,
+        decoded,
+        wait_timeout_ms,
+        fallback,
+    }))
+}
+
+fn current_allow_partial_regions() -> bool {
+    crate::runtime::current_query_request_options().is_some_and(|opts| opts.allow_partial_regions)
+}
+
+fn is_partial_omittable_reply_error(error: &str) -> bool {
+    error == SCATTER_UNAVAILABLE
+        || error == OWNER_UNAVAILABLE
+        || error == CLUSTER_NOT_READY
+        || error == MIRROR_QUORUM_UNAVAILABLE
+        || error.starts_with(LOCAL_INSTALL_PENDING)
+        || error.starts_with("MOVED ")
+}
+
+fn is_causal_timeout_error(err: &RedDBError) -> bool {
+    matches!(err, RedDBError::Query(msg) if msg.starts_with(CAUSAL_BOOKMARK_TIMEOUT))
+}
+
+fn merge_optional_bookmark(
+    frontier: &mut Option<RangeCausalBookmark>,
+    incoming: RangeCausalBookmark,
+) {
+    match frontier {
+        Some(existing) => {
+            let _ = existing.merge_frontier(&incoming);
+        }
+        None => {
+            *frontier = Some(incoming);
+        }
+    }
+}
+
+fn vector_record_rank_score(record: &UnifiedRecord) -> f64 {
+    [
+        "_score",
+        "hybrid_score",
+        "final_score",
+        "score",
+        "graph_score",
+        "table_score",
+        "graph_match",
+        "vector_score",
+        "vector_similarity",
+        "structured_score",
+        "structured_match",
+        "text_relevance",
+    ]
+    .into_iter()
+    .find_map(|field| {
+        record.get(field).and_then(|val| match val {
+            Value::Float(f) if f.is_finite() => Some(*f),
+            Value::Integer(i) | Value::BigInt(i) => Some(*i as f64),
+            Value::UnsignedInteger(u) => Some(*u as f64),
+            _ => None,
+        })
+    })
+    .unwrap_or(0.0)
+}
+
+fn vector_record_identity_key(record: &UnifiedRecord) -> Option<u64> {
+    record
+        .get("entity_id")
+        .or_else(|| record.get("rid"))
+        .and_then(|val| match val {
+            Value::UnsignedInteger(id) => Some(*id),
+            Value::Integer(id) | Value::BigInt(id) if *id >= 0 => u64::try_from(*id).ok(),
+            _ => None,
+        })
+}
+
+fn compare_vector_ranked_records(
+    left: &UnifiedRecord,
+    right: &UnifiedRecord,
+) -> std::cmp::Ordering {
+    vector_record_rank_score(right)
+        .total_cmp(&vector_record_rank_score(left))
+        .then_with(|| vector_record_identity_key(left).cmp(&vector_record_identity_key(right)))
+}
+
+fn merge_vector_search_results(
+    sql: &str,
+    legs: Vec<RuntimeQueryResult>,
+    k: usize,
+    is_hybrid: bool,
+) -> RuntimeQueryResult {
+    let mut columns: Vec<String> = Vec::new();
+    let mut by_entity_id: HashMap<u64, UnifiedRecord> = HashMap::new();
+    let mut unkeyed_records: Vec<UnifiedRecord> = Vec::new();
+
+    for leg in legs {
+        add_columns(&mut columns, leg.result.columns);
+        for rec in leg.result.records {
+            if let Some(eid) = vector_record_identity_key(&rec) {
+                match by_entity_id.get_mut(&eid) {
+                    Some(existing) => {
+                        if vector_record_rank_score(&rec) > vector_record_rank_score(existing) {
+                            *existing = rec;
+                        }
+                    }
+                    None => {
+                        by_entity_id.insert(eid, rec);
+                    }
+                }
+            } else {
+                unkeyed_records.push(rec);
+            }
+        }
+    }
+
+    let mut records: Vec<UnifiedRecord> =
+        by_entity_id.into_values().chain(unkeyed_records).collect();
+    records.sort_by(compare_vector_ranked_records);
+    records.truncate(k.max(1));
+
+    let mut unified = UnifiedResult::with_columns(columns);
+    for rec in records {
+        unified.push(rec);
+    }
+
+    RuntimeQueryResult {
+        query: sql.to_string(),
+        mode: QueryMode::Sql,
+        statement: if is_hybrid { "hybrid" } else { "vector" },
+        engine: "cluster",
+        result: unified,
+        affected_rows: 0,
+        statement_type: "select",
+        bookmark: None,
+        notice: None,
     }
 }
 
@@ -3024,6 +3253,7 @@ pub struct LiveClusterCoordinator {
     cluster_bloom_shadow_metrics: ClusterBloomShadowMetrics,
     cluster_bloom_cache: RwLock<ClusterRangeBloomCache>,
     range_watermarks: Arc<RwLock<HashMap<(String, u64), (u64, u64, u64)>>>,
+    causal_range_watermarks: Arc<LocalRangeWatermarkTracker>,
     range_last_write_ms: Arc<RwLock<HashMap<(String, u64), u64>>>,
     #[cfg(test)]
     mirror_lag_overrides: Mutex<HashMap<(String, String, u64), u64>>,
@@ -3163,6 +3393,7 @@ impl LiveClusterCoordinator {
                 CLUSTER_BLOOM_DEFAULT_MAX_ENTRIES,
             )),
             range_watermarks: Arc::new(RwLock::new(HashMap::new())),
+            causal_range_watermarks: Arc::new(LocalRangeWatermarkTracker::new()),
             range_last_write_ms: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(test)]
             mirror_lag_overrides: Mutex::new(HashMap::new()),
@@ -3287,6 +3518,10 @@ impl LiveClusterCoordinator {
             .set_limit(tuning.snapshot_apply_concurrency);
         let _ = self.runtime.set(runtime.clone());
         let _ = self.tokio_handle.set(handle);
+        self.causal_range_watermarks
+            .set_index_provider(Some(Arc::new(RuntimeIndexStoreProvider {
+                runtime: runtime.clone(),
+            })));
         self.sync_from_supervisor_log();
         self.replay_missing_persisted_ddls(&runtime);
         if runtime.db().options().data_path.is_some()
@@ -3344,6 +3579,122 @@ impl LiveClusterCoordinator {
 
     pub fn supervisor(&self) -> &Arc<SupervisorNode> {
         &self.supervisor
+    }
+
+    pub fn range_watermarks(&self) -> &Arc<LocalRangeWatermarkTracker> {
+        &self.causal_range_watermarks
+    }
+
+    fn node_region_label(&self, node_id: &str) -> String {
+        self.failure_domains
+            .read()
+            .domain_value(node_id, "region")
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| node_id.to_owned())
+    }
+
+    fn record_stale_read_freshness(&self, node_id: &str, applied_lsn: u64, lag_ms: u64) {
+        let catalog_version = self.catalog.read().topology_snapshot().version().value();
+        let region = self.node_region_label(node_id);
+        let mut regions = BTreeMap::new();
+        regions.insert(
+            region,
+            RegionFreshnessStatus::Stale {
+                applied_lsn,
+                lag_ms,
+            },
+        );
+        crate::runtime::record_query_freshness(PartialReadReport {
+            completeness: ReadCompleteness::Complete,
+            catalog_version,
+            omitted_partitions: Vec::new(),
+            regions,
+        });
+    }
+
+    fn gate_local_causal_read(
+        &self,
+        collection: &str,
+        range_ids: &[u64],
+        requires_index: bool,
+        owner_id: Option<&str>,
+    ) -> RedDBResult<LocalCausalGateOutcome> {
+        let Some(req) = parse_causal_read_requirement()? else {
+            return Ok(LocalCausalGateOutcome::ProceedFresh);
+        };
+        if range_ids.is_empty() {
+            return Ok(LocalCausalGateOutcome::ProceedFresh);
+        }
+        let timeout_policy = match req.fallback {
+            CausalFallbackMode::FailClosed => CausalReadTimeoutPolicy::FailClosed,
+            CausalFallbackMode::RouteOwner | CausalFallbackMode::ServeStale => {
+                CausalReadTimeoutPolicy::WaitThenForward
+            }
+        };
+        let owner_addr = owner_id
+            .and_then(|oid| self.peer_info(oid))
+            .map(|peer| peer.grpc_addr);
+        let waiter = RangeCausalWaiter::new(
+            Arc::clone(&self.causal_range_watermarks) as Arc<dyn RangeReadinessProbe>
+        );
+        let deadline = Instant::now() + Duration::from_millis(req.wait_timeout_ms);
+        for &range_id in range_ids {
+            match &req.decoded {
+                DecodedBookmark::Sharded(bm) => {
+                    if bm.entry_for(collection, range_id).is_none() {
+                        continue;
+                    }
+                }
+                DecodedBookmark::LegacyLsn(0) => continue,
+                DecodedBookmark::LegacyLsn(_) => {}
+            }
+            let remaining_ms = u64::try_from(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
+            let wait_res = self.block_on_cluster(waiter.wait_for_raw_bookmark(
+                collection,
+                range_id,
+                &req.raw_bookmark,
+                requires_index,
+                remaining_ms,
+                timeout_policy,
+                owner_addr.as_deref(),
+            ))?;
+            match wait_res {
+                Ok(CausalReadWaitOutcome::Ready { .. }) => {}
+                Ok(CausalReadWaitOutcome::ForwardToOwner {
+                    observed,
+                    required_lsn,
+                    ..
+                }) => match req.fallback {
+                    CausalFallbackMode::RouteOwner => {
+                        return Ok(LocalCausalGateOutcome::RouteToOwner);
+                    }
+                    CausalFallbackMode::ServeStale => {
+                        return Ok(LocalCausalGateOutcome::ProceedStale { observed });
+                    }
+                    CausalFallbackMode::FailClosed => {
+                        return Err(RedDBError::Query(format!(
+                            "{CAUSAL_BOOKMARK_TIMEOUT}: {collection}[range {range_id}] behind required_lsn={required_lsn} (observed applied_lsn={} indexed_lsn={})",
+                            observed.applied_lsn, observed.indexed_lsn
+                        )));
+                    }
+                },
+                Err(CausalReadWaitError::InvalidBookmark(err)) => {
+                    return Err(RedDBError::Query(format!("invalid min_bookmark: {err}")));
+                }
+                Err(err @ CausalReadWaitError::Timeout { .. }) => {
+                    return Err(RedDBError::Query(format!(
+                        "{CAUSAL_BOOKMARK_TIMEOUT}: {err}"
+                    )));
+                }
+            }
+        }
+        Ok(LocalCausalGateOutcome::ProceedFresh)
     }
 
     pub fn set_routing_policy(&self, policy: RoutingPolicy) {
@@ -4624,14 +4975,17 @@ impl LiveClusterCoordinator {
             .entries()
             .filter_map(|range| {
                 let (term, lsn) = self.promotion_watermark(range, &self.config.node_id)?;
+                let coll_name = range.collection().as_str();
+                let rid = range.range_id().value();
+                let indexed_lsn = self.causal_range_watermarks.indexed_lsn(coll_name, rid);
                 Some(RangeWatermark {
-                    collection: range.collection().as_str().to_owned(),
-                    range_id: range.range_id().value(),
+                    collection: coll_name.to_owned(),
+                    range_id: rid,
                     applied_term: term,
                     applied_lsn: lsn,
                     applied_epoch: range.epoch().value(),
                     pending_write: self.batch_waiting(range),
-                    indexed_lsn: 0,
+                    indexed_lsn,
                 })
             })
             .collect()
@@ -11216,6 +11570,12 @@ impl LiveClusterCoordinator {
                         return Ok(None);
                     }
                 }
+                let causal_req = if !is_write {
+                    parse_causal_read_requirement()?
+                } else {
+                    None
+                };
+                let mut reroute_to_owner = false;
                 if !is_write && read_pref.uses_mirrors() {
                     if !local_only {
                         if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
@@ -11253,89 +11613,157 @@ impl LiveClusterCoordinator {
                             &peers_map,
                         );
                         if Self::mirror_eligible_for_preference(&local_state, read_pref) {
-                            let res = self.execute_local_single_key_mirror(
-                                &coll_id,
-                                &shard_key,
-                                range.range_id(),
-                                range.epoch(),
-                                read_pref,
-                                sql,
-                                params,
-                                parsed_expr,
-                            )?;
-                            if !local_only {
-                                self.emit_single_range_trace(
-                                    &coll_id,
-                                    range.range_id().value(),
-                                    self.config.node_id.clone(),
-                                    range.epoch().value(),
-                                    crate::cluster::range_trace::RangeTouchKind::PointRead,
-                                );
+                            match self.gate_local_causal_read(
+                                coll_id.as_str(),
+                                &[range.range_id().value()],
+                                false,
+                                Some(&owner_id),
+                            )? {
+                                LocalCausalGateOutcome::ProceedFresh => {
+                                    let res = self.execute_local_single_key_mirror(
+                                        &coll_id,
+                                        &shard_key,
+                                        range.range_id(),
+                                        range.epoch(),
+                                        read_pref,
+                                        sql,
+                                        params,
+                                        parsed_expr,
+                                    )?;
+                                    if !local_only {
+                                        self.emit_single_range_trace(
+                                            &coll_id,
+                                            range.range_id().value(),
+                                            self.config.node_id.clone(),
+                                            range.epoch().value(),
+                                            crate::cluster::range_trace::RangeTouchKind::PointRead,
+                                        );
+                                    }
+                                    if incoming_hops == 0 && !local_only {
+                                        self.local_handled_requests_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    return Ok(Some(res));
+                                }
+                                LocalCausalGateOutcome::ProceedStale { observed } => {
+                                    self.record_stale_read_freshness(
+                                        &self.config.node_id,
+                                        observed.applied_lsn,
+                                        local_state.lag_ms,
+                                    );
+                                    let res = self.execute_local_single_key_mirror(
+                                        &coll_id,
+                                        &shard_key,
+                                        range.range_id(),
+                                        range.epoch(),
+                                        read_pref,
+                                        sql,
+                                        params,
+                                        parsed_expr,
+                                    )?;
+                                    if !local_only {
+                                        self.emit_single_range_trace(
+                                            &coll_id,
+                                            range.range_id().value(),
+                                            self.config.node_id.clone(),
+                                            range.epoch().value(),
+                                            crate::cluster::range_trace::RangeTouchKind::PointRead,
+                                        );
+                                    }
+                                    if incoming_hops == 0 && !local_only {
+                                        self.local_handled_requests_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    return Ok(Some(res));
+                                }
+                                LocalCausalGateOutcome::RouteToOwner => {
+                                    if local_only {
+                                        return Err(RedDBError::Query(format!(
+                                            "{CAUSAL_BOOKMARK_TIMEOUT}: mirror range {}/{} behind requested causal bookmark",
+                                            coll_id.as_str(),
+                                            range.range_id().value()
+                                        )));
+                                    }
+                                    reroute_to_owner = true;
+                                }
                             }
-                            if incoming_hops == 0 && !local_only {
-                                self.local_handled_requests_total
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                            return Ok(Some(res));
                         }
                     }
-                    if local_only {
-                        return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-                    }
-                    if crate::runtime::execution_context::current_auth_identity().is_some()
-                        && Self::collection_requires_client_identity(runtime, &collection)
-                        && !self.can_forward_client_identity()
-                    {
-                        return Err(RedDBError::Query(format!(
-                            "authenticated query on protected collection '{collection}' must target a locally owned range"
-                        )));
-                    }
-                    let mut eligible_mirrors: Vec<ClusterTopologyMirror> = range
-                        .hot_mirror_replicas()
-                        .iter()
-                        .map(node_id_from_identity)
-                        .filter(|mid| mid != &owner_id && mid != &self.config.node_id)
-                        .map(|mid| {
-                            self.mirror_readiness_for_range(
-                                &range,
-                                &mid,
-                                owner_applied_lsn,
-                                &reachable_peers,
-                                &peers_map,
-                            )
-                        })
-                        .filter(|state| Self::mirror_eligible_for_preference(state, read_pref))
-                        .collect();
-                    eligible_mirrors
-                        .sort_by(|a, b| a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id)));
-                    let Some(target_mirror) = eligible_mirrors.first() else {
-                        return Err(RedDBError::Query(format!(
-                            "no healthy hot-mirror replica within read preference budget for {}/{}",
-                            coll_id,
-                            range.range_id().value()
-                        )));
-                    };
-                    let res = self.forward_single_key_to_mirror(
-                        &coll_id,
-                        range.range_id(),
-                        range.epoch(),
-                        &target_mirror.node_id,
-                        sql,
-                        params,
-                        incoming_hops,
-                        read_pref,
-                    )?;
-                    if !local_only {
-                        self.emit_single_range_trace(
+                    if !reroute_to_owner {
+                        if local_only {
+                            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                        }
+                        if crate::runtime::execution_context::current_auth_identity().is_some()
+                            && Self::collection_requires_client_identity(runtime, &collection)
+                            && !self.can_forward_client_identity()
+                        {
+                            return Err(RedDBError::Query(format!(
+                                "authenticated query on protected collection '{collection}' must target a locally owned range"
+                            )));
+                        }
+                        let mut eligible_mirrors: Vec<ClusterTopologyMirror> = range
+                            .hot_mirror_replicas()
+                            .iter()
+                            .map(node_id_from_identity)
+                            .filter(|mid| mid != &owner_id && mid != &self.config.node_id)
+                            .map(|mid| {
+                                self.mirror_readiness_for_range(
+                                    &range,
+                                    &mid,
+                                    owner_applied_lsn,
+                                    &reachable_peers,
+                                    &peers_map,
+                                )
+                            })
+                            .filter(|state| Self::mirror_eligible_for_preference(state, read_pref))
+                            .collect();
+                        eligible_mirrors.sort_by(|a, b| {
+                            a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id))
+                        });
+                        let Some(target_mirror) = eligible_mirrors.first() else {
+                            return Err(RedDBError::Query(format!(
+                                "no healthy hot-mirror replica within read preference budget for {}/{}",
+                                coll_id,
+                                range.range_id().value()
+                            )));
+                        };
+                        match self.forward_single_key_to_mirror(
                             &coll_id,
-                            range.range_id().value(),
-                            target_mirror.node_id.clone(),
-                            range.epoch().value(),
-                            crate::cluster::range_trace::RangeTouchKind::PointRead,
-                        );
+                            range.range_id(),
+                            range.epoch(),
+                            &target_mirror.node_id,
+                            sql,
+                            params,
+                            incoming_hops,
+                            read_pref,
+                        ) {
+                            Ok(res) => {
+                                if !local_only {
+                                    self.emit_single_range_trace(
+                                        &coll_id,
+                                        range.range_id().value(),
+                                        target_mirror.node_id.clone(),
+                                        range.epoch().value(),
+                                        crate::cluster::range_trace::RangeTouchKind::PointRead,
+                                    );
+                                }
+                                return Ok(Some(res));
+                            }
+                            Err(err)
+                                if is_causal_timeout_error(&err)
+                                    && causal_req.as_ref().is_some_and(|req| {
+                                        req.fallback == CausalFallbackMode::RouteOwner
+                                    }) =>
+                            {
+                                reroute_to_owner = true;
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
-                    return Ok(Some(res));
                 }
+                let _owner_fallback_guard = reroute_to_owner.then(|| {
+                    ClusterReadContextGuard::enter(ClusterReadPreference::OwnerStrong, true)
+                });
                 let snapshot_read = (!is_write)
                     .then(|| Self::active_cluster_snapshot_isolation(runtime))
                     .flatten();
@@ -11371,6 +11799,7 @@ impl LiveClusterCoordinator {
                     .then(|| self.read_reassignment_deadline());
                 let is_eligible_single_key_read = !is_write
                     && !in_transaction
+                    && causal_req.is_none()
                     && is_coalesceable_read_kind
                     && !reddb_rql::known_functions::may_answer_anew(sql);
                 let build_sf_key = |range_id: u64, epoch: u64| {
@@ -11827,6 +12256,8 @@ impl LiveClusterCoordinator {
                     &self.shard_column_for(&collection),
                     &rows,
                 )?;
+                let target_ranges: Vec<(NodeIdentity, RangeId, OwnershipEpoch)> =
+                    grouped.keys().cloned().collect();
                 let total_affected = self.insert_groups(
                     &coll_id,
                     &shard_keys,
@@ -11846,12 +12277,43 @@ impl LiveClusterCoordinator {
                         crate::cluster::range_trace::RangeTouchKind::BatchInsert,
                     );
                 }
-                Ok(Some(RuntimeQueryResult::dml_result(
+                let mut res = RuntimeQueryResult::dml_result(
                     sql.to_string(),
                     total_affected,
                     "insert",
                     "cluster",
-                )))
+                );
+                if total_affected > 0 {
+                    let catalog_version = self.catalog.read().topology_snapshot().version().value();
+                    let mut entries: Vec<RangeBookmarkEntry> = Vec::new();
+                    for (owner, rid, epoch) in target_ranges {
+                        let lsn = if owner == self.local_identity {
+                            self.local_range_applied_lsn(&collection, rid.value())
+                        } else {
+                            let owner_id = node_id_from_identity(&owner);
+                            self.catalog
+                                .read()
+                                .range(&coll_id, rid)
+                                .and_then(|r| self.promotion_watermark(r, &owner_id))
+                                .map(|(_, l)| l)
+                                .unwrap_or(0)
+                        };
+                        if lsn > 0 && epoch.value() > 0 {
+                            entries.push(RangeBookmarkEntry::for_collection(
+                                &collection,
+                                rid.value(),
+                                epoch.value(),
+                                lsn,
+                            ));
+                        }
+                    }
+                    entries.sort_unstable();
+                    entries.dedup_by_key(|e| e.key());
+                    if let Ok(bm) = RangeCausalBookmark::new(catalog_version, entries) {
+                        res.bookmark = Some(bm.encode_token());
+                    }
+                }
+                Ok(Some(res))
             }
             ClusterStatement::ScatterRead {
                 collection,
@@ -11975,6 +12437,62 @@ impl LiveClusterCoordinator {
                 )?;
                 Ok(Some(res))
             }
+            ClusterStatement::VectorSearch {
+                collection,
+                k,
+                is_hybrid,
+            } => {
+                let coll_id = CollectionId::new(&collection)
+                    .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+                if self.catalog.read().ranges_for(&coll_id).next().is_none() {
+                    self.require_complete_local_collection(&collection)?;
+                    return Ok(None);
+                }
+                if !local_only
+                    && !read_pref.uses_mirrors()
+                    && crate::runtime::execution_context::current_auth_identity().is_some()
+                    && Self::collection_requires_client_identity(runtime, &collection)
+                    && !self.can_forward_client_identity()
+                    && self
+                        .catalog
+                        .read()
+                        .ranges_for(&coll_id)
+                        .any(|range| range.owner() != &self.local_identity)
+                {
+                    return Err(RedDBError::Query(format!(
+                        "authenticated query on protected collection '{collection}' must target locally owned ranges"
+                    )));
+                }
+                if !local_only {
+                    if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
+                        let has_remote = self.catalog.read().ranges_for(&coll_id).any(|range| {
+                            if read_pref.uses_mirrors() {
+                                range.role_of(&self.local_identity) != RangeRole::Replica
+                            } else {
+                                range.owner() != &self.local_identity
+                            }
+                        });
+                        if has_remote {
+                            return Err(self.reject_cluster_snapshot_read(
+                                connection_id,
+                                isolation,
+                                &collection,
+                            ));
+                        }
+                    }
+                }
+                let res = self.execute_vector_search(
+                    &coll_id,
+                    sql,
+                    params,
+                    parsed_expr,
+                    k,
+                    is_hybrid,
+                    local_only,
+                    read_pref,
+                )?;
+                Ok(Some(res))
+            }
         }
     }
 
@@ -12063,6 +12581,25 @@ impl LiveClusterCoordinator {
                 self.require_complete_range(coll_id.as_str(), range_id)
             };
             check_owner()?;
+            match self.gate_local_causal_read(
+                coll_id.as_str(),
+                &[range_id.value()],
+                false,
+                Some(&self.config.node_id),
+            )? {
+                LocalCausalGateOutcome::ProceedFresh => {}
+                LocalCausalGateOutcome::ProceedStale { observed } => {
+                    self.record_stale_read_freshness(&self.config.node_id, observed.applied_lsn, 0);
+                }
+                LocalCausalGateOutcome::RouteToOwner => {
+                    check_owner()?;
+                    return Err(RedDBError::Query(format!(
+                        "{CAUSAL_BOOKMARK_TIMEOUT}: owner range {}/{} behind requested causal bookmark",
+                        coll_id.as_str(),
+                        range_id.value()
+                    )));
+                }
+            }
             let _guard = LocalExecGuard::enter();
             let result = match parsed_expr {
                 Some(expr) => runtime.execute_prepared_query(sql, expr),
@@ -12214,7 +12751,7 @@ impl LiveClusterCoordinator {
             }
         }
 
-        self.execute_local_range_write(
+        let (mut result, bookmark) = self.execute_local_range_write_with_bookmark(
             coll_id,
             shard_key,
             range_id,
@@ -12344,7 +12881,11 @@ impl LiveClusterCoordinator {
                 let affected = result.affected_rows;
                 Ok((result, affected, changes))
             },
-        )
+        )?;
+        if let Some(bm) = bookmark {
+            result.bookmark = Some(bm.encode_token());
+        }
+        Ok(result)
     }
     #[allow(clippy::too_many_arguments)]
     fn execute_local_range_write<R, I>(
@@ -12371,7 +12912,31 @@ impl LiveClusterCoordinator {
         )
     }
     #[allow(clippy::too_many_arguments)]
-    fn execute_local_range_write_for_range<R, I>(
+    fn execute_local_range_write_with_bookmark<R, I>(
+        self: &Arc<Self>,
+        coll_id: &CollectionId,
+        shard_key: &[u8],
+        range_id: RangeId,
+        epoch: OwnershipEpoch,
+        requested_commit_policy: Option<CommitPolicy>,
+        ack_timeout: Duration,
+        write: impl FnOnce() -> RedDBResult<(R, u64, I)>,
+    ) -> RedDBResult<(R, Option<RangeCausalBookmark>)>
+    where
+        I: Iterator<Item = (ChangeOperation, u64, String)>,
+    {
+        self.execute_local_range_write_inner_with_bookmark(
+            coll_id,
+            Some(shard_key),
+            range_id,
+            epoch,
+            requested_commit_policy,
+            ack_timeout,
+            write,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn execute_local_range_write_for_range_with_bookmark<R, I>(
         self: &Arc<Self>,
         coll_id: &CollectionId,
         range_id: RangeId,
@@ -12379,11 +12944,11 @@ impl LiveClusterCoordinator {
         requested_commit_policy: Option<CommitPolicy>,
         ack_timeout: Duration,
         write: impl FnOnce() -> RedDBResult<(R, u64, I)>,
-    ) -> RedDBResult<R>
+    ) -> RedDBResult<(R, Option<RangeCausalBookmark>)>
     where
         I: Iterator<Item = (ChangeOperation, u64, String)>,
     {
-        self.execute_local_range_write_inner(
+        self.execute_local_range_write_inner_with_bookmark(
             coll_id,
             None,
             range_id,
@@ -12407,6 +12972,31 @@ impl LiveClusterCoordinator {
     where
         I: Iterator<Item = (ChangeOperation, u64, String)>,
     {
+        self.execute_local_range_write_inner_with_bookmark(
+            coll_id,
+            shard_key,
+            range_id,
+            epoch,
+            requested_commit_policy,
+            ack_timeout,
+            write,
+        )
+        .map(|(result, _)| result)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn execute_local_range_write_inner_with_bookmark<R, I>(
+        self: &Arc<Self>,
+        coll_id: &CollectionId,
+        shard_key: Option<&[u8]>,
+        range_id: RangeId,
+        epoch: OwnershipEpoch,
+        requested_commit_policy: Option<CommitPolicy>,
+        ack_timeout: Duration,
+        write: impl FnOnce() -> RedDBResult<(R, u64, I)>,
+    ) -> RedDBResult<(R, Option<RangeCausalBookmark>)>
+    where
+        I: Iterator<Item = (ChangeOperation, u64, String)>,
+    {
         let runtime = self.runtime_ref()?;
         if runtime.current_xid().is_some() {
             let connection_id = crate::runtime::execution_context::current_connection_id();
@@ -12427,8 +13017,10 @@ impl LiveClusterCoordinator {
             range_slot_start,
             range_slot_end,
             range_ordered_bounds,
+            catalog_version,
         ) = {
             let catalog = self.catalog.read();
+            let catalog_version = catalog.topology_snapshot().version().value();
             let range = if let Some(key) = shard_key {
                 catalog
                     .admit_public_write(&self.local_identity, coll_id, key, epoch)
@@ -12511,7 +13103,14 @@ impl LiveClusterCoordinator {
                 (start, end)
             };
             let (addrs, needed) = write_state.targets(self, range, effective_policy)?;
-            (addrs, needed, slot_start, slot_end, ordered_bounds)
+            (
+                addrs,
+                needed,
+                slot_start,
+                slot_end,
+                ordered_bounds,
+                catalog_version,
+            )
         };
         if !self.supervisor.has_valid_cluster_lease() {
             return Err(RedDBError::ReadOnly(format!(
@@ -12766,7 +13365,21 @@ impl LiveClusterCoordinator {
             1,
             now_epoch_ms(),
         );
-        Ok(result)
+        let bookmark = if highest_range_lsn > 0 && epoch.value() > 0 {
+            RangeCausalBookmark::single(
+                catalog_version,
+                RangeBookmarkEntry::for_collection(
+                    &coll_name,
+                    range_id.value(),
+                    epoch.value(),
+                    highest_range_lsn,
+                ),
+            )
+            .ok()
+        } else {
+            None
+        };
+        Ok((result, bookmark))
     }
 
     fn read_reassignment_deadline(&self) -> Instant {
@@ -12858,6 +13471,28 @@ impl LiveClusterCoordinator {
             origin_region: self.effective_origin_region(),
             ..Default::default()
         };
+        if let Some(opts) = crate::runtime::current_query_request_options() {
+            snap.allow_partial_regions = opts.allow_partial_regions;
+            if let Some(min_bm) = opts.min_bookmark {
+                snap.min_bookmark = min_bm;
+                snap.bookmark_wait_timeout_ms = opts
+                    .bookmark_wait_timeout_ms
+                    .unwrap_or(DEFAULT_BOOKMARK_WAIT_TIMEOUT_MS)
+                    .min(crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS);
+            } else if let Some(timeout_ms) = opts.bookmark_wait_timeout_ms {
+                snap.bookmark_wait_timeout_ms =
+                    timeout_ms.min(crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS);
+            }
+            if let Some(fallback) = opts.causal_fallback {
+                snap.causal_fallback = fallback;
+            }
+            if let Some(op_id) = opts.operation_id {
+                snap.operation_id = op_id;
+            }
+            if let Some(created_ms) = opts.operation_created_at_ms {
+                snap.operation_created_at_ms = created_ms;
+            }
+        }
         if self.can_forward_client_identity() {
             if let Some((proj_user, role)) =
                 crate::runtime::execution_context::current_auth_identity()
@@ -13236,77 +13871,84 @@ impl LiveClusterCoordinator {
 
         let ordered_spec = self.ordered_partition_spec_for(coll_name);
         let ack_timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
-        let execute_local_ranges = || -> RedDBResult<(u64, Vec<u64>)> {
-            let mut local_affected = 0u64;
-            let mut served = Vec::with_capacity(local_ranges.len());
-            for (range_id, epoch, slot_start, slot_end, ordered_bounds) in &local_ranges {
-                let range_id = *range_id;
-                let epoch = *epoch;
-                let slot_start = *slot_start;
-                let slot_end = *slot_end;
-                let ordered_filter = ordered_spec
-                    .as_ref()
-                    .zip(ordered_bounds.as_ref())
-                    .map(|(s, b)| (s.clone(), b.clone()));
-                let expr_for_range = parsed_expr.clone();
-                let shard_col_ref = shard_col.as_str();
-                let res = self.execute_local_range_write_for_range(
-                    coll_id,
-                    range_id,
-                    epoch,
-                    requested_commit_policy,
-                    ack_timeout,
-                    || {
-                        let before = runtime.cdc_current_lsn();
-                        let mut scope_guard = ClusterRangeWriteScopeGuard::enter(
-                            coll_name.to_string(),
-                            shard_col_ref.to_string(),
-                            time_bucket_ns,
-                            slot_start,
-                            slot_end,
-                            ordered_filter.clone(),
-                        );
-                        let res = match expr_for_range {
-                            Some(expr) => runtime.execute_prepared_query(sql, expr)?,
-                            None => runtime.execute_query_with_params(sql, params)?,
-                        };
-                        let matched_ids = scope_guard.take_matched_ids();
-                        drop(scope_guard);
-                        if res.affected_rows == 0 && matched_ids.is_empty() {
-                            return Ok((res, 0u64, Vec::new().into_iter()));
-                        }
-                        let poll_cap = matched_ids.len().saturating_mul(4).max(4096);
-                        let cdc = runtime.cdc_poll(before, poll_cap);
-                        let changes: Vec<(ChangeOperation, u64, String)> = cdc
-                            .into_iter()
-                            .filter(|event| {
-                                event.collection == coll_name
-                                    && (event.operation != ChangeOperation::Delete
-                                        || matched_ids.contains(&event.entity_id))
-                            })
-                            .map(|event| (event.operation, event.entity_id, event.entity_kind))
-                            .collect();
-                        let affected = res.affected_rows;
-                        Ok((res, affected, changes.into_iter()))
-                    },
-                )?;
-                local_affected = local_affected.saturating_add(res.affected_rows);
-                served.push(range_id.value());
-            }
-            Ok((local_affected, served))
-        };
+        let execute_local_ranges =
+            || -> RedDBResult<(u64, Vec<u64>, Option<RangeCausalBookmark>)> {
+                let mut local_affected = 0u64;
+                let mut served = Vec::with_capacity(local_ranges.len());
+                let mut frontier: Option<RangeCausalBookmark> = None;
+                for (range_id, epoch, slot_start, slot_end, ordered_bounds) in &local_ranges {
+                    let range_id = *range_id;
+                    let epoch = *epoch;
+                    let slot_start = *slot_start;
+                    let slot_end = *slot_end;
+                    let ordered_filter = ordered_spec
+                        .as_ref()
+                        .zip(ordered_bounds.as_ref())
+                        .map(|(s, b)| (s.clone(), b.clone()));
+                    let expr_for_range = parsed_expr.clone();
+                    let shard_col_ref = shard_col.as_str();
+                    let (res, range_bm) = self.execute_local_range_write_for_range_with_bookmark(
+                        coll_id,
+                        range_id,
+                        epoch,
+                        requested_commit_policy,
+                        ack_timeout,
+                        || {
+                            let before = runtime.cdc_current_lsn();
+                            let mut scope_guard = ClusterRangeWriteScopeGuard::enter(
+                                coll_name.to_string(),
+                                shard_col_ref.to_string(),
+                                time_bucket_ns,
+                                slot_start,
+                                slot_end,
+                                ordered_filter.clone(),
+                            );
+                            let res = match expr_for_range {
+                                Some(expr) => runtime.execute_prepared_query(sql, expr)?,
+                                None => runtime.execute_query_with_params(sql, params)?,
+                            };
+                            let matched_ids = scope_guard.take_matched_ids();
+                            drop(scope_guard);
+                            if res.affected_rows == 0 && matched_ids.is_empty() {
+                                return Ok((res, 0u64, Vec::new().into_iter()));
+                            }
+                            let poll_cap = matched_ids.len().saturating_mul(4).max(4096);
+                            let cdc = runtime.cdc_poll(before, poll_cap);
+                            let changes: Vec<(ChangeOperation, u64, String)> = cdc
+                                .into_iter()
+                                .filter(|event| {
+                                    event.collection == coll_name
+                                        && (event.operation != ChangeOperation::Delete
+                                            || matched_ids.contains(&event.entity_id))
+                                })
+                                .map(|event| (event.operation, event.entity_id, event.entity_kind))
+                                .collect();
+                            let affected = res.affected_rows;
+                            Ok((res, affected, changes.into_iter()))
+                        },
+                    )?;
+                    local_affected = local_affected.saturating_add(res.affected_rows);
+                    served.push(range_id.value());
+                    if let Some(bm) = range_bm {
+                        merge_optional_bookmark(&mut frontier, bm);
+                    }
+                }
+                Ok((local_affected, served, frontier))
+            };
 
         if local_only {
-            let (local_affected, _) = execute_local_ranges()?;
-            return Ok(RuntimeQueryResult::dml_result(
+            let (local_affected, _, local_frontier) = execute_local_ranges()?;
+            let mut res = RuntimeQueryResult::dml_result(
                 sql.to_string(),
                 local_affected,
                 stmt_type,
                 "cluster-scatter-write",
-            ));
+            );
+            res.bookmark = local_frontier.map(|bm| bm.encode_token());
+            return Ok(res);
         }
 
-        let (local_affected, local_served) = execute_local_ranges()?;
+        let (local_affected, local_served, mut frontier) = execute_local_ranges()?;
         let mut total_affected = local_affected;
         let mut covered_ranges: BTreeSet<u64> = local_served.into_iter().collect();
 
@@ -13381,16 +14023,26 @@ impl LiveClusterCoordinator {
                 }
                 let mut got_rids = reply.served_ranges;
                 got_rids.sort_unstable();
-                let verified_cut =
-                    decode_leg_served_v1(&reply.bookmark)
-                        .ok()
-                        .is_some_and(|(c, o, cuts, _)| {
-                            c == coll_name && o == owner_id && cuts == expected_cuts
-                        });
-                if got_rids != expected_rids || !verified_cut {
+                let verified_inner = decode_leg_served_v1(&reply.bookmark)
+                    .ok()
+                    .filter(|(c, o, cuts, _)| {
+                        c == coll_name && o == &owner_id && cuts == &expected_cuts
+                    })
+                    .map(|(_, _, _, inner)| inner);
+                let Some(inner_bookmark) = verified_inner else {
                     return Err(RedDBError::Query(format!(
                         "{FORWARD_UNCERTAIN}: scatter-write range ownership drifted on `{owner_id}` (expected {expected_rids:?}, served {got_rids:?})"
                     )));
+                };
+                if got_rids != expected_rids {
+                    return Err(RedDBError::Query(format!(
+                        "{FORWARD_UNCERTAIN}: scatter-write range ownership drifted on `{owner_id}` (expected {expected_rids:?}, served {got_rids:?})"
+                    )));
+                }
+                if !inner_bookmark.is_empty() {
+                    if let Ok(bm) = RangeCausalBookmark::decode_token(&inner_bookmark) {
+                        merge_optional_bookmark(&mut frontier, bm);
+                    }
                 }
                 for rid in got_rids {
                     if !covered_ranges.insert(rid) {
@@ -13409,12 +14061,14 @@ impl LiveClusterCoordinator {
             )));
         }
 
-        Ok(RuntimeQueryResult::dml_result(
+        let mut res = RuntimeQueryResult::dml_result(
             sql.to_string(),
             total_affected,
             stmt_type,
             "cluster-scatter-write",
-        ))
+        );
+        res.bookmark = frontier.map(|bm| bm.encode_token());
+        Ok(res)
     }
     #[allow(clippy::too_many_arguments)]
     fn execute_scatter_read(
@@ -13443,6 +14097,9 @@ impl LiveClusterCoordinator {
             match plan_distributed_agg(tq) {
                 DistributedAggPlan::NotAggregate => None,
                 DistributedAggPlan::Supported(spec) => Some(spec),
+                DistributedAggPlan::InvalidQuery(reason) => {
+                    return Err(RedDBError::Query(reason));
+                }
                 DistributedAggPlan::Unsupported(reason) => {
                     return Err(RedDBError::InvalidOperation(reason));
                 }
@@ -13450,6 +14107,7 @@ impl LiveClusterCoordinator {
         } else {
             None
         };
+        let allow_partial = current_allow_partial_regions();
 
         let shadow_eq_pred = if self.cluster_bloom_shadow_mode() == ClusterBloomShadowMode::Shadow {
             parsed_tq
@@ -13506,6 +14164,33 @@ impl LiveClusterCoordinator {
                         .fetch_add(1, Ordering::Relaxed);
                 }
                 return Err(err);
+            }
+            let scoped_ids = current_owner_pruned_range_ids();
+            let local_rids: Vec<u64> = self
+                .owned_range_cuts_now(coll_id)
+                .into_iter()
+                .filter(|c| {
+                    scoped_ids
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(&c.range_id))
+                })
+                .map(|c| c.range_id)
+                .collect();
+            match self.gate_local_causal_read(
+                coll_name,
+                &local_rids,
+                false,
+                Some(&self.config.node_id),
+            )? {
+                LocalCausalGateOutcome::ProceedFresh => {}
+                LocalCausalGateOutcome::ProceedStale { observed } => {
+                    self.record_stale_read_freshness(&self.config.node_id, observed.applied_lsn, 0);
+                }
+                LocalCausalGateOutcome::RouteToOwner => {
+                    return Err(RedDBError::Query(format!(
+                        "{CAUSAL_BOOKMARK_TIMEOUT}: owner ranges {local_rids:?} of `{coll_name}` behind requested causal bookmark"
+                    )));
+                }
             }
             let _guard = LocalExecGuard::enter();
             let mut leg_plan = None;
@@ -13785,11 +14470,27 @@ impl LiveClusterCoordinator {
         };
         let params_json = encode_values_json(params)?;
         let mut completed = None;
-        let read_until = (runtime.current_xid().is_none() && parsed_tq.is_some())
+        let read_until = (!allow_partial && runtime.current_xid().is_none() && parsed_tq.is_some())
             .then(|| self.read_reassignment_deadline());
 
+        enum ScatterRemoteLegOutcome {
+            Served {
+                owner_id: String,
+                reply: ClusterForwardReply,
+                cuts: Vec<LegRangeCut>,
+            },
+            Unavailable {
+                owner_id: String,
+                cuts: Vec<LegRangeCut>,
+                reason: String,
+            },
+            Reassigned,
+            RetryRound,
+        }
+
+        let max_rounds = if allow_partial { 1usize } else { 8usize };
         let mut skip_scatter_sleep = false;
-        for scatter_round in 0..8usize {
+        for scatter_round in 0..max_rounds {
             if scatter_round > 0 {
                 if !skip_scatter_sleep {
                     std::thread::sleep(Duration::from_millis(50));
@@ -13798,6 +14499,7 @@ impl LiveClusterCoordinator {
                 self.sync_from_supervisor_log();
             }
             let (
+                catalog_version,
                 is_ordered_collection,
                 expected_all,
                 expected_full_cut,
@@ -13805,6 +14507,7 @@ impl LiveClusterCoordinator {
                 remote_owners,
                 consulted_trace_entries,
             ): (
+                u64,
                 bool,
                 BTreeSet<u64>,
                 Vec<LegRangeCut>,
@@ -13813,6 +14516,7 @@ impl LiveClusterCoordinator {
                 Vec<(u64, String, u64)>,
             ) = {
                 let catalog = self.catalog.read();
+                let catalog_version = catalog.topology_snapshot().version().value();
                 let ordered = catalog.shard_key_mode(coll_id) == Some(ShardKeyMode::Ordered);
                 let mut all_ids = BTreeSet::new();
                 let mut full_cut = Vec::new();
@@ -13856,6 +14560,7 @@ impl LiveClusterCoordinator {
                     1_000_000,
                 ));
                 (
+                    catalog_version,
                     ordered,
                     all_ids,
                     full_cut,
@@ -13896,6 +14601,27 @@ impl LiveClusterCoordinator {
                 if !local_cut_ok {
                     continue;
                 }
+                if allow_partial {
+                    let mut regions = BTreeMap::new();
+                    let applied_lsn = local_expected_cut
+                        .iter()
+                        .map(|c| self.local_range_applied_lsn(coll_name, c.range_id))
+                        .max()
+                        .unwrap_or(0);
+                    regions.insert(
+                        self.node_region_label(&self.config.node_id),
+                        RegionFreshnessStatus::Present {
+                            applied_lsn,
+                            lag_ms: 0,
+                            max_event_ts_ns: None,
+                        },
+                    );
+                    let report = build_scatter_report(true, catalog_version, regions, Vec::new())
+                        .map_err(|err| {
+                        RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}"))
+                    })?;
+                    crate::runtime::record_query_freshness(report);
+                }
                 self.record_scatter_fresh_reads(coll_name, &local_expected_cut);
                 self.emit_multi_range_trace(coll_id, &consulted_trace_entries, trace_kind);
                 if let Some(ref spec) = agg_spec {
@@ -13912,7 +14638,10 @@ impl LiveClusterCoordinator {
                         limit,
                     );
                 } else if let Some(lim) = limit {
-                    single.result.records.truncate(lim as usize);
+                    single
+                        .result
+                        .records
+                        .truncate(usize::try_from(lim).unwrap_or(usize::MAX));
                 }
                 strip_hidden_scatter_sort_columns(&mut single, sort_plan.as_ref());
                 single.result.pre_serialized_json = None;
@@ -13952,10 +14681,20 @@ impl LiveClusterCoordinator {
                     };
                     let snap_owned = fwd_snap.clone();
                     set.spawn(async move {
-                        let peer = coord.peer_info(&owner_id).ok_or_else(|| {
-                            RedDBError::Internal(format!("unknown scatter peer `{owner_id}`"))
-                        })?;
-                        for attempt in 0..4usize {
+                        let Some(peer) = coord.peer_info(&owner_id) else {
+                            if allow_partial {
+                                return Ok::<_, RedDBError>(ScatterRemoteLegOutcome::Unavailable {
+                                    reason: format!("unknown scatter peer `{owner_id}`"),
+                                    owner_id,
+                                    cuts: expected_cuts,
+                                });
+                            }
+                            return Err(RedDBError::Internal(format!(
+                                "unknown scatter peer `{owner_id}`"
+                            )));
+                        };
+                        let attempts = if allow_partial { 1usize } else { 4usize };
+                        for attempt in 0..attempts {
                             let mut fwd_req = ClusterForwardRequest {
                                 sql: sql_owned.clone(),
                                 params_json: params_owned.clone(),
@@ -13984,7 +14723,9 @@ impl LiveClusterCoordinator {
                                         until,
                                     ) => {
                                         if changed {
-                                            return Ok::<_, RedDBError>((None, true));
+                                            return Ok::<_, RedDBError>(
+                                                ScatterRemoteLegOutcome::Reassigned,
+                                            );
                                         }
                                         return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
                                     }
@@ -14009,6 +14750,13 @@ impl LiveClusterCoordinator {
                                             .uncertain_included_total
                                             .fetch_add(1, Ordering::Relaxed);
                                     }
+                                    if allow_partial {
+                                        return Ok(ScatterRemoteLegOutcome::Unavailable {
+                                            owner_id,
+                                            cuts: expected_cuts,
+                                            reason: err,
+                                        });
+                                    }
                                     let Some(until) = read_until else {
                                         return Err(RedDBError::Internal(format!(
                                             "scatter read leg to {owner_id}: {err}"
@@ -14023,14 +14771,24 @@ impl LiveClusterCoordinator {
                                         )
                                         .await
                                     {
-                                        return Ok::<_, RedDBError>((None, true));
+                                        return Ok::<_, RedDBError>(
+                                            ScatterRemoteLegOutcome::Reassigned,
+                                        );
                                     }
                                     return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
                                 }
                             };
                             if !reply.ok {
-                                if reply.error == SCATTER_UNAVAILABLE
-                                    || reply.error.starts_with("MOVED ")
+                                if allow_partial && is_partial_omittable_reply_error(&reply.error) {
+                                    return Ok(ScatterRemoteLegOutcome::Unavailable {
+                                        owner_id,
+                                        cuts: expected_cuts,
+                                        reason: reply.error,
+                                    });
+                                }
+                                if !allow_partial
+                                    && (reply.error == SCATTER_UNAVAILABLE
+                                        || reply.error.starts_with("MOVED "))
                                 {
                                     break;
                                 }
@@ -14048,13 +14806,14 @@ impl LiveClusterCoordinator {
                                 if let Some(inner_bookmark) = verified_inner {
                                     let mut clean_reply = reply;
                                     clean_reply.bookmark = inner_bookmark;
-                                    return Ok::<_, RedDBError>((
-                                        Some((clean_reply, expected_cuts)),
-                                        false,
-                                    ));
+                                    return Ok::<_, RedDBError>(ScatterRemoteLegOutcome::Served {
+                                        owner_id,
+                                        reply: clean_reply,
+                                        cuts: expected_cuts,
+                                    });
                                 }
                             }
-                            if attempt == 3
+                            if attempt + 1 >= attempts
                                 || verified_inner.is_none()
                                 || served.iter().any(|rid| !expected_ranges.contains(rid))
                             {
@@ -14062,16 +14821,28 @@ impl LiveClusterCoordinator {
                             }
                             tokio::time::sleep(Duration::from_millis(40)).await;
                         }
-                        Ok((None, false))
+                        if allow_partial {
+                            Ok(ScatterRemoteLegOutcome::Unavailable {
+                                owner_id,
+                                cuts: expected_cuts,
+                                reason: SCATTER_UNAVAILABLE.to_string(),
+                            })
+                        } else {
+                            Ok(ScatterRemoteLegOutcome::RetryRound)
+                        }
                     });
                 }
-                let local_res = if local_expected.is_empty()
-                    && crate::runtime::execution_context::current_auth_identity().is_none()
-                    && crate::runtime::execution_context::current_tenant().is_none()
-                    && (is_pruned
-                        || self.can_use_direct_storage_scan(runtime, coll_id, parsed_tq.as_ref()))
-                {
-                    None
+                let (local_res, local_unavailable_reason) = if local_expected.is_empty()
+                    && (allow_partial
+                        || (crate::runtime::execution_context::current_auth_identity().is_none()
+                            && crate::runtime::execution_context::current_tenant().is_none()
+                            && (is_pruned
+                                || self.can_use_direct_storage_scan(
+                                    runtime,
+                                    coll_id,
+                                    parsed_tq.as_ref(),
+                                )))) {
+                    (None, None)
                 } else {
                     let local_attempt = {
                         let _pruned_local_guard = is_pruned.then(|| {
@@ -14079,32 +14850,170 @@ impl LiveClusterCoordinator {
                         });
                         try_local_leg()?
                     };
-                    let Some(result) = local_attempt else {
-                        set.shutdown().await;
-                        return Ok(None);
-                    };
-                    Some(result)
-                };
-                let mut replies = Vec::new();
-                while let Some(joined) = set.join_next().await {
-                    let (maybe_reply, leg_reassigned) =
-                        joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
-                    if leg_reassigned {
-                        set.shutdown().await;
-                        return Ok::<_, RedDBError>(Some((local_res, Vec::new(), true)));
+                    match local_attempt {
+                        Some(result) => (Some(result), None),
+                        None if allow_partial => (None, Some(SCATTER_UNAVAILABLE.to_string())),
+                        None => {
+                            set.shutdown().await;
+                            return Ok(None);
+                        }
                     }
-                    if let Some(reply) = maybe_reply {
-                        replies.push(reply);
+                };
+                let mut served_remotes = Vec::new();
+                let mut unavailable_remotes = Vec::new();
+                while let Some(joined) = set.join_next().await {
+                    let outcome = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                    match outcome {
+                        ScatterRemoteLegOutcome::Reassigned => {
+                            set.shutdown().await;
+                            return Ok::<_, RedDBError>(Some((
+                                local_res,
+                                local_unavailable_reason,
+                                Vec::new(),
+                                Vec::new(),
+                                true,
+                            )));
+                        }
+                        ScatterRemoteLegOutcome::Served {
+                            owner_id,
+                            reply,
+                            cuts,
+                        } => {
+                            served_remotes.push((owner_id, reply, cuts));
+                        }
+                        ScatterRemoteLegOutcome::Unavailable {
+                            owner_id,
+                            cuts,
+                            reason,
+                        } => {
+                            unavailable_remotes.push((owner_id, cuts, reason));
+                        }
+                        ScatterRemoteLegOutcome::RetryRound => {}
                     }
                 }
-                Ok::<_, RedDBError>(Some((local_res, replies, false)))
+                Ok::<_, RedDBError>(Some((
+                    local_res,
+                    local_unavailable_reason,
+                    served_remotes,
+                    unavailable_remotes,
+                    false,
+                )))
             })??;
-            let Some((local_result, remote_pairs, reassigned)) = round else {
+            let Some((
+                local_result,
+                local_unavailable_reason,
+                served_remotes,
+                unavailable_remotes,
+                reassigned,
+            )) = round
+            else {
                 continue;
             };
             if reassigned {
                 skip_scatter_sleep = true;
                 continue;
+            }
+            if allow_partial {
+                let local_after_cut = self.owned_range_cuts_now(coll_id);
+                let local_cut_ok = if is_pruned {
+                    !local_expected_cut.is_empty()
+                        && local_expected_cut
+                            .iter()
+                            .all(|c| local_after_cut.contains(c))
+                } else {
+                    !local_expected_cut.is_empty() && local_after_cut == local_expected_cut
+                };
+                let local_ok = local_result.is_some() && local_cut_ok;
+                let effective_local = local_ok.then_some(()).and(local_result);
+                let succeeded_legs = usize::from(local_ok) + served_remotes.len();
+                if succeeded_legs == 0 {
+                    return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                }
+                let mut regions: BTreeMap<String, RegionFreshnessStatus> = BTreeMap::new();
+                let mut omitted_partitions: Vec<OmittedPartition> = Vec::new();
+                let mut record_present =
+                    |region: String, applied_lsn: u64| match regions.get_mut(&region) {
+                        Some(RegionFreshnessStatus::Present {
+                            applied_lsn: existing_lsn,
+                            ..
+                        }) => {
+                            *existing_lsn = (*existing_lsn).max(applied_lsn);
+                        }
+                        _ => {
+                            regions.insert(
+                                region,
+                                RegionFreshnessStatus::Present {
+                                    applied_lsn,
+                                    lag_ms: 0,
+                                    max_event_ts_ns: None,
+                                },
+                            );
+                        }
+                    };
+                if local_ok {
+                    let applied_lsn = local_expected_cut
+                        .iter()
+                        .map(|c| self.local_range_applied_lsn(coll_name, c.range_id))
+                        .max()
+                        .unwrap_or(0);
+                    record_present(self.node_region_label(&self.config.node_id), applied_lsn);
+                } else if !local_expected_cut.is_empty() {
+                    let region = self.node_region_label(&self.config.node_id);
+                    let reason =
+                        local_unavailable_reason.unwrap_or_else(|| SCATTER_UNAVAILABLE.to_string());
+                    for cut in &local_expected_cut {
+                        omitted_partitions.push(OmittedPartition {
+                            collection: coll_name.to_string(),
+                            range_id: cut.range_id,
+                            region: region.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+                let mut remote_replies = Vec::with_capacity(served_remotes.len());
+                {
+                    let catalog = self.catalog.read();
+                    for (owner_id, reply, cuts) in served_remotes {
+                        let applied_lsn = cuts
+                            .iter()
+                            .filter_map(|c| catalog.range(coll_id, RangeId::new(c.range_id)))
+                            .filter_map(|r| self.promotion_watermark(r, &owner_id))
+                            .map(|(_, lsn)| lsn)
+                            .max()
+                            .unwrap_or(0);
+                        record_present(self.node_region_label(&owner_id), applied_lsn);
+                        remote_replies.push(reply);
+                    }
+                }
+                for (owner_id, cuts, reason) in unavailable_remotes {
+                    let region = self.node_region_label(&owner_id);
+                    for cut in cuts {
+                        omitted_partitions.push(OmittedPartition {
+                            collection: coll_name.to_string(),
+                            range_id: cut.range_id,
+                            region: region.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+                let report =
+                    build_scatter_report(true, catalog_version, regions, omitted_partitions)
+                        .map_err(|err| {
+                            RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}"))
+                        })?;
+                crate::runtime::record_query_freshness(report);
+                let completed_local_cuts = if local_ok {
+                    local_expected_cut
+                } else {
+                    Vec::new()
+                };
+                completed = Some((
+                    effective_local,
+                    remote_replies,
+                    completed_local_cuts,
+                    consulted_trace_entries,
+                ));
+                break;
             }
             let local_after_cut = self.owned_range_cuts_now(coll_id);
             let local_cut_ok = if is_pruned {
@@ -14118,8 +15027,8 @@ impl LiveClusterCoordinator {
                 continue;
             }
             let mut combined_cuts: Vec<LegRangeCut> = local_expected_cut.clone();
-            let mut remote_replies = Vec::with_capacity(remote_pairs.len());
-            for (reply, verified_cuts) in remote_pairs {
+            let mut remote_replies = Vec::with_capacity(served_remotes.len());
+            for (_, reply, verified_cuts) in served_remotes {
                 combined_cuts.extend(verified_cuts);
                 remote_replies.push(reply);
             }
@@ -14314,49 +15223,68 @@ impl LiveClusterCoordinator {
         tq: &TableQuery,
         spec: &DistributedAggSpec,
     ) -> RedDBResult<BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>> {
-        let mut needed_cols: Vec<String> = Vec::new();
-        let mut push_unique = |name: &str| {
-            if !needed_cols.iter().any(|c| c.eq_ignore_ascii_case(name)) {
-                needed_cols.push(name.to_string());
-            }
-        };
         let source = scatter_shard_field(shard_col);
-        push_unique(source);
-        if let Some(part_spec) = self.ordered_partition_spec_for(coll_id.as_str()) {
-            for pcol in part_spec.partition_columns() {
-                push_unique(pcol);
-            }
-        }
-        for g in &spec.group_cols {
-            push_unique(g);
-        }
-        for item in &spec.items {
-            if let DistAggItem::Agg {
-                arg_col: Some(col), ..
-            } = item
-            {
-                push_unique(col);
-            }
-        }
+        let has_default_time_bucket = spec.group_exprs.iter().any(|g| {
+            matches!(
+                g,
+                dist_telemetry_agg::DistGroupExpr::TimeBucket { ts_col: None, .. }
+            )
+        });
 
         let mut scan_tq = tq.clone();
-        scan_tq.columns = needed_cols
-            .iter()
-            .map(|c| Projection::Column(c.clone()))
-            .collect();
-        scan_tq.select_items = needed_cols
-            .iter()
-            .map(|c| SelectItem::Expr {
-                expr: Expr::Column {
-                    field: reddb_rql::ast::FieldRef::TableColumn {
-                        table: coll_id.as_str().to_string(),
-                        column: c.clone(),
+        let shard_field_key = if has_default_time_bucket {
+            scan_tq.columns.clear();
+            scan_tq.select_items = vec![SelectItem::Wildcard];
+            project_shard_field(&mut scan_tq, source).unwrap_or_else(|| source.to_string())
+        } else {
+            let mut needed_cols: Vec<String> = Vec::new();
+            let mut push_unique = |name: &str| {
+                if !needed_cols.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                    needed_cols.push(name.to_string());
+                }
+            };
+            push_unique(source);
+            if let Some(part_spec) = self.ordered_partition_spec_for(coll_id.as_str()) {
+                for pcol in part_spec.partition_columns() {
+                    push_unique(pcol);
+                }
+            }
+            for g in &spec.group_exprs {
+                match g {
+                    dist_telemetry_agg::DistGroupExpr::Column(col)
+                    | dist_telemetry_agg::DistGroupExpr::TimeBucket {
+                        ts_col: Some(col), ..
+                    } => push_unique(col),
+                    dist_telemetry_agg::DistGroupExpr::TimeBucket { ts_col: None, .. } => {}
+                }
+            }
+            for item in &spec.items {
+                if let DistAggItem::Agg {
+                    arg_col: Some(col), ..
+                } = item
+                {
+                    push_unique(col);
+                }
+            }
+            scan_tq.columns = needed_cols
+                .iter()
+                .map(|c| Projection::Column(c.clone()))
+                .collect();
+            scan_tq.select_items = needed_cols
+                .iter()
+                .map(|c| SelectItem::Expr {
+                    expr: Expr::Column {
+                        field: reddb_rql::ast::FieldRef::TableColumn {
+                            table: coll_id.as_str().to_string(),
+                            column: c.clone(),
+                        },
+                        span: reddb_rql::ast::Span::default(),
                     },
-                    span: reddb_rql::ast::Span::default(),
-                },
-                alias: None,
-            })
-            .collect();
+                    alias: None,
+                })
+                .collect();
+            source.to_string()
+        };
         scan_tq.group_by.clear();
         scan_tq.group_by_exprs.clear();
         scan_tq.order_by.clear();
@@ -14381,7 +15309,7 @@ impl LiveClusterCoordinator {
                     })
                 })
             } else {
-                match rec.get(source) {
+                match rec.get(&shard_field_key) {
                     Some(val) if shard_col == DOCUMENT_SHARD_COLUMN => catalog
                         .route_shard_key(coll_id, &native_document_key(val))
                         .is_some_and(|r| {
@@ -14411,20 +15339,18 @@ impl LiveClusterCoordinator {
             if !owned {
                 continue;
             }
-            let group_key: Vec<OrdGroupValue> = spec
-                .group_cols
-                .iter()
-                .map(|g| {
-                    OrdGroupValue::from_value(record_get_ci(rec, g).cloned().unwrap_or(Value::Null))
-                })
-                .collect();
+            let mut group_key = Vec::with_capacity(spec.group_exprs.len());
+            for g in &spec.group_exprs {
+                let val = eval_dist_group_expr_on_record(g, rec)?;
+                group_key.push(OrdGroupValue::from_value(val));
+            }
             let states = groups
                 .entry(group_key)
                 .or_insert_with(|| spec.init_states());
             for (item_idx, item) in spec.items.iter().enumerate() {
                 if let DistAggItem::Agg { kind, arg_col, .. } = item {
                     let val = arg_col.as_deref().and_then(|c| record_get_ci(rec, c));
-                    states[item_idx].accumulate(*kind, val);
+                    states[item_idx].accumulate(kind, val)?;
                 }
             }
         }
@@ -14750,6 +15676,9 @@ impl LiveClusterCoordinator {
         tq: &TableQuery,
         spec: &DistributedAggSpec,
     ) -> RedDBResult<Option<BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>>> {
+        if !spec.all_group_exprs_are_columns() {
+            return Ok(None);
+        }
         if shard_col == DOCUMENT_SHARD_COLUMN {
             return self.try_compute_local_document_partial_agg_direct(runtime, coll_id, tq, spec);
         }
@@ -14773,20 +15702,28 @@ impl LiveClusterCoordinator {
         if coll.has_any_metadata_expiry_versions() {
             return Ok(None);
         }
+        let group_cols: Vec<&str> = spec
+            .group_exprs
+            .iter()
+            .filter_map(|expr| match expr {
+                dist_telemetry_agg::DistGroupExpr::Column(col) => Some(col.as_str()),
+                dist_telemetry_agg::DistGroupExpr::TimeBucket { .. } => None,
+            })
+            .collect();
         let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
         let zone_preds = build_zone_preds(&preds);
-        let agg_specs: Vec<(usize, DistAggKind, Option<&str>)> = spec
+        let agg_specs: Vec<(usize, &DistAggKind, Option<&str>)> = spec
             .items
             .iter()
             .enumerate()
             .filter_map(|(idx, item)| match item {
-                DistAggItem::Agg { kind, arg_col, .. } => Some((idx, *kind, arg_col.as_deref())),
+                DistAggItem::Agg { kind, arg_col, .. } => Some((idx, kind, arg_col.as_deref())),
                 DistAggItem::GroupKey { .. } => None,
             })
             .collect();
 
-        let no_groups = spec.group_cols.is_empty();
-        let single_group = spec.group_cols.len() == 1;
+        let no_groups = group_cols.is_empty();
+        let single_group = group_cols.len() == 1;
         let mut single_states = if no_groups {
             Some(spec.init_states())
         } else {
@@ -14798,8 +15735,9 @@ impl LiveClusterCoordinator {
         let mut cached_schema_ptr: usize = 0;
         let mut shard_slot: Option<usize> = None;
         let mut pred_slots: Vec<Option<usize>> = vec![None; preds.len()];
-        let mut group_slots: Vec<Option<usize>> = vec![None; spec.group_cols.len()];
+        let mut group_slots: Vec<Option<usize>> = vec![None; group_cols.len()];
         let mut agg_slots: Vec<Option<usize>> = vec![None; agg_specs.len()];
+        let mut scan_err: Option<RedDBError> = None;
 
         coll.scan_for_each_zoned_with_stats(Some(&snapshot_ctx), &zone_preds, |entity| {
             let crate::storage::EntityData::Row(row) = &entity.data else {
@@ -14818,7 +15756,7 @@ impl LiveClusterCoordinator {
                                 .iter()
                                 .position(|c| c.eq_ignore_ascii_case(&pred.col_name));
                         }
-                        for (i, gcol) in spec.group_cols.iter().enumerate() {
+                        for (i, gcol) in group_cols.iter().enumerate() {
                             group_slots[i] =
                                 schema.iter().position(|c| c.eq_ignore_ascii_case(gcol));
                         }
@@ -14848,7 +15786,10 @@ impl LiveClusterCoordinator {
                         let states = single_states.as_mut().expect("no_groups state");
                         for (i, &(item_idx, kind, _)) in agg_specs.iter().enumerate() {
                             let val = agg_slots[i].and_then(|idx| row.columns.get(idx));
-                            states[item_idx].accumulate(kind, val);
+                            if let Err(err) = states[item_idx].accumulate(kind, val) {
+                                scan_err = Some(err);
+                                return false;
+                            }
                         }
                     } else if single_group {
                         let gval = group_slots[0].and_then(|idx| row.columns.get(idx));
@@ -14862,7 +15803,10 @@ impl LiveClusterCoordinator {
                             };
                             for (i, &(item_idx, kind, _)) in agg_specs.iter().enumerate() {
                                 let val = agg_slots[i].and_then(|idx| row.columns.get(idx));
-                                states[item_idx].accumulate(kind, val);
+                                if let Err(err) = states[item_idx].accumulate(kind, val) {
+                                    scan_err = Some(err);
+                                    return false;
+                                }
                             }
                         } else {
                             let gk = vec![OrdGroupValue::from_value(
@@ -14871,7 +15815,10 @@ impl LiveClusterCoordinator {
                             let states = groups.entry(gk).or_insert_with(|| spec.init_states());
                             for (i, &(item_idx, kind, _)) in agg_specs.iter().enumerate() {
                                 let val = agg_slots[i].and_then(|idx| row.columns.get(idx));
-                                states[item_idx].accumulate(kind, val);
+                                if let Err(err) = states[item_idx].accumulate(kind, val) {
+                                    scan_err = Some(err);
+                                    return false;
+                                }
                             }
                         }
                     } else {
@@ -14888,7 +15835,10 @@ impl LiveClusterCoordinator {
                         let states = groups.entry(gk).or_insert_with(|| spec.init_states());
                         for (i, &(item_idx, kind, _)) in agg_specs.iter().enumerate() {
                             let val = agg_slots[i].and_then(|idx| row.columns.get(idx));
-                            states[item_idx].accumulate(kind, val);
+                            if let Err(err) = states[item_idx].accumulate(kind, val) {
+                                scan_err = Some(err);
+                                return false;
+                            }
                         }
                     }
                     return true;
@@ -14912,11 +15862,13 @@ impl LiveClusterCoordinator {
                 let states = single_states.as_mut().expect("no_groups state");
                 for &(item_idx, kind, col) in &agg_specs {
                     let val = col.and_then(|c| row_field_ci(row, c));
-                    states[item_idx].accumulate(kind, val);
+                    if let Err(err) = states[item_idx].accumulate(kind, val) {
+                        scan_err = Some(err);
+                        return false;
+                    }
                 }
             } else {
-                let gk: Vec<OrdGroupValue> = spec
-                    .group_cols
+                let gk: Vec<OrdGroupValue> = group_cols
                     .iter()
                     .map(|g| {
                         OrdGroupValue::from_value(
@@ -14927,12 +15879,18 @@ impl LiveClusterCoordinator {
                 let states = groups.entry(gk).or_insert_with(|| spec.init_states());
                 for &(item_idx, kind, col) in &agg_specs {
                     let val = col.and_then(|c| row_field_ci(row, c));
-                    states[item_idx].accumulate(kind, val);
+                    if let Err(err) = states[item_idx].accumulate(kind, val) {
+                        scan_err = Some(err);
+                        return false;
+                    }
                 }
             }
             true
         });
 
+        if let Some(err) = scan_err {
+            return Err(err);
+        }
         if no_groups {
             if single_any_row {
                 if let Some(states) = single_states {
@@ -15060,15 +16018,38 @@ impl LiveClusterCoordinator {
             };
             pred_slots.push(slot);
         }
-        let mut group_slots: Vec<usize> = Vec::with_capacity(spec.group_cols.len());
-        for gcol in &spec.group_cols {
+        if !spec.all_group_exprs_are_columns()
+            || spec.items.iter().any(|item| {
+                matches!(
+                    item,
+                    DistAggItem::Agg {
+                        kind: DistAggKind::HllMerge
+                            | DistAggKind::HistogramState(_)
+                            | DistAggKind::HistogramMerge,
+                        ..
+                    }
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let group_cols: Vec<&str> = spec
+            .group_exprs
+            .iter()
+            .filter_map(|expr| match expr {
+                dist_telemetry_agg::DistGroupExpr::Column(col) => Some(col.as_str()),
+                dist_telemetry_agg::DistGroupExpr::TimeBucket { .. } => None,
+            })
+            .collect();
+        let mut group_slots: Vec<usize> = Vec::with_capacity(group_cols.len());
+        for gcol in &group_cols {
             let Some(slot) = intern_doc_root(&mut root_names, gcol, MAX_DIRECT_DOC_ROOT_FIELDS)
             else {
                 return Ok(None);
             };
             group_slots.push(slot);
         }
-        let mut agg_specs: Vec<(usize, DistAggKind, Option<usize>)> =
+        let mut agg_specs: Vec<(usize, &DistAggKind, Option<usize>)> =
             Vec::with_capacity(spec.items.len());
         for (idx, item) in spec.items.iter().enumerate() {
             if let DistAggItem::Agg { kind, arg_col, .. } = item {
@@ -15081,7 +16062,7 @@ impl LiveClusterCoordinator {
                     }
                     None => None,
                 };
-                agg_specs.push((idx, *kind, slot));
+                agg_specs.push((idx, kind, slot));
             }
         }
 
@@ -15099,8 +16080,8 @@ impl LiveClusterCoordinator {
         let null_doc_owned = owned_filter
             .contains_slot(hash_shard_key_to_slot(&value_to_shard_key_bytes(&Value::Null)).value());
 
-        let no_groups = spec.group_cols.is_empty();
-        let single_group = spec.group_cols.len() == 1;
+        let no_groups = group_cols.is_empty();
+        let single_group = group_cols.len() == 1;
         let mut single_states = if no_groups {
             Some(spec.init_states())
         } else {
@@ -15231,9 +16212,8 @@ impl LiveClusterCoordinator {
                         }
                     }
                     BorrowedDocValue::UnsignedInteger(u) => {
-                        let states = int_groups
-                            .entry(u as i64)
-                            .or_insert_with(|| spec.init_states());
+                        let gk = vec![OrdGroupValue::Uint(u)];
+                        let states = groups.entry(gk).or_insert_with(|| spec.init_states());
                         if !accumulate_row(states) {
                             bailed = true;
                             return false;
@@ -15294,7 +16274,8 @@ impl LiveClusterCoordinator {
             let merge_into_groups =
                 |groups: &mut BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>,
                  key: Vec<OrdGroupValue>,
-                 incoming: Vec<PartialAggState>| {
+                 incoming: Vec<PartialAggState>|
+                 -> RedDBResult<()> {
                     use std::collections::btree_map::Entry;
                     match groups.entry(key) {
                         Entry::Vacant(slot) => {
@@ -15304,17 +16285,18 @@ impl LiveClusterCoordinator {
                             let existing = slot.get_mut();
                             for (idx, item) in spec.items.iter().enumerate() {
                                 if let DistAggItem::Agg { kind, .. } = item {
-                                    existing[idx].merge(*kind, &incoming[idx]);
+                                    existing[idx].merge(kind, &incoming[idx])?;
                                 }
                             }
                         }
                     }
+                    Ok(())
                 };
             for (k, v) in text_groups {
-                merge_into_groups(&mut groups, vec![OrdGroupValue::Text(k)], v);
+                merge_into_groups(&mut groups, vec![OrdGroupValue::Text(k)], v)?;
             }
             for (k, v) in int_groups {
-                merge_into_groups(&mut groups, vec![OrdGroupValue::Int(k)], v);
+                merge_into_groups(&mut groups, vec![OrdGroupValue::Int(k)], v)?;
             }
         }
         self.document_direct_partial_agg_legs_total
@@ -16303,6 +17285,9 @@ impl LiveClusterCoordinator {
             match plan_distributed_agg(tq) {
                 DistributedAggPlan::NotAggregate => None,
                 DistributedAggPlan::Supported(spec) => Some(spec),
+                DistributedAggPlan::InvalidQuery(reason) => {
+                    return Err(RedDBError::Query(reason));
+                }
                 DistributedAggPlan::Unsupported(reason) => {
                     return Err(RedDBError::InvalidOperation(reason));
                 }
@@ -16313,6 +17298,18 @@ impl LiveClusterCoordinator {
         let generation = self.collection_read_generation(coll_name);
         if !self.verify_mirror_cuts_now(coll_id, expected_cuts, read_pref) {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+        }
+        let mirror_rids: Vec<u64> = expected_cuts.iter().map(|c| c.range_id).collect();
+        match self.gate_local_causal_read(coll_name, &mirror_rids, false, None)? {
+            LocalCausalGateOutcome::ProceedFresh => {}
+            LocalCausalGateOutcome::ProceedStale { observed } => {
+                self.record_stale_read_freshness(&self.config.node_id, observed.applied_lsn, 0);
+            }
+            LocalCausalGateOutcome::RouteToOwner => {
+                return Err(RedDBError::Query(format!(
+                    "{CAUSAL_BOOKMARK_TIMEOUT}: mirror ranges {mirror_rids:?} of `{coll_name}` behind requested causal bookmark"
+                )));
+            }
         }
         self.check_rows_of_subqueries_are_here(coll_id, parsed_expr.as_ref(), is_copy)?;
         let allowed_ids: BTreeSet<u64> = expected_cuts.iter().map(|c| c.range_id).collect();
@@ -16420,16 +17417,16 @@ impl LiveClusterCoordinator {
             )?;
             let mut partials: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
             for rec in &raw.result.records {
-                let mut gk = Vec::with_capacity(spec.group_cols.len());
-                for gcol in &spec.group_cols {
-                    let val = rec.get(gcol).cloned().unwrap_or(Value::Null);
+                let mut gk = Vec::with_capacity(spec.group_exprs.len());
+                for gexpr in &spec.group_exprs {
+                    let val = eval_dist_group_expr_on_record(gexpr, rec)?;
                     gk.push(OrdGroupValue::from_value(val));
                 }
                 let states = partials.entry(gk).or_insert_with(|| spec.init_states());
                 for (idx, item) in spec.items.iter().enumerate() {
                     if let DistAggItem::Agg { kind, arg_col, .. } = item {
                         let val = arg_col.as_deref().and_then(|c| record_get_ci(rec, c));
-                        states[idx].accumulate(*kind, val);
+                        states[idx].accumulate(kind, val)?;
                     }
                 }
             }
@@ -16553,6 +17550,9 @@ impl LiveClusterCoordinator {
             match plan_distributed_agg(tq) {
                 DistributedAggPlan::NotAggregate => None,
                 DistributedAggPlan::Supported(spec) => Some(spec),
+                DistributedAggPlan::InvalidQuery(reason) => {
+                    return Err(RedDBError::Query(reason));
+                }
                 DistributedAggPlan::Unsupported(reason) => {
                     return Err(RedDBError::InvalidOperation(reason));
                 }
@@ -16601,33 +17601,44 @@ impl LiveClusterCoordinator {
         } else {
             None
         };
+        let causal_req = parse_causal_read_requirement()?;
+        let allow_partial = current_allow_partial_regions();
 
         let peers_map = self.peers.read().clone();
         let reachable_peers = self
             .supervisor
             .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
         let (
+            catalog_version,
             is_ordered_collection,
             expected_all,
             expected_full_cut,
             local_mirror_cuts,
             remote_mirrors,
+            mut omitted_partitions,
+            mirror_meta,
             consulted_trace_entries,
         ): (
+            u64,
             bool,
             BTreeSet<u64>,
             Vec<LegRangeCut>,
             Vec<LegRangeCut>,
             Vec<(String, Vec<LegRangeCut>, Vec<RangeOwnership>)>,
+            Vec<OmittedPartition>,
+            BTreeMap<String, (u64, u64)>,
             Vec<(u64, String, u64)>,
         ) = {
             let catalog = self.catalog.read();
+            let catalog_version = catalog.topology_snapshot().version().value();
             let ordered = catalog.shard_key_mode(coll_id) == Some(ShardKeyMode::Ordered);
             let mut all_ids = BTreeSet::new();
             let mut full_cut = Vec::new();
             let mut local_cuts = Vec::new();
             let mut by_mirror: BTreeMap<String, (Vec<LegRangeCut>, Vec<RangeOwnership>)> =
                 BTreeMap::new();
+            let mut omitted = Vec::new();
+            let mut meta: BTreeMap<String, (u64, u64)> = BTreeMap::new();
             let mut trace_entries = Vec::new();
             for range in catalog.ranges_for(coll_id) {
                 if let Some(ref decision) = pruned_decision {
@@ -16664,23 +17675,42 @@ impl LiveClusterCoordinator {
                     .filter(|state| Self::mirror_eligible_for_preference(state, read_pref))
                     .collect();
                 if eligible.is_empty() {
+                    if allow_partial {
+                        omitted.push(OmittedPartition {
+                            collection: coll_name.to_string(),
+                            range_id: cut.range_id,
+                            region: self.node_region_label(&owner_id),
+                            reason: "no healthy hot-mirror replica within read preference budget"
+                                .to_string(),
+                        });
+                        continue;
+                    }
                     return Err(RedDBError::Query(format!(
                         "no healthy hot-mirror replica within read preference budget for {}/{}",
                         coll_name, cut.range_id
                     )));
                 }
-                if eligible.iter().any(|m| m.node_id == self.config.node_id) {
+                if let Some(local_state) =
+                    eligible.iter().find(|m| m.node_id == self.config.node_id)
+                {
+                    let entry = meta.entry(self.config.node_id.clone()).or_insert((0, 0));
+                    entry.0 = entry.0.max(local_state.applied_lsn);
+                    entry.1 = entry.1.max(local_state.lag_ms);
                     local_cuts.push(cut);
                     trace_entries.push((cut.range_id, self.config.node_id.clone(), cut.epoch));
                 } else {
                     eligible
                         .sort_by(|a, b| a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id)));
-                    let chosen = &eligible[(cut.range_id as usize) % eligible.len()];
+                    let pick = usize::try_from(cut.range_id).unwrap_or(0) % eligible.len();
+                    let chosen = &eligible[pick];
+                    let entry = meta.entry(chosen.node_id.clone()).or_insert((0, 0));
+                    entry.0 = entry.0.max(chosen.applied_lsn);
+                    entry.1 = entry.1.max(chosen.lag_ms);
                     trace_entries.push((cut.range_id, chosen.node_id.clone(), cut.epoch));
-                    let entry = by_mirror.entry(chosen.node_id.clone()).or_default();
-                    entry.0.push(cut);
+                    let mirror_entry = by_mirror.entry(chosen.node_id.clone()).or_default();
+                    mirror_entry.0.push(cut);
                     if is_pruned || ordered {
-                        entry.1.push(range.clone());
+                        mirror_entry.1.push(range.clone());
                     }
                 }
             }
@@ -16690,6 +17720,7 @@ impl LiveClusterCoordinator {
                 cuts.sort_unstable();
             }
             (
+                catalog_version,
                 ordered,
                 all_ids,
                 full_cut,
@@ -16698,6 +17729,8 @@ impl LiveClusterCoordinator {
                     .into_iter()
                     .map(|(mirror, (cuts, ranges))| (mirror, cuts, ranges))
                     .collect(),
+                omitted,
+                meta,
                 trace_entries,
             )
         };
@@ -16707,6 +17740,9 @@ impl LiveClusterCoordinator {
             collection_cut_is_complete(&expected_full_cut)
         };
         if !cut_valid {
+            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+        }
+        if local_mirror_cuts.is_empty() && remote_mirrors.is_empty() {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
         if !remote_mirrors.is_empty()
@@ -16726,138 +17762,344 @@ impl LiveClusterCoordinator {
         fwd_snap.read_preference = pref_str.to_string();
         fwd_snap.max_lag_ms = max_lag_ms;
 
+        enum MirrorRemoteOutcome {
+            Served {
+                mirror_id: String,
+                reply: ClusterForwardReply,
+                cuts: Vec<LegRangeCut>,
+            },
+            Unavailable {
+                mirror_id: String,
+                cuts: Vec<LegRangeCut>,
+                reason: String,
+            },
+        }
+
         let local_expected: Vec<u64> = local_mirror_cuts.iter().map(|c| c.range_id).collect();
-        let (local_result, remote_pairs): (
-            Option<RuntimeQueryResult>,
-            Vec<(ClusterForwardReply, Vec<LegRangeCut>)>,
-        ) = if remote_mirrors.is_empty() {
-            let res = self.execute_local_mirror_leg(
-                coll_id,
-                &local_mirror_cuts,
-                sql,
-                params,
-                parsed_expr,
-                is_count_star,
-                has_filter,
-                read_pref,
-            )?;
-            self.local_handled_requests_total
-                .fetch_add(1, Ordering::Relaxed);
-            (Some(res), Vec::new())
-        } else {
-            let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
-            self.block_on_cluster(async {
-                let mut set = JoinSet::new();
-                for (mirror_id, expected_cuts, mirror_ranges) in remote_mirrors {
-                    let coord = Arc::clone(self);
-                    let sql_owned = sql.to_string();
-                    let params_owned = params_json.clone();
-                    let coll = coll_id.clone();
-                    let cut_envelope = if is_pruned || is_ordered_collection {
-                        encode_leg_cut_v2(coll.as_str(), &mirror_id, is_pruned, &mirror_ranges)
-                            .map_err(RedDBError::Internal)?
-                    } else {
-                        encode_leg_cut_v1("", coll.as_str(), &mirror_id, &expected_cuts)
-                    };
-                    let (exp_rid, exp_epoch) = if expected_cuts.len() == 1 {
-                        (expected_cuts[0].range_id, expected_cuts[0].epoch)
-                    } else {
-                        (0, 0)
-                    };
-                    let snap_owned = fwd_snap.clone();
-                    set.spawn(async move {
-                        let peer = coord.peer_info(&mirror_id).ok_or_else(|| {
-                            RedDBError::Internal(format!(
-                                "unknown hot-mirror scatter peer `{mirror_id}`"
-                            ))
-                        })?;
-                        let mut fwd_req = ClusterForwardRequest {
-                            sql: sql_owned,
-                            params_json: params_owned,
-                            commit_policy: cut_envelope,
-                            hop: 1,
-                            collection: coll.as_str().to_string(),
-                            expected_range_id: exp_rid,
-                            expected_epoch: exp_epoch,
-                            local_only: true,
-                            ..Default::default()
-                        };
-                        snap_owned.apply_to(&mut fwd_req);
-                        coord
-                            .forwarded_requests_total
+        let should_reroute_owner = |err: &RedDBError| {
+            is_causal_timeout_error(err)
+                && causal_req
+                    .as_ref()
+                    .is_some_and(|req| req.fallback == CausalFallbackMode::RouteOwner)
+        };
+        let (local_result, local_failed_reason, served_remote_pairs, unavailable_remotes) =
+            if remote_mirrors.is_empty() {
+                match self.execute_local_mirror_leg(
+                    coll_id,
+                    &local_mirror_cuts,
+                    sql,
+                    params,
+                    parsed_expr.clone(),
+                    is_count_star,
+                    has_filter,
+                    read_pref,
+                ) {
+                    Ok(res) => {
+                        self.local_handled_requests_total
                             .fetch_add(1, Ordering::Relaxed);
-                        let mut reply = coord
-                            .supervisor
-                            .send_forward_query_rpc(&peer.grpc_addr, fwd_req, timeout)
-                            .await
-                            .map_err(|err| {
-                                RedDBError::Query(format!(
-                                    "hot-mirror scatter leg on `{mirror_id}` failed: {err}"
-                                ))
-                            })?;
-                        if !reply.ok {
-                            return Err(RedDBError::Query(reply.error));
-                        }
-                        let mut served = reply.served_ranges.clone();
-                        served.sort_unstable();
-                        let expected_rids: Vec<u64> =
-                            expected_cuts.iter().map(|c| c.range_id).collect();
-                        let verified_inner = decode_leg_served_v1(&reply.bookmark)
-                            .ok()
-                            .filter(|(c, o, cuts, _)| {
-                                c == coll.as_str() && o == &mirror_id && cuts == &expected_cuts
-                            })
-                            .map(|(_, _, _, inner)| inner);
-                        let Some(inner_bookmark) = verified_inner else {
-                            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                        (Some(res), None, Vec::new(), Vec::new())
+                    }
+                    Err(err) if should_reroute_owner(&err) => {
+                        let _owner_guard = ClusterReadContextGuard::enter(
+                            ClusterReadPreference::OwnerStrong,
+                            true,
+                        );
+                        return self.execute_scatter_read(
+                            coll_id,
+                            sql,
+                            params,
+                            parsed_expr,
+                            is_count_star,
+                            has_filter,
+                            limit,
+                            false,
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+                let block_res = self.block_on_cluster(async {
+                    let mut set = JoinSet::new();
+                    for (mirror_id, expected_cuts, mirror_ranges) in remote_mirrors {
+                        let coord = Arc::clone(self);
+                        let sql_owned = sql.to_string();
+                        let params_owned = params_json.clone();
+                        let coll = coll_id.clone();
+                        let cut_envelope = if is_pruned || is_ordered_collection {
+                            encode_leg_cut_v2(coll.as_str(), &mirror_id, is_pruned, &mirror_ranges)
+                                .map_err(RedDBError::Internal)?
+                        } else {
+                            encode_leg_cut_v1("", coll.as_str(), &mirror_id, &expected_cuts)
                         };
-                        if served != expected_rids {
-                            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                        let (exp_rid, exp_epoch) = if expected_cuts.len() == 1 {
+                            (expected_cuts[0].range_id, expected_cuts[0].epoch)
+                        } else {
+                            (0, 0)
+                        };
+                        let snap_owned = fwd_snap.clone();
+                        set.spawn(async move {
+                            let Some(peer) = coord.peer_info(&mirror_id) else {
+                                if allow_partial {
+                                    return Ok::<_, RedDBError>(MirrorRemoteOutcome::Unavailable {
+                                        reason: format!(
+                                            "unknown hot-mirror scatter peer `{mirror_id}`"
+                                        ),
+                                        mirror_id,
+                                        cuts: expected_cuts,
+                                    });
+                                }
+                                return Err(RedDBError::Internal(format!(
+                                    "unknown hot-mirror scatter peer `{mirror_id}`"
+                                )));
+                            };
+                            let mut fwd_req = ClusterForwardRequest {
+                                sql: sql_owned,
+                                params_json: params_owned,
+                                commit_policy: cut_envelope,
+                                hop: 1,
+                                collection: coll.as_str().to_string(),
+                                expected_range_id: exp_rid,
+                                expected_epoch: exp_epoch,
+                                local_only: true,
+                                ..Default::default()
+                            };
+                            snap_owned.apply_to(&mut fwd_req);
+                            coord
+                                .forwarded_requests_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            let mut reply = match coord
+                                .supervisor
+                                .send_forward_query_rpc(&peer.grpc_addr, fwd_req, timeout)
+                                .await
+                            {
+                                Ok(reply) => reply,
+                                Err(err) if allow_partial => {
+                                    return Ok(MirrorRemoteOutcome::Unavailable {
+                                        mirror_id,
+                                        cuts: expected_cuts,
+                                        reason: err.to_string(),
+                                    });
+                                }
+                                Err(err) => {
+                                    return Err(RedDBError::Query(format!(
+                                        "{SCATTER_UNAVAILABLE}: hot-mirror scatter leg on `{mirror_id}` failed: {err}"
+                                    )));
+                                }
+                            };
+                            if !reply.ok {
+                                if allow_partial && is_partial_omittable_reply_error(&reply.error) {
+                                    return Ok(MirrorRemoteOutcome::Unavailable {
+                                        mirror_id,
+                                        cuts: expected_cuts,
+                                        reason: reply.error,
+                                    });
+                                }
+                                if reply.error.starts_with("MOVED ") {
+                                    return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                                }
+                                return Err(RedDBError::Query(reply.error));
+                            }
+                            let mut served = reply.served_ranges.clone();
+                            served.sort_unstable();
+                            let expected_rids: Vec<u64> =
+                                expected_cuts.iter().map(|c| c.range_id).collect();
+                            let verified_inner = decode_leg_served_v1(&reply.bookmark)
+                                .ok()
+                                .filter(|(c, o, cuts, _)| {
+                                    c == coll.as_str()
+                                        && o == &mirror_id
+                                        && cuts == &expected_cuts
+                                })
+                                .map(|(_, _, _, inner)| inner);
+                            let Some(inner_bookmark) = verified_inner else {
+                                if allow_partial {
+                                    return Ok(MirrorRemoteOutcome::Unavailable {
+                                        mirror_id,
+                                        cuts: expected_cuts,
+                                        reason: SCATTER_UNAVAILABLE.to_string(),
+                                    });
+                                }
+                                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                            };
+                            if served != expected_rids {
+                                if allow_partial {
+                                    return Ok(MirrorRemoteOutcome::Unavailable {
+                                        mirror_id,
+                                        cuts: expected_cuts,
+                                        reason: SCATTER_UNAVAILABLE.to_string(),
+                                    });
+                                }
+                                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                            }
+                            reply.bookmark = inner_bookmark;
+                            Ok::<_, RedDBError>(MirrorRemoteOutcome::Served {
+                                mirror_id,
+                                reply,
+                                cuts: expected_cuts,
+                            })
+                        });
+                    }
+
+                    let (loc, loc_failed) = if local_mirror_cuts.is_empty() {
+                        (None, None)
+                    } else {
+                        match self.execute_local_mirror_leg(
+                            coll_id,
+                            &local_mirror_cuts,
+                            sql,
+                            params,
+                            parsed_expr.clone(),
+                            is_count_star,
+                            has_filter,
+                            read_pref,
+                        ) {
+                            Ok(res) => (Some(res), None),
+                            Err(RedDBError::Query(msg))
+                                if allow_partial && is_partial_omittable_reply_error(&msg) =>
+                            {
+                                (None, Some(msg))
+                            }
+                            Err(err) => {
+                                set.shutdown().await;
+                                return Err(err);
+                            }
                         }
-                        reply.bookmark = inner_bookmark;
-                        Ok::<_, RedDBError>((reply, expected_cuts))
+                    };
+
+                    let mut served = Vec::new();
+                    let mut failed = Vec::new();
+                    while let Some(joined) = set.join_next().await {
+                        let outcome = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                        match outcome {
+                            MirrorRemoteOutcome::Served {
+                                mirror_id,
+                                reply,
+                                cuts,
+                            } => served.push((mirror_id, reply, cuts)),
+                            MirrorRemoteOutcome::Unavailable {
+                                mirror_id,
+                                cuts,
+                                reason,
+                            } => failed.push((mirror_id, cuts, reason)),
+                        }
+                    }
+                    Ok::<_, RedDBError>((loc, loc_failed, served, failed))
+                })?;
+                match block_res {
+                    Ok(tuple) => tuple,
+                    Err(err) if should_reroute_owner(&err) => {
+                        let _owner_guard = ClusterReadContextGuard::enter(
+                            ClusterReadPreference::OwnerStrong,
+                            true,
+                        );
+                        return self.execute_scatter_read(
+                            coll_id,
+                            sql,
+                            params,
+                            parsed_expr,
+                            is_count_star,
+                            has_filter,
+                            limit,
+                            false,
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+
+        let mut combined_cuts: Vec<LegRangeCut> = if local_result.is_some() {
+            local_mirror_cuts.clone()
+        } else {
+            Vec::new()
+        };
+        let mut remote_replies = Vec::with_capacity(served_remote_pairs.len());
+        if allow_partial {
+            let local_ok = local_result.is_some() && !local_mirror_cuts.is_empty();
+            let succeeded_legs = usize::from(local_ok) + served_remote_pairs.len();
+            if succeeded_legs == 0 {
+                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            }
+            let mut regions: BTreeMap<String, RegionFreshnessStatus> = BTreeMap::new();
+            let mut record_present =
+                |region: String, applied_lsn: u64, lag_ms: u64| match regions.get_mut(&region) {
+                    Some(RegionFreshnessStatus::Present {
+                        applied_lsn: existing_lsn,
+                        lag_ms: existing_lag,
+                        ..
+                    }) => {
+                        *existing_lsn = (*existing_lsn).max(applied_lsn);
+                        *existing_lag = (*existing_lag).max(lag_ms);
+                    }
+                    _ => {
+                        regions.insert(
+                            region,
+                            RegionFreshnessStatus::Present {
+                                applied_lsn,
+                                lag_ms,
+                                max_event_ts_ns: None,
+                            },
+                        );
+                    }
+                };
+            if local_ok {
+                let (applied_lsn, lag_ms) = mirror_meta
+                    .get(&self.config.node_id)
+                    .copied()
+                    .unwrap_or((0, 0));
+                record_present(
+                    self.node_region_label(&self.config.node_id),
+                    applied_lsn,
+                    lag_ms,
+                );
+            } else if !local_mirror_cuts.is_empty() {
+                let region = self.node_region_label(&self.config.node_id);
+                let reason = local_failed_reason.unwrap_or_else(|| SCATTER_UNAVAILABLE.to_string());
+                for cut in &local_mirror_cuts {
+                    omitted_partitions.push(OmittedPartition {
+                        collection: coll_name.to_string(),
+                        range_id: cut.range_id,
+                        region: region.clone(),
+                        reason: reason.clone(),
                     });
                 }
-
-                let loc = if local_mirror_cuts.is_empty() {
-                    None
-                } else {
-                    Some(self.execute_local_mirror_leg(
-                        coll_id,
-                        &local_mirror_cuts,
-                        sql,
-                        params,
-                        parsed_expr,
-                        is_count_star,
-                        has_filter,
-                        read_pref,
-                    )?)
-                };
-
-                let mut replies = Vec::new();
-                while let Some(joined) = set.join_next().await {
-                    let pair = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
-                    replies.push(pair);
+            }
+            for (mirror_id, reply, cuts) in served_remote_pairs {
+                let (applied_lsn, lag_ms) = mirror_meta.get(&mirror_id).copied().unwrap_or((0, 0));
+                record_present(self.node_region_label(&mirror_id), applied_lsn, lag_ms);
+                combined_cuts.extend(cuts);
+                remote_replies.push(reply);
+            }
+            for (mirror_id, cuts, reason) in unavailable_remotes {
+                let region = self.node_region_label(&mirror_id);
+                for cut in cuts {
+                    omitted_partitions.push(OmittedPartition {
+                        collection: coll_name.to_string(),
+                        range_id: cut.range_id,
+                        region: region.clone(),
+                        reason: reason.clone(),
+                    });
                 }
-                Ok::<_, RedDBError>((loc, replies))
-            })??
-        };
-
-        let mut combined_cuts: Vec<LegRangeCut> = local_mirror_cuts.clone();
-        let mut remote_replies = Vec::with_capacity(remote_pairs.len());
-        for (reply, cuts) in remote_pairs {
-            combined_cuts.extend(cuts);
-            remote_replies.push(reply);
-        }
-        combined_cuts.sort_unstable();
-        let remote_served_refs: Vec<&[u64]> = remote_replies
-            .iter()
-            .map(|r| r.served_ranges.as_slice())
-            .collect();
-        if combined_cuts != expected_full_cut
-            || !scatter_partition_is_exact(&local_expected, &remote_served_refs, &expected_all)
-        {
-            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            }
+            let report =
+                build_scatter_report(true, catalog_version, regions, omitted_partitions)
+                    .map_err(|err| RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}")))?;
+            crate::runtime::record_query_freshness(report);
+        } else {
+            for (_, reply, cuts) in served_remote_pairs {
+                combined_cuts.extend(cuts);
+                remote_replies.push(reply);
+            }
+            combined_cuts.sort_unstable();
+            let remote_served_refs: Vec<&[u64]> = remote_replies
+                .iter()
+                .map(|r| r.served_ranges.as_slice())
+                .collect();
+            if combined_cuts != expected_full_cut
+                || !scatter_partition_is_exact(&local_expected, &remote_served_refs, &expected_all)
+            {
+                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            }
         }
         self.emit_multi_range_trace(coll_id, &consulted_trace_entries, trace_kind);
 
@@ -16877,7 +18119,7 @@ impl LiveClusterCoordinator {
                 let leg = decode_forward_reply_to_runtime_result(sql, reply)?;
                 total = total
                     .checked_add(checked_count_star(&leg)?)
-                    .filter(|n| *n <= i64::MAX as u64)
+                    .filter(|n| i64::try_from(*n).is_ok())
                     .ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
             }
             let mut merged = build_count_star_result_with_name(sql, count_star_col, total);
@@ -16889,7 +18131,10 @@ impl LiveClusterCoordinator {
                     limit,
                 );
             } else if let Some(lim) = limit {
-                merged.result.records.truncate(lim as usize);
+                merged
+                    .result
+                    .records
+                    .truncate(usize::try_from(lim).unwrap_or(usize::MAX));
             }
             merged.result.pre_serialized_json = None;
             return Ok(merged);
@@ -16919,11 +18164,1034 @@ impl LiveClusterCoordinator {
                 limit,
             );
         } else if let Some(lim) = limit {
-            merged.result.records.truncate(lim as usize);
+            merged
+                .result
+                .records
+                .truncate(usize::try_from(lim).unwrap_or(usize::MAX));
         }
         strip_hidden_scatter_sort_columns(&mut merged, sort_plan.as_ref());
         merged.result.pre_serialized_json = None;
         Ok(merged)
+    }
+
+    fn filter_vector_result_to_range_ids(
+        &self,
+        runtime: &RedDBRuntime,
+        result: &mut RuntimeQueryResult,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        time_bucket_ns: Option<u64>,
+        allowed_range_ids: &BTreeSet<u64>,
+    ) -> RedDBResult<()> {
+        let db = runtime.db();
+        let store = db.store();
+        let catalog = self.catalog.read();
+        let optional_content = shard_col == "content"
+            && db
+                .collection_contract_arc(coll_id.as_str())
+                .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Vector);
+        let key_field = scatter_shard_field(shard_col);
+        result.result.records.retain(|rec| {
+            let key_bytes = vector_record_identity_key(rec)
+                .and_then(|raw_id| {
+                    store
+                        .try_get(coll_id.as_str(), EntityId::new(raw_id), usize::MAX)
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|entity| {
+                    extract_entity_shard_key_for_collection(&entity, shard_col, time_bucket_ns)
+                })
+                .or_else(|| {
+                    rec.get(key_field)
+                        .or_else(|| record_get_ci(rec, shard_col))
+                        .or(optional_content.then_some(&Value::Null))
+                        .map(|val| {
+                            if shard_col == DOCUMENT_SHARD_COLUMN {
+                                native_document_key(val)
+                            } else {
+                                value_to_shard_key_bytes_bucketed(val, time_bucket_ns)
+                            }
+                        })
+                });
+            let Some(key_bytes) = key_bytes else {
+                return false;
+            };
+            catalog
+                .route_shard_key(coll_id, &key_bytes)
+                .is_some_and(|r| allowed_range_ids.contains(&r.range_id().value()))
+        });
+        result.result.pre_serialized_json = None;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_local_vector_leg(
+        &self,
+        coll_id: &CollectionId,
+        assigned_cuts: &[LegRangeCut],
+        total_collection_ranges: usize,
+        sql: &str,
+        params: &[Value],
+        parsed_expr: Option<QueryExpr>,
+        k: usize,
+        is_hybrid: bool,
+        is_mirror: bool,
+        read_pref: ClusterReadPreference,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let runtime = self.runtime_ref()?;
+        let coll_name = coll_id.as_str();
+        let shard_col = self.shard_column_for(coll_name);
+        let time_bucket_ns = self.time_bucket_ns_for(coll_name);
+        let generation = self.collection_read_generation(coll_name);
+
+        if is_mirror {
+            if !self.verify_mirror_cuts_now(coll_id, assigned_cuts, read_pref) {
+                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            }
+        } else if self.owned_range_cuts_now(coll_id) != assigned_cuts
+            || assigned_cuts
+                .iter()
+                .any(|c| self.range_install_incomplete(coll_name, c.range_id))
+        {
+            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+        }
+
+        if let Some(QueryExpr::Hybrid(ref hq)) = parsed_expr {
+            let mut other_tables = crate::runtime::impl_core::collect_table_refs(&hq.structured);
+            other_tables.retain(|t| t != coll_name);
+            if !other_tables.is_empty() {
+                self.check_every_row_is_here(&other_tables)?;
+            }
+        }
+
+        let leg_rids: Vec<u64> = assigned_cuts.iter().map(|c| c.range_id).collect();
+        match self.gate_local_causal_read(
+            coll_name,
+            &leg_rids,
+            true,
+            (!is_mirror).then_some(self.config.node_id.as_str()),
+        )? {
+            LocalCausalGateOutcome::ProceedFresh => {}
+            LocalCausalGateOutcome::ProceedStale { observed } => {
+                self.record_stale_read_freshness(&self.config.node_id, observed.applied_lsn, 0);
+            }
+            LocalCausalGateOutcome::RouteToOwner => {
+                return Err(RedDBError::Query(format!(
+                    "{CAUSAL_BOOKMARK_TIMEOUT}: {} ranges {leg_rids:?} of `{coll_name}` index behind requested causal bookmark",
+                    if is_mirror { "mirror" } else { "owner" }
+                )));
+            }
+        }
+
+        let covers_all_ranges = assigned_cuts.len() >= total_collection_ranges.max(1);
+        let adjusted_expr = if covers_all_ranges {
+            parsed_expr
+        } else {
+            let overfetch_k = k
+                .max(1)
+                .saturating_mul(total_collection_ranges.max(1))
+                .max(k.saturating_add(64));
+            parsed_expr.map(|expr| match expr {
+                QueryExpr::Vector(mut vq) => {
+                    vq.k = vq.k.max(overfetch_k);
+                    QueryExpr::Vector(vq)
+                }
+                QueryExpr::Hybrid(mut hq) => {
+                    hq.vector.k = hq.vector.k.max(overfetch_k);
+                    hq.limit = None;
+                    QueryExpr::Hybrid(hq)
+                }
+                other => other,
+            })
+        };
+
+        let mut result = {
+            let _guard = LocalExecGuard::enter();
+            match adjusted_expr {
+                Some(expr) => runtime.execute_prepared_query(sql, expr)?,
+                None => runtime.execute_query_with_params(sql, params)?,
+            }
+        };
+
+        if !covers_all_ranges {
+            let allowed_ids: BTreeSet<u64> = assigned_cuts.iter().map(|c| c.range_id).collect();
+            self.filter_vector_result_to_range_ids(
+                runtime,
+                &mut result,
+                coll_id,
+                &shard_col,
+                time_bucket_ns,
+                &allowed_ids,
+            )?;
+            result.result.records.sort_by(compare_vector_ranked_records);
+            result.result.records.truncate(k.max(1));
+        }
+
+        if is_mirror {
+            if !self.verify_mirror_cuts_now(coll_id, assigned_cuts, read_pref) {
+                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            }
+        } else if self.owned_range_cuts_now(coll_id) != assigned_cuts
+            || assigned_cuts
+                .iter()
+                .any(|c| self.range_install_incomplete(coll_name, c.range_id))
+        {
+            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+        }
+        self.check_read_generation(coll_name, generation)?;
+        result.statement = if is_hybrid { "hybrid" } else { "vector" };
+        result.statement_type = "select";
+        result.result.pre_serialized_json = None;
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_vector_search(
+        self: &Arc<Self>,
+        coll_id: &CollectionId,
+        sql: &str,
+        params: &[Value],
+        parsed_expr: Option<QueryExpr>,
+        k: usize,
+        is_hybrid: bool,
+        local_only: bool,
+        read_pref: ClusterReadPreference,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let runtime = self.runtime_ref()?;
+        let coll_name = coll_id.as_str();
+        let total_collection_ranges = self.catalog.read().ranges_for(coll_id).count();
+
+        if local_only {
+            if read_pref.uses_mirrors() {
+                let Some(cuts) = current_mirror_scatter_cuts() else {
+                    return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                };
+                return self.execute_local_vector_leg(
+                    coll_id,
+                    &cuts,
+                    total_collection_ranges,
+                    sql,
+                    params,
+                    parsed_expr,
+                    k,
+                    is_hybrid,
+                    true,
+                    read_pref,
+                );
+            }
+            let owned_cuts = self.owned_range_cuts_now(coll_id);
+            return self.execute_local_vector_leg(
+                coll_id,
+                &owned_cuts,
+                total_collection_ranges,
+                sql,
+                params,
+                parsed_expr,
+                k,
+                is_hybrid,
+                false,
+                read_pref,
+            );
+        }
+
+        let causal_req = parse_causal_read_requirement()?;
+        let allow_partial = current_allow_partial_regions();
+        let params_json = encode_values_json(params)?;
+
+        if read_pref.uses_mirrors() {
+            let peers_map = self.peers.read().clone();
+            let reachable_peers = self
+                .supervisor
+                .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
+            let (
+                catalog_version,
+                expected_all,
+                expected_full_cut,
+                local_mirror_cuts,
+                remote_mirrors,
+                mut omitted_partitions,
+                mirror_meta,
+            ) = {
+                let catalog = self.catalog.read();
+                let catalog_version = catalog.topology_snapshot().version().value();
+                let mut all_ids = BTreeSet::new();
+                let mut full_cut = Vec::new();
+                let mut local_cuts = Vec::new();
+                let mut by_mirror: BTreeMap<String, Vec<LegRangeCut>> = BTreeMap::new();
+                let mut omitted = Vec::new();
+                let mut meta: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+                for range in catalog.ranges_for(coll_id) {
+                    let cut = LegRangeCut::from_range(range);
+                    all_ids.insert(cut.range_id);
+                    full_cut.push(cut);
+                    let owner_id = node_id_from_identity(range.owner());
+                    let owner_applied_lsn = self
+                        .promotion_watermark(range, &owner_id)
+                        .map(|(_, lsn)| lsn)
+                        .unwrap_or(0);
+                    let mut eligible: Vec<ClusterTopologyMirror> = range
+                        .hot_mirror_replicas()
+                        .iter()
+                        .map(node_id_from_identity)
+                        .filter(|mid| mid != &owner_id)
+                        .map(|mid| {
+                            self.mirror_readiness_for_range(
+                                range,
+                                &mid,
+                                owner_applied_lsn,
+                                &reachable_peers,
+                                &peers_map,
+                            )
+                        })
+                        .filter(|state| Self::mirror_eligible_for_preference(state, read_pref))
+                        .collect();
+                    if eligible.is_empty() {
+                        if allow_partial {
+                            omitted.push(OmittedPartition {
+                                collection: coll_name.to_string(),
+                                range_id: cut.range_id,
+                                region: self.node_region_label(&owner_id),
+                                reason:
+                                    "no healthy hot-mirror replica within read preference budget"
+                                        .to_string(),
+                            });
+                            continue;
+                        }
+                        return Err(RedDBError::Query(format!(
+                            "no healthy hot-mirror replica within read preference budget for {}/{}",
+                            coll_name, cut.range_id
+                        )));
+                    }
+                    if let Some(local_state) =
+                        eligible.iter().find(|m| m.node_id == self.config.node_id)
+                    {
+                        let entry = meta.entry(self.config.node_id.clone()).or_insert((0, 0));
+                        entry.0 = entry.0.max(local_state.applied_lsn);
+                        entry.1 = entry.1.max(local_state.lag_ms);
+                        local_cuts.push(cut);
+                    } else {
+                        eligible.sort_by(|a, b| {
+                            a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id))
+                        });
+                        let pick = usize::try_from(cut.range_id).unwrap_or(0) % eligible.len();
+                        let chosen = &eligible[pick];
+                        let entry = meta.entry(chosen.node_id.clone()).or_insert((0, 0));
+                        entry.0 = entry.0.max(chosen.applied_lsn);
+                        entry.1 = entry.1.max(chosen.lag_ms);
+                        by_mirror
+                            .entry(chosen.node_id.clone())
+                            .or_default()
+                            .push(cut);
+                    }
+                }
+                full_cut.sort_unstable();
+                local_cuts.sort_unstable();
+                for cuts in by_mirror.values_mut() {
+                    cuts.sort_unstable();
+                }
+                let remotes: Vec<(String, Vec<LegRangeCut>)> = by_mirror.into_iter().collect();
+                (
+                    catalog_version,
+                    all_ids,
+                    full_cut,
+                    local_cuts,
+                    remotes,
+                    omitted,
+                    meta,
+                )
+            };
+
+            if !collection_cut_is_complete(&expected_full_cut)
+                || (local_mirror_cuts.is_empty() && remote_mirrors.is_empty())
+            {
+                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            }
+            if !remote_mirrors.is_empty()
+                && crate::runtime::execution_context::current_auth_identity().is_some()
+                && Self::collection_requires_client_identity(runtime, coll_name)
+                && !self.can_forward_client_identity()
+            {
+                return Err(RedDBError::Query(format!(
+                    "authenticated query on protected collection '{coll_name}' must target locally owned ranges"
+                )));
+            }
+
+            let mut fwd_snap = self.capture_forwarded_identity_snapshot();
+            let (pref_str, max_lag_ms) = read_pref.as_proto();
+            fwd_snap.read_only = true;
+            fwd_snap.read_preference = pref_str.to_string();
+            fwd_snap.max_lag_ms = max_lag_ms;
+
+            let should_reroute_owner = |err: &RedDBError| {
+                is_causal_timeout_error(err)
+                    && causal_req
+                        .as_ref()
+                        .is_some_and(|req| req.fallback == CausalFallbackMode::RouteOwner)
+            };
+
+            enum VectorMirrorRemoteOutcome {
+                Served {
+                    mirror_id: String,
+                    reply: ClusterForwardReply,
+                    cuts: Vec<LegRangeCut>,
+                },
+                Unavailable {
+                    mirror_id: String,
+                    cuts: Vec<LegRangeCut>,
+                    reason: String,
+                },
+            }
+
+            let mirror_exec = self.block_on_cluster(async {
+                let mut set = JoinSet::new();
+                let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+                for (mirror_id, expected_cuts) in remote_mirrors {
+                    let coord = Arc::clone(self);
+                    let sql_owned = sql.to_string();
+                    let params_owned = params_json.clone();
+                    let coll = coll_id.clone();
+                    let cut_envelope =
+                        encode_leg_cut_v1("", coll.as_str(), &mirror_id, &expected_cuts);
+                    let (exp_rid, exp_epoch) = if expected_cuts.len() == 1 {
+                        (expected_cuts[0].range_id, expected_cuts[0].epoch)
+                    } else {
+                        (0, 0)
+                    };
+                    let snap_owned = fwd_snap.clone();
+                    set.spawn(async move {
+                        let Some(peer) = coord.peer_info(&mirror_id) else {
+                            if allow_partial {
+                                return Ok::<_, RedDBError>(VectorMirrorRemoteOutcome::Unavailable {
+                                    reason: format!(
+                                        "unknown hot-mirror vector peer `{mirror_id}`"
+                                    ),
+                                    mirror_id,
+                                    cuts: expected_cuts,
+                                });
+                            }
+                            return Err(RedDBError::Internal(format!(
+                                "unknown hot-mirror vector peer `{mirror_id}`"
+                            )));
+                        };
+                        let mut fwd_req = ClusterForwardRequest {
+                            sql: sql_owned,
+                            params_json: params_owned,
+                            commit_policy: cut_envelope,
+                            hop: 1,
+                            collection: coll.as_str().to_string(),
+                            expected_range_id: exp_rid,
+                            expected_epoch: exp_epoch,
+                            local_only: true,
+                            ..Default::default()
+                        };
+                        snap_owned.apply_to(&mut fwd_req);
+                        coord
+                            .forwarded_requests_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let mut reply = match coord
+                            .supervisor
+                            .send_forward_query_rpc(&peer.grpc_addr, fwd_req, timeout)
+                            .await
+                        {
+                            Ok(reply) => reply,
+                            Err(err) if allow_partial => {
+                                return Ok(VectorMirrorRemoteOutcome::Unavailable {
+                                    mirror_id,
+                                    cuts: expected_cuts,
+                                    reason: err.to_string(),
+                                });
+                            }
+                            Err(err) => {
+                                return Err(RedDBError::Query(format!(
+                                    "{SCATTER_UNAVAILABLE}: hot-mirror vector leg on `{mirror_id}` failed: {err}"
+                                )));
+                            }
+                        };
+                        if !reply.ok {
+                            if allow_partial && is_partial_omittable_reply_error(&reply.error) {
+                                return Ok(VectorMirrorRemoteOutcome::Unavailable {
+                                    mirror_id,
+                                    cuts: expected_cuts,
+                                    reason: reply.error,
+                                });
+                            }
+                            if reply.error.starts_with("MOVED ") {
+                                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                            }
+                            return Err(RedDBError::Query(reply.error));
+                        }
+                        let mut served = reply.served_ranges.clone();
+                        served.sort_unstable();
+                        let expected_rids: Vec<u64> =
+                            expected_cuts.iter().map(|c| c.range_id).collect();
+                        let verified_inner = decode_leg_served_v1(&reply.bookmark)
+                            .ok()
+                            .filter(|(c, o, cuts, _)| {
+                                c == coll.as_str()
+                                    && o == &mirror_id
+                                    && cuts == &expected_cuts
+                            })
+                            .map(|(_, _, _, inner)| inner);
+                        let Some(inner_bookmark) = verified_inner else {
+                            if allow_partial {
+                                return Ok(VectorMirrorRemoteOutcome::Unavailable {
+                                    mirror_id,
+                                    cuts: expected_cuts,
+                                    reason: SCATTER_UNAVAILABLE.to_string(),
+                                });
+                            }
+                            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                        };
+                        if served != expected_rids {
+                            if allow_partial {
+                                return Ok(VectorMirrorRemoteOutcome::Unavailable {
+                                    mirror_id,
+                                    cuts: expected_cuts,
+                                    reason: SCATTER_UNAVAILABLE.to_string(),
+                                });
+                            }
+                            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                        }
+                        reply.bookmark = inner_bookmark;
+                        Ok::<_, RedDBError>(VectorMirrorRemoteOutcome::Served {
+                            mirror_id,
+                            reply,
+                            cuts: expected_cuts,
+                        })
+                    });
+                }
+
+                let (local_res, local_err) = if local_mirror_cuts.is_empty() {
+                    (None, None)
+                } else {
+                    match self.execute_local_vector_leg(
+                        coll_id,
+                        &local_mirror_cuts,
+                        total_collection_ranges,
+                        sql,
+                        params,
+                        parsed_expr.clone(),
+                        k,
+                        is_hybrid,
+                        true,
+                        read_pref,
+                    ) {
+                        Ok(res) => (Some(res), None),
+                        Err(RedDBError::Query(msg))
+                            if allow_partial && is_partial_omittable_reply_error(&msg) =>
+                        {
+                            (None, Some(msg))
+                        }
+                        Err(err) => {
+                            set.shutdown().await;
+                            return Err(err);
+                        }
+                    }
+                };
+
+                let mut served = Vec::new();
+                let mut failed = Vec::new();
+                while let Some(joined) = set.join_next().await {
+                    let outcome = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                    match outcome {
+                        VectorMirrorRemoteOutcome::Served {
+                            mirror_id,
+                            reply,
+                            cuts,
+                        } => served.push((mirror_id, reply, cuts)),
+                        VectorMirrorRemoteOutcome::Unavailable {
+                            mirror_id,
+                            cuts,
+                            reason,
+                        } => failed.push((mirror_id, cuts, reason)),
+                    }
+                }
+                Ok::<_, RedDBError>((local_res, local_err, served, failed))
+            })?;
+
+            let (local_res, local_err, served_remotes, unavailable_remotes) = match mirror_exec {
+                Ok(tuple) => tuple,
+                Err(err) if should_reroute_owner(&err) => {
+                    let _owner_guard =
+                        ClusterReadContextGuard::enter(ClusterReadPreference::OwnerStrong, true);
+                    return self.execute_vector_search(
+                        coll_id,
+                        sql,
+                        params,
+                        parsed_expr,
+                        k,
+                        is_hybrid,
+                        false,
+                        ClusterReadPreference::OwnerStrong,
+                    );
+                }
+                Err(err) => return Err(err),
+            };
+
+            let mut legs = Vec::new();
+            if allow_partial {
+                let local_ok = local_res.is_some() && !local_mirror_cuts.is_empty();
+                let succeeded = usize::from(local_ok) + served_remotes.len();
+                if succeeded == 0 {
+                    return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                }
+                let mut regions: BTreeMap<String, RegionFreshnessStatus> = BTreeMap::new();
+                let mut record_present = |region: String, applied_lsn: u64, lag_ms: u64| {
+                    match regions.get_mut(&region) {
+                        Some(RegionFreshnessStatus::Present {
+                            applied_lsn: existing_lsn,
+                            lag_ms: existing_lag,
+                            ..
+                        }) => {
+                            *existing_lsn = (*existing_lsn).max(applied_lsn);
+                            *existing_lag = (*existing_lag).max(lag_ms);
+                        }
+                        _ => {
+                            regions.insert(
+                                region,
+                                RegionFreshnessStatus::Present {
+                                    applied_lsn,
+                                    lag_ms,
+                                    max_event_ts_ns: None,
+                                },
+                            );
+                        }
+                    }
+                };
+                if let Some(local_leg) = local_res {
+                    let (applied_lsn, lag_ms) = mirror_meta
+                        .get(&self.config.node_id)
+                        .copied()
+                        .unwrap_or((0, 0));
+                    record_present(
+                        self.node_region_label(&self.config.node_id),
+                        applied_lsn,
+                        lag_ms,
+                    );
+                    legs.push(local_leg);
+                } else if !local_mirror_cuts.is_empty() {
+                    let region = self.node_region_label(&self.config.node_id);
+                    let reason = local_err.unwrap_or_else(|| SCATTER_UNAVAILABLE.to_string());
+                    for cut in &local_mirror_cuts {
+                        omitted_partitions.push(OmittedPartition {
+                            collection: coll_name.to_string(),
+                            range_id: cut.range_id,
+                            region: region.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+                for (mirror_id, reply, _) in served_remotes {
+                    let (applied_lsn, lag_ms) =
+                        mirror_meta.get(&mirror_id).copied().unwrap_or((0, 0));
+                    record_present(self.node_region_label(&mirror_id), applied_lsn, lag_ms);
+                    legs.push(decode_forward_reply_to_runtime_result(sql, reply)?);
+                }
+                for (mirror_id, cuts, reason) in unavailable_remotes {
+                    let region = self.node_region_label(&mirror_id);
+                    for cut in cuts {
+                        omitted_partitions.push(OmittedPartition {
+                            collection: coll_name.to_string(),
+                            range_id: cut.range_id,
+                            region: region.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+                let report =
+                    build_scatter_report(true, catalog_version, regions, omitted_partitions)
+                        .map_err(|err| {
+                            RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}"))
+                        })?;
+                crate::runtime::record_query_freshness(report);
+            } else {
+                let local_expected: Vec<u64> =
+                    local_mirror_cuts.iter().map(|c| c.range_id).collect();
+                let mut combined_cuts = if local_res.is_some() {
+                    local_mirror_cuts.clone()
+                } else {
+                    Vec::new()
+                };
+                let mut remote_replies = Vec::with_capacity(served_remotes.len());
+                for (_, reply, cuts) in served_remotes {
+                    combined_cuts.extend(cuts);
+                    remote_replies.push(reply);
+                }
+                combined_cuts.sort_unstable();
+                let remote_served_refs: Vec<&[u64]> = remote_replies
+                    .iter()
+                    .map(|r| r.served_ranges.as_slice())
+                    .collect();
+                if combined_cuts != expected_full_cut
+                    || !scatter_partition_is_exact(
+                        &local_expected,
+                        &remote_served_refs,
+                        &expected_all,
+                    )
+                {
+                    return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                }
+                if let Some(local_leg) = local_res {
+                    legs.push(local_leg);
+                }
+                for reply in remote_replies {
+                    legs.push(decode_forward_reply_to_runtime_result(sql, reply)?);
+                }
+            }
+            return Ok(merge_vector_search_results(sql, legs, k, is_hybrid));
+        }
+
+        let (catalog_version, expected_all, expected_full_cut, local_expected_cut, remote_owners) = {
+            let catalog = self.catalog.read();
+            let catalog_version = catalog.topology_snapshot().version().value();
+            let mut all_ids = BTreeSet::new();
+            let mut full_cut = Vec::new();
+            let mut local_cuts = Vec::new();
+            let mut by_owner: BTreeMap<String, Vec<LegRangeCut>> = BTreeMap::new();
+            for range in catalog.ranges_for(coll_id) {
+                let cut = LegRangeCut::from_range(range);
+                all_ids.insert(cut.range_id);
+                full_cut.push(cut);
+                let owner_id = node_id_from_identity(range.owner());
+                if owner_id == self.config.node_id {
+                    local_cuts.push(cut);
+                } else {
+                    by_owner.entry(owner_id).or_default().push(cut);
+                }
+            }
+            full_cut.sort_unstable();
+            local_cuts.sort_unstable();
+            for cuts in by_owner.values_mut() {
+                cuts.sort_unstable();
+            }
+            let remotes: Vec<(String, Vec<LegRangeCut>)> = by_owner.into_iter().collect();
+            (catalog_version, all_ids, full_cut, local_cuts, remotes)
+        };
+        if !collection_cut_is_complete(&expected_full_cut) {
+            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+        }
+
+        if remote_owners.is_empty() {
+            let res = self.execute_local_vector_leg(
+                coll_id,
+                &local_expected_cut,
+                total_collection_ranges,
+                sql,
+                params,
+                parsed_expr,
+                k,
+                is_hybrid,
+                false,
+                read_pref,
+            )?;
+            if allow_partial {
+                let applied_lsn = local_expected_cut
+                    .iter()
+                    .map(|c| self.local_range_applied_lsn(coll_name, c.range_id))
+                    .max()
+                    .unwrap_or(0);
+                let mut regions = BTreeMap::new();
+                regions.insert(
+                    self.node_region_label(&self.config.node_id),
+                    RegionFreshnessStatus::Present {
+                        applied_lsn,
+                        lag_ms: 0,
+                        max_event_ts_ns: None,
+                    },
+                );
+                let report = build_scatter_report(true, catalog_version, regions, Vec::new())
+                    .map_err(|err| RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}")))?;
+                crate::runtime::record_query_freshness(report);
+            }
+            return Ok(res);
+        }
+
+        let fwd_snap = self.capture_forwarded_identity_snapshot();
+        enum VectorOwnerRemoteOutcome {
+            Served {
+                owner_id: String,
+                reply: ClusterForwardReply,
+                cuts: Vec<LegRangeCut>,
+            },
+            Unavailable {
+                owner_id: String,
+                cuts: Vec<LegRangeCut>,
+                reason: String,
+            },
+        }
+
+        let (local_res, local_err, served_remotes, unavailable_remotes) =
+            self.block_on_cluster(async {
+                let mut set = JoinSet::new();
+                let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+                for (owner_id, expected_cuts) in remote_owners {
+                    let coord = Arc::clone(self);
+                    let sql_owned = sql.to_string();
+                    let params_owned = params_json.clone();
+                    let coll = coll_id.clone();
+                    let cut_envelope =
+                        encode_leg_cut_v1("", coll.as_str(), &owner_id, &expected_cuts);
+                    let (exp_rid, exp_epoch) = if expected_cuts.len() == 1 {
+                        (expected_cuts[0].range_id, expected_cuts[0].epoch)
+                    } else {
+                        (0, 0)
+                    };
+                    let snap_owned = fwd_snap.clone();
+                    set.spawn(async move {
+                        let Some(peer) = coord.peer_info(&owner_id) else {
+                            if allow_partial {
+                                return Ok::<_, RedDBError>(VectorOwnerRemoteOutcome::Unavailable {
+                                    reason: format!("unknown vector scatter peer `{owner_id}`"),
+                                    owner_id,
+                                    cuts: expected_cuts,
+                                });
+                            }
+                            return Err(RedDBError::Internal(format!(
+                                "unknown vector scatter peer `{owner_id}`"
+                            )));
+                        };
+                        let mut fwd_req = ClusterForwardRequest {
+                            sql: sql_owned,
+                            params_json: params_owned,
+                            commit_policy: cut_envelope,
+                            hop: 1,
+                            collection: coll.as_str().to_string(),
+                            expected_range_id: exp_rid,
+                            expected_epoch: exp_epoch,
+                            local_only: true,
+                            ..Default::default()
+                        };
+                        snap_owned.apply_to(&mut fwd_req);
+                        coord
+                            .forwarded_requests_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let mut reply = match coord
+                            .supervisor
+                            .send_forward_query_rpc(&peer.grpc_addr, fwd_req, timeout)
+                            .await
+                        {
+                            Ok(reply) => reply,
+                            Err(err) if allow_partial => {
+                                return Ok(VectorOwnerRemoteOutcome::Unavailable {
+                                    owner_id,
+                                    cuts: expected_cuts,
+                                    reason: err.to_string(),
+                                });
+                            }
+                            Err(err) => {
+                                return Err(RedDBError::Query(format!(
+                                    "{SCATTER_UNAVAILABLE}: vector scatter leg on `{owner_id}` failed: {err}"
+                                )));
+                            }
+                        };
+                        if !reply.ok {
+                            if allow_partial && is_partial_omittable_reply_error(&reply.error) {
+                                return Ok(VectorOwnerRemoteOutcome::Unavailable {
+                                    owner_id,
+                                    cuts: expected_cuts,
+                                    reason: reply.error,
+                                });
+                            }
+                            if reply.error.starts_with("MOVED ") {
+                                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                            }
+                            return Err(RedDBError::Query(reply.error));
+                        }
+                        let mut served = reply.served_ranges.clone();
+                        served.sort_unstable();
+                        let expected_rids: Vec<u64> =
+                            expected_cuts.iter().map(|c| c.range_id).collect();
+                        let verified_inner = decode_leg_served_v1(&reply.bookmark)
+                            .ok()
+                            .filter(|(c, o, cuts, _)| {
+                                c == coll.as_str() && o == &owner_id && cuts == &expected_cuts
+                            })
+                            .map(|(_, _, _, inner)| inner);
+                        let Some(inner_bookmark) = verified_inner else {
+                            if allow_partial {
+                                return Ok(VectorOwnerRemoteOutcome::Unavailable {
+                                    owner_id,
+                                    cuts: expected_cuts,
+                                    reason: SCATTER_UNAVAILABLE.to_string(),
+                                });
+                            }
+                            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                        };
+                        if served != expected_rids {
+                            if allow_partial {
+                                return Ok(VectorOwnerRemoteOutcome::Unavailable {
+                                    owner_id,
+                                    cuts: expected_cuts,
+                                    reason: SCATTER_UNAVAILABLE.to_string(),
+                                });
+                            }
+                            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                        }
+                        reply.bookmark = inner_bookmark;
+                        Ok::<_, RedDBError>(VectorOwnerRemoteOutcome::Served {
+                            owner_id,
+                            reply,
+                            cuts: expected_cuts,
+                        })
+                    });
+                }
+
+                let (loc, loc_err) = if local_expected_cut.is_empty() {
+                    (None, None)
+                } else {
+                    match self.execute_local_vector_leg(
+                        coll_id,
+                        &local_expected_cut,
+                        total_collection_ranges,
+                        sql,
+                        params,
+                        parsed_expr,
+                        k,
+                        is_hybrid,
+                        false,
+                        read_pref,
+                    ) {
+                        Ok(res) => (Some(res), None),
+                        Err(RedDBError::Query(msg))
+                            if allow_partial && is_partial_omittable_reply_error(&msg) =>
+                        {
+                            (None, Some(msg))
+                        }
+                        Err(err) => {
+                            set.shutdown().await;
+                            return Err(err);
+                        }
+                    }
+                };
+
+                let mut served = Vec::new();
+                let mut failed = Vec::new();
+                while let Some(joined) = set.join_next().await {
+                    let outcome = joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                    match outcome {
+                        VectorOwnerRemoteOutcome::Served {
+                            owner_id,
+                            reply,
+                            cuts,
+                        } => served.push((owner_id, reply, cuts)),
+                        VectorOwnerRemoteOutcome::Unavailable {
+                            owner_id,
+                            cuts,
+                            reason,
+                        } => failed.push((owner_id, cuts, reason)),
+                    }
+                }
+                Ok::<_, RedDBError>((loc, loc_err, served, failed))
+            })??;
+
+        let mut legs = Vec::new();
+        if allow_partial {
+            let local_ok = local_res.is_some() && !local_expected_cut.is_empty();
+            let succeeded = usize::from(local_ok) + served_remotes.len();
+            if succeeded == 0 {
+                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            }
+            let mut regions: BTreeMap<String, RegionFreshnessStatus> = BTreeMap::new();
+            let mut omitted_partitions: Vec<OmittedPartition> = Vec::new();
+            let mut record_present =
+                |region: String, applied_lsn: u64| match regions.get_mut(&region) {
+                    Some(RegionFreshnessStatus::Present {
+                        applied_lsn: existing_lsn,
+                        ..
+                    }) => {
+                        *existing_lsn = (*existing_lsn).max(applied_lsn);
+                    }
+                    _ => {
+                        regions.insert(
+                            region,
+                            RegionFreshnessStatus::Present {
+                                applied_lsn,
+                                lag_ms: 0,
+                                max_event_ts_ns: None,
+                            },
+                        );
+                    }
+                };
+            if let Some(local_leg) = local_res {
+                let applied_lsn = local_expected_cut
+                    .iter()
+                    .map(|c| self.local_range_applied_lsn(coll_name, c.range_id))
+                    .max()
+                    .unwrap_or(0);
+                record_present(self.node_region_label(&self.config.node_id), applied_lsn);
+                legs.push(local_leg);
+            } else if !local_expected_cut.is_empty() {
+                let region = self.node_region_label(&self.config.node_id);
+                let reason = local_err.unwrap_or_else(|| SCATTER_UNAVAILABLE.to_string());
+                for cut in &local_expected_cut {
+                    omitted_partitions.push(OmittedPartition {
+                        collection: coll_name.to_string(),
+                        range_id: cut.range_id,
+                        region: region.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+            }
+            {
+                let catalog = self.catalog.read();
+                for (owner_id, reply, cuts) in served_remotes {
+                    let applied_lsn = cuts
+                        .iter()
+                        .filter_map(|c| catalog.range(coll_id, RangeId::new(c.range_id)))
+                        .filter_map(|r| self.promotion_watermark(r, &owner_id))
+                        .map(|(_, lsn)| lsn)
+                        .max()
+                        .unwrap_or(0);
+                    record_present(self.node_region_label(&owner_id), applied_lsn);
+                    legs.push(decode_forward_reply_to_runtime_result(sql, reply)?);
+                }
+            }
+            for (owner_id, cuts, reason) in unavailable_remotes {
+                let region = self.node_region_label(&owner_id);
+                for cut in cuts {
+                    omitted_partitions.push(OmittedPartition {
+                        collection: coll_name.to_string(),
+                        range_id: cut.range_id,
+                        region: region.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+            }
+            let report =
+                build_scatter_report(true, catalog_version, regions, omitted_partitions)
+                    .map_err(|err| RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}")))?;
+            crate::runtime::record_query_freshness(report);
+        } else {
+            let local_expected: Vec<u64> = local_expected_cut.iter().map(|c| c.range_id).collect();
+            let mut combined_cuts = if local_res.is_some() {
+                local_expected_cut.clone()
+            } else {
+                Vec::new()
+            };
+            let mut remote_replies = Vec::with_capacity(served_remotes.len());
+            for (_, reply, cuts) in served_remotes {
+                combined_cuts.extend(cuts);
+                remote_replies.push(reply);
+            }
+            combined_cuts.sort_unstable();
+            let remote_served_refs: Vec<&[u64]> = remote_replies
+                .iter()
+                .map(|r| r.served_ranges.as_slice())
+                .collect();
+            if combined_cuts != expected_full_cut
+                || !scatter_partition_is_exact(&local_expected, &remote_served_refs, &expected_all)
+            {
+                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            }
+            if let Some(local_leg) = local_res {
+                legs.push(local_leg);
+            }
+            for reply in remote_replies {
+                legs.push(decode_forward_reply_to_runtime_result(sql, reply)?);
+            }
+        }
+        Ok(merge_vector_search_results(sql, legs, k, is_hybrid))
     }
 
     async fn persist_ddl_catalog_event(
@@ -18343,8 +20611,29 @@ impl LiveClusterCoordinator {
         } else {
             None
         };
+        let fwd_req_opts = crate::runtime::QueryRequestOptions {
+            operation_id: (!req.operation_id.is_empty()).then(|| req.operation_id.clone()),
+            operation_created_at_ms: (req.operation_created_at_ms > 0)
+                .then_some(req.operation_created_at_ms),
+            allow_partial_regions: req.allow_partial_regions,
+            range_trace: false,
+            min_bookmark: (!req.min_bookmark.is_empty()).then(|| req.min_bookmark.clone()),
+            bookmark_wait_timeout_ms: if !req.min_bookmark.is_empty() {
+                Some(
+                    req.bookmark_wait_timeout_ms
+                        .min(crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS),
+                )
+            } else {
+                (req.bookmark_wait_timeout_ms > 0).then_some(
+                    req.bookmark_wait_timeout_ms
+                        .min(crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS),
+                )
+            },
+            causal_fallback: (!req.causal_fallback.is_empty()).then(|| req.causal_fallback.clone()),
+        };
+        let _fwd_req_opts_guard = crate::runtime::QueryExecutionMetadataScope::enter(fwd_req_opts);
 
-        let hop_u8 = req.hop.min(u32::from(u8::MAX)) as u8;
+        let hop_u8 = u8::try_from(req.hop.min(u32::from(u8::MAX))).unwrap_or(u8::MAX);
         let exec =
             match self.intercept_query(&req.sql, &params, commit_policy, hop_u8, req.local_only) {
                 Ok(Some(res)) => Ok(res),
@@ -20990,17 +23279,54 @@ impl LiveClusterCoordinator {
         lsn: u64,
         epoch: u64,
     ) {
-        let mut map = self.range_watermarks.write();
-        let entry = map
-            .entry((collection.to_string(), range_id))
-            .or_insert((0, 0, 0));
-        if (term, lsn) >= (entry.0, entry.1) {
-            let advanced = lsn > entry.1;
-            *entry = (term, lsn, epoch.max(entry.2));
-            if advanced {
-                self.range_last_write_ms
-                    .write()
-                    .insert((collection.to_string(), range_id), now_epoch_ms());
+        let effective_epoch = {
+            let mut map = self.range_watermarks.write();
+            let entry = map
+                .entry((collection.to_string(), range_id))
+                .or_insert((0, 0, 0));
+            if (term, lsn) >= (entry.0, entry.1) {
+                let advanced = lsn > entry.1;
+                *entry = (term, lsn, epoch.max(entry.2));
+                if advanced {
+                    self.range_last_write_ms
+                        .write()
+                        .insert((collection.to_string(), range_id), now_epoch_ms());
+                }
+            }
+            entry.2.max(epoch).max(u64::from(lsn > 0))
+        };
+        if lsn > 0 {
+            self.causal_range_watermarks.record_applied_watermark(
+                collection,
+                range_id,
+                effective_epoch,
+                lsn,
+            );
+            let indexed_lsn = if let Some(runtime) = self.runtime.get() {
+                let store_indexed = runtime.index_store_ref().collection_indexed_lsn(collection);
+                if let Some(turbo) = runtime.db().turbo_state(collection) {
+                    self.causal_range_watermarks
+                        .attach_turbo_state(collection, Arc::clone(&turbo));
+                    if turbo.is_ready() {
+                        turbo.advance_indexed_lsn(lsn);
+                        lsn.max(store_indexed)
+                    } else {
+                        turbo.indexed_lsn()
+                    }
+                } else if runtime
+                    .index_store_ref()
+                    .collection_indexes_queryable(collection)
+                {
+                    lsn.max(store_indexed)
+                } else {
+                    store_indexed
+                }
+            } else {
+                lsn
+            };
+            if indexed_lsn > 0 {
+                self.causal_range_watermarks
+                    .record_indexed_lsn(collection, range_id, indexed_lsn);
             }
         }
     }
@@ -21168,6 +23494,11 @@ enum ClusterStatement {
         collection: String,
         is_delete: bool,
     },
+    VectorSearch {
+        collection: String,
+        k: usize,
+        is_hybrid: bool,
+    },
     Unsupported(String),
 }
 
@@ -21177,7 +23508,8 @@ impl ClusterStatement {
             Self::SingleKeyOp { collection, .. }
             | Self::MultiRowInsert { collection, .. }
             | Self::ScatterRead { collection, .. }
-            | Self::ScatterWrite { collection, .. } => Some(collection),
+            | Self::ScatterWrite { collection, .. }
+            | Self::VectorSearch { collection, .. } => Some(collection),
             _ => None,
         }
     }
@@ -22031,11 +24363,31 @@ where
             "unsupported mutating or administrative DDL/DML statement in sharded cluster mode"
                 .to_string(),
         ),
+        QueryExpr::Vector(v) => {
+            if is_system_collection(&v.collection) {
+                ClusterStatement::LocalOnly
+            } else {
+                ClusterStatement::VectorSearch {
+                    collection: v.collection.clone(),
+                    k: v.k.max(1),
+                    is_hybrid: false,
+                }
+            }
+        }
+        QueryExpr::Hybrid(h) => {
+            if is_system_collection(&h.vector.collection) {
+                ClusterStatement::LocalOnly
+            } else {
+                ClusterStatement::VectorSearch {
+                    collection: h.vector.collection.clone(),
+                    k: h.limit.unwrap_or(h.vector.k).max(1),
+                    is_hybrid: true,
+                }
+            }
+        }
         QueryExpr::Graph(_)
         | QueryExpr::Join(_)
         | QueryExpr::Path(_)
-        | QueryExpr::Vector(_)
-        | QueryExpr::Hybrid(_)
         | QueryExpr::GraphCommand(_)
         | QueryExpr::SearchCommand(_)
         | QueryExpr::Ask(_)
@@ -24210,6 +26562,7 @@ fn forward_error(err: &RedDBError) -> String {
         RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => msg.clone(),
         RedDBError::Query(msg)
             if msg.starts_with(LOCAL_INSTALL_PENDING)
+                || msg.starts_with(CAUSAL_BOOKMARK_TIMEOUT)
                 || matches!(
                     msg.as_str(),
                     MIRROR_QUORUM_UNAVAILABLE
@@ -24231,6 +26584,8 @@ struct ForwardRows {
     rows: Vec<serde_json::Map<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unsigned: Vec<(usize, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blobs: Vec<(usize, String)>,
 }
 
 fn encode_runtime_result_to_forward_reply(
@@ -24238,13 +26593,26 @@ fn encode_runtime_result_to_forward_reply(
 ) -> RedDBResult<ClusterForwardReply> {
     let mut rows_out = Vec::with_capacity(res.result.records.len());
     let mut unsigned = Vec::new();
+    let mut blobs = Vec::new();
     for rec in &res.result.records {
         let mut obj = serde_json::Map::new();
         for (k, v) in rec.iter_fields() {
-            if matches!(v, Value::UnsignedInteger(_)) {
-                unsigned.push((rows_out.len(), k.to_string()));
+            match v {
+                Value::UnsignedInteger(_) => {
+                    unsigned.push((rows_out.len(), k.to_string()));
+                    obj.insert(k.to_string(), value_to_serde_json(v)?);
+                }
+                Value::Blob(bytes) => {
+                    blobs.push((rows_out.len(), k.to_string()));
+                    obj.insert(
+                        k.to_string(),
+                        serde_json::Value::String(reddb_types::encoding::base64_encode(bytes)),
+                    );
+                }
+                _ => {
+                    obj.insert(k.to_string(), value_to_serde_json(v)?);
+                }
             }
-            obj.insert(k.to_string(), value_to_serde_json(v)?);
         }
         rows_out.push(obj);
     }
@@ -24252,6 +26620,7 @@ fn encode_runtime_result_to_forward_reply(
         columns: res.result.columns,
         rows: rows_out,
         unsigned,
+        blobs,
     };
     Ok(ClusterForwardReply {
         ok: true,
@@ -24298,10 +26667,28 @@ fn decode_forward_reply_to_runtime_result(
             };
             match record.get(&key) {
                 Some(Value::Integer(n)) if *n >= 0 => {
-                    let value = Value::UnsignedInteger(*n as u64);
+                    let value = Value::UnsignedInteger(
+                        u64::try_from(*n)
+                            .map_err(|_| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?,
+                    );
                     record.set(key.as_str(), value);
                 }
                 Some(Value::UnsignedInteger(_)) => {}
+                _ => return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into())),
+            }
+        }
+        for (index, key) in env.blobs {
+            let Some(record) = unified.records.get_mut(index) else {
+                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            };
+            match record.get(&key) {
+                Some(Value::Text(encoded)) => {
+                    let bytes = reddb_types::encoding::base64::Base64::Standard
+                        .decode(encoded.as_ref())
+                        .ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
+                    record.set(key.as_str(), Value::Blob(bytes));
+                }
+                Some(Value::Blob(_)) => {}
                 _ => return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into())),
             }
         }
@@ -24477,7 +26864,7 @@ fn extract_count_star(res: &RuntimeQueryResult) -> Option<u64> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum DistAggKind {
     CountStar,
     CountCol,
@@ -24494,10 +26881,12 @@ enum DistAggKind {
     TDigestState,
     TDigestMerge,
     ApproxTopK(usize),
+    HistogramState(Arc<[f64]>),
+    HistogramMerge,
 }
 
 impl DistAggKind {
-    fn contract_tag(self) -> String {
+    fn contract_tag(&self) -> String {
         match self {
             Self::CountStar => "count_star".to_string(),
             Self::CountCol => "count_col".to_string(),
@@ -24514,6 +26903,11 @@ impl DistAggKind {
             Self::TDigestState => "td_state".to_string(),
             Self::TDigestMerge => "td_merge".to_string(),
             Self::ApproxTopK(k) => format!("approx_topk:{k}"),
+            Self::HistogramState(bounds) => format!(
+                "hist_state:{}",
+                dist_telemetry_agg::bounds_contract_tag(bounds)
+            ),
+            Self::HistogramMerge => "hist_merge".to_string(),
         }
     }
 }
@@ -24522,12 +26916,13 @@ impl DistAggKind {
 enum DistAggItem {
     GroupKey {
         group_idx: usize,
-        source_col: String,
+        group_expr: dist_telemetry_agg::DistGroupExpr,
         output_name: String,
     },
     Agg {
         kind: DistAggKind,
         arg_col: Option<String>,
+        post_scalar: Option<dist_telemetry_agg::PostAggScalar>,
         output_name: String,
     },
 }
@@ -24592,7 +26987,7 @@ fn plan_local_agg_topk_prune(
     shard_col: &str,
     exact_range_partition: bool,
 ) -> Option<LocalAggTopKPruneMode> {
-    if spec.group_cols.is_empty() || spec.resolved_order_by.is_empty() {
+    if spec.group_exprs.is_empty() || spec.resolved_order_by.is_empty() {
         return None;
     }
     if tq.having_expr.is_some()
@@ -24617,14 +27012,13 @@ fn plan_local_agg_topk_prune(
     };
     if exact_range_partition
         && shard_col != DOCUMENT_SHARD_COLUMN
-        && spec
-            .group_cols
-            .iter()
-            .any(|g| g.eq_ignore_ascii_case(shard_col))
+        && spec.group_exprs.iter().any(|g| {
+            matches!(g, dist_telemetry_agg::DistGroupExpr::Column(col) if col.eq_ignore_ascii_case(shard_col))
+        })
     {
         return Some(LocalAggTopKPruneMode::OneOwnerPerGroup { keep_k });
     }
-    let mut covered = vec![false; spec.group_cols.len()];
+    let mut covered = vec![false; spec.group_exprs.len()];
     for ord_spec in &spec.resolved_order_by {
         match spec.items.get(ord_spec.item_idx) {
             Some(DistAggItem::GroupKey { group_idx, .. }) => {
@@ -24652,13 +27046,10 @@ fn group_keys_are_type_homogeneous(
             return false;
         }
         for (gi, gv) in gkey.iter().enumerate() {
-            let tag = match gv {
-                OrdGroupValue::Null => continue,
-                OrdGroupValue::Bool(_) => 1u8,
-                OrdGroupValue::Int(_) => 2u8,
-                OrdGroupValue::FloatBits(_) => 3u8,
-                OrdGroupValue::Text(_) => 4u8,
-            };
+            if matches!(gv, OrdGroupValue::Null) {
+                continue;
+            }
+            let tag = gv.type_tag();
             match expected_tag[gi] {
                 None => expected_tag[gi] = Some(tag),
                 Some(prev) if prev != tag => return false,
@@ -24760,14 +27151,31 @@ fn prune_local_partial_agg_top_k(
         LocalAggTopKPruneMode::OneOwnerPerGroup { keep_k } => {
             let mut entries: Vec<(Vec<Value>, Vec<OrdGroupValue>, Vec<PartialAggState>)> =
                 Vec::with_capacity(before);
-            for (gkey, states) in std::mem::take(partials) {
+            let taken = std::mem::take(partials);
+            for (gkey, states) in taken {
                 let mut sort_vals = Vec::with_capacity(spec.resolved_order_by.len());
+                let mut failed = false;
                 for ord_spec in &spec.resolved_order_by {
                     let val = match &spec.items[ord_spec.item_idx] {
-                        DistAggItem::GroupKey { group_idx, .. } => gkey[*group_idx].to_value(),
-                        DistAggItem::Agg { kind, .. } => states[ord_spec.item_idx].finalize(*kind),
+                        DistAggItem::GroupKey { group_idx, .. } => Ok(gkey[*group_idx].to_value()),
+                        DistAggItem::Agg {
+                            kind, post_scalar, ..
+                        } => states[ord_spec.item_idx].finalize(kind, *post_scalar),
                     };
-                    sort_vals.push(val);
+                    match val {
+                        Ok(v) => sort_vals.push(v),
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if failed {
+                    partials.insert(gkey, states);
+                    for (_, prev_gkey, prev_states) in entries {
+                        partials.insert(prev_gkey, prev_states);
+                    }
+                    return 0;
                 }
                 entries.push((sort_vals, gkey, states));
             }
@@ -24792,7 +27200,7 @@ fn prune_local_partial_agg_top_k(
             before.saturating_sub(partials.len())
         }
         LocalAggTopKPruneMode::SplitOrderedFullGroupKey { keep_k } => {
-            if !group_keys_are_type_homogeneous(partials, spec.group_cols.len()) {
+            if !group_keys_are_type_homogeneous(partials, spec.group_exprs.len()) {
                 return 0;
             }
             let mut order_cols: Vec<(usize, bool, bool)> =
@@ -24833,7 +27241,7 @@ struct ResolvedAggOrderBy {
 
 #[derive(Debug, Clone)]
 struct DistributedAggSpec {
-    group_cols: Vec<String>,
+    group_exprs: Vec<dist_telemetry_agg::DistGroupExpr>,
     items: Vec<DistAggItem>,
     resolved_order_by: Vec<ResolvedAggOrderBy>,
     limit: Option<u64>,
@@ -24841,16 +27249,41 @@ struct DistributedAggSpec {
 }
 
 impl DistributedAggSpec {
+    fn all_group_exprs_are_columns(&self) -> bool {
+        self.group_exprs
+            .iter()
+            .all(|expr| matches!(expr, dist_telemetry_agg::DistGroupExpr::Column(_)))
+    }
+
     fn init_states(&self) -> Vec<PartialAggState> {
         self.items
             .iter()
-            .map(|_| PartialAggState::default())
+            .map(|item| match item {
+                DistAggItem::Agg {
+                    kind: DistAggKind::HistogramState(bounds),
+                    ..
+                } => PartialAggState {
+                    histogram: Some(
+                        dist_telemetry_agg::HistogramPartialSlot::new_state(Arc::clone(bounds))
+                            .expect("invariant: planned histogram bounds are pre-validated"),
+                    ),
+                    ..Default::default()
+                },
+                DistAggItem::Agg {
+                    kind: DistAggKind::HistogramMerge,
+                    ..
+                } => PartialAggState {
+                    histogram: Some(dist_telemetry_agg::HistogramPartialSlot::new_merge()),
+                    ..Default::default()
+                },
+                _ => PartialAggState::default(),
+            })
             .collect()
     }
 
     fn partial_wire_columns(&self) -> Vec<String> {
-        let mut cols = Vec::with_capacity(self.group_cols.len() + self.items.len() * 2);
-        for gi in 0..self.group_cols.len() {
+        let mut cols = Vec::with_capacity(self.group_exprs.len() + self.items.len() * 2);
+        for gi in 0..self.group_exprs.len() {
             cols.push(format!("__g_{gi}"));
         }
         for (ii, item) in self.items.iter().enumerate() {
@@ -24890,6 +27323,9 @@ impl DistributedAggSpec {
                 DistAggKind::ApproxTopK(_) => {
                     cols.push(format!("__tk_{ii}"));
                 }
+                DistAggKind::HistogramState(_) | DistAggKind::HistogramMerge => {
+                    cols.push(format!("__hist_{ii}"));
+                }
             }
         }
         cols
@@ -24897,12 +27333,13 @@ impl DistributedAggSpec {
 
     fn partial_contract_tag(&self) -> String {
         use std::fmt::Write;
-        let mut out = String::from("dist_agg_v1|g=");
-        for (idx, col) in self.group_cols.iter().enumerate() {
+        let mut out = String::from("dist_agg_v2|g=");
+        for (idx, gexpr) in self.group_exprs.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "{}:{}", col.len(), col.to_ascii_lowercase());
+            let key = gexpr.contract_key();
+            let _ = write!(out, "{}:{key}", key.len());
         }
         out.push_str("|i=");
         for (idx, item) in self.items.iter().enumerate() {
@@ -24912,14 +27349,14 @@ impl DistributedAggSpec {
             match item {
                 DistAggItem::GroupKey {
                     group_idx,
-                    source_col,
+                    group_expr,
                     output_name,
                 } => {
+                    let key = group_expr.contract_key();
                     let _ = write!(
                         out,
-                        "G:{group_idx}:{}:{}->{}:{}",
-                        source_col.len(),
-                        source_col.to_ascii_lowercase(),
+                        "G:{group_idx}:{}:{key}->{}:{}",
+                        key.len(),
                         output_name.len(),
                         output_name
                     );
@@ -24927,15 +27364,21 @@ impl DistributedAggSpec {
                 DistAggItem::Agg {
                     kind,
                     arg_col,
+                    post_scalar,
                     output_name,
                 } => {
                     let arg = arg_col.as_deref().unwrap_or("");
+                    let post = post_scalar
+                        .as_ref()
+                        .map(dist_telemetry_agg::PostAggScalar::contract_tag)
+                        .unwrap_or_default();
                     let _ = write!(
                         out,
-                        "A:{}:{}:{}->{}:{}",
+                        "A:{}:{}:{}:{}->{}:{}",
                         kind.contract_tag(),
                         arg.len(),
                         arg.to_ascii_lowercase(),
+                        post,
                         output_name.len(),
                         output_name
                     );
@@ -24963,75 +27406,11 @@ impl DistributedAggSpec {
 enum DistributedAggPlan {
     NotAggregate,
     Supported(DistributedAggSpec),
+    InvalidQuery(String),
     Unsupported(String),
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum OrdGroupValue {
-    Null,
-    Bool(bool),
-    Int(i64),
-    FloatBits(u64),
-    Text(String),
-}
-
-impl Eq for OrdGroupValue {}
-
-impl Ord for OrdGroupValue {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        fn rank(v: &OrdGroupValue) -> u8 {
-            match v {
-                OrdGroupValue::Null => 0,
-                OrdGroupValue::Bool(_) => 1,
-                OrdGroupValue::Int(_) => 2,
-                OrdGroupValue::FloatBits(_) => 3,
-                OrdGroupValue::Text(_) => 4,
-            }
-        }
-        rank(self)
-            .cmp(&rank(other))
-            .then_with(|| match (self, other) {
-                (OrdGroupValue::Null, OrdGroupValue::Null) => std::cmp::Ordering::Equal,
-                (OrdGroupValue::Bool(a), OrdGroupValue::Bool(b)) => a.cmp(b),
-                (OrdGroupValue::Int(a), OrdGroupValue::Int(b)) => a.cmp(b),
-                (OrdGroupValue::FloatBits(a), OrdGroupValue::FloatBits(b)) => {
-                    f64::from_bits(*a).total_cmp(&f64::from_bits(*b))
-                }
-                (OrdGroupValue::Text(a), OrdGroupValue::Text(b)) => a.cmp(b),
-                _ => std::cmp::Ordering::Equal,
-            })
-    }
-}
-
-impl PartialOrd for OrdGroupValue {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl OrdGroupValue {
-    fn from_value(v: Value) -> Self {
-        match v {
-            Value::Null => Self::Null,
-            Value::Boolean(b) => Self::Bool(b),
-            Value::Integer(i) | Value::BigInt(i) | Value::Timestamp(i) => Self::Int(i),
-            Value::UnsignedInteger(u) => Self::Int(u as i64),
-            Value::Float(f) => Self::FloatBits(f.to_bits()),
-            Value::Text(s) => Self::Text(s.to_string()),
-            other => Self::Text(format!("{other:?}")),
-        }
-    }
-
-    fn to_value(&self) -> Value {
-        match self {
-            Self::Null => Value::Null,
-            Self::Bool(b) => Value::Boolean(*b),
-            Self::Int(i) => Value::Integer(*i),
-            Self::FloatBits(bits) => Value::Float(f64::from_bits(*bits)),
-            Self::Text(s) => Value::text(s.clone()),
-        }
-    }
-}
+use dist_telemetry_agg::OrdGroupValueV2 as OrdGroupValue;
 
 #[derive(Debug, Clone)]
 struct PartialAggState {
@@ -25043,6 +27422,7 @@ struct PartialAggState {
     hll: Option<reddb_engine::query::runtime::sketches::HyperLogLog>,
     tdigest: Option<reddb_engine::query::runtime::sketches::TDigest>,
     top_k: Option<reddb_engine::query::runtime::sketches::SpaceSavingTopK>,
+    histogram: Option<dist_telemetry_agg::HistogramPartialSlot>,
 }
 
 impl Default for PartialAggState {
@@ -25056,6 +27436,7 @@ impl Default for PartialAggState {
             hll: None,
             tdigest: None,
             top_k: None,
+            histogram: None,
         }
     }
 }
@@ -25113,7 +27494,7 @@ fn decode_blob_from_value(value: &Value) -> Option<Vec<u8>> {
 }
 
 impl PartialAggState {
-    fn accumulate(&mut self, kind: DistAggKind, val: Option<&Value>) {
+    fn accumulate(&mut self, kind: &DistAggKind, val: Option<&Value>) -> RedDBResult<()> {
         use reddb_engine::query::runtime::sketches::{HyperLogLog, SpaceSavingTopK, TDigest};
 
         match kind {
@@ -25130,7 +27511,7 @@ impl PartialAggState {
             }
             DistAggKind::Sum | DistAggKind::Avg => {
                 let Some(v) = val else {
-                    return;
+                    return Ok(());
                 };
                 match v {
                     Value::Integer(i) | Value::BigInt(i) => {
@@ -25169,10 +27550,10 @@ impl PartialAggState {
             }
             DistAggKind::Min => {
                 let Some(v) = val else {
-                    return;
+                    return Ok(());
                 };
                 if matches!(v, Value::Null) {
-                    return;
+                    return Ok(());
                 }
                 match &self.extrema {
                     None => self.extrema = Some(v.clone()),
@@ -25184,10 +27565,10 @@ impl PartialAggState {
             }
             DistAggKind::Max => {
                 let Some(v) = val else {
-                    return;
+                    return Ok(());
                 };
                 if matches!(v, Value::Null) {
-                    return;
+                    return Ok(());
                 }
                 match &self.extrema {
                     None => self.extrema = Some(v.clone()),
@@ -25199,7 +27580,7 @@ impl PartialAggState {
             }
             DistAggKind::ApproxCountDistinct | DistAggKind::HllState => {
                 let Some(v) = val else {
-                    return;
+                    return Ok(());
                 };
                 if !matches!(v, Value::Null) {
                     let key = approx_hll_value_key(v);
@@ -25210,26 +27591,19 @@ impl PartialAggState {
             }
             DistAggKind::HllMerge => {
                 let Some(v) = val else {
-                    return;
+                    return Ok(());
                 };
-                if let Some(bytes) = decode_blob_from_value(v) {
-                    if let Some(incoming) = HyperLogLog::from_bytes(bytes) {
-                        match &mut self.hll {
-                            Some(existing) => existing.merge(&incoming),
-                            None => self.hll = Some(incoming),
-                        }
-                    }
-                }
+                dist_telemetry_agg::try_merge_hll_slot(&mut self.hll, v)?;
             }
             DistAggKind::ApproxPercentile(_) | DistAggKind::TDigestState => {
                 let Some(n) = val.and_then(value_as_finite_f64) else {
-                    return;
+                    return Ok(());
                 };
                 self.tdigest.get_or_insert_with(TDigest::new).add(n);
             }
             DistAggKind::TDigestMerge => {
                 let Some(v) = val else {
-                    return;
+                    return Ok(());
                 };
                 if let Some(bytes) = decode_blob_from_value(v) {
                     if let Some(incoming) = TDigest::from_bytes(&bytes) {
@@ -25242,7 +27616,7 @@ impl PartialAggState {
             }
             DistAggKind::ApproxTopK(_) => {
                 let Some(v) = val else {
-                    return;
+                    return Ok(());
                 };
                 if !matches!(v, Value::Null) {
                     let text = match v {
@@ -25254,18 +27628,49 @@ impl PartialAggState {
                         .add(text, 1);
                 }
             }
+            DistAggKind::HistogramState(bounds) => {
+                let Some(v) = val else {
+                    return Ok(());
+                };
+                let slot = match &mut self.histogram {
+                    Some(existing) => existing,
+                    None => {
+                        let created = dist_telemetry_agg::HistogramPartialSlot::new_state(
+                            Arc::clone(bounds),
+                        )?;
+                        self.histogram.insert(created)
+                    }
+                };
+                slot.observe_value(v)?;
+            }
+            DistAggKind::HistogramMerge => {
+                let Some(v) = val else {
+                    return Ok(());
+                };
+                let slot = self
+                    .histogram
+                    .get_or_insert_with(dist_telemetry_agg::HistogramPartialSlot::new_merge);
+                slot.merge_value(v)?;
+            }
         }
+        Ok(())
     }
 
     fn accumulate_borrowed(
         &mut self,
-        kind: DistAggKind,
+        kind: &DistAggKind,
         val: Option<reddb_types::document_body_codec::BorrowedDocValue<'_>>,
         body: &[u8],
     ) -> Result<bool, reddb_types::document_body_codec::DocBodyError> {
         use reddb_types::document_body_codec::BorrowedDocValue;
 
         if matches!(val, Some(BorrowedDocValue::Secret { .. })) {
+            return Ok(false);
+        }
+        if matches!(
+            kind,
+            DistAggKind::HllMerge | DistAggKind::HistogramState(_) | DistAggKind::HistogramMerge
+        ) {
             return Ok(false);
         }
         match kind {
@@ -25320,7 +27725,9 @@ impl PartialAggState {
                     }
                     BorrowedDocValue::Other { .. } => {
                         let owned = v.to_owned_value(body)?;
-                        self.accumulate(kind, Some(&owned));
+                        if self.accumulate(kind, Some(&owned)).is_err() {
+                            return Ok(false);
+                        }
                     }
                     _ => {}
                 }
@@ -25333,7 +27740,7 @@ impl PartialAggState {
                 if matches!(v, BorrowedDocValue::Null) {
                     return Ok(true);
                 }
-                let want = if kind == DistAggKind::Min {
+                let want = if matches!(kind, DistAggKind::Min) {
                     std::cmp::Ordering::Less
                 } else {
                     std::cmp::Ordering::Greater
@@ -25381,7 +27788,9 @@ impl PartialAggState {
                     }
                     other => {
                         let owned = other.to_owned_value(body)?;
-                        self.accumulate(kind, Some(&owned));
+                        if self.accumulate(kind, Some(&owned)).is_err() {
+                            return Ok(false);
+                        }
                     }
                 }
                 Ok(true)
@@ -25391,13 +27800,15 @@ impl PartialAggState {
                     return Ok(true);
                 };
                 let owned = v.to_owned_value(body)?;
-                self.accumulate(kind, Some(&owned));
+                if self.accumulate(kind, Some(&owned)).is_err() {
+                    return Ok(false);
+                }
                 Ok(true)
             }
         }
     }
 
-    fn merge(&mut self, kind: DistAggKind, other: &PartialAggState) {
+    fn merge(&mut self, kind: &DistAggKind, other: &PartialAggState) -> RedDBResult<()> {
         match kind {
             DistAggKind::CountStar
             | DistAggKind::CountCol
@@ -25407,7 +27818,7 @@ impl PartialAggState {
             }
             DistAggKind::Sum | DistAggKind::Avg => {
                 if other.count == 0 {
-                    return;
+                    return Ok(());
                 }
                 self.count = self.count.saturating_add(other.count);
                 self.sum_f64 += other.sum_f64;
@@ -25423,21 +27834,16 @@ impl PartialAggState {
             }
             DistAggKind::Min => {
                 if let Some(v) = &other.extrema {
-                    self.accumulate(DistAggKind::Min, Some(v));
+                    self.accumulate(&DistAggKind::Min, Some(v))?;
                 }
             }
             DistAggKind::Max => {
                 if let Some(v) = &other.extrema {
-                    self.accumulate(DistAggKind::Max, Some(v));
+                    self.accumulate(&DistAggKind::Max, Some(v))?;
                 }
             }
             DistAggKind::ApproxCountDistinct | DistAggKind::HllState | DistAggKind::HllMerge => {
-                if let Some(incoming) = &other.hll {
-                    match &mut self.hll {
-                        Some(existing) => existing.merge(incoming),
-                        None => self.hll = Some(incoming.clone()),
-                    }
-                }
+                dist_telemetry_agg::try_merge_hll_states(&mut self.hll, other.hll.as_ref())?;
             }
             DistAggKind::ApproxPercentile(_)
             | DistAggKind::TDigestState
@@ -25457,15 +27863,44 @@ impl PartialAggState {
                     }
                 }
             }
+            DistAggKind::HistogramState(bounds) => {
+                if let Some(incoming) = &other.histogram {
+                    let dst = match &mut self.histogram {
+                        Some(existing) => existing,
+                        None => {
+                            let created = dist_telemetry_agg::HistogramPartialSlot::new_state(
+                                Arc::clone(bounds),
+                            )?;
+                            self.histogram.insert(created)
+                        }
+                    };
+                    dst.merge_slot(incoming)?;
+                }
+            }
+            DistAggKind::HistogramMerge => {
+                if let Some(incoming) = &other.histogram {
+                    let dst = self
+                        .histogram
+                        .get_or_insert_with(dist_telemetry_agg::HistogramPartialSlot::new_merge);
+                    dst.merge_slot(incoming)?;
+                }
+            }
         }
+        Ok(())
     }
 
-    fn finalize(&self, kind: DistAggKind) -> Value {
-        match kind {
+    fn finalize(
+        &self,
+        kind: &DistAggKind,
+        post_scalar: Option<dist_telemetry_agg::PostAggScalar>,
+    ) -> RedDBResult<Value> {
+        let base = match kind {
             DistAggKind::CountStar
             | DistAggKind::CountCol
             | DistAggKind::CountNull
-            | DistAggKind::CountNonNullLit => Value::Integer(self.count as i64),
+            | DistAggKind::CountNonNullLit => {
+                Value::Integer(i64::try_from(self.count).unwrap_or(i64::MAX))
+            }
             DistAggKind::Sum => {
                 if self.count == 0 {
                     Value::Null
@@ -25483,15 +27918,15 @@ impl PartialAggState {
                 }
             }
             DistAggKind::Min | DistAggKind::Max => self.extrema.clone().unwrap_or(Value::Null),
-            DistAggKind::ApproxCountDistinct => {
-                Value::Integer(self.hll.as_ref().map(|hll| hll.count()).unwrap_or(0) as i64)
-            }
+            DistAggKind::ApproxCountDistinct => Value::Integer(
+                i64::try_from(self.hll.as_ref().map_or(0, |hll| hll.count())).unwrap_or(i64::MAX),
+            ),
             DistAggKind::HllState | DistAggKind::HllMerge => match self.hll.as_ref() {
                 Some(hll) => Value::Blob(hll.as_bytes().to_vec()),
                 None => Value::Null,
             },
             DistAggKind::ApproxPercentile(q_bits) => {
-                let q = f64::from_bits(q_bits).clamp(0.0, 1.0);
+                let q = f64::from_bits(*q_bits).clamp(0.0, 1.0);
                 self.tdigest
                     .as_ref()
                     .and_then(|td| td.quantile(q))
@@ -25505,13 +27940,23 @@ impl PartialAggState {
             DistAggKind::ApproxTopK(k) => match self.top_k.as_ref() {
                 Some(sketch) => Value::Array(
                     sketch
-                        .top_k(k)
+                        .top_k(*k)
                         .into_iter()
                         .map(|(item, _)| Value::text(item))
                         .collect(),
                 ),
                 None => Value::Array(Vec::new()),
             },
+            DistAggKind::HistogramState(_) | DistAggKind::HistogramMerge => {
+                self.histogram.as_ref().map_or(
+                    Value::Null,
+                    dist_telemetry_agg::HistogramPartialSlot::finalize_value,
+                )
+            }
+        };
+        match post_scalar {
+            Some(scalar) => dist_telemetry_agg::apply_post_agg_scalar(&scalar, base),
+            None => Ok(base),
         }
     }
 }
@@ -25551,6 +27996,8 @@ fn is_sql_aggregate_fn_name(upper: &str) -> bool {
             | "HLL_MERGE"
             | "TDIGEST_STATE"
             | "TDIGEST_MERGE"
+            | "HISTOGRAM_STATE"
+            | "HISTOGRAM_MERGE"
     )
 }
 
@@ -25647,35 +28094,79 @@ fn default_dist_agg_label(upper_fn: &str, args: &[Expr], fallback: String) -> St
     fallback
 }
 
+enum DistAggParseError {
+    InvalidQuery(String),
+    Unsupported(String),
+}
+
+impl DistAggParseError {
+    fn into_message(self) -> String {
+        match self {
+            Self::InvalidQuery(msg) | Self::Unsupported(msg) => msg,
+        }
+    }
+}
+
+fn parse_static_numeric_f64(expr: &Expr, depth: u32) -> Option<f64> {
+    if depth > reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
+        return None;
+    }
+    match expr {
+        Expr::Literal { value, .. } => match value {
+            Value::Integer(signed) | Value::BigInt(signed) => Some(*signed as f64),
+            Value::UnsignedInteger(unsigned) => Some(*unsigned as f64),
+            Value::Float(float_value) => Some(*float_value),
+            Value::Decimal(scaled) => Some(reddb_types::types::decimal_to_f64(*scaled)),
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: reddb_rql::ast::UnaryOp::Neg,
+            operand,
+            ..
+        } => parse_static_numeric_f64(operand, depth + 1).map(|v| -v),
+        _ => None,
+    }
+}
+
 fn parse_supported_dist_agg_call(
     name: &str,
     args: &[Expr],
-) -> Result<(DistAggKind, Option<String>, String), String> {
+) -> Result<
+    (
+        DistAggKind,
+        Option<String>,
+        Option<dist_telemetry_agg::PostAggScalar>,
+        String,
+    ),
+    DistAggParseError,
+> {
     let upper = name.to_ascii_uppercase();
     let lower = upper.to_ascii_lowercase();
     match upper.as_str() {
         "COUNT" => {
             if args.is_empty() {
-                Ok((DistAggKind::CountStar, None, "count(*)".to_string()))
+                Ok((DistAggKind::CountStar, None, None, "count(*)".to_string()))
             } else if args.len() == 1 {
                 match &args[0] {
                     Expr::Column { field, .. } => {
                         let c = field_ref_column_name(field).ok_or_else(|| {
-                            "distributed aggregate query does not support complex COUNT(...) target"
-                                .to_string()
+                            DistAggParseError::Unsupported(
+                                "distributed aggregate query does not support complex COUNT(...) target"
+                                    .to_string(),
+                            )
                         })?;
                         if c == "*" {
-                            Ok((DistAggKind::CountStar, None, "count(*)".to_string()))
+                            Ok((DistAggKind::CountStar, None, None, "count(*)".to_string()))
                         } else {
                             let lbl = default_dist_agg_label(&upper, args, format!("count({c})"));
-                            Ok((DistAggKind::CountCol, Some(c), lbl))
+                            Ok((DistAggKind::CountCol, Some(c), None, lbl))
                         }
                     }
                     Expr::Literal {
                         value: Value::Null, ..
                     } => {
                         let lbl = default_dist_agg_label(&upper, args, "count()".to_string());
-                        Ok((DistAggKind::CountNull, None, lbl))
+                        Ok((DistAggKind::CountNull, None, None, lbl))
                     }
                     Expr::Literal { value, .. } => {
                         let lbl = default_dist_agg_label(
@@ -25683,31 +28174,35 @@ fn parse_supported_dist_agg_call(
                             args,
                             format!("count({})", value.display_string()),
                         );
-                        Ok((DistAggKind::CountNonNullLit, None, lbl))
+                        Ok((DistAggKind::CountNonNullLit, None, None, lbl))
                     }
-                    _ => Err(
+                    _ => Err(DistAggParseError::Unsupported(
                         "distributed aggregate query does not support complex COUNT(...) expressions"
                             .to_string(),
-                    ),
+                    )),
                 }
             } else {
-                Err("distributed aggregate query expects at most one COUNT(...) argument"
-                    .to_string())
+                Err(DistAggParseError::Unsupported(
+                    "distributed aggregate query expects at most one COUNT(...) argument"
+                        .to_string(),
+                ))
             }
         }
         "SUM" | "AVG" | "MIN" | "MAX" => {
             if args.len() != 1 {
-                return Err(format!(
+                return Err(DistAggParseError::Unsupported(format!(
                     "distributed aggregate query expects exactly one {upper}(...) argument"
-                ));
+                )));
             }
             let Expr::Column { field, .. } = &args[0] else {
-                return Err(format!(
+                return Err(DistAggParseError::Unsupported(format!(
                     "distributed aggregate query does not support non-column {upper}(...) expressions"
-                ));
+                )));
             };
             let col = field_ref_column_name(field).ok_or_else(|| {
-                format!("distributed aggregate query does not support {upper}(...) field reference")
+                DistAggParseError::Unsupported(format!(
+                    "distributed aggregate query does not support {upper}(...) field reference"
+                ))
             })?;
             let kind = match upper.as_str() {
                 "SUM" => DistAggKind::Sum,
@@ -25716,7 +28211,7 @@ fn parse_supported_dist_agg_call(
                 _ => DistAggKind::Max,
             };
             let lbl = default_dist_agg_label(&upper, args, format!("{lower}({col})"));
-            Ok((kind, Some(col), lbl))
+            Ok((kind, Some(col), None, lbl))
         }
         "APPROX_COUNT_DISTINCT"
         | "HLL_STATE"
@@ -25724,17 +28219,19 @@ fn parse_supported_dist_agg_call(
         | "TDIGEST_STATE"
         | "TDIGEST_MERGE" => {
             if args.len() != 1 {
-                return Err(format!(
+                return Err(DistAggParseError::Unsupported(format!(
                     "distributed aggregate query expects exactly one {upper}(...) argument"
-                ));
+                )));
             }
             let Expr::Column { field, .. } = &args[0] else {
-                return Err(format!(
+                return Err(DistAggParseError::Unsupported(format!(
                     "distributed aggregate query does not support non-column {upper}(...) expressions"
-                ));
+                )));
             };
             let col = field_ref_column_name(field).ok_or_else(|| {
-                format!("distributed aggregate query does not support {upper}(...) field reference")
+                DistAggParseError::Unsupported(format!(
+                    "distributed aggregate query does not support {upper}(...) field reference"
+                ))
             })?;
             let kind = match upper.as_str() {
                 "APPROX_COUNT_DISTINCT" => DistAggKind::ApproxCountDistinct,
@@ -25744,94 +28241,246 @@ fn parse_supported_dist_agg_call(
                 _ => DistAggKind::TDigestMerge,
             };
             let lbl = default_dist_agg_label(&upper, args, format!("{lower}({col})"));
-            Ok((kind, Some(col), lbl))
+            Ok((kind, Some(col), None, lbl))
+        }
+        "HISTOGRAM_STATE" => {
+            let (col, bounds) = dist_telemetry_agg::parse_histogram_bounds_from_args(args)
+                .map_err(|err| match err {
+                    RedDBError::Query(msg) => DistAggParseError::InvalidQuery(msg),
+                    other => DistAggParseError::InvalidQuery(other.to_string()),
+                })?;
+            let lbl = default_dist_agg_label(&upper, args, format!("histogram_state({col})"));
+            Ok((DistAggKind::HistogramState(bounds), Some(col), None, lbl))
+        }
+        "HISTOGRAM_MERGE" => {
+            if args.len() != 1 {
+                return Err(DistAggParseError::InvalidQuery(
+                    "HISTOGRAM_MERGE requires exactly 1 BLOB RHB1 histogram argument".to_string(),
+                ));
+            }
+            let Expr::Column { field, .. } = &args[0] else {
+                return Err(DistAggParseError::InvalidQuery(
+                    "HISTOGRAM_MERGE requires a column argument".to_string(),
+                ));
+            };
+            let col = field_ref_column_name(field)
+                .filter(|name| !name.is_empty() && name != "*")
+                .ok_or_else(|| {
+                    DistAggParseError::InvalidQuery(
+                        "HISTOGRAM_MERGE requires a valid column reference".to_string(),
+                    )
+                })?;
+            let lbl = default_dist_agg_label(&upper, args, format!("histogram_merge({col})"));
+            Ok((DistAggKind::HistogramMerge, Some(col), None, lbl))
+        }
+        "HISTOGRAM_QUANTILE" => {
+            if args.len() != 2 {
+                return Err(DistAggParseError::InvalidQuery(
+                    "HISTOGRAM_QUANTILE requires 2 arguments (histogram_blob, quantile)"
+                        .to_string(),
+                ));
+            }
+            let q = parse_static_numeric_f64(&args[1], 0).ok_or_else(|| {
+                DistAggParseError::InvalidQuery(
+                    "HISTOGRAM_QUANTILE requires a finite numeric quantile in 0.0..=1.0"
+                        .to_string(),
+                )
+            })?;
+            if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+                return Err(DistAggParseError::InvalidQuery(format!(
+                    "HISTOGRAM_QUANTILE: histogram quantile {q} must be finite and within 0.0..=1.0"
+                )));
+            }
+            let Expr::FunctionCall {
+                name: inner_name,
+                args: inner_args,
+                ..
+            } = &args[0]
+            else {
+                return Err(DistAggParseError::Unsupported(
+                    "unsupported distributed aggregate query: HISTOGRAM_QUANTILE must wrap HISTOGRAM_STATE or HISTOGRAM_MERGE"
+                        .to_string(),
+                ));
+            };
+            let (inner_kind, inner_col, inner_post, inner_lbl) =
+                parse_supported_dist_agg_call(inner_name, inner_args)?;
+            if inner_post.is_some()
+                || !matches!(
+                    inner_kind,
+                    DistAggKind::HistogramState(_) | DistAggKind::HistogramMerge
+                )
+            {
+                return Err(DistAggParseError::Unsupported(
+                    "unsupported distributed aggregate query: HISTOGRAM_QUANTILE must wrap HISTOGRAM_STATE or HISTOGRAM_MERGE"
+                        .to_string(),
+                ));
+            }
+            Ok((
+                inner_kind,
+                inner_col,
+                Some(dist_telemetry_agg::PostAggScalar::HistogramQuantile(q)),
+                format!("histogram_quantile({inner_lbl},{q})"),
+            ))
+        }
+        "HISTOGRAM_MEAN" | "HISTOGRAM_COUNT" => {
+            if args.len() != 1 {
+                return Err(DistAggParseError::InvalidQuery(format!(
+                    "{upper} requires exactly 1 histogram argument"
+                )));
+            }
+            let Expr::FunctionCall {
+                name: inner_name,
+                args: inner_args,
+                ..
+            } = &args[0]
+            else {
+                return Err(DistAggParseError::Unsupported(format!(
+                    "unsupported distributed aggregate query: {upper} must wrap HISTOGRAM_STATE or HISTOGRAM_MERGE"
+                )));
+            };
+            let (inner_kind, inner_col, inner_post, inner_lbl) =
+                parse_supported_dist_agg_call(inner_name, inner_args)?;
+            if inner_post.is_some()
+                || !matches!(
+                    inner_kind,
+                    DistAggKind::HistogramState(_) | DistAggKind::HistogramMerge
+                )
+            {
+                return Err(DistAggParseError::Unsupported(format!(
+                    "unsupported distributed aggregate query: {upper} must wrap HISTOGRAM_STATE or HISTOGRAM_MERGE"
+                )));
+            }
+            let scalar = if upper == "HISTOGRAM_MEAN" {
+                dist_telemetry_agg::PostAggScalar::HistogramMean
+            } else {
+                dist_telemetry_agg::PostAggScalar::HistogramCount
+            };
+            Ok((
+                inner_kind,
+                inner_col,
+                Some(scalar),
+                format!("{lower}({inner_lbl})"),
+            ))
         }
         "APPROX_PERCENTILE" => {
             if args.is_empty() || args.len() > 2 {
-                return Err(
+                return Err(DistAggParseError::Unsupported(
                     "distributed aggregate query expects 1 or 2 APPROX_PERCENTILE(...) arguments"
                         .to_string(),
-                );
+                ));
             }
             let Expr::Column { field, .. } = &args[0] else {
-                return Err(
+                return Err(DistAggParseError::Unsupported(
                     "distributed aggregate query requires a column argument for APPROX_PERCENTILE"
                         .to_string(),
-                );
+                ));
             };
             let col = field_ref_column_name(field).ok_or_else(|| {
-                "distributed aggregate query does not support APPROX_PERCENTILE field reference"
-                    .to_string()
+                DistAggParseError::Unsupported(
+                    "distributed aggregate query does not support APPROX_PERCENTILE field reference"
+                        .to_string(),
+                )
             })?;
             let q = match args.get(1) {
                 None => 0.5,
-                Some(Expr::Literal { value, .. }) => {
-                    value_as_finite_f64(value).ok_or_else(|| {
+                Some(Expr::Literal { value, .. }) => value_as_finite_f64(value).ok_or_else(|| {
+                    DistAggParseError::Unsupported(
                         "distributed aggregate query requires a finite numeric quantile for APPROX_PERCENTILE"
-                            .to_string()
-                    })?
-                }
-                Some(_) => {
-                    return Err(
-                        "distributed aggregate query requires a literal quantile for APPROX_PERCENTILE"
                             .to_string(),
                     )
+                })?,
+                Some(_) => {
+                    return Err(DistAggParseError::Unsupported(
+                        "distributed aggregate query requires a literal quantile for APPROX_PERCENTILE"
+                            .to_string(),
+                    ));
                 }
             }
             .clamp(0.0, 1.0);
             let lbl = default_dist_agg_label(&upper, args, format!("{lower}({col})"));
-            Ok((DistAggKind::ApproxPercentile(q.to_bits()), Some(col), lbl))
+            Ok((
+                DistAggKind::ApproxPercentile(q.to_bits()),
+                Some(col),
+                None,
+                lbl,
+            ))
         }
         "APPROX_TOP_K" => {
             if args.is_empty() || args.len() > 2 {
-                return Err(
+                return Err(DistAggParseError::Unsupported(
                     "distributed aggregate query expects 1 or 2 APPROX_TOP_K(...) arguments"
                         .to_string(),
-                );
+                ));
             }
             let Expr::Column { field, .. } = &args[0] else {
-                return Err(
+                return Err(DistAggParseError::Unsupported(
                     "distributed aggregate query requires a column argument for APPROX_TOP_K"
                         .to_string(),
-                );
+                ));
             };
             let col = field_ref_column_name(field).ok_or_else(|| {
-                "distributed aggregate query does not support APPROX_TOP_K field reference"
-                    .to_string()
+                DistAggParseError::Unsupported(
+                    "distributed aggregate query does not support APPROX_TOP_K field reference"
+                        .to_string(),
+                )
             })?;
             let k = match args.get(1) {
                 None => 10usize,
                 Some(Expr::Literal { value, .. }) => value_as_finite_f64(value)
                     .ok_or_else(|| {
-                        "distributed aggregate query requires a finite numeric k for APPROX_TOP_K"
-                            .to_string()
+                        DistAggParseError::Unsupported(
+                            "distributed aggregate query requires a finite numeric k for APPROX_TOP_K"
+                                .to_string(),
+                        )
                     })?
                     .max(1.0) as usize,
                 Some(_) => {
-                    return Err(
+                    return Err(DistAggParseError::Unsupported(
                         "distributed aggregate query requires a literal k for APPROX_TOP_K"
                             .to_string(),
-                    )
+                    ));
                 }
             };
             let lbl = default_dist_agg_label(&upper, args, format!("{lower}({col})"));
-            Ok((DistAggKind::ApproxTopK(k), Some(col), lbl))
+            Ok((DistAggKind::ApproxTopK(k), Some(col), None, lbl))
         }
-        "COUNT_DISTINCT" => Err(
+        "COUNT_DISTINCT" => Err(DistAggParseError::Unsupported(
             "unsupported distributed aggregate query: COUNT(DISTINCT ...) is not yet supported across sharded ranges"
                 .to_string(),
-        ),
-        "SUM_DISTINCT" => Err(
+        )),
+        "SUM_DISTINCT" => Err(DistAggParseError::Unsupported(
             "unsupported distributed aggregate query: SUM(DISTINCT ...) is not yet supported across sharded ranges"
                 .to_string(),
-        ),
-        other if is_sql_aggregate_fn_name(other) => Err(format!(
+        )),
+        other if is_sql_aggregate_fn_name(other) => Err(DistAggParseError::Unsupported(format!(
             "unsupported distributed aggregate query: {other}(...) is not yet supported across sharded ranges"
-        )),
-        _ => Err(format!(
+        ))),
+        _ => Err(DistAggParseError::Unsupported(format!(
             "unsupported distributed aggregate query: expression `{name}(...)` is not supported in distributed aggregate projection"
-        )),
+        ))),
     }
+}
+
+fn resolve_select_time_bucket_alias(
+    select_items: &[SelectItem],
+    alias_name: &str,
+) -> Option<dist_telemetry_agg::DistGroupExpr> {
+    for sel in select_items {
+        if let SelectItem::Expr {
+            expr,
+            alias: Some(alias),
+        } = sel
+        {
+            if alias.eq_ignore_ascii_case(alias_name) {
+                if let Some(parsed @ dist_telemetry_agg::DistGroupExpr::TimeBucket { .. }) =
+                    dist_telemetry_agg::parse_dist_group_expr(expr)
+                {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn resolve_distributed_agg_order_by(
@@ -25841,22 +28490,50 @@ fn resolve_distributed_agg_order_by(
     let mut resolved = Vec::with_capacity(order_by.len());
     for clause in order_by {
         let item_idx = match &clause.expr {
-            Some(Expr::FunctionCall { name, args, .. }) => {
-                let (kind, arg_col, default_label) = parse_supported_dist_agg_call(name, args)
-                    .map_err(|msg| {
+            Some(expr)
+                if dist_telemetry_agg::parse_dist_group_expr(expr).is_some_and(|g| {
+                    matches!(g, dist_telemetry_agg::DistGroupExpr::TimeBucket { .. })
+                }) =>
+            {
+                let parsed = dist_telemetry_agg::parse_dist_group_expr(expr)
+                    .expect("invariant: checked TimeBucket above");
+                items
+                    .iter()
+                    .position(|item| match item {
+                        DistAggItem::GroupKey { group_expr, .. } => {
+                            group_expr.matches_group_expr(&parsed)
+                        }
+                        DistAggItem::Agg { .. } => false,
+                    })
+                    .ok_or_else(|| {
                         format!(
-                            "unsupported distributed aggregate ORDER BY expression `{name}(...)`: {msg}"
+                            "unsupported distributed aggregate ORDER BY `{}`: expression is not present in the SELECT projection",
+                            parsed.default_output_name()
                         )
-                    })?;
+                    })?
+            }
+            Some(Expr::FunctionCall { name, args, .. }) => {
+                let (kind, arg_col, post_scalar, default_label) =
+                    match parse_supported_dist_agg_call(name, args) {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            let reason = err.into_message();
+                            return Err(format!(
+                                "unsupported distributed aggregate ORDER BY expression `{name}(...)`: {reason}"
+                            ));
+                        }
+                    };
                 items
                     .iter()
                     .position(|item| match item {
                         DistAggItem::Agg {
                             kind: item_kind,
                             arg_col: item_arg,
+                            post_scalar: item_post,
                             ..
                         } => {
                             *item_kind == kind
+                                && *item_post == post_scalar
                                 && match (item_arg.as_deref(), arg_col.as_deref()) {
                                     (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
                                     (None, None) => true,
@@ -25875,8 +28552,8 @@ fn resolve_distributed_agg_order_by(
                 value: Value::Integer(pos) | Value::BigInt(pos),
                 ..
             }) => {
-                if *pos >= 1 && (*pos as usize) <= items.len() {
-                    (*pos - 1) as usize
+                if *pos >= 1 && usize::try_from(*pos).is_ok_and(|p| p <= items.len()) {
+                    usize::try_from(*pos - 1).unwrap_or(0)
                 } else {
                     return Err(format!(
                         "unsupported distributed aggregate ORDER BY ordinal {pos}: out of range 1..={}",
@@ -25894,10 +28571,11 @@ fn resolve_distributed_agg_order_by(
                     .position(|item| item.output_name().eq_ignore_ascii_case(&col))
                     .or_else(|| {
                         items.iter().position(|item| match item {
-                            DistAggItem::GroupKey { source_col, .. } => {
-                                source_col.eq_ignore_ascii_case(&col)
-                            }
-                            DistAggItem::Agg { .. } => false,
+                            DistAggItem::GroupKey {
+                                group_expr: dist_telemetry_agg::DistGroupExpr::Column(source_col),
+                                ..
+                            } => source_col.eq_ignore_ascii_case(&col),
+                            _ => false,
                         })
                     })
                     .ok_or_else(|| {
@@ -25916,10 +28594,11 @@ fn resolve_distributed_agg_order_by(
                     .position(|item| item.output_name().eq_ignore_ascii_case(&col))
                     .or_else(|| {
                         items.iter().position(|item| match item {
-                            DistAggItem::GroupKey { source_col, .. } => {
-                                source_col.eq_ignore_ascii_case(&col)
-                            }
-                            DistAggItem::Agg { .. } => false,
+                            DistAggItem::GroupKey {
+                                group_expr: dist_telemetry_agg::DistGroupExpr::Column(source_col),
+                                ..
+                            } => source_col.eq_ignore_ascii_case(&col),
+                            _ => false,
                         })
                     })
                     .ok_or_else(|| {
@@ -25979,30 +28658,36 @@ fn plan_distributed_agg(tq: &TableQuery) -> DistributedAggPlan {
         );
     }
 
-    let mut group_cols: Vec<String> = Vec::new();
+    let mut group_exprs: Vec<dist_telemetry_agg::DistGroupExpr> = Vec::new();
     if !tq.group_by_exprs.is_empty() {
         for expr in &tq.group_by_exprs {
-            if let Expr::Column { field, .. } = expr {
+            let parsed = if let Expr::Column { field, .. } = expr {
                 let Some(col) = field_ref_column_name(field) else {
                     return DistributedAggPlan::Unsupported(
                         "unsupported distributed aggregate query: complex GROUP BY field is not supported across sharded ranges"
                             .to_string(),
                     );
                 };
-                if !group_cols.iter().any(|g| g.eq_ignore_ascii_case(&col)) {
-                    group_cols.push(col);
-                }
+                resolve_select_time_bucket_alias(&tq.select_items, &col)
+                    .unwrap_or(dist_telemetry_agg::DistGroupExpr::Column(col))
+            } else if let Some(parsed) = dist_telemetry_agg::parse_dist_group_expr(expr) {
+                parsed
             } else {
                 return DistributedAggPlan::Unsupported(
                     "unsupported distributed aggregate query: expression GROUP BY is not yet supported across sharded ranges"
                         .to_string(),
                 );
+            };
+            if !group_exprs.iter().any(|g| g.matches_group_expr(&parsed)) {
+                group_exprs.push(parsed);
             }
         }
     } else {
         for col in &tq.group_by {
-            if !group_cols.iter().any(|g| g.eq_ignore_ascii_case(col)) {
-                group_cols.push(col.clone());
+            let parsed = resolve_select_time_bucket_alias(&tq.select_items, col)
+                .unwrap_or_else(|| dist_telemetry_agg::DistGroupExpr::Column(col.clone()));
+            if !group_exprs.iter().any(|g| g.matches_group_expr(&parsed)) {
+                group_exprs.push(parsed);
             }
         }
     }
@@ -26016,37 +28701,51 @@ fn plan_distributed_agg(tq: &TableQuery) -> DistributedAggPlan {
                     .to_string(),
             );
         };
+        if let Some(parsed_group) = dist_telemetry_agg::parse_dist_group_expr(expr) {
+            let Some(group_idx) = group_exprs
+                .iter()
+                .position(|g| g.matches_group_expr(&parsed_group))
+            else {
+                return match parsed_group {
+                    dist_telemetry_agg::DistGroupExpr::Column(col) => {
+                        DistributedAggPlan::Unsupported(format!(
+                            "unsupported distributed aggregate query: non-grouped column `{col}` in aggregate projection"
+                        ))
+                    }
+                    dist_telemetry_agg::DistGroupExpr::TimeBucket { canonical, .. } => {
+                        DistributedAggPlan::Unsupported(format!(
+                            "unsupported distributed aggregate query: non-grouped expression `{canonical}` in aggregate projection"
+                        ))
+                    }
+                };
+            };
+            let output_name = alias
+                .clone()
+                .unwrap_or_else(|| parsed_group.default_output_name().to_string());
+            items.push(DistAggItem::GroupKey {
+                group_idx,
+                group_expr: parsed_group,
+                output_name,
+            });
+            continue;
+        }
         match expr {
-            Expr::Column { field, .. } => {
-                let Some(col) = field_ref_column_name(field) else {
-                    return DistributedAggPlan::Unsupported(
-                        "unsupported distributed aggregate query: complex column reference in aggregate projection"
-                            .to_string(),
-                    );
-                };
-                let Some(group_idx) = group_cols.iter().position(|g| g.eq_ignore_ascii_case(&col))
-                else {
-                    return DistributedAggPlan::Unsupported(format!(
-                        "unsupported distributed aggregate query: non-grouped column `{col}` in aggregate projection"
-                    ));
-                };
-                let output_name = alias.clone().unwrap_or_else(|| col.clone());
-                items.push(DistAggItem::GroupKey {
-                    group_idx,
-                    source_col: col,
-                    output_name,
-                });
-            }
             Expr::FunctionCall { name, args, .. } => {
-                let (kind, arg_col, default_label) = match parse_supported_dist_agg_call(name, args)
-                {
-                    Ok(parsed) => parsed,
-                    Err(reason) => return DistributedAggPlan::Unsupported(reason),
-                };
+                let (kind, arg_col, post_scalar, default_label) =
+                    match parse_supported_dist_agg_call(name, args) {
+                        Ok(parsed) => parsed,
+                        Err(DistAggParseError::InvalidQuery(reason)) => {
+                            return DistributedAggPlan::InvalidQuery(reason);
+                        }
+                        Err(DistAggParseError::Unsupported(reason)) => {
+                            return DistributedAggPlan::Unsupported(reason);
+                        }
+                    };
                 has_agg = true;
                 items.push(DistAggItem::Agg {
                     kind,
                     arg_col,
+                    post_scalar,
                     output_name: alias.clone().unwrap_or(default_label),
                 });
             }
@@ -26059,7 +28758,7 @@ fn plan_distributed_agg(tq: &TableQuery) -> DistributedAggPlan {
         }
     }
 
-    if !has_agg && group_cols.is_empty() {
+    if !has_agg && group_exprs.is_empty() {
         return DistributedAggPlan::Unsupported(
             "unsupported distributed aggregate query: aggregate ORDER BY without projected aggregates is not supported across sharded ranges"
                 .to_string(),
@@ -26072,7 +28771,7 @@ fn plan_distributed_agg(tq: &TableQuery) -> DistributedAggPlan {
     };
 
     DistributedAggPlan::Supported(DistributedAggSpec {
-        group_cols,
+        group_exprs,
         items,
         resolved_order_by,
         limit: tq.limit,
@@ -26084,7 +28783,35 @@ fn plan_distributed_agg(tq: &TableQuery) -> DistributedAggPlan {
 fn extract_distributed_agg_spec(tq: &TableQuery) -> Option<DistributedAggSpec> {
     match plan_distributed_agg(tq) {
         DistributedAggPlan::Supported(spec) => Some(spec),
-        DistributedAggPlan::NotAggregate | DistributedAggPlan::Unsupported(_) => None,
+        DistributedAggPlan::NotAggregate
+        | DistributedAggPlan::InvalidQuery(_)
+        | DistributedAggPlan::Unsupported(_) => None,
+    }
+}
+
+fn eval_dist_group_expr_on_record(
+    expr: &dist_telemetry_agg::DistGroupExpr,
+    rec: &UnifiedRecord,
+) -> RedDBResult<Value> {
+    match expr {
+        dist_telemetry_agg::DistGroupExpr::Column(col) => {
+            Ok(record_get_ci(rec, col).cloned().unwrap_or(Value::Null))
+        }
+        dist_telemetry_agg::DistGroupExpr::TimeBucket { ts_col, .. } => {
+            let mut row = BTreeMap::new();
+            if let Some(col) = ts_col {
+                if let Some(val) = record_get_ci(rec, col) {
+                    row.insert(col.clone(), val.clone());
+                }
+            } else {
+                for candidate in ["timestamp_ns", "timestamp_ms", "timestamp"] {
+                    if let Some(val) = record_get_ci(rec, candidate) {
+                        row.insert(candidate.to_string(), val.clone());
+                    }
+                }
+            }
+            dist_telemetry_agg::eval_dist_group_expr(expr, &row)
+        }
     }
 }
 
@@ -26148,6 +28875,13 @@ fn encode_partial_agg_result(
                         Value::text(reddb_types::encoding::base64_encode(&tk.to_bytes()))
                     });
                     rec.set(&format!("__tk_{ii}"), encoded.unwrap_or(Value::Null));
+                }
+                DistAggKind::HistogramState(_) | DistAggKind::HistogramMerge => {
+                    let encoded = st.histogram.as_ref().map_or(
+                        Value::Null,
+                        dist_telemetry_agg::HistogramPartialSlot::encode_wire_value,
+                    );
+                    rec.set(&format!("__hist_{ii}"), encoded);
                 }
             }
         }
@@ -26270,12 +29004,13 @@ fn merge_partial_agg_results(
                     ),
                 ));
             }
-            let mut group_key = Vec::with_capacity(spec.group_cols.len());
-            for gi in 0..spec.group_cols.len() {
+            let mut group_key = Vec::with_capacity(spec.group_exprs.len());
+            for gi in 0..spec.group_exprs.len() {
                 let gv = require_partial_field(rec, &format!("__g_{gi}"), leg_idx)?;
                 group_key.push(OrdGroupValue::from_value(gv.clone()));
             }
-            let mut partials = Vec::with_capacity(spec.items.len());
+            let mut partials: Vec<Option<(&DistAggKind, PartialAggState)>> =
+                Vec::with_capacity(spec.items.len());
             for (ii, item) in spec.items.iter().enumerate() {
                 let DistAggItem::Agg { kind, .. } = item else {
                     partials.push(None);
@@ -26351,27 +29086,10 @@ fn merge_partial_agg_results(
                     | DistAggKind::HllState
                     | DistAggKind::HllMerge => {
                         let raw = require_partial_field(rec, &format!("__hll_{ii}"), leg_idx)?;
-                        let hll = if matches!(raw, Value::Null) {
-                            None
-                        } else {
-                            let bytes = decode_blob_from_value(raw).ok_or_else(|| {
-                                malformed_partial_err(
-                                    leg_idx,
-                                    format!("field `__hll_{ii}` has invalid blob encoding"),
-                                )
-                            })?;
-                            let parsed =
-                                reddb_engine::query::runtime::sketches::HyperLogLog::from_bytes(
-                                    bytes,
-                                )
-                                .ok_or_else(|| {
-                                    malformed_partial_err(
-                                        leg_idx,
-                                        format!("field `__hll_{ii}` has corrupt HyperLogLog state"),
-                                    )
-                                })?;
-                            Some(parsed)
-                        };
+                        let mut hll = None;
+                        dist_telemetry_agg::try_merge_hll_slot(&mut hll, raw).map_err(|err| {
+                            malformed_partial_err(leg_idx, format!("field `__hll_{ii}`: {err}"))
+                        })?;
                         PartialAggState {
                             hll,
                             ..Default::default()
@@ -26435,20 +29153,59 @@ fn merge_partial_agg_results(
                             ..Default::default()
                         }
                     }
+                    DistAggKind::HistogramState(bounds) => {
+                        let raw = require_partial_field(rec, &format!("__hist_{ii}"), leg_idx)?;
+                        let mut slot = dist_telemetry_agg::HistogramPartialSlot::new_state(
+                            Arc::clone(bounds),
+                        )?;
+                        if let Some(hist) =
+                            dist_telemetry_agg::HistogramPartialSlot::decode_wire_value_with_bounds(
+                                raw, bounds,
+                            )
+                            .map_err(|err| {
+                                malformed_partial_err(
+                                    leg_idx,
+                                    format!("field `__hist_{ii}`: {err}"),
+                                )
+                            })?
+                        {
+                            slot.merge_histogram(&hist).map_err(|err| {
+                                malformed_partial_err(
+                                    leg_idx,
+                                    format!("field `__hist_{ii}`: {err}"),
+                                )
+                            })?;
+                        }
+                        PartialAggState {
+                            histogram: Some(slot),
+                            ..Default::default()
+                        }
+                    }
+                    DistAggKind::HistogramMerge => {
+                        let raw = require_partial_field(rec, &format!("__hist_{ii}"), leg_idx)?;
+                        let mut slot = dist_telemetry_agg::HistogramPartialSlot::new_merge();
+                        slot.merge_value(raw).map_err(|err| {
+                            malformed_partial_err(leg_idx, format!("field `__hist_{ii}`: {err}"))
+                        })?;
+                        PartialAggState {
+                            histogram: Some(slot),
+                            ..Default::default()
+                        }
+                    }
                 };
-                partials.push(Some((*kind, partial)));
+                partials.push(Some((kind, partial)));
             }
             let accs = merged
                 .entry(group_key)
                 .or_insert_with(|| spec.init_states());
             for (ii, maybe_partial) in partials.into_iter().enumerate() {
                 if let Some((kind, partial)) = maybe_partial {
-                    accs[ii].merge(kind, &partial);
+                    accs[ii].merge(kind, &partial)?;
                 }
             }
         }
     }
-    if spec.group_cols.is_empty() && merged.is_empty() {
+    if spec.group_exprs.is_empty() && merged.is_empty() {
         merged.insert(Vec::new(), spec.init_states());
     }
 
@@ -26458,7 +29215,9 @@ fn merge_partial_agg_results(
         for (ii, item) in spec.items.iter().enumerate() {
             let value = match item {
                 DistAggItem::GroupKey { group_idx, .. } => gkey[*group_idx].to_value(),
-                DistAggItem::Agg { kind, .. } => states[ii].finalize(*kind),
+                DistAggItem::Agg {
+                    kind, post_scalar, ..
+                } => states[ii].finalize(kind, *post_scalar)?,
             };
             row.push(value);
         }
@@ -31326,9 +34085,9 @@ mod tests {
                         _ => None,
                     };
                     if i % 2 == 0 {
-                        leg1_states[idx].accumulate(*kind, v);
+                        leg1_states[idx].accumulate(kind, v).expect("accumulate");
                     } else {
-                        leg2_states[idx].accumulate(*kind, v);
+                        leg2_states[idx].accumulate(kind, v).expect("accumulate");
                     }
                 }
             }
@@ -31342,8 +34101,12 @@ mod tests {
                     ..
                 } = item
                 {
-                    leg1_states[idx].accumulate(DistAggKind::ApproxTopK(2), Some(&t0));
-                    leg2_states[idx].accumulate(DistAggKind::ApproxTopK(2), Some(&t1));
+                    leg1_states[idx]
+                        .accumulate(&DistAggKind::ApproxTopK(2), Some(&t0))
+                        .expect("accumulate");
+                    leg2_states[idx]
+                        .accumulate(&DistAggKind::ApproxTopK(2), Some(&t1))
+                        .expect("accumulate");
                 }
             }
         }
@@ -33574,6 +36337,9 @@ mod tests {
                 DistributedAggPlan::Supported(_) => {
                     panic!("expected Unsupported for {bad_sql}, got Supported")
                 }
+                DistributedAggPlan::InvalidQuery(reason) => {
+                    panic!("expected Unsupported for {bad_sql}, got InvalidQuery({reason})")
+                }
                 DistributedAggPlan::NotAggregate => {
                     panic!("expected Unsupported for {bad_sql}, got NotAggregate")
                 }
@@ -33606,7 +36372,7 @@ mod tests {
                 for (ii, item) in spec.items.iter().enumerate() {
                     if let DistAggItem::Agg { kind, arg_col, .. } = item {
                         let input = arg_col.as_ref().map(|_| &val);
-                        states[ii].accumulate(*kind, input);
+                        states[ii].accumulate(kind, input).expect("accumulate");
                     }
                 }
             }
@@ -34745,11 +37511,15 @@ mod tests {
             BTreeMap::new();
         for i in 0..20i64 {
             let mut st = spec_split_asc.init_states();
-            st[1].accumulate(DistAggKind::Sum, Some(&Value::Integer(i)));
+            st[1]
+                .accumulate(&DistAggKind::Sum, Some(&Value::Integer(i)))
+                .expect("accumulate");
             mixed_partials.insert(vec![OrdGroupValue::Int(i)], st);
         }
         let mut st_float = spec_split_asc.init_states();
-        st_float[1].accumulate(DistAggKind::Sum, Some(&Value::Integer(50)));
+        st_float[1]
+            .accumulate(&DistAggKind::Sum, Some(&Value::Integer(50)))
+            .expect("accumulate");
         mixed_partials.insert(vec![OrdGroupValue::FloatBits(1.5f64.to_bits())], st_float);
         assert_eq!(
             prune_local_partial_agg_top_k(
@@ -34764,7 +37534,9 @@ mod tests {
         let mut small_map: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
         for i in 0..10i64 {
             let mut st = spec_one.init_states();
-            st[1].accumulate(DistAggKind::Sum, Some(&Value::Integer(i * 10)));
+            st[1]
+                .accumulate(&DistAggKind::Sum, Some(&Value::Integer(i * 10)))
+                .expect("accumulate");
             small_map.insert(vec![OrdGroupValue::Int(i)], st);
         }
         assert_eq!(
@@ -34779,7 +37551,9 @@ mod tests {
         let mut large_map: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
         for i in 0..1_200i64 {
             let mut st = spec_one.init_states();
-            st[1].accumulate(DistAggKind::Sum, Some(&Value::Integer((i * 37) % 500)));
+            st[1]
+                .accumulate(&DistAggKind::Sum, Some(&Value::Integer((i * 37) % 500)))
+                .expect("accumulate");
             large_map.insert(vec![OrdGroupValue::Int(i)], st);
         }
         let full_encoded = encode_partial_agg_result("sql", &spec_one, &large_map);
