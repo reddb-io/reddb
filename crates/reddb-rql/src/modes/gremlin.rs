@@ -152,9 +152,7 @@ impl<'a> GremlinParser<'a> {
         self.skip_whitespace();
         let source = if self.consume_if("g.") {
             TraversalSource::Graph
-        } else if self.consume_if("__.") {
-            TraversalSource::Anonymous
-        } else if self.consume_if("__") {
+        } else if self.consume_if("__.") || self.consume_if("__") {
             TraversalSource::Anonymous
         } else {
             return Err(self.error("Expected 'g.' or '__' at start of traversal"));

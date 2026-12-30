@@ -932,14 +932,13 @@ impl UnifiedExecutor {
                     result.push(merged);
                 }
             }
-            if matches!(query.join_type, JoinType::LeftOuter) {
-                if !right_result
+            if matches!(query.join_type, JoinType::LeftOuter)
+                && !right_result
                     .records
                     .iter()
                     .any(|r| self.get_join_value(&query.on.right_field, r) == left_value)
-                {
-                    result.push(left.clone());
-                }
+            {
+                result.push(left.clone());
             }
         }
 
@@ -964,7 +963,7 @@ impl UnifiedExecutor {
             )?;
 
             for path in paths {
-                if effective_path_filter(query).is_some() {}
+                let _ = effective_path_filter(query);
 
                 let mut record = UnifiedRecord::new();
                 record.paths.push(path);

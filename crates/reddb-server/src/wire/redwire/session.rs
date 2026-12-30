@@ -2653,28 +2653,30 @@ where
                 use super::input_stream as is;
                 use super::output_stream as os;
                 let sid = frame.stream_id;
-                if stream_registry.cancel(sid).await {
-                } else if queue_subs.cancel(sid) {
-                } else if stream_subs.cancel(sid) {
-                } else if let Some(state) = input_registry.remove(sid) {
-                    let end = is::build_input_stream_end_frame(
-                        frame.correlation_id,
-                        sid,
-                        state.row_count,
-                        state.chunk_count,
-                        state.committed_rid,
-                        state.snapshot_lsn,
-                        true,
-                    )?;
-                    queue_send(&out_tx, end).await?;
-                } else {
-                    let err = os::build_stream_error_frame(
-                        frame.correlation_id,
-                        sid,
-                        "unknown_stream",
-                        "no active stream for this stream_id",
-                    )?;
-                    queue_send(&out_tx, err).await?;
+                if !stream_registry.cancel(sid).await
+                    && !queue_subs.cancel(sid)
+                    && !stream_subs.cancel(sid)
+                {
+                    if let Some(state) = input_registry.remove(sid) {
+                        let end = is::build_input_stream_end_frame(
+                            frame.correlation_id,
+                            sid,
+                            state.row_count,
+                            state.chunk_count,
+                            state.committed_rid,
+                            state.snapshot_lsn,
+                            true,
+                        )?;
+                        queue_send(&out_tx, end).await?;
+                    } else {
+                        let err = os::build_stream_error_frame(
+                            frame.correlation_id,
+                            sid,
+                            "unknown_stream",
+                            "no active stream for this stream_id",
+                        )?;
+                        queue_send(&out_tx, err).await?;
+                    }
                 }
             }
             other => {

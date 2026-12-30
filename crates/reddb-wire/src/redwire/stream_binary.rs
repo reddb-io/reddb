@@ -658,9 +658,11 @@ fn encode_events_and_watermarks(
     Ok(out)
 }
 
+type DecodedEventsAndWatermarks = (Vec<BinaryStreamEvent>, Vec<(u32, u64)>);
+
 fn decode_events_and_watermarks(
     bytes: &[u8],
-) -> Result<(Vec<BinaryStreamEvent>, Vec<(u32, u64)>), StreamBinaryError> {
+) -> Result<DecodedEventsAndWatermarks, StreamBinaryError> {
     let mut pos = 0;
     let version = read_u8(bytes, &mut pos, "version")?;
     if version != STREAM_BINARY_VERSION {

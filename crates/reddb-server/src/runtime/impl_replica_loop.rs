@@ -5083,7 +5083,7 @@ impl RedDBRuntime {
                                     Err(err) => {
                                         self.inner.replica_apply_metrics.record(err.kind());
                                         match &err {
-                                            crate::replication::logical::LogicalApplyError::Divergence { lsn, expected: _, got: _, .. } => {
+                                            crate::replication::logical::LogicalApplyError::Divergence { lsn, .. } => {
                                                 crate::telemetry::operator_event::OperatorEvent::Divergence {
                                                     peer: "primary".to_string(),
                                                     leader_lsn: *lsn,

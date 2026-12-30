@@ -341,7 +341,7 @@ fn is_token_body_byte(b: u8) -> bool {
 
 fn redact_jwt(input: &str, report: &mut RedactionReport) -> String {
     let bytes = input.as_bytes();
-    let marker = [b'e', b'y', b'J'];
+    let marker = *b"eyJ";
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {

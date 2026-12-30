@@ -471,7 +471,7 @@ impl TransformPushFilter {
         let op_vars = op.vars();
         let mut applicable = Vec::new();
         let mut remaining = Vec::new();
-        let filters: Vec<_> = self.pending_filters.drain(..).collect();
+        let filters = std::mem::take(&mut self.pending_filters);
         for filter in filters {
             if self.filter_uses_only(&filter, &op_vars) {
                 applicable.push(filter);

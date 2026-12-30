@@ -171,19 +171,17 @@ pub(crate) fn refused_at_a_start(log: &Path, error: &io::Error) -> io::Error {
 }
 
 fn fallocate_unsupported(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::Unsupported {
-        return true;
-    }
     #[cfg(target_os = "linux")]
     {
-        matches!(
-            err.raw_os_error(),
-            Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) | Some(libc::EINVAL)
-        )
+        err.kind() == io::ErrorKind::Unsupported
+            || matches!(
+                err.raw_os_error(),
+                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) | Some(libc::EINVAL)
+            )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        false
+        err.kind() == io::ErrorKind::Unsupported
     }
 }
 
@@ -842,9 +840,9 @@ impl<V: Vfs> WalWriter<V> {
     }
 
     fn next_sync_method_for_end(&self, end_lsn: u64) -> WalSyncMethod {
-        if self.fs_profile.is_volatile {
-            WalSyncMethod::WriteThrough
-        } else if self.preallocated_v4 && self.fua_effective && end_lsn <= self.synced_vdl_len {
+        if self.fs_profile.is_volatile
+            || (self.preallocated_v4 && self.fua_effective && end_lsn <= self.synced_vdl_len)
+        {
             WalSyncMethod::WriteThrough
         } else if !self.prealloc_metadata_dirty && end_lsn <= self.last_synced_size {
             WalSyncMethod::Data

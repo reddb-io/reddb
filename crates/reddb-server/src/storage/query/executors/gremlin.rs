@@ -111,8 +111,6 @@ impl GremlinExecutor {
             }
         }
 
-        if traversers.is_empty() && traversal.source == TraversalSource::Anonymous {}
-
         let mut found_source = false;
         for step in &traversal.steps {
             if !found_source && matches!(step, GremlinStep::V(_) | GremlinStep::E(_)) {

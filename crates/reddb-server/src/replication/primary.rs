@@ -433,10 +433,10 @@ struct LogicalWalSpoolState {
 
 impl LogicalWalSpoolState {
     fn note_record(&mut self, ordinal: u64, lsn: u64, offset: u64) {
-        if ordinal.is_multiple_of(reddb_file::LOGICAL_WAL_SEEK_INDEX_INTERVAL) {
-            if self.seek_index.last().map(|(l, _)| *l) != Some(lsn) {
-                self.seek_index.push((lsn, offset));
-            }
+        if ordinal.is_multiple_of(reddb_file::LOGICAL_WAL_SEEK_INDEX_INTERVAL)
+            && self.seek_index.last().map(|(l, _)| *l) != Some(lsn)
+        {
+            self.seek_index.push((lsn, offset));
         }
     }
 

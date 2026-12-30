@@ -418,14 +418,12 @@ impl ActiveMaskingGuard {
                 previous_scope: None,
             };
         }
-        if !runtime.has_masked_tables() {
-            if !ACTIVE_MASKING_PRESENT.with(Cell::get) {
-                return Self {
-                    installed: false,
-                    previous_present: false,
-                    previous_scope: None,
-                };
-            }
+        if !runtime.has_masked_tables() && !ACTIVE_MASKING_PRESENT.with(Cell::get) {
+            return Self {
+                installed: false,
+                previous_present: false,
+                previous_scope: None,
+            };
         }
         let next_scope = runtime.build_caller_masking_scope();
         let next_present = next_scope.is_some();

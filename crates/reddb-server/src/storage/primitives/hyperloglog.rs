@@ -118,9 +118,7 @@ impl HyperLogLog {
     }
 
     pub fn clear(&mut self) {
-        for reg in &mut self.registers {
-            *reg = 0;
-        }
+        self.registers.fill(0);
     }
 
     pub fn memory_bytes(&self) -> usize {

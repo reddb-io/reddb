@@ -164,7 +164,7 @@ fn make_records(columns: &[&str], rows: Vec<Vec<Value>>) -> UnifiedResult {
 enum StreamRlsGate {
     Unrestricted,
     DenyAll,
-    Filter(reddb_rql::ast::Filter),
+    Filter(Box<reddb_rql::ast::Filter>),
 }
 
 fn stream_query_result(
@@ -222,7 +222,7 @@ impl RedDBRuntime {
             reddb_rql::ast::PolicyAction::Select,
             reddb_rql::ast::PolicyTargetKind::Table,
         )? {
-            Some(filter) => Ok(StreamRlsGate::Filter(filter)),
+            Some(filter) => Ok(StreamRlsGate::Filter(Box::new(filter))),
             None => Ok(StreamRlsGate::DenyAll),
         }
     }

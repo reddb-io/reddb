@@ -432,8 +432,7 @@ impl MultiSourceRetriever {
             &mut context,
             &mut HashSet::new(),
         )?;
-        let vec_refs = self.unified_index.get_node_vectors(entity_id);
-        if !vec_refs.is_empty() {}
+        let _ = self.unified_index.get_node_vectors(entity_id);
 
         context.sort_by_relevance();
         context.calculate_overall_relevance();

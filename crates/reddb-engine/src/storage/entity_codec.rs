@@ -1532,8 +1532,8 @@ pub(super) fn project_table_row_for_group_agg<'a>(
                     .map_err(super::metadata_codec::decode_error)?;
                 let is_group = name == spec.group_col_name;
                 let mut agg_mask = 0u8;
-                for slot in 0..agg_count {
-                    if name == spec.agg_col_names[slot] {
+                for (slot, agg_col_name) in spec.agg_col_names.iter().enumerate().take(agg_count) {
+                    if name == *agg_col_name {
                         agg_mask |= 1u8 << slot;
                     }
                 }
@@ -1545,10 +1545,13 @@ pub(super) fn project_table_row_for_group_agg<'a>(
             let Some(g_idx) = spec.group_col_idx else {
                 return Ok(ProjectedRowOutcome::NeedFullDecode);
             };
-            for slot in 0..agg_count {
-                if spec.agg_col_indices[slot].is_none() {
-                    return Ok(ProjectedRowOutcome::NeedFullDecode);
-                }
+            if spec
+                .agg_col_indices
+                .iter()
+                .take(agg_count)
+                .any(Option::is_none)
+            {
+                return Ok(ProjectedRowOutcome::NeedFullDecode);
             }
             let count = reader
                 .count(1)
@@ -1556,8 +1559,9 @@ pub(super) fn project_table_row_for_group_agg<'a>(
             for col_i in 0..count {
                 let is_group = col_i == g_idx;
                 let mut agg_mask = 0u8;
-                for slot in 0..agg_count {
-                    if spec.agg_col_indices[slot] == Some(col_i) {
+                for (slot, &agg_col_idx) in spec.agg_col_indices.iter().enumerate().take(agg_count)
+                {
+                    if agg_col_idx == Some(col_i) {
                         agg_mask |= 1u8 << slot;
                     }
                 }

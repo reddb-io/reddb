@@ -1507,9 +1507,8 @@ impl<'a> Parser<'a> {
                 let source = self.parse_schema_expression_source()?;
                 let is_virtual = if self.consume_ident_ci("STORED")? {
                     false
-                } else if self.consume_ident_ci("VIRTUAL")? {
-                    true
                 } else {
+                    let _ = self.consume_ident_ci("VIRTUAL")?;
                     true
                 };
                 let expr = if is_virtual {

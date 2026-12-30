@@ -557,13 +557,11 @@ impl<'a> Parser<'a> {
         }
 
         if let Token::Ident(name) = self.peek().clone() {
-            if name.eq_ignore_ascii_case("X") {
-                if matches!(self.peek_next()?, Token::String(_)) {
-                    self.advance()?;
-                    let hex_str = self.parse_string()?;
-                    let bytes = decode_hex_blob(&hex_str, self.position())?;
-                    return Ok(Value::Blob(bytes));
-                }
+            if name.eq_ignore_ascii_case("X") && matches!(self.peek_next()?, Token::String(_)) {
+                self.advance()?;
+                let hex_str = self.parse_string()?;
+                let bytes = decode_hex_blob(&hex_str, self.position())?;
+                return Ok(Value::Blob(bytes));
             }
 
             if name.eq_ignore_ascii_case("BLOB")

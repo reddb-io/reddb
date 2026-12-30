@@ -218,11 +218,9 @@ impl IvfIndex {
     }
 
     pub fn add_with_id(&mut self, id: NodeId, vector: Vec<f32>) {
-        if !self.trained || self.lists.is_empty() {
-            if self.lists.is_empty() {
-                self.lists.push(IvfList::new(vector.clone()));
-                self.trained = true;
-            }
+        if self.lists.is_empty() {
+            self.lists.push(IvfList::new(vector.clone()));
+            self.trained = true;
         }
 
         let list_idx = self.find_nearest_centroid(

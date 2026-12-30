@@ -331,7 +331,6 @@ impl VaultState {
                         }
                     }
                 }
-            } else {
             }
         }
         for (owner, key) in &api_keys {

@@ -1230,13 +1230,9 @@ impl PageCacheShard {
                 let entries = cache_read(&self.entries);
                 match entries.get(slot).and_then(|e| e.as_ref()) {
                     Some(entry) => {
-                        if entry.pin_count > 0 || (clean_probes.is_some() && entry.dirty) {
-                            false
-                        } else if self.meta.is_visited(slot) {
-                            false
-                        } else {
-                            true
-                        }
+                        entry.pin_count == 0
+                            && !(clean_probes.is_some() && entry.dirty)
+                            && !self.meta.is_visited(slot)
                     }
                     None => {
                         hand.pos += 1;
@@ -1505,7 +1501,7 @@ impl PageCacheShard {
         let index = cache_read(&self.index);
         let entries = cache_read(&self.entries);
         let mut count = 0;
-        for (_, &slot) in index.iter() {
+        for &slot in index.values() {
             if let Some(Some(entry)) = entries.get(slot) {
                 if entry.dirty {
                     count += 1;

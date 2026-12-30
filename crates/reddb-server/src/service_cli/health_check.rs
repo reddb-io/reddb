@@ -76,7 +76,7 @@ async fn probe_port(target: &str, check: HealthCheck) -> Result<(), String> {
         }
         return ask_https(target, question).await;
     }
-    if check == HealthCheck::AnyPort && first != [b'H'] {
+    if check == HealthCheck::AnyPort && first != *b"H" {
         return Ok(());
     }
     let mut response = first.as_slice().chain(stream);

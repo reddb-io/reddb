@@ -155,10 +155,12 @@ fn cost_join(
     let total_cost = left.cost + right.cost + join_cost;
     let mut order = left.order.clone();
     order.extend(&right.order);
-    if min_selectivity.is_none() && !left_positions.is_empty() && !right_positions.is_empty() {
-        if left_positions.len() > 1 || right_positions.len() > 1 {
-            return None;
-        }
+    if min_selectivity.is_none()
+        && !left_positions.is_empty()
+        && !right_positions.is_empty()
+        && (left_positions.len() > 1 || right_positions.len() > 1)
+    {
+        return None;
     }
 
     let _ = (positions, rels);

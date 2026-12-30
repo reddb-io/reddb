@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
-const PARQUET_MAGIC: [u8; 4] = [b'P', b'A', b'R', b'1'];
+const PARQUET_MAGIC: [u8; 4] = *b"PAR1";
 
 #[derive(Debug, Clone)]
 pub struct ParquetConfig {
@@ -209,12 +209,10 @@ impl ParquetReader {
         }
         let mut i = 0;
         while i + 10 < data.len() {
-            if data[i] == 0x16 || data[i] == 0x26 {
-                if i + 9 <= data.len() {
-                    let val = read_i64_compact(&data[i + 1..]);
-                    if val > 0 && val < 10_000_000_000 {
-                        num_rows = val as usize;
-                    }
+            if (data[i] == 0x16 || data[i] == 0x26) && i + 9 <= data.len() {
+                let val = read_i64_compact(&data[i + 1..]);
+                if val > 0 && val < 10_000_000_000 {
+                    num_rows = val as usize;
                 }
             }
 
