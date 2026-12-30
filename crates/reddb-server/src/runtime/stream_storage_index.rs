@@ -887,6 +887,81 @@ pub(crate) fn read_partition_range(
     Ok(out)
 }
 
+fn entity_with_shared_schema<'a>(
+    entity: &'a UnifiedEntity,
+    shared_schema: Option<&std::sync::Arc<Vec<String>>>,
+) -> std::borrow::Cow<'a, UnifiedEntity> {
+    if let (crate::storage::unified::entity::EntityData::Row(row), Some(schema)) =
+        (&entity.data, shared_schema)
+    {
+        if row.named.is_none() && row.schema.is_none() {
+            let mut hydrated = entity.clone();
+            if let crate::storage::unified::entity::EntityData::Row(ref mut r) = hydrated.data {
+                r.schema = Some(std::sync::Arc::clone(schema));
+            }
+            return std::borrow::Cow::Owned(hydrated);
+        }
+    }
+    std::borrow::Cow::Borrowed(entity)
+}
+
+/// Read visible events in `(stream, partition)` with
+/// `from_offset <= offset <= max_offset`, ordered strictly by ascending `offset`,
+/// filtering each candidate entity through `allow` (used when RLS / tenancy is
+/// active on `stream`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_partition_range_filtered(
+    store: &UnifiedStore,
+    snap_ctx: Option<&SnapshotContext>,
+    stream: &str,
+    partition: u32,
+    from_offset: u64,
+    max_offset: u64,
+    limit: usize,
+    max_bytes: Option<u64>,
+    mut allow: impl FnMut(&UnifiedEntity) -> bool,
+) -> RedDBResult<Vec<StreamEventRow>> {
+    if limit == 0 || from_offset > max_offset {
+        return Ok(Vec::new());
+    }
+    let Some(manager) = store.get_collection(stream) else {
+        return Ok(Vec::new());
+    };
+    let shared_schema = manager.column_schema();
+    let shared_slice = shared_schema.as_deref().map(Vec::as_slice);
+    let mut rows: Vec<StreamEventRow> = Vec::new();
+    visit_visible_entities(&manager, snap_ctx, |entity| {
+        let eval_entity = entity_with_shared_schema(entity, shared_schema.as_ref());
+        if !allow(eval_entity.as_ref()) {
+            return;
+        }
+        if let Some(event) = decode_stream_entity(entity, shared_slice) {
+            if event.partition == partition
+                && event.offset >= from_offset
+                && event.offset <= max_offset
+            {
+                rows.push(event);
+            }
+        }
+    });
+    rows.sort_by_key(|event| event.offset);
+    let mut out = Vec::with_capacity(rows.len().min(limit));
+    let mut bytes_acc = 0u64;
+    for event in rows {
+        if out.len() >= limit {
+            break;
+        }
+        if let Some(budget) = max_bytes {
+            if !out.is_empty() && bytes_acc.saturating_add(event.estimated_bytes) > budget {
+                break;
+            }
+        }
+        bytes_acc = bytes_acc.saturating_add(event.estimated_bytes);
+        out.push(event);
+    }
+    Ok(out)
+}
+
 /// Find the first visible offset in `(stream, partition)` whose
 /// `timestamp_ms >= target_timestamp_ms` (Kafka `.timeindex` semantics).
 pub(crate) fn first_offset_at_or_after_timestamp(
@@ -989,6 +1064,18 @@ pub(crate) fn all_partition_bounds(
     stream: &str,
     partitions: u32,
 ) -> BTreeMap<u32, PartitionBounds> {
+    all_partition_bounds_filtered(store, snap_ctx, stream, partitions, |_| true)
+}
+
+/// Compute per-partition bounds across all partitions of `stream`, counting
+/// only entities admitted by `allow` (used when RLS / tenancy is active).
+pub(crate) fn all_partition_bounds_filtered(
+    store: &UnifiedStore,
+    snap_ctx: Option<&SnapshotContext>,
+    stream: &str,
+    partitions: u32,
+    mut allow: impl FnMut(&UnifiedEntity) -> bool,
+) -> BTreeMap<u32, PartitionBounds> {
     let mut map: BTreeMap<u32, PartitionBounds> = (0..partitions)
         .map(|p| (p, PartitionBounds::default()))
         .collect();
@@ -997,6 +1084,10 @@ pub(crate) fn all_partition_bounds(
     };
     let shared_schema = manager.column_schema();
     visit_visible_entities(&manager, snap_ctx, |entity| {
+        let eval_entity = entity_with_shared_schema(entity, shared_schema.as_ref());
+        if !allow(eval_entity.as_ref()) {
+            return;
+        }
         let Some(event) = decode_stream_entity(entity, shared_schema.as_deref().map(Vec::as_slice))
         else {
             return;

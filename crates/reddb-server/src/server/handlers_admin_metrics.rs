@@ -1479,7 +1479,11 @@ impl RedDBServer {
                 "# HELP reddb_stream_appends_total Total durable stream records appended."
             );
             let _ = writeln!(body, "# TYPE reddb_stream_appends_total counter");
-            let _ = writeln!(body, "reddb_stream_appends_total {}", stream_stats.appends_total);
+            let _ = writeln!(
+                body,
+                "reddb_stream_appends_total {}",
+                stream_stats.appends_total
+            );
             let _ = writeln!(
                 body,
                 "# HELP reddb_stream_append_bytes_total Total estimated bytes appended to durable streams."
@@ -1495,7 +1499,11 @@ impl RedDBServer {
                 "# HELP reddb_stream_reads_total Total durable stream records delivered to readers."
             );
             let _ = writeln!(body, "# TYPE reddb_stream_reads_total counter");
-            let _ = writeln!(body, "reddb_stream_reads_total {}", stream_stats.reads_total);
+            let _ = writeln!(
+                body,
+                "reddb_stream_reads_total {}",
+                stream_stats.reads_total
+            );
             let _ = writeln!(
                 body,
                 "# HELP reddb_stream_dedup_hits_total Producer idempotency dedup hits on durable streams."
@@ -1531,7 +1539,11 @@ impl RedDBServer {
                 "# HELP reddb_stream_wait_active Currently parked STREAM READ ... WAIT readers."
             );
             let _ = writeln!(body, "# TYPE reddb_stream_wait_active gauge");
-            let _ = writeln!(body, "reddb_stream_wait_active {}", stream_stats.wait_active);
+            let _ = writeln!(
+                body,
+                "reddb_stream_wait_active {}",
+                stream_stats.wait_active
+            );
 
             let lag_rows = self.runtime.stream_group_lag_snapshot(None);
             let _ = writeln!(

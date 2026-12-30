@@ -178,6 +178,16 @@ fn make_records(columns: &[&str], rows: Vec<Vec<Value>>) -> UnifiedResult {
     res
 }
 
+/// Resolved row-level security gate for read-side stream operations.
+enum StreamRlsGate {
+    /// RLS/tenancy is not restricting the caller on this stream (fast path).
+    Unrestricted,
+    /// RLS is enabled on the stream and no policy admits this caller.
+    DenyAll,
+    /// RLS is enabled with a concrete row filter predicate.
+    Filter(reddb_rql::ast::Filter),
+}
+
 fn stream_query_result(
     raw_query: &str,
     statement: &'static str,
@@ -220,6 +230,23 @@ impl RedDBRuntime {
             Some(Value::Integer(ms)) => u64::try_from(ms).unwrap_or(STREAM_MAX_WAIT_MS_DEFAULT),
             Some(Value::Text(s)) => s.parse::<u64>().unwrap_or(STREAM_MAX_WAIT_MS_DEFAULT),
             _ => STREAM_MAX_WAIT_MS_DEFAULT,
+        }
+    }
+
+    fn stream_select_rls_gate(&self, stream: &str) -> RedDBResult<StreamRlsGate> {
+        if !super::execution_context::row_policies_limit_caller()
+            || !super::rls_injection::rls_is_enabled(self, stream)
+        {
+            return Ok(StreamRlsGate::Unrestricted);
+        }
+        match super::rls_injection::rls_policy_filter_for_kind(
+            self,
+            stream,
+            reddb_rql::ast::PolicyAction::Select,
+            reddb_rql::ast::PolicyTargetKind::Table,
+        )? {
+            Some(filter) => Ok(StreamRlsGate::Filter(filter)),
+            None => Ok(StreamRlsGate::DenyAll),
         }
     }
 
@@ -599,14 +626,36 @@ impl RedDBRuntime {
             } => {
                 let contract = self.require_stream_contract(stream)?;
                 let cfg = contract.effective_stream_config();
-                let store = self.inner.db.snapshot().store();
+                let db_snap = self.inner.db.snapshot();
+                let store = db_snap.store();
                 let snap = capture_current_snapshot();
-                let bounds_all = stream_storage_index::all_partition_bounds(
-                    store.as_ref(),
-                    snap.as_ref(),
-                    stream,
-                    cfg.partitions,
-                );
+                let rls_gate = self.stream_select_rls_gate(stream)?;
+                let bounds_all = match &rls_gate {
+                    StreamRlsGate::Unrestricted => stream_storage_index::all_partition_bounds(
+                        store.as_ref(),
+                        snap.as_ref(),
+                        stream,
+                        cfg.partitions,
+                    ),
+                    StreamRlsGate::DenyAll => BTreeMap::new(),
+                    StreamRlsGate::Filter(filter) => {
+                        stream_storage_index::all_partition_bounds_filtered(
+                            store.as_ref(),
+                            snap.as_ref(),
+                            stream,
+                            cfg.partitions,
+                            |entity| {
+                                super::query_exec::evaluate_entity_filter_with_db(
+                                    Some(&db_snap),
+                                    entity,
+                                    filter,
+                                    stream,
+                                    stream,
+                                )
+                            },
+                        )
+                    }
+                };
                 let target_partitions: Vec<u32> = match partition {
                     Some(p) => {
                         validate_partition(stream, *p, cfg.partitions)?;
@@ -621,10 +670,15 @@ impl RedDBRuntime {
                             .map(|e| e.committed_offset)
                             .unwrap_or(0);
                     let b = bounds_all.get(&p).cloned().unwrap_or_default();
-                    let lso =
+                    let raw_lso =
                         self.inner
                             .stream_coordinator
                             .last_stable_offset(store.as_ref(), stream, p);
+                    let lso = match &rls_gate {
+                        StreamRlsGate::Unrestricted => raw_lso,
+                        StreamRlsGate::DenyAll => 0,
+                        StreamRlsGate::Filter(_) => raw_lso.min(b.tail_offset),
+                    };
                     let lag = lso.saturating_sub(committed);
                     rows.push(vec![
                         Value::text_str(stream),
@@ -846,14 +900,36 @@ impl RedDBRuntime {
             StreamCommand::Len { stream, partition } => {
                 let contract = self.require_stream_contract(stream)?;
                 let cfg = contract.effective_stream_config();
-                let store = self.inner.db.snapshot().store();
+                let db_snap = self.inner.db.snapshot();
+                let store = db_snap.store();
                 let snap = capture_current_snapshot();
-                let bounds_all = stream_storage_index::all_partition_bounds(
-                    store.as_ref(),
-                    snap.as_ref(),
-                    stream,
-                    cfg.partitions,
-                );
+                let rls_gate = self.stream_select_rls_gate(stream)?;
+                let bounds_all = match &rls_gate {
+                    StreamRlsGate::Unrestricted => stream_storage_index::all_partition_bounds(
+                        store.as_ref(),
+                        snap.as_ref(),
+                        stream,
+                        cfg.partitions,
+                    ),
+                    StreamRlsGate::DenyAll => BTreeMap::new(),
+                    StreamRlsGate::Filter(filter) => {
+                        stream_storage_index::all_partition_bounds_filtered(
+                            store.as_ref(),
+                            snap.as_ref(),
+                            stream,
+                            cfg.partitions,
+                            |entity| {
+                                super::query_exec::evaluate_entity_filter_with_db(
+                                    Some(&db_snap),
+                                    entity,
+                                    filter,
+                                    stream,
+                                    stream,
+                                )
+                            },
+                        )
+                    }
+                };
                 let target_partitions: Vec<u32> = match partition {
                     Some(p) => {
                         validate_partition(stream, *p, cfg.partitions)?;
@@ -864,10 +940,15 @@ impl RedDBRuntime {
                 let mut rows = Vec::with_capacity(target_partitions.len());
                 for p in target_partitions {
                     let b = bounds_all.get(&p).cloned().unwrap_or_default();
-                    let lso =
+                    let raw_lso =
                         self.inner
                             .stream_coordinator
                             .last_stable_offset(store.as_ref(), stream, p);
+                    let lso = match &rls_gate {
+                        StreamRlsGate::Unrestricted => raw_lso,
+                        StreamRlsGate::DenyAll => 0,
+                        StreamRlsGate::Filter(_) => raw_lso.min(b.tail_offset),
+                    };
                     rows.push(vec![
                         Value::text_str(stream),
                         Value::UnsignedInteger(u64::from(p)),
@@ -1308,8 +1389,10 @@ impl RedDBRuntime {
         auto_commit: bool,
         refresh_live_snapshot: bool,
     ) -> RedDBResult<StreamFetchOutput> {
-        let store = self.inner.db.snapshot().store();
+        let db_snap = self.inner.db.snapshot();
+        let store = db_snap.store();
         let snap = self.stream_read_snapshot(refresh_live_snapshot);
+        let rls_gate = self.stream_select_rls_gate(stream)?;
         let now = now_unix_ms();
 
         if let Some(group_name) = group {
@@ -1336,6 +1419,10 @@ impl RedDBRuntime {
                 .inner
                 .stream_coordinator
                 .last_stable_offset(store.as_ref(), stream, p);
+            if matches!(rls_gate, StreamRlsGate::DenyAll) {
+                high_watermarks.insert(p, 0);
+                continue;
+            }
             high_watermarks.insert(p, lso);
             if remaining_limit == 0 {
                 continue;
@@ -1353,17 +1440,41 @@ impl RedDBRuntime {
             if start_offset > lso {
                 continue;
             }
-            let batch = stream_storage_index::read_partition_range(
-                store.as_ref(),
-                &self.inner.stream_coordinator,
-                snap.as_ref(),
-                stream,
-                p,
-                start_offset,
-                lso,
-                remaining_limit,
-                remaining_bytes,
-            )?;
+            let batch = match &rls_gate {
+                StreamRlsGate::Unrestricted => stream_storage_index::read_partition_range(
+                    store.as_ref(),
+                    &self.inner.stream_coordinator,
+                    snap.as_ref(),
+                    stream,
+                    p,
+                    start_offset,
+                    lso,
+                    remaining_limit,
+                    remaining_bytes,
+                )?,
+                StreamRlsGate::DenyAll => Vec::new(),
+                StreamRlsGate::Filter(filter) => {
+                    stream_storage_index::read_partition_range_filtered(
+                        store.as_ref(),
+                        snap.as_ref(),
+                        stream,
+                        p,
+                        start_offset,
+                        lso,
+                        remaining_limit,
+                        remaining_bytes,
+                        |entity| {
+                            super::query_exec::evaluate_entity_filter_with_db(
+                                Some(&db_snap),
+                                entity,
+                                filter,
+                                stream,
+                                stream,
+                            )
+                        },
+                    )?
+                }
+            };
             let batch_bytes: u64 = batch.iter().map(|e| e.estimated_bytes).sum();
             remaining_limit = remaining_limit.saturating_sub(batch.len());
             if let Some(rem) = remaining_bytes.as_mut() {
@@ -2017,8 +2128,10 @@ impl RedDBRuntime {
     ) -> RedDBResult<(StreamFetchOutput, BTreeMap<u32, u64>)> {
         let contract = self.require_stream_contract(stream)?;
         let cfg = contract.effective_stream_config();
-        let store = self.inner.db.snapshot().store();
+        let db_snap = self.inner.db.snapshot();
+        let store = db_snap.store();
         let snap = self.stream_read_snapshot(true);
+        let rls_gate = self.stream_select_rls_gate(stream)?;
         let now = now_unix_ms();
 
         let active_partitions: Vec<u32> = if let Some(p) = partition {
@@ -2055,6 +2168,10 @@ impl RedDBRuntime {
                 .inner
                 .stream_coordinator
                 .last_stable_offset(store.as_ref(), stream, p);
+            if matches!(rls_gate, StreamRlsGate::DenyAll) {
+                high_watermarks.insert(p, 0);
+                continue;
+            }
             high_watermarks.insert(p, lso);
             if remaining == 0 {
                 continue;
@@ -2063,17 +2180,41 @@ impl RedDBRuntime {
             if from_offset > lso {
                 continue;
             }
-            let batch = stream_storage_index::read_partition_range(
-                store.as_ref(),
-                &self.inner.stream_coordinator,
-                snap.as_ref(),
-                stream,
-                p,
-                from_offset,
-                lso,
-                remaining,
-                max_bytes.map(|b| b.saturating_sub(used_bytes)),
-            )?;
+            let batch = match &rls_gate {
+                StreamRlsGate::Unrestricted => stream_storage_index::read_partition_range(
+                    store.as_ref(),
+                    &self.inner.stream_coordinator,
+                    snap.as_ref(),
+                    stream,
+                    p,
+                    from_offset,
+                    lso,
+                    remaining,
+                    max_bytes.map(|b| b.saturating_sub(used_bytes)),
+                )?,
+                StreamRlsGate::DenyAll => Vec::new(),
+                StreamRlsGate::Filter(filter) => {
+                    stream_storage_index::read_partition_range_filtered(
+                        store.as_ref(),
+                        snap.as_ref(),
+                        stream,
+                        p,
+                        from_offset,
+                        lso,
+                        remaining,
+                        max_bytes.map(|b| b.saturating_sub(used_bytes)),
+                        |entity| {
+                            super::query_exec::evaluate_entity_filter_with_db(
+                                Some(&db_snap),
+                                entity,
+                                filter,
+                                stream,
+                                stream,
+                            )
+                        },
+                    )?
+                }
+            };
             for ev in batch {
                 let ev_bytes = ev.estimated_bytes;
                 if let Some(cap) = max_bytes {

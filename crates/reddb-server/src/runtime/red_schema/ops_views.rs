@@ -873,9 +873,7 @@ pub(super) fn stream_groups_snapshot(
                     Value::UnsignedInteger(row.last_stable_offset),
                     Value::UnsignedInteger(row.lag),
                     Value::UnsignedInteger(row.expired_gap),
-                    row.owner_consumer
-                        .map(Value::text)
-                        .unwrap_or(Value::Null),
+                    row.owner_consumer.map(Value::text).unwrap_or(Value::Null),
                     Value::UnsignedInteger(row.updated_at_ms),
                 ],
             )

@@ -4,7 +4,7 @@
 //! only an administrator without a tenant may use it, otherwise `User`.
 use reddb_rql::ast::{
     ConfigCommand, GraphCommand, KvCommand, MaintenanceCommand, ProbabilisticCommand, QueryExpr,
-    QueueCommand, SearchCommand, TreeCommand, TxnControl, VcsCommand,
+    QueueCommand, SearchCommand, StreamCommand, TreeCommand, TxnControl, VcsCommand,
 };
 use reddb_rql::stored_function::FunctionCommand;
 
@@ -91,6 +91,10 @@ kinds!(statement, STATEMENTS, QueryExpr, {
     DropQueue: User ["DROP QUEUE jobs"],
     QueueSelect: User ["SELECT * FROM QUEUE jobs"],
     QueueCommand: User [],
+    CreateStream: User ["CREATE STREAM made"],
+    AlterStream: User ["ALTER STREAM events SET PARTITIONS = 2"],
+    DropStream: User ["DROP STREAM events"],
+    StreamCommand: User [],
     KvCommand: User [],
     ConfigCommand: User [],
     CreateTree: User ["CREATE TREE made IN forest ROOT LABEL root MAX_CHILDREN 4"],
@@ -234,6 +238,19 @@ kinds!(queue, QUEUES, QueueCommand, {
     Move: User ["QUEUE MOVE FROM jobs TO failed"],
 });
 
+kinds!(stream, STREAMS, StreamCommand, {
+    Append: User ["STREAM APPEND events 'new'"],
+    AppendBatch: User ["STREAM APPEND events BATCH ('new', 'newer')"],
+    Read: User ["STREAM READ events FROM 0 LIMIT 1"],
+    CommitOffset: User ["STREAM COMMIT OFFSET events GROUP workers OFFSET 1"],
+    GetOffset: User ["STREAM GET OFFSET events GROUP workers"],
+    Seek: User ["STREAM SEEK events GROUP workers TO EARLIEST"],
+    GroupCreate: User ["STREAM GROUP CREATE events made"],
+    GroupDrop: User ["STREAM GROUP DROP events workers"],
+    Trim: User ["STREAM TRIM events MAXLEN 1"],
+    Len: User ["STREAM LEN events"],
+});
+
 kinds!(key_value, KEY_VALUE, KvCommand, {
     Put: User ["KV PUT cache.key = 'new'", "VAULT PUT safe.key = 'new'"],
     InvalidateTags: User ["INVALIDATE TAGS [shared] FROM cache"],
@@ -300,6 +317,7 @@ const COMMANDS: &[(&str, &[Line])] = &[
     ("SearchCommand", SEARCHES),
     ("ProbabilisticCommand", PROBABILISTIC),
     ("QueueCommand", QUEUES),
+    ("StreamCommand", STREAMS),
     ("KvCommand", KEY_VALUE),
     ("ConfigCommand", CONFIGS),
     ("TreeCommand", TREES),
@@ -316,6 +334,7 @@ fn kind_of(expr: &QueryExpr) -> (&'static str, &'static str) {
         QueryExpr::SearchCommand(command) => search(command),
         QueryExpr::ProbabilisticCommand(command) => probabilistic(command),
         QueryExpr::QueueCommand(command) => queue(command),
+        QueryExpr::StreamCommand(command) => stream(command),
         QueryExpr::KvCommand(command) => key_value(command),
         QueryExpr::ConfigCommand(command) => config(command),
         QueryExpr::TreeCommand(command) => tree(command),

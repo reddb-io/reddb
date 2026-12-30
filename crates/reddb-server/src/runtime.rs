@@ -2315,20 +2315,20 @@ pub(crate) use impl_probabilistic::{sketch_of_state_row, SKETCHES_STATE_COLLECTI
 #[cfg(test)]
 mod definitions_order_tests;
 pub mod impl_queue;
-pub mod impl_stream;
-pub(crate) mod stream_coordinator;
-pub(crate) mod stream_storage_index;
 mod impl_ranking;
 mod impl_replica_loop;
 mod impl_replication_commit;
 mod impl_routing_topology;
 mod impl_runtime_index_registry;
 mod impl_sql_joined_dml;
+pub mod impl_stream;
 mod impl_telemetry_accessors;
 mod impl_tenant_registry;
 #[cfg(not(target_family = "wasm"))]
 mod impl_volume_topology;
 mod store_forks;
+pub(crate) mod stream_coordinator;
+pub(crate) mod stream_storage_index;
 pub(crate) mod temporary_tables;
 mod transaction_changes;
 #[cfg(test)]

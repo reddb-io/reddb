@@ -4567,9 +4567,11 @@ impl RedDBRuntime {
             QueryExpr::QueueCommand(ref cmd) => self.with_deferred_store_wal_if_transaction(|| {
                 self.execute_queue_command(query_str, cmd)
             }),
-            QueryExpr::StreamCommand(ref cmd) => self.with_deferred_store_wal_if_transaction(|| {
-                self.execute_stream_command(query_str, cmd)
-            }),
+            QueryExpr::StreamCommand(ref cmd) => {
+                self.with_deferred_store_wal_if_transaction(|| {
+                    self.execute_stream_command(query_str, cmd)
+                })
+            }
             QueryExpr::QueueSelect(ref q) => self.execute_queue_select(query_str, q),
             QueryExpr::KvCommand(ref cmd) => self.execute_kv_command(query_str, cmd),
             QueryExpr::ConfigCommand(ref cmd) => self.execute_config_command(query_str, cmd),

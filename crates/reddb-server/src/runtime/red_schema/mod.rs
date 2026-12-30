@@ -1738,8 +1738,7 @@ fn virtual_table_kind(name: &str) -> RedDBResult<VirtualTableKind> {
     {
         return Ok(VirtualTableKind::StreamPartitions);
     }
-    if name.eq_ignore_ascii_case(STREAM_GROUPS_INTERNAL)
-        || name.eq_ignore_ascii_case(STREAM_GROUPS)
+    if name.eq_ignore_ascii_case(STREAM_GROUPS_INTERNAL) || name.eq_ignore_ascii_case(STREAM_GROUPS)
     {
         return Ok(VirtualTableKind::StreamGroups);
     }

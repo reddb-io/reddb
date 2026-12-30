@@ -622,14 +622,8 @@ mod catalog_tests {
             MessageClass::Streamed
         );
         assert_eq!(MessageKind::QueueSubscribe.class(), MessageClass::Streamed);
-        assert_eq!(
-            MessageKind::StreamSubscribe.class(),
-            MessageClass::Streamed
-        );
-        assert_eq!(
-            MessageKind::StreamEventPush.class(),
-            MessageClass::Streamed
-        );
+        assert_eq!(MessageKind::StreamSubscribe.class(), MessageClass::Streamed);
+        assert_eq!(MessageKind::StreamEventPush.class(), MessageClass::Streamed);
 
         // Control plane.
         assert_eq!(MessageKind::Cancel.class(), MessageClass::ControlPlane);

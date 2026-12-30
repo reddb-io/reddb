@@ -123,6 +123,7 @@ fn register_collection(rt: &RedDBRuntime, name: &str, model: CollectionModel) {
             retention_column: None,
             analytical_storage: None,
             ai_policy: None,
+            stream_config: None,
         })
         .unwrap_or_else(|err| panic!("contract {name}: {err}"));
 }

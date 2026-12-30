@@ -819,7 +819,9 @@ fn statement_write_targets(expr: &reddb_rql::ast::QueryExpr) -> Vec<&str> {
         QueryExpr::AlterStream(s) => vec![s.name.as_str()],
         QueryExpr::StreamCommand(cmd) => match cmd {
             reddb_rql::ast::StreamCommand::Read {
-                auto_commit: false, ..
+                group: None,
+                auto_commit: false,
+                ..
             }
             | reddb_rql::ast::StreamCommand::GetOffset { .. }
             | reddb_rql::ast::StreamCommand::Len { .. } => Vec::new(),
@@ -2346,6 +2348,7 @@ impl RedDBRuntime {
                 let (stream, required_role, action_verb) = match cmd {
                     StreamCommand::Read {
                         stream,
+                        group: None,
                         auto_commit: false,
                         ..
                     }
