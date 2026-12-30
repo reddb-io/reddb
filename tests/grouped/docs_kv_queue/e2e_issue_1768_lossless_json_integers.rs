@@ -145,6 +145,12 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
         ),
         vec!["same"],
     );
+    assert!(select_texts(
+        &rt,
+        "SELECT name FROM issue1782_rows WHERE n = 10.5",
+        "name",
+    )
+    .is_empty());
     assert_eq!(
         select_texts(
             &rt,
@@ -197,6 +203,8 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
 
     for sql in [
         "SELECT name FROM issue1782_rows WHERE n = 10",
+        // The INT column binds 10.0 losslessly to the integer index key.
+        "SELECT name FROM issue1782_rows WHERE n = 10.0",
         "SELECT key FROM issue1782_kv WHERE value = 10",
         "SELECT body.name AS name FROM issue1782_docs WHERE body.n = 10",
         "SELECT name FROM issue1782_rows WHERE n BETWEEN 9 AND 11",
@@ -211,7 +219,8 @@ fn cross_model_numeric_comparison_and_index_order_are_equivalent() {
     }
 
     for sql in [
-        "SELECT name FROM issue1782_rows WHERE n = 10.0",
+        // Fractional values and untyped fields keep the cross-family fallback.
+        "SELECT name FROM issue1782_rows WHERE n = 10.5",
         "SELECT key FROM issue1782_kv WHERE value = 10.0",
         "SELECT body.name AS name FROM issue1782_docs WHERE body.n = 10.0",
     ] {

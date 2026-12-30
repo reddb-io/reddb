@@ -7600,6 +7600,39 @@ mod tests {
     }
 
     #[test]
+    fn integer_equality_probes_the_index_only_for_lossless_float_literals() {
+        use crate::runtime::index_store::HASH_INDEX_SEARCHES;
+        let runtime = rt();
+        exec(&runtime, "CREATE TABLE numbers (n INT, name TEXT)");
+        exec(&runtime, "CREATE INDEX numbers_n ON numbers (n)");
+        exec(
+            &runtime,
+            "INSERT INTO numbers (n, name) VALUES (10, 'ten'), (11, 'eleven')",
+        );
+        for (literal, expected) in [("10.0", 1), ("10.5", 0)] {
+            let sql = format!("SELECT name FROM numbers WHERE n = {literal}");
+            let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(&sql).expect("parse")
+            else {
+                panic!("table query");
+            };
+            HASH_INDEX_SEARCHES.set(0);
+            let _ = super::take_last_segment_scan_stats();
+            let rows = super::execute_runtime_canonical_table_query_indexed(
+                &runtime.db(),
+                &query,
+                Some(runtime.index_store_ref()),
+            )
+            .expect("execute");
+            assert_eq!(rows.len(), expected, "{sql}");
+            assert_eq!(HASH_INDEX_SEARCHES.get(), expected, "{sql}");
+            if expected == 1 {
+                assert_eq!(rows[0].get("name"), Some(&Value::text("ten")));
+                assert_eq!(super::take_last_segment_scan_stats().segments_scanned, 0);
+            }
+        }
+    }
+
+    #[test]
     fn hash_miss_keeps_sql_numeric_equality_fallback() {
         let runtime = rt();
         exec(&runtime, "CREATE TABLE numeric_hash (n FLOAT, item TEXT)");
