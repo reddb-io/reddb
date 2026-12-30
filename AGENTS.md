@@ -61,26 +61,17 @@ For multi-step work, state a short plan with verification points:
 
 Strong success criteria enable independent execution. Weak requests like "make it work" require clarification.
 
-## Project Structure & Commands
+## Project structure and checks
 
-`src/` contains the Rust engine and server surfaces. Focus areas include `src/storage/`, `src/application/`, `src/presentation/`, `src/cli/`, and `src/grpc/`. Cross-module and end-to-end coverage lives in `tests/`, including `integration_*.rs`, `e2e_*.rs`, `smoke_*.rs`, and `tests/regress/`. Supporting material lives in `docs/`, `examples/`, `testdata/compose/`, `drivers/`, and `sdk/`.
+The engine and server live in `crates/reddb-engine/` and `crates/reddb-server/`. The root `src/` contains the umbrella library and CLI entry points. See the [test guide](tests/README.md) for suite locations, placement rules and commands.
 
-Prefer the `Makefile` wrappers:
-
-- `make check` for a quick compile check.
-- `make test` or `make test-fast` for the default local test layer.
-- `make test-persistent` for ignored persistent multimodel tests.
-- `make test-env PROFILE=replica` for Docker-backed environment validation.
-- `make fmt` and `make lint` for formatting and clippy.
-- `make run ARGS='--path ./data.db --bind 127.0.0.1:5000'` to run locally.
-
-Run `cargo check` after non-trivial edits. Add unit tests next to local behavior and use `tests/` for cross-module or persistence scenarios.
+Run `cargo check` after non-trivial changes. Prefer `make test-fast` for the default Rust checks and run the suite that covers your change. Use `make fmt` and `make lint` for formatting and Clippy. See [development checks](.github/workflows/README.md) for CI and release policy.
 
 ## Style, Commits, and PRs
 
 Rust uses edition 2021 and `rustfmt.toml` sets `max_width = 100`. Use `snake_case` for files, modules, and functions; `PascalCase` for types and traits; and `SCREAMING_SNAKE_CASE` for constants.
 
-See [`STYLE.md`](STYLE.md) for the house engineering style (error handling, assertions, function shape, naming, off-by-one, performance, bounded untrusted input) — a TigerStyle-derived subset. The rules we consciously rejected and why are in [ADR 0056](.red/adr/0056-tigerstyle-house-style.md).
+See [`STYLE.md`](STYLE.md) for the house engineering style (error handling, assertions, function shape, naming, off-by-one, performance, bounded untrusted input) — a TigerStyle-derived subset.
 
 Recent commits follow Conventional Commit style such as `feat(views): ...`, `fix(timeseries): ...`, `docs: ...`, and `chore: ...`. Keep commit subjects imperative and scoped when useful. PRs should describe the behavioral change, note storage or compatibility risks, link the issue when available, and list the verification commands that were run.
 
@@ -88,19 +79,9 @@ Recent commits follow Conventional Commit style such as `feat(views): ...`, `fix
 
 Never commit provider secrets or local credentials. Use environment variables such as `REDDB_AI_PROVIDER` and `REDDB_{PROVIDER}_API_KEY`. Avoid editing generated or runtime artifacts like `target/`, `wal/`, and ad hoc local database files unless the task explicitly requires it.
 
-## Agent skills
+## Repository tools
 
-### Issue tracker
-
-Issues and PRDs live as GitHub issues for `reddb-io/reddb`. Use `gh` CLI. See `.red/agents/issue-tracker.md`.
-
-### Triage labels
-
-Canonical labels include lifecycle states, `blocked:dependency`, and typed `/afk` blocker labels. See `.red/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context layout: `.red/CONTEXT.md` + `.red/adr/` at the repository root. See `.red/agents/domain.md`.
+Track issues and proposals in [GitHub Issues](https://github.com/reddb-io/reddb/issues) using the `gh` CLI.
 
 ### MCP config
 
@@ -128,7 +109,4 @@ Use `docs/legacy/llms.txt` for the generated agent-facing RedDB reference. The d
 
 ## Development workflow
 
-- Work in an isolated worktree; do not change the primary checkout's branch for task work.
-- Commit the worktree, push the branch early, then run `/ship` to open or reuse a PR.
-- Let `/ship` monitor checks and reviews, then either merge the PR or park the issue/PR for `/hitl`.
-- The agent never switches the primary checkout's branch; only the user does. The `dev.lock-primary-branch` flag in `.red/config.yaml` is the kill-switch for the primary-branch guard.
+Work in an isolated worktree and leave the primary checkout on its existing branch. Push the task branch, open or reuse a pull request, and follow the required checks and reviews through merge. Report any remaining blockers.

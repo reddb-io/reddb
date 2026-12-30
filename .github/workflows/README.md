@@ -91,7 +91,6 @@ requests, sets the same author there. Without it the merge commit names
 | Prepare the version PR and tag | `changesets.yml` | Main push when enabled, or manual |
 | Build and publish | `release.yml` | Release tag or manual |
 | Deploy the verified documentation | `docs.yml` | Dispatched by Release or a maintainer |
-| Label untriaged issues | `red-issues-needs-triage.yml` | Issue opened or reopened |
 
 Two files are called only from other workflows. PRs and CI share
 [`tests.yml`](tests.yml). Release calls [`release-site.yml`](release-site.yml)
@@ -318,7 +317,7 @@ gh workflow run release.yml --repo reddb-io/reddb --ref <branch> \
 
 ### Measure a published release
 
-Fetch the published tag, then run `python3 scripts/release_time.py RUN_ID`
+Fetch the published tag, then run `python3 scripts/release/release_time.py RUN_ID`
 with Python 3.11 or later and the GitHub CLI. Use the completed Release run
 for the tag. The clock starts when the first source build job starts and ends
 when the release workflow completes. A `RedDB-Build` receipt brings the

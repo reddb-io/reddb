@@ -137,9 +137,8 @@ println!("{} rows, {} vector hits", rows.rows.len(), hits.rows.len());
 gRPC, MCP, and Postgres-wire: `answer`, `sources_flat`, `citations`,
 `validation`, `cache_hit`, provider/model metadata, token counts, and
 `cost_usd`. Inline `[^N]` markers in `answer` map to `sources_flat[N-1].urn`.
-See [ADR 0013](../../../.red/adr/0013-ask-grounding-citations.md), created from
-[#392](https://github.com/reddb-io/reddb/issues/392), for the citation and URN
-contract.
+See [Grounding and citations](../guides/ask-your-database.md#grounding-and-citations)
+for the citation and URN contract tracked in [#392](https://github.com/reddb-io/reddb/issues/392).
 
 ### Vector similarity search
 

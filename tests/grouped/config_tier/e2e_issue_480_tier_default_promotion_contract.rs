@@ -23,30 +23,6 @@ fn open_at_layout(prefix: &str, layout: StorageLayout) -> (support::TempDbFile, 
     (db, rt)
 }
 
-fn read_adr_0018() -> String {
-    let path = std::path::Path::new(".red/adr/0018-tiered-storage-layout.md");
-    std::fs::read_to_string(path).expect("")
-}
-
-#[test]
-fn adr_0018_documents_four_objective_promotion_gates() {
-    let adr = read_adr_0018();
-    let section_anchor = "Promotion criteria for tier-default feature flags (gh-480)";
-    assert!(adr.contains(section_anchor));
-    assert!(adr.contains("One full release"));
-    assert!(adr.contains("No perf regression on the standard benchmark set"));
-    assert!(adr.contains("priority:urgent") && adr.contains("type:incident"));
-    assert!(adr.contains("An ADR addendum"));
-}
-
-#[test]
-fn adr_0018_documents_phase_grouping_a_b_c() {
-    let adr = read_adr_0018();
-    assert!(adr.contains("Phase A — cosmetic"));
-    assert!(adr.contains("Phase B — pager substrate"));
-    assert!(adr.contains("Phase C — catalog placement"));
-}
-
 #[test]
 fn phase_a_performance_routes_logs_into_red_subdir() {
     if crate::config_tier_shared::ran_in_clean_process() {
@@ -119,13 +95,6 @@ fn meta_json_and_seqn_journal_remain_max_only() {
     let _rt_max = open_at_layout("aux_max", StorageLayout::Max);
     assert!(meta_json_sidecar_enabled());
     assert!(seqn_journal_enabled());
-}
-
-#[test]
-fn phase_c_embed_catalog_in_datafile_not_yet_introduced() {
-    let adr = read_adr_0018();
-    assert!(adr.contains("embed_catalog_in_datafile"));
-    assert!(adr.contains("has not been introduced yet") || adr.contains("forward placeholder"));
 }
 
 #[test]

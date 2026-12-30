@@ -29,7 +29,7 @@ each session and read through the other. Run the focused checks without
 Docker or external ports from the repository root.
 
 The PR quick check exercises the JavaScript RedWire encoder with the text
-and binary fields in `testdata/conformance/redwire/params/pgwire.json`.
+and binary fields in `tests/fixtures/conformance/redwire/params/pgwire.json`.
 The driver release workflow also runs the Rust tests below. They decode the
 same fixtures with both server codecs. The PGWire client workflow runs the
 PostgreSQL server tests and cross-protocol tests before the client matrix.

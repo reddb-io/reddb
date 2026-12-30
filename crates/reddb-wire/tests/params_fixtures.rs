@@ -12,7 +12,7 @@ use serde_json::Value;
 #[test]
 fn params_manifest_is_complete_and_well_formed() {
     let manifest: Value = serde_json::from_str(include_str!(
-        "../../../testdata/conformance/redwire/params/manifest.json"
+        "../../../tests/fixtures/conformance/redwire/params/manifest.json"
     ))
     .expect("");
     assert_eq!(manifest["version"], 1);

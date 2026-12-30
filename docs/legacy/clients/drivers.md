@@ -3,7 +3,7 @@
 Official drivers for talking to a RedDB server (or, where supported, embedding the engine in-process). Pick your language, install the driver, point it at a connection string, run a query.
 
 For the wire-level details every driver implements, see
-[Connection Strings](./connection-strings.md), [SDK & Client Compatibility](./sdk-compatibility.md), and [ADR 0001 — RedWire](../../../.red/adr/0001-redwire-tcp-protocol.md).
+[Connection Strings](./connection-strings.md) and [SDK & Client Compatibility](./sdk-compatibility.md).
 
 The JS/TS remote client and Rust `Reddb::connect` support
 [topology discovery and replica routing](./topology-routing.md) across their
@@ -62,14 +62,13 @@ deployment modes. A remote driver that dials one address is not thereby capable
 of replica promotion or cluster ownership routing, and separate embedded and
 remote packages do not make one language facade complete.
 
-The release-gated source of truth is the
-[`deployment-mode-matrix.json`](../conformance/deployment-mode-matrix.json),
-defined by [ADR 0081](../../../.red/adr/0081-four-deployment-mode-driver-contract.md).
-It accounts for **serverless**, **embedded single-file**, **server with read
-replicas**, and **cluster** for every official language facade. At the time of
-this matrix, no facade is four-mode ready. Every listed facade now has a
-qualified embedded journey; the remaining serverless, replica, and cluster
-cells retain explicit gaps. Native-language drivers use the version-matched
+The release checks use the [deployment mode matrix](../conformance/deployment-mode-matrix.json)
+to track **serverless**, **embedded single-file**, **server with read replicas**, and **cluster**
+support for every official language facade. In embedded mode,
+the canonical durable database artifact is one `.rdb` file.
+
+Every listed facade has qualified for embedded use. The other three modes
+still have explicit gaps. Native-language drivers use the version-matched
 shared ABI from stable release assets. A mode becomes qualified
 only through its executable integration journey.
 
@@ -110,7 +109,7 @@ Include the driver version, the connection string (redacted), the failing operat
 <!-- contract-matrix:begin -->
 ## Public-surface support
 
-> Generated from [`docs/legacy/conformance/public-surface-contract-matrix.json`](/docs/legacy/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
+> Generated from [`docs/legacy/conformance/public-surface-contract-matrix.json`](/docs/legacy/conformance/public-surface-contract-matrix.json) by `scripts/docs/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/docs/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
 >
 > The public promises this document makes, and the status of each surface.
 

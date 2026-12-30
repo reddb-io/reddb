@@ -189,7 +189,7 @@ test-dst-sweep:
 	./scripts/cargo-fast.sh test --locked -p reddb-io-server replication::dst::tests::dst_seed_sweep -- --ignored
 
 drill-nightly:
-	@./scripts/drill-nightly.sh
+	@./scripts/ci/drill-nightly.sh
 
 # Clean artifacts
 clean:
@@ -221,7 +221,7 @@ check:
 	./scripts/cargo-fast.sh check --locked
 
 check-helm:
-	@./scripts/verify-helm-chart.sh
+	@./scripts/ci/verify-helm-chart.sh
 
 check-driver-rust:
 	./scripts/cargo-fast.sh check -p reddb-io-client --features grpc
@@ -233,16 +233,16 @@ timings:
 	./scripts/cargo-fast.sh build --profile release-fast --bin red --timings
 
 cold-start-bench:
-	@./scripts/cold-start-bench.sh
+	@./scripts/bench/cold-start-bench.sh
 
 binary-size:
-	@./scripts/artifact-size.sh binary
+	@./scripts/release/artifact-size.sh binary
 
 image-size:
-	@./scripts/artifact-size.sh image
+	@./scripts/release/artifact-size.sh image
 
 artifact-size:
-	@./scripts/artifact-size.sh all
+	@./scripts/release/artifact-size.sh all
 
 # Install from source
 install:
@@ -272,13 +272,13 @@ dev: link
 	@echo "✓ RedDB local dev binaries available"
 
 env-up:
-	@docker compose -f testdata/compose/$${PROFILE:-replica}.yml up -d --build
+	@docker compose -f tests/compose/$${PROFILE:-replica}.yml up -d --build
 
 env-down:
-	@docker compose -f testdata/compose/$${PROFILE:-replica}.yml down -v
+	@docker compose -f tests/compose/$${PROFILE:-replica}.yml down -v
 
 env-logs:
-	@docker compose -f testdata/compose/$${PROFILE:-replica}.yml logs -f
+	@docker compose -f tests/compose/$${PROFILE:-replica}.yml logs -f
 
 test-env:
 	@./scripts/test-environment.sh $${PROFILE:-replica} all
@@ -294,13 +294,13 @@ test-env-rust:
 # release.yml workflow (binary builds + GitHub release +
 # cargo publish + npm publish).
 patch:
-	@./scripts/release.sh patch
+	@./scripts/release/release.sh patch
 
 minor:
-	@./scripts/release.sh minor
+	@./scripts/release/release.sh minor
 
 major:
-	@./scripts/release.sh major
+	@./scripts/release/release.sh major
 
 # Push the latest tag + commit so the release workflow fires.
 # Equivalent to `git push --follow-tags`. Run this immediately
@@ -313,16 +313,16 @@ release-push:
 #   make release-verify VERSION=v1.4.0
 #   make release-verify VERSION=v1.4.0 WAIT=--wait
 release-verify:
-	@./scripts/verify-release.sh $(VERSION) $(WAIT)
+	@./scripts/release/verify-release.sh $(VERSION) $(WAIT)
 
 # Manual cargo publish (engine only). Prefer the GitHub release
 # workflow (triggered by tag push) for the canonical path. Use
 # this only when the workflow is unavailable.
 publish:
-	@./scripts/publish.sh
+	@./scripts/release/publish.sh
 
 publish-dry-run:
-	@./scripts/publish.sh --dry-run
+	@./scripts/release/publish.sh --dry-run
 
 # Local cargo package dry-run for workspace manifests. Mirrors
 # the publish-dry-run CI job — catches missing include paths,

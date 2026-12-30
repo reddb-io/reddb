@@ -304,13 +304,7 @@ fn external_ask_on_replica_answers_while_the_primary_is_down() {
     let select = format!("SELECT * FROM {table}");
     wait_for_replica_visibility(&replica_addr, &select, &context).expect("");
     let stop_status = std::process::Command::new("docker")
-        .args([
-            "compose",
-            "-f",
-            "testdata/compose/full.yml",
-            "stop",
-            "primary",
-        ])
+        .args(["compose", "-f", "tests/compose/full.yml", "stop", "primary"])
         .status()
         .expect("");
     assert!(stop_status.success());

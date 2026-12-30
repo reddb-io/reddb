@@ -74,7 +74,7 @@ replay:
 
 ```bash
 cargo build --bin red
-python3 scripts/jepsen_black_box_cluster.py --seed 0x5eed --red-bin target/debug/red --keep-artifacts
+python3 tests/system/jepsen_black_box_cluster.py --seed 0x5eed --red-bin target/debug/red --keep-artifacts
 ```
 
 The harness records `history.jsonl`, `schedule.json`, per-node logs, and

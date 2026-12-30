@@ -455,10 +455,9 @@ Planner-first factual responses additionally include `intent`,
 
 ### Grounding and citations
 
-ASK returns inline, server-validated citations by default. The contract is
-defined in [ADR 0013](../../../.red/adr/0013-ask-grounding-citations.md), created from
-GitHub issue [#392](https://github.com/reddb-io/reddb/issues/392), and is the
-core AI-native wedge from [PRD #391](https://github.com/reddb-io/reddb/issues/391).
+ASK returns inline, server-validated citations by default. The fields below
+implement the grounding contract tracked in [#392](https://github.com/reddb-io/reddb/issues/392)
+and [PRD #391](https://github.com/reddb-io/reddb/issues/391).
 
 | Field | Description |
 |:-------|:------------|
@@ -633,7 +632,7 @@ and does not call the synthesis model**. `EXPLAIN ASK '…'` goes one step
 lighter, returning the retrieval/provider/cost `plan` plus the intent and
 candidate query while running at most the planner call.
 
-> The `AS RQL` and `EXECUTE` clauses were removed in the ADR 0068 clean break
+> The `AS RQL` and `EXECUTE` clauses were removed
 > (#1751). Read-only candidates auto-execute by default; `PLAN` is the
 > inspection-only replacement. The removed clauses reject with a didactic
 > parse error that names `PLAN`.

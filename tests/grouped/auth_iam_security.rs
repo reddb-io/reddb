@@ -50,19 +50,19 @@ mod e2e_tenant_auto_index;
 #[path = "runtime_persistence/e2e_vault_sealed_storage.rs"]
 mod e2e_vault_sealed_storage;
 
-#[path = "../http_tls_limiter.rs"]
+#[path = "auth_security/http_tls_limiter.rs"]
 mod http_tls_limiter;
 
-#[path = "../cluster_bootstrap_authority.rs"]
+#[path = "auth_security/cluster_bootstrap_authority.rs"]
 mod cluster_bootstrap_authority;
 
-#[path = "../docs_cluster_bootstrap_authority.rs"]
+#[path = "auth_security/docs_cluster_bootstrap_authority.rs"]
 mod docs_cluster_bootstrap_authority;
 
 #[path = "auth_security/iam_grant_compat.rs"]
 mod iam_grant_compat;
 
-#[path = "../iam_policy_ai_provider_gate.rs"]
+#[path = "auth_security/iam_policy_ai_provider_gate.rs"]
 mod iam_policy_ai_provider_gate;
 
 #[path = "auth_security/iam_policy_conformance.rs"]
@@ -89,7 +89,7 @@ mod iam_policy_migrate_mode;
 #[path = "auth_security/iam_policy_property.rs"]
 mod iam_policy_property;
 
-#[path = "../iam_policy_runtime.rs"]
+#[path = "auth_security/iam_policy_runtime.rs"]
 mod iam_policy_runtime;
 
 #[path = "auth_security/iam_policy_sql.rs"]

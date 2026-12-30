@@ -161,16 +161,13 @@ Document writes that include one of those names as a top-level `body` field are
 rejected at write time.
 
 If your source JSON uses one of those names, rename that field before inserting
-it, for example from `kind` to `event_type`. This is the permanent collision
-rule from [ADR 0066](../../../.red/adr/0066-reserved-envelope-fields-user-pays.md):
-the envelope vocabulary stays unprefixed and user data pays for top-level
-collisions.
+it, for example from `kind` to `event_type`. The envelope names stay unprefixed.
 
 ## Identifier vs. data case rule
 
 At the moment, upper and lower case count in all **names**: collection names, column names
 and the keys of your JSON documents. Body keys are matched **exactly**, byte for byte, everywhere they are
-written or read ([ADR 0067](../../../.red/adr/0067-document-dml-surface-clean-break.md)).
+written or read.
 Only keywords can be written either way, such as `SELECT` and `select`.
 
 ```sql
@@ -372,7 +369,7 @@ return a structured envelope with `code`, `op_index`, and a JSON Pointer
 ### SQL UPDATE on documents
 
 Document updates are written **unmarked** — RedDB resolves the document model
-from the catalog (the `DOCUMENTS` marker was removed, ADR 0067). Compound
+from the catalog (the `DOCUMENTS` marker was removed). Compound
 assignment, `RETURNING`, `LIMIT`, and `ORDER BY ... LIMIT` work the same as for
 rows, and dotted `SET a.b.c = …` paths address nested body fields:
 

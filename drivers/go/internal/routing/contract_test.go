@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 func TestCanonicalTopologyFixtures(t *testing.T) {
-	data, err := os.ReadFile("../../../../testdata/conformance/topology/manifest.json")
+	data, err := os.ReadFile("../../../../tests/fixtures/conformance/topology/manifest.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestCanonicalTopologyFixtures(t *testing.T) {
 	}
 }
 func TestSharedSQLPolicy(t *testing.T) {
-	data, err := os.ReadFile("../../../../testdata/conformance/topology/sql-policy.json")
+	data, err := os.ReadFile("../../../../tests/fixtures/conformance/topology/sql-policy.json")
 	if err != nil {
 		t.Fatal(err)
 	}

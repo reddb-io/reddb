@@ -260,9 +260,9 @@ adapter only — RedWire bindings live behind the `redwire` extra.
 
 ## See also
 
-- `.red/adr/0001-redwire-tcp-protocol.md` — wire protocol spec
-- `docs/clients/wire-protocol-comparison.md` — vs Postgres / Mongo
-- `docs/clients/sdk-compatibility.md` — driver feature matrix
+- [RedWire frame layout and handshake](./sdk-compatibility.md#native-binary-wire-redwire)
+- [Wire protocol comparison](./wire-protocol-comparison.md)
+- [Driver feature matrix](./sdk-compatibility.md)
 - `docs/security/overview.md` — server-side auth config
 - `docs/security/tokens.md` — bearer tokens, SCRAM and client certificates
 - `docs/security/transport-tls.md` — full TLS posture for `https://`, `grpcs://`, `reds://`: server flags, env vars, client certificates, reverse-proxy patterns

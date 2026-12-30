@@ -21,7 +21,7 @@ runs:
         node-version: '22'
     - name: Verify documentation assets and bookmarks
       shell: bash
-      run: node --test scripts/docs-site.test.mjs
+      run: node --test tests/contracts/docs-site.test.mjs
     - shell: bash
       run: pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/docs-site --filter @reddb-io/browser-example...
 

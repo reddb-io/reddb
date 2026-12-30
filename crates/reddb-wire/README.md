@@ -34,7 +34,7 @@ published [`reddb-client`](../reddb-client) driver. It depends on
 - `legacy` — the pre-RedWire binary protocol constants, frame header,
   column-name codec, and `WireValue` value codec.
 - `redwire::frame` and `redwire::codec` — the RedWire frame layout
-  and zstd-aware codec defined by [ADR 0001][adr-0001].
+  and zstd-aware codec for [RedWire][redwire].
 - `redwire::handshake` — Hello, HelloAck, AuthOk, and AuthFail payload
   contracts. Credential validation remains in `reddb-server`.
 - `redwire::stream` and `redwire::queue` — JSON payload contracts for
@@ -53,20 +53,20 @@ published [`reddb-client`](../reddb-client) driver. It depends on
 ## Shared fixtures
 
 Cross-driver protocol fixtures live under
-`../../testdata/conformance/redwire/`. Keep fixtures there when non-Rust
+`../../tests/fixtures/conformance/redwire/`. Keep fixtures there when non-Rust
 adapters consume them; keep crate-private parser and snapshot fixtures under
 `tests/`.
 
 The parameter manifest at
-`../../testdata/conformance/redwire/params/manifest.json` is consumed by this
+`../../tests/fixtures/conformance/redwire/params/manifest.json` is consumed by this
 crate, the Rust client gRPC tests, and the official language drivers.
 
 ## References
 
-- [ADR 0001 — RedWire][adr-0001]
+- [RedWire protocol][redwire]
 - [Connection strings][conn-strings]
 - [Monorepo structure][monorepo-structure]
 
-[adr-0001]: ../../.red/adr/0001-redwire-tcp-protocol.md
+[redwire]: ../../docs/legacy/clients/sdk-compatibility.md#native-binary-wire-redwire
 [conn-strings]: ../../docs/legacy/clients/connection-strings.md
 [monorepo-structure]: ../../docs/legacy/dev/monorepo-structure.md

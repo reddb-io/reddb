@@ -34,7 +34,7 @@ class Peer implements Conn, TopologySource {
   Future<Uint8List> delete(String c, String id) => query('delete');
 }
 void main() {
-  final fixtures = Directory('../../testdata/conformance/topology');
+  final fixtures = Directory('../../tests/fixtures/conformance/topology');
   test('canonical topology and SQL fixtures', () {
     final manifest =
         jsonDecode(File('${fixtures.path}/manifest.json').readAsStringSync()) as Map<String, dynamic>;

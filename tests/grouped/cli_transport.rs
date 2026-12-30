@@ -5,13 +5,13 @@ pub mod runtime_ext;
 #[path = "../support/mod.rs"]
 mod support;
 
-#[path = "../cli_bootstrap.rs"]
+#[path = "cli_transport/cli_bootstrap.rs"]
 mod cli_bootstrap;
 
-#[path = "../cli_first_boot.rs"]
+#[path = "cli_transport/cli_first_boot.rs"]
 mod cli_first_boot;
 
-#[path = "../cli_ui_deeplink.rs"]
+#[path = "cli_transport/cli_ui_deeplink.rs"]
 mod cli_ui_deeplink;
 
 #[path = "cli_transport/acp_stdio_contract.rs"]
@@ -62,13 +62,13 @@ mod online_backup_place;
 #[path = "cli_transport/http_batch_insert.rs"]
 mod http_batch_insert;
 
-#[path = "../http_connection_limiter.rs"]
+#[path = "cli_transport/http_connection_limiter.rs"]
 mod http_connection_limiter;
 
-#[path = "../http_handler_deadline.rs"]
+#[path = "cli_transport/http_handler_deadline.rs"]
 mod http_handler_deadline;
 
-#[path = "../http_handler_metrics.rs"]
+#[path = "cli_transport/http_handler_metrics.rs"]
 mod http_handler_metrics;
 
 #[path = "graph_analytics/http_query_grimms_graph.rs"]

@@ -216,7 +216,7 @@ jobs:
     # syntactically aware of. Upgrade path:
     #   1. Wait one release cycle of green/advisory runs.
     #   2. Drain the residue tracked in
-    #      `scripts/lint-untyped-serialization-whitelist.txt` to
+    #      `scripts/ci/lint-untyped-serialization-whitelist.txt` to
     #      acceptable size (every entry has an issue).
     #   3. Remove `continue-on-error` to flip to hard-fail; once
     #      flipped, every new violation must either migrate to the
@@ -233,7 +233,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Run grep-based serialization-boundary lint
-        run: bash scripts/lint-no-untyped-serialization.sh crates/
+        run: bash scripts/ci/lint-no-untyped-serialization.sh crates/
       - name: Self-test against fixture (lint must catch every category)
         # `tests/lint-fixtures/violations.rs.fixture` carries one
         # violation per category. The lint is correct iff it exits
@@ -241,7 +241,7 @@ jobs:
         # tag the script emits.
         run: |
           set +e
-          out=$(bash scripts/lint-no-untyped-serialization.sh tests/lint-fixtures/violations.rs.fixture 2>&1)
+          out=$(bash scripts/ci/lint-no-untyped-serialization.sh tests/lint-fixtures/violations.rs.fixture 2>&1)
           rc=$?
           set -e
           echo "$out"
@@ -281,14 +281,14 @@ jobs:
         with:
           node-version: '22'
       - name: Check version lock-step + drift guard
-        run: bash scripts/check-versions.sh
+        run: bash scripts/release/check-versions.sh
 
   contract-matrix:
     # Issue #567 — public-surface contract matrix gate. Fails the build
     # (and, on the release workflow, blocks the release) when any cell
     # marked `supported`/`partial` lacks an existing backing test. The
     # release-blocking policy is owned by @filipeforattini (see
-    # .github/CODEOWNERS for docs/legacy/conformance/ and scripts/verify-contract-matrix.mjs).
+    # .github/CODEOWNERS for docs/legacy/conformance/ and scripts/ci/verify-contract-matrix.mjs).
     name: Contract Matrix Gate
     needs:
       - gate
@@ -302,17 +302,17 @@ jobs:
         with:
           node-version: '22'
       - name: Verify every supported cell has a backing test
-        run: node scripts/verify-contract-matrix.mjs
+        run: node scripts/ci/verify-contract-matrix.mjs
       - name: Contract-matrix tooling contract test
-        run: node --test scripts/contract_matrix_contract.test.mjs
+        run: node --test tests/contracts/contract_matrix_contract.test.mjs
       - name: Verify all official drivers account for all four deployment modes
-        run: node scripts/verify-deployment-mode-matrix.mjs
+        run: node scripts/ci/verify-deployment-mode-matrix.mjs
       - name: Deployment-mode tooling contract test
-        run: node --test scripts/deployment_mode_matrix_contract.test.mjs
+        run: node --test tests/contracts/deployment_mode_matrix_contract.test.mjs
       - name: Installer checksum contract test
-        run: node --test scripts/install_script_contract.test.mjs
+        run: node --test tests/contracts/install_script_contract.test.mjs
       - name: Verify CI contexts and manual gates
-        run: node --test scripts/ci-contract.test.mjs
+        run: node --test tests/contracts/ci-contract.test.mjs
 
   driver-wire-conformance:
     # Issue #2162 — the SDK helper contract must traverse RedWire on every PR.
@@ -340,15 +340,15 @@ jobs:
       - name: Build RedWire server
         run: cargo build --locked --bin red
       - name: Verify native cluster reads and reopen all three replicas
-        run: python3 scripts/test-cluster-native.py --binary target/debug/red
+        run: python3 tests/system/test-cluster-native.py --binary target/debug/red
       - name: Verify acknowledged writes across owner loss and rejoin
         run: |
           python3 -m venv "$RUNNER_TEMP/owner-env"
           python="$RUNNER_TEMP/owner-env/bin/python"
-          "$python" -m pip install -r scripts/cluster-chaos/owner-requirements.txt
-          "$python" -B scripts/cluster-chaos/test_owner_journal.py
-          "$python" -B scripts/cluster-chaos/test_harness.py
-          "$python" -B scripts/cluster-chaos/owner_loss.py target/debug/red "$RUNNER_TEMP/owner-loss"
+          "$python" -m pip install -r tests/cluster-chaos/owner-requirements.txt
+          "$python" -B tests/cluster-chaos/test_owner_journal.py
+          "$python" -B tests/cluster-chaos/test_harness.py
+          "$python" -B tests/cluster-chaos/owner_loss.py target/debug/red "$RUNNER_TEMP/owner-loss"
       - name: Retain owner-loss client journals on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -357,7 +357,7 @@ jobs:
           path: ${{ runner.temp }}/owner-loss/*/client.jsonl
           if-no-files-found: ignore
       - name: Open folders of old releases with every kind of collection
-        run: python3 scripts/test-old-folder.py target/debug/red "$RUNNER_TEMP/old-folders"
+        run: python3 tests/system/test-old-folder.py target/debug/red "$RUNNER_TEMP/old-folders"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
@@ -387,7 +387,7 @@ jobs:
       - name: Remote HTTP native Blob Cache regression
         env:
           RED_BIN: ${{ github.workspace }}/target/debug/red
-        run: node scripts/test-remote-cache.mjs
+        run: node tests/system/test-remote-cache.mjs
       - name: Run Rust driver conformance over RedWire
         env:
           RED_BIN: ${{ github.workspace }}/target/debug/red
@@ -407,7 +407,7 @@ jobs:
   docs-matrix:
     # Issue #568 — public docs (README, docs/legacy/query/*.md, driver READMEs) are
     # checked against the contract matrix. The matrix is the source of truth;
-    # scripts/gen-docs-from-matrix.mjs projects it into a marker-delimited
+    # scripts/docs/gen-docs-from-matrix.mjs projects it into a marker-delimited
     # support block in every public doc, and `--check` fails the build when a
     # doc drifts from the matrix — so a doc can never promise a feature the
     # matrix does not mark supported. Run `--write` locally to regenerate.
@@ -424,9 +424,9 @@ jobs:
         with:
           node-version: '22'
       - name: Check public docs match the contract matrix
-        run: node scripts/gen-docs-from-matrix.mjs --check
+        run: node scripts/docs/gen-docs-from-matrix.mjs --check
       - name: Doc-generation tooling contract test
-        run: node --test scripts/docs_matrix_contract.test.mjs
+        run: node --test tests/contracts/docs_matrix_contract.test.mjs
 
   helm-chart:
     name: Helm Chart
@@ -447,37 +447,6 @@ jobs:
           echo "$RUNNER_TEMP/helm-env/bin" >> "$GITHUB_PATH"
       - name: Lint and render topology matrix
         run: make check-helm
-
-  afk-validation-sidecar:
-    # Issue #970 — machine-check AFK's structured validation sidecar against
-    # the actual merged diff. The contract test always runs; the live diff
-    # check activates when an AFK/CI caller supplies RED_AFK_VALIDATION_SIDECAR.
-    name: AFK Validation Sidecar
-    needs:
-      - gate
-      - platforms
-    if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: *nightly
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: '22'
-      - name: Sidecar tooling contract test
-        run: node --test scripts/check-afk-validation-diff.test.mjs
-      - name: Check supplied AFK validation sidecar against diff
-        run: |
-          if [ -z "${RED_AFK_VALIDATION_SIDECAR:-}" ]; then
-            echo "No RED_AFK_VALIDATION_SIDECAR supplied; contract test covered the gate."
-            exit 0
-          fi
-          node scripts/check-afk-validation-diff.mjs \
-            --sidecar "$RED_AFK_VALIDATION_SIDECAR" \
-            --base "${RED_AFK_VALIDATION_BASE:-origin/main}" \
-            --head "${RED_AFK_VALIDATION_HEAD:-HEAD}"
 
   quality:
     name: Quality (fmt, check, clippy)
@@ -506,7 +475,7 @@ jobs:
           cache-on-failure: "true"
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Build workflow contracts
-        run: node --test scripts/build_workflow_contract.test.mjs
+        run: node --test tests/contracts/build_workflow_contract.test.mjs
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all -- -D warnings
       - run: cargo check --locked --all
@@ -767,7 +736,7 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
           workspaces: . -> target/client-size
       - name: red_client size budget
-        run: ./scripts/check-red-client-size.sh
+        run: ./scripts/ci/check-red-client-size.sh
       - name: Report runner storage
         if: always()
         run: |
@@ -949,14 +918,14 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
-        run: python3 tests/cli_dump_restore.py
+        run: python3 tests/system/cli_dump_restore.py
       - name: Vector execution metrics and uniqueness regressions
         if: ${{ !cancelled() }}
         env:
           REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
         run: |
-          python3 tests/cli_vector_explain.py
-          python3 tests/stdio_uniqueness.py
+          python3 tests/system/cli_vector_explain.py
+          python3 tests/system/stdio_uniqueness.py
       - name: JS SDK runnable README examples
         if: ${{ !cancelled() }}
         working-directory: drivers/js
@@ -1019,7 +988,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Build and start primary + replica
-        run: docker compose -f testdata/compose/replica.yml up -d --build
+        run: docker compose -f tests/compose/replica.yml up -d --build
       - name: Wait for HTTP health endpoints
         run: |
           for i in $(seq 1 60); do
@@ -1028,26 +997,26 @@ jobs:
             fi
             sleep 2
           done
-          docker compose -f testdata/compose/replica.yml ps
-          docker compose -f testdata/compose/replica.yml logs
+          docker compose -f tests/compose/replica.yml ps
+          docker compose -f tests/compose/replica.yml logs
           exit 1
       - name: Verify gRPC listeners inside containers
         run: |
-          docker compose -f testdata/compose/replica.yml exec -T primary /usr/local/bin/red health --grpc --bind 127.0.0.1:55055
-          docker compose -f testdata/compose/replica.yml exec -T replica /usr/local/bin/red health --grpc --bind 127.0.0.1:55055
+          docker compose -f tests/compose/replica.yml exec -T primary /usr/local/bin/red health --grpc --bind 127.0.0.1:55055
+          docker compose -f tests/compose/replica.yml exec -T replica /usr/local/bin/red health --grpc --bind 127.0.0.1:55055
       - name: Verify primary and replica respond over HTTP
         run: |
           curl -fsS http://127.0.0.1:5000/health/live
           curl -fsS http://127.0.0.1:5001/health/live
       - name: Show container status
         if: always()
-        run: docker compose -f testdata/compose/replica.yml ps
+        run: docker compose -f tests/compose/replica.yml ps
       - name: Dump container logs
         if: failure()
-        run: docker compose -f testdata/compose/replica.yml logs
+        run: docker compose -f tests/compose/replica.yml logs
       - name: Tear down stack
         if: always()
-        run: docker compose -f testdata/compose/replica.yml down -v
+        run: docker compose -f tests/compose/replica.yml down -v
 
   chaos:
     # PLAN.md Phase 8.4 — chaos & crash hardening matrix.
@@ -1267,7 +1236,7 @@ jobs:
         # -rss_limit_mb / -malloc_limit_mb make libFuzzer report an
         # allocation-DoS (a crafted input that balloons a parser buffer)
         # as an actionable crash finding instead of a silent runner
-        # OOM/timeout. scripts/fuzz-local.sh mirrors these limits (plus a
+        # OOM/timeout. scripts/ci/fuzz-local.sh mirrors these limits (plus a
         # systemd memory cgroup) for safe fuzzing on a dev box.
         run: |
           set -euo pipefail
@@ -1366,7 +1335,7 @@ jobs:
       - name: Run the checks
         env:
           ONLY: ${{ inputs.only }}
-        run: python3 scripts/check-release-behaviour.py --binary program/red-linux-x86_64 --old old/red-linux-x86_64 --only "$ONLY" --json results.json
+        run: python3 scripts/release/check-release-behaviour.py --binary program/red-linux-x86_64 --old old/red-linux-x86_64 --only "$ONLY" --json results.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -1376,7 +1345,7 @@ jobs:
 
   nightly-report:
     name: Open an issue when the night is red
-    needs: [gate, platforms, serialization-lint, version-integrity, contract-matrix, driver-wire-conformance, docs-matrix, helm-chart, afk-validation-sidecar, quality, serverless-wal-archive, rql-conformance, drivers-python-build, drivers-node, client-size-budget, test-shards, tests, chaos]
+    needs: [gate, platforms, serialization-lint, version-integrity, contract-matrix, driver-wire-conformance, docs-matrix, helm-chart, quality, serverless-wal-archive, rql-conformance, drivers-python-build, drivers-node, client-size-budget, test-shards, tests, chaos]
     if: ${{ always() && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

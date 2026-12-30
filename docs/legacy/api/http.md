@@ -1006,8 +1006,8 @@ curl -X POST http://127.0.0.1:5000/ai/prompt \
 to a provider and returns the canonical ASK envelope as JSON by default. New clients
 should consume `sources_flat`, `citations`, and `validation`; `[^N]` markers in
 `answer` map to `sources_flat[N-1].urn`. The grounding contract is defined in
-[ADR 0013](../../../.red/adr/0013-ask-grounding-citations.md), from
-[#392](https://github.com/reddb-io/reddb/issues/392).
+[Grounding and citations](../guides/ask-your-database.md#grounding-and-citations)
+([#392](https://github.com/reddb-io/reddb/issues/392)).
 
 The HTTP handler deadline still bounds admission. Once an ASK turn starts,
 it may take longer than 30 seconds. Individual provider timeouts, planner

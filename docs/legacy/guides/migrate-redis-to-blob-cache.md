@@ -1,7 +1,7 @@
 # Migrating from Redis to RedDB Blob Cache
 
 Status: 2026-11-09 — current remote API. Companion to
-[ADR 0006 — Tiered Blob Cache](../../../.red/adr/0006-tiered-blob-cache.md) and
+[Blob Cache](../engine/cache.md#blob-cache) and
 [`docs/guides/cache-comparison.md`](./cache-comparison.md).
 
 This guide is for teams that already run Redis as an application cache
@@ -21,8 +21,7 @@ hash slots; those are not migration targets.
 
 ## Read-pattern mapping
 
-The Blob Cache Interface is intentionally small (see ADR 0006 §
-"Interface"). Most Redis cache patterns map onto a handful of
+Most Redis cache patterns map onto a handful of
 operations; a few do not map at all. The table below covers the read
 patterns we see most often in cache-shaped Redis workloads.
 
@@ -56,8 +55,7 @@ A few notes on rows that look one-to-one but are not:
   `MaybePresent`, when the membership synopsis says "possibly
   present" and the caller asked for the cheap path. If you strictly
   need Redis-shaped boolean output, treat `MaybePresent` as `true`
-  and pay verification on the next `get`. See ADR 0006 § "Membership
-  synopsis" and the cache comparison guide § "Existence checks".
+  and verify on the next `get`. See the [cache comparison guide](./cache-comparison.md).
 - **`KEYS pattern`.** RedDB Blob Cache deliberately does not support
   enumerate-by-pattern. The supported bulk primitive is
   `invalidate_prefix`, which drops every key under a prefix in a
@@ -109,9 +107,7 @@ matching the cache-comparison guide § "TTL axes shipped in MVP".
 
 ## Pub/sub absence
 
-RedDB does not implement Redis pub/sub and is not planning to inside
-the Blob Cache module. ADR 0006 lists pub/sub explicitly as a
-non-goal. The cache-comparison guide makes the same call.
+The Blob Cache module does not implement Redis pub/sub.
 
 The common reasons applications use Redis pub/sub *for caching* are
 cache-bust fan-out, coalescing live update streams, and unrelated
@@ -280,10 +276,8 @@ reference Redis.
 These samples are illustrative. The Rust sample uses the real
 `BlobCache` Interface from
 `crates/reddb-server/src/storage/cache/blob/cache.rs`. The JS/TS sample
-uses a forward-looking `@reddb-io/sdk` shape that mirrors the
-internal Interface; the public SDK surface is deferred until the
-internal Interface has soaked (ADR 0006 § "Rollout"), so treat the
-TypeScript binding names as indicative until the SDK ships.
+illustrates an `@reddb-io/sdk` API modeled on the internal interface.
+Check your SDK version before using those TypeScript binding names.
 
 ### JS/TS — dual-write helper + cutover flag
 
@@ -396,8 +390,8 @@ nobody has to re-derive the boundary later:
 
 ## Cross-links
 
-- [ADR 0006 — Tiered Blob Cache](../../../.red/adr/0006-tiered-blob-cache.md)
+- [Blob Cache](../engine/cache.md#blob-cache)
 - [`docs/guides/cache-comparison.md`](./cache-comparison.md)
 - [`docs/perf/blob-cache-bench-2026-05-06.md`](../perf/blob-cache-bench-2026-05-06.md)
 - [`docs/perf/blob-cache-l2-spike.md`](../perf/blob-cache-l2-spike.md)
-- [ADR 0008 — Topology Advertisement & Security](../../../.red/adr/0008-topology-advertisement-security.md)
+- [Topology discovery and replica routing](../clients/topology-routing.md)

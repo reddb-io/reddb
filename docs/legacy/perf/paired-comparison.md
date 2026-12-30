@@ -22,7 +22,7 @@ Use the same rustfmt toolchain for both revisions. Run from a checkout containin
 
 ```sh
 python -m pip install tree-sitter==0.26.1 tree-sitter-rust==0.24.2
-python scripts/production_rust.py "$(git merge-base origin/main HEAD)" HEAD
+python scripts/bench/production_rust.py "$(git merge-base origin/main HEAD)" HEAD
 ```
 
 The script formats copies of tracked blobs in a temporary directory. It excludes recognized tests, benchmark and example paths, blank lines and standalone comments. Positive `removed` means a net reduction. The result estimates source size before macro expansion. Generated code, unusual module paths and conditional compilation can affect the count. Review moved code, public APIs and test coverage separately. Keep the raw Git diff visible too.
@@ -34,7 +34,7 @@ Automatic quick checks exercise fixtures only.
 
 ```sh
 make perf-gate
-bash scripts/compare-hotpaths.sh "$(git merge-base origin/main HEAD)"
+bash scripts/bench/compare-hotpaths.sh "$(git merge-base origin/main HEAD)"
 ```
 
 The comparison command extracts the trusted base revision to a temporary
@@ -55,7 +55,7 @@ the performance and space checks.
 To rerun two already built benchmarks locally on Linux with GNU time, use the same benchmark source on both sides.
 
 ```sh
-python3 scripts/compare_hotpaths.py /path/to/base /path/to/candidate --output target/pairs.json --write-controls target/writes.json
+python3 scripts/bench/compare_hotpaths.py /path/to/base /path/to/candidate --output target/pairs.json --write-controls target/writes.json
 ```
 
 Before release, run the deployment, recovery and data integrity scenarios appropriate to the affected paths. The paired microbenchmarks do not exercise replica promotion, partitions or failover.

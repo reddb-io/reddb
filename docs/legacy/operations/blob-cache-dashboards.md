@@ -1,8 +1,7 @@
 # Blob Cache observability: dashboards, queries, alerts
 
 Status: 2026-05-06 — first cut. Companion to
-[ADR 0006 — Tiered Blob Cache](../../../.red/adr/0006-tiered-blob-cache.md),
-[ADR 0010 — Serialization boundary discipline](../../../.red/adr/0010-serialization-boundary-discipline.md),
+[Blob Cache](../engine/cache.md#blob-cache)
 and [Cache vs KV vs Redis](../guides/cache-comparison.md).
 
 This page is for operators who already have RedDB shipping Prometheus
@@ -25,7 +24,7 @@ standalone-pager details are in
 
 ## 1. Metric inventory
 
-All metrics emit through structured fields per ADR 0010 — no string
+All metrics emit through structured fields — no string
 concatenation, no hand-formatted labels. The `namespace` label is the
 only high-cardinality dimension and is bounded (see §5).
 
@@ -358,8 +357,8 @@ explosion.
 
 ## See also
 
-- ADR 0006 — Tiered Blob Cache: [`.red/adr/0006-tiered-blob-cache.md`](../../../.red/adr/0006-tiered-blob-cache.md)
-- ADR 0010 — Serialization boundary discipline: [`.red/adr/0010-serialization-boundary-discipline.md`](../../../.red/adr/0010-serialization-boundary-discipline.md)
+- [Blob Cache](../engine/cache.md#blob-cache)
+- [Serialization boundary audit](../security/serialization-boundary-audit-2026-05-06.md)
 - Cache comparison guide: [`docs/guides/cache-comparison.md`](../guides/cache-comparison.md)
 - Blob Cache backup/restore (Lane #187): [`docs/operations/blob-cache-backup-restore.md`](./blob-cache-backup-restore.md)
 - Metric source: [`crates/reddb-server/src/storage/cache/blob/cache.rs`](../../../crates/reddb-server/src/storage/cache/blob/cache.rs)

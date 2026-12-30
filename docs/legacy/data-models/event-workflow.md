@@ -4,9 +4,7 @@ RedDB ships three distinct event-flow primitives — **queues**, **durable
 streams**, and **ephemeral notifications** — instead of one overloaded
 abstraction. The split is architectural, not cosmetic: each primitive has its
 own delivery state machine, and forcing them into one shape would force users
-to opt out of behavior they didn't ask for. See
-[ADR 0028](../../../.red/adr/0028-live-queue-notification-stream-boundaries.md)
-for the rationale.
+to opt out of behavior they didn't ask for.
 
 This page is the integration map across the three primitives, the transports
 that surface them, and the Honker-inspired roadmap that scoped them in
@@ -63,8 +61,8 @@ Legend: ✅ shipped · 🟡 deferred behind a later slice of PRD #718 · — not
 applicable on that transport.
 
 `CollectionModel::Stream` (`CREATE STREAM` and `CREATE COLLECTION <name> KIND stream`)
-ships as a WAL-persisted, multi-partition durable stream engine under ADR 0087 and
-ADR 0090 across all SQL-capable transports, with parser-bypass binary opcodes and
+provides a WAL-persisted, multi-partition log across all SQL-capable
+transports, with parser-bypass binary opcodes and
 credit-based push subscriptions over RedWire. See [Streams](streams.md) for the
 full SQL, CDC, introspection, and RedWire binary reference.
 
@@ -94,10 +92,8 @@ by surface-area parity. The split that landed:
 
 The architectural reason these were left out is the same in every case:
 queue, stream, and notification state machines should not absorb unrelated
-coordination primitives. A named lock is not a queue read; a rate limiter is
-not a stream offset; a cron tick is not an ephemeral notification. Picking
-those up later requires its own PRD — naming the primitive, scoping the
-state, and recording the boundary in an ADR — not a queue extension.
+coordination primitives. Named locks, rate limits, and scheduled jobs each need
+their own state and delivery contract.
 
 ## Querying recurring schedules
 
@@ -229,10 +225,6 @@ features hidden behind a flag:
 - **Cross-node queue wake** — the first wait slice wakes local waiters only.
   Cluster-aware wake is a deferred performance slice.
 
-If any of these gaps become a real product requirement they will get their
-own PRD, glossary entry, and ADR before code lands — not a quiet extension
-of an existing primitive.
-
 ## See also
 
 - [Queues](queues.md) — live queue wait, delayed messages, retry policy, DLQ.
@@ -241,7 +233,5 @@ of an existing primitive.
 - [Events](events.md) — collection mutations that target queues.
 - [Postgres-wire](../api/postgres-wire.md#event-workflow-primitives) — queue
   wait and `LISTEN` / `NOTIFY` mapping.
-- [ADR 0028](../../../.red/adr/0028-live-queue-notification-stream-boundaries.md) —
-  the architectural boundary.
 - [PRD #718](https://github.com/reddb-io/reddb/issues/718) — the roadmap
   these slices implement.

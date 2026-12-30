@@ -5,10 +5,10 @@
 # (issue #567). Changing which promises are `supported`/`partial`, or relaxing
 # the release gate, requires sign-off from the release-policy owner — this is
 # the human-in-the-loop control the issue called for.
-/docs/legacy/conformance/                       @filipeforattini
-/testdata/conformance/                   @filipeforattini
-/scripts/check-contract-authorities.mjs  @filipeforattini
-/scripts/verify-contract-matrix.mjs      @filipeforattini
-/scripts/contract_matrix_contract.test.mjs @filipeforattini
-/scripts/verify-deployment-mode-matrix.mjs @filipeforattini
-/scripts/deployment_mode_matrix_contract.test.mjs @filipeforattini
+/docs/legacy/conformance/                                  @filipeforattini
+/tests/fixtures/conformance/                               @filipeforattini
+/scripts/ci/check-contract-authorities.mjs                 @filipeforattini
+/scripts/ci/verify-contract-matrix.mjs                     @filipeforattini
+/tests/contracts/contract_matrix_contract.test.mjs         @filipeforattini
+/scripts/ci/verify-deployment-mode-matrix.mjs              @filipeforattini
+/tests/contracts/deployment_mode_matrix_contract.test.mjs  @filipeforattini

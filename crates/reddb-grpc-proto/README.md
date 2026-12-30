@@ -41,7 +41,7 @@ The gRPC wire protocol, protobuf messages and compression formats are unchanged.
 ## References
 
 - [Connection strings][conn-strings] — gRPC vs RedWire vs HTTP transports
-- [ADR 0001 — RedWire][adr-0001] — companion binary protocol
+- [RedWire protocol][redwire] — companion binary protocol
 
-[adr-0001]: ../../.red/adr/0001-redwire-tcp-protocol.md
+[redwire]: ../../docs/legacy/clients/sdk-compatibility.md#native-binary-wire-redwire
 [conn-strings]: ../../docs/legacy/clients/connection-strings.md

@@ -8,7 +8,7 @@ mod support;
 #[path = "config_tier/shared.rs"]
 mod config_tier_shared;
 
-#[path = "../audit_query_endpoint.rs"]
+#[path = "audit/audit_query_endpoint.rs"]
 mod audit_query_endpoint;
 
 #[path = "audit/audit_rotation.rs"]
@@ -50,13 +50,13 @@ mod e2e_feedback_regression_pack;
 #[path = "control_feedback/e2e_issue_548_error_message_audit.rs"]
 mod e2e_issue_548_error_message_audit;
 
-#[path = "../e2e_issue_593_materialized_view_persistence.rs"]
+#[path = "sql_window/e2e_issue_593_materialized_view_persistence.rs"]
 mod e2e_issue_593_materialized_view_persistence;
 
-#[path = "../e2e_issue_594_materialized_view_backing.rs"]
+#[path = "sql_window/e2e_issue_594_materialized_view_backing.rs"]
 mod e2e_issue_594_materialized_view_backing;
 
-#[path = "../e2e_issue_595_materialized_view_atomic_refresh.rs"]
+#[path = "sql_window/e2e_issue_595_materialized_view_atomic_refresh.rs"]
 mod e2e_issue_595_materialized_view_atomic_refresh;
 
 #[path = "runtime_persistence/e2e_materialized_view_refresh_every.rs"]

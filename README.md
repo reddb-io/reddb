@@ -332,7 +332,7 @@ The files beside the `.rdb` file can contain the newest writes.
 <!-- contract-matrix:begin -->
 ## Public-surface support
 
-> Generated from [`docs/legacy/conformance/public-surface-contract-matrix.json`](/docs/legacy/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
+> Generated from [`docs/legacy/conformance/public-surface-contract-matrix.json`](/docs/legacy/conformance/public-surface-contract-matrix.json) by `scripts/docs/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/docs/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
 >
 > Every public RedDB promise and the status of each public surface that offers it.
 
@@ -360,7 +360,7 @@ _Status legend: ✅ supported · ⚠️ partial (known gaps) · ❌ unsupported.
 
 ## Contributing
 
-See the [development checks](./.github/workflows/README.md) and [Rust style guide](./STYLE.md).
+Start with the [test guide](./tests/README.md), [development checks](./.github/workflows/README.md) and [Rust style guide](./STYLE.md).
 [Report a bug](https://github.com/reddb-io/reddb/issues/new) or follow the [security policy](./SECURITY.md)
 to report a vulnerability privately.
 

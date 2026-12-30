@@ -7,7 +7,6 @@ import tomllib
 import yaml
 
 root = Path.cwd()
-metadata = ['red-issues-needs-triage.yml']
 for path in [root / "package.json", *root.glob("packages/*/package.json"), *root.glob("apps/*/package.json")]:
     if path.is_file():
         json.loads(path.read_text(encoding="utf-8-sig"))
@@ -34,8 +33,6 @@ for path in sorted((root / ".github/workflows").glob("*.y*ml")):
         path.name == "ci.yml" and events["schedule"] == [{"cron": "23 5 * * *"}]
     ):
         raise SystemExit(f"{path}: only nightly core CI may run on a schedule")
-    if path.name in metadata:
-        continue
     if any(event in events for event in ["pull_request", "pull_request_target", "merge_group"]):
         raise SystemExit(f"{path}: quality checks must be manually dispatched")
     if path.name == "changesets.yml" and events.get("push") == {"branches": ["main"]}:

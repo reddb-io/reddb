@@ -44,8 +44,8 @@ authority, legacy retirement and offline rewrites.
 
 Reference fault patterns: [MariaDB's future-LSN test recalculates the page CRC](https://github.com/MariaDB/server/blob/11.8/mysql-test/suite/innodb/t/corrupted_during_recovery.test).
 [PostgreSQL's amcheck documentation](https://www.postgresql.org/docs/current/amcheck.html) distinguishes
-logical corruption from physical checksum failures. This qualification follows the explicit
-misdirected/lost-write fault model in [ADR 0074](../../../.red/adr/0074-storage-fault-model.md).
+logical corruption from physical checksum failures. This qualification covers
+misdirected and lost writes.
 
 Resource sketch: identity adds one integer comparison after a disk read; nonzero LSNs additionally
 consult a durable boundary. Neither path scans the database or allocates a page inventory.
@@ -66,8 +66,7 @@ another checkpoint/reopen are the required outcomes.
 
 Offline reconstruction uses the same catalog publisher and validates the source catalog digest.
 Recovered output with unknown identity high-water marks retains its read-only fence through an
-explicit required capability; changing catalog formats cannot silently re-enable writers. See
-[ADR 0079](../../../.red/adr/0079-fenced-legacy-recovery-output.md).
+explicit required capability. Changing catalog formats cannot silently re-enable writers.
 
 Resource sketch: publication adds two sealed-header writes and their existing fsync barriers. It
 hashes the bounded catalog chain while encoding/reading it; it does not scan collection data at boot.
@@ -202,7 +201,7 @@ length, digest and explicit phase. `Preparing` precedes staging; `Ready` precede
 `Consumed` precedes clearing. Recovery repeats both phase fences before its own home writes or
 clearing. A valid-CRC old frame with a different independent digest fails before mutation, including
 read-only recovery. Interrupted staging and clearing are discarded only in phases where the home
-barrier permits it. See [ADR 0084](../../../.red/adr/0084-independent-dwb-frame-publication.md).
+barrier permits it.
 
 All 55 portable cases passed in 230.18 seconds, including four new DWB journeys: every write/fsync
 and either-superblock fallback, complete stale-frame rejection, another crash during recovery,

@@ -62,7 +62,7 @@ query or storage improvements.
 
 [PRD #850](https://github.com/reddb-io/reddb/issues/850) deliberately limits
 columnar storage to Metrics/TimeSeries and defers a standalone merge engine.
-[ADR 0069](../../../.red/adr/0069-columnar-analytics-projection.md) describes a
+An earlier design considered a
 derived columnar projection alongside row storage, while the RDCC document and
 PRD describe the sealed chunk itself as the columnar unit. Resolve the exact
 current ownership and accounting from runtime and recovery code before making

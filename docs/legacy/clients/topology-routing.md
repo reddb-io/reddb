@@ -141,4 +141,4 @@ TLS settings and HTTP proxy prefix when connecting advertised peers. Bun accepts
 `connect(address, { token })` or `connectTls(address, { token, ...tlsOptions })`;
 authenticated topology can include replicas. The native Python facade delegates
 to the Rust router, preserving nested JSON and integer values in result envelopes.
-Shared binary and SQL-classification cases live in `testdata/conformance/topology`.
+Shared binary and SQL-classification cases live in `tests/fixtures/conformance/topology`.

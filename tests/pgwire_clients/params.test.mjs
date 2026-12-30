@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { encodeValue } from '../../drivers/js-client/src/redwire-core.js'
-const path = new URL('../../testdata/conformance/redwire/params/pgwire.json', import.meta.url)
+const path = new URL('../fixtures/conformance/redwire/params/pgwire.json', import.meta.url)
 const vectors = JSON.parse(readFileSync(path, 'utf8'))
 function parameter(oid, bytes) {
   if (bytes === null) return null

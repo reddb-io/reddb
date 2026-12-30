@@ -37,7 +37,7 @@ must separately require the workflow if it is to be a mandatory merge gate.
 | Structural sparse checkpoint overwrites published pages before its catalog commits | `overflow_checkpoint_undo_survives_interrupted_recovery_and_publication`: overflow payloads, four cache slots, interrupted undo twice, post-publication crash, full payload checks and three further checkpoints/reopens |
 | Undo WAL append fails, or an image is corrupt/incomplete | `checkpoint_before_image_failure_prevents_cache_and_disk_overwrite` fences both write APIs before cache changes; the overflow undo fixture rejects invalid ownership, page size/checksum, duplicate images and truncated WAL before restoring any page |
 | Native KV model becomes table after an unclean restart (#2536) | `kv_model_and_value_survive_kill_without_bootstrap_checkpoint`: kill after acknowledged CREATE/PUT, verify model and value on 3 reopens; fresh embedded, fresh paged and embedded options opening a paged file |
-| Network-acknowledged native KV initialization loses its model/value on process death | `scripts/test-native-kv-crash-recovery.py`: real Rust RedWire client, four fresh/paged/catalog cases, immediate kill after the last write ACK; Linux and Windows |
+| Network-acknowledged native KV initialization loses its model/value on process death | `tests/system/test-native-kv-crash-recovery.py`: real Rust RedWire client, four fresh/paged/catalog cases, immediate kill after the last write ACK; Linux and Windows |
 | Document contracts and native indexes disappear on replay | `paged_checkpoint_rebuild`, including `document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery` and `legacy_paged_document_definition_survives_exit_without_checkpoint` |
 
 ## Native KV recovery through RedWire
@@ -46,7 +46,7 @@ The process contract in #2536 also has an external client/server fixture:
 
 ```sh
 CARGO_BUILD_JOBS=2 cargo build --locked --bin red
-REDDB_TEST_BINARY=target/debug/red python3 scripts/test-native-kv-crash-recovery.py \
+REDDB_TEST_BINARY=target/debug/red python3 tests/system/test-native-kv-crash-recovery.py \
   --output /var/tmp/reddb-wire-kv-unique
 ```
 
@@ -295,7 +295,7 @@ On a Linux host with a working user systemd manager and cgroup v2, run one case
 at a time against the exact downloaded release or candidate binary:
 
 ```sh
-python3 scripts/qualify-local-memory.py --binary /absolute/path/to/red \
+python3 scripts/bench/qualify-local-memory.py --binary /absolute/path/to/red \
   --output /var/tmp/reddb-qualification-unique --memory-mib 512
 ```
 
@@ -372,7 +372,7 @@ reducing the physical file size are separate operations.
 Measure the cost against an identical control on the exact candidate artifact:
 
 ```sh
-python3 scripts/qualify-maintenance-cost.py --binary /absolute/path/to/red \
+python3 scripts/bench/qualify-maintenance-cost.py --binary /absolute/path/to/red \
   --output /var/tmp/reddb-maintenance-unique --memory-mib 512
 ```
 

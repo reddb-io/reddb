@@ -217,9 +217,8 @@ hold the cluster event-subscribe capability.
 
 Autocommit `WITH EVENTS` mutations persist the source mutation and the event
 queue payload in the same store WAL batch. Recovery therefore observes the row
-and its event together at the store WAL boundary. See
-[ADR 0015](../../../.red/adr/0015-events-dual-write-window.md) for the historical
-dual-write window that this same-batch path closed.
+and its event together at the store WAL boundary. This closes the earlier
+window where a crash between two writes could separate the row and event.
 
 A target queue without a `MAX_SIZE` and without a reader grows without a limit
 and can fill the disk. That includes the queue RedDB creates for you. Read the

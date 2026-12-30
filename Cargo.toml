@@ -62,9 +62,8 @@ cast_possible_truncation = "warn"
 name = "reddb-io"
 version = "1.64.4"
 edition.workspace = true
-# Cargo auto-discovers every top-level `tests/*.rs` file as a separate
-# integration-test binary. This crate has 269 such files; keep discovery off
-# and route them through the 12 grouped domain harnesses below.
+# Register integration targets explicitly so grouped cases share one binary per domain.
+# See tests/README.md for how to add a case to a harness.
 autotests = false
 authors.workspace = true
 description = "Unified multi-model database: tables, documents, graphs, vectors, and key-value in one engine. Umbrella crate that hosts the `red` binary and re-exports the workspace."
@@ -141,7 +140,7 @@ path = "tests/grouped/general_multimodel.rs"
 
 [[test]]
 name = "grouped_http_grpc_auth"
-path = "tests/grouped_http_grpc_auth.rs"
+path = "tests/grouped/http_grpc_auth.rs"
 
 [[test]]
 name = "grouped_graph_topology"
@@ -153,11 +152,11 @@ path = "tests/grouped/materialized_views_events_config_audit.rs"
 
 [[test]]
 name = "grouped_mvcc_transactions"
-path = "tests/grouped_mvcc_transactions.rs"
+path = "tests/grouped/mvcc_transactions.rs"
 
 [[test]]
 name = "grouped_probabilistic"
-path = "tests/grouped_probabilistic.rs"
+path = "tests/grouped/probabilistic.rs"
 
 [[test]]
 name = "grouped_replication"
@@ -169,7 +168,7 @@ path = "tests/grouped/sql_core.rs"
 
 [[test]]
 name = "grouped_surface_contracts"
-path = "tests/grouped_surface_contracts.rs"
+path = "tests/grouped/surface_contracts.rs"
 
 [[test]]
 name = "grouped_timeseries_retention"

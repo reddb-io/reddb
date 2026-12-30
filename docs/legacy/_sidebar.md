@@ -117,7 +117,7 @@
   - [Encryption at Rest](/engine/encryption.md)
 
 - **Architecture**
-  - [Collection Contract (ADR)](/architecture/collection-contract-adr.md)
+  - [Collection Contract](/architecture/collection-contract-adr.md)
   - [Cluster Sharding](/architecture/cluster-sharding.md)
   - [Competitive Positioning](/architecture/competitive-positioning.md)
   - [Cluster Sharding Contract](/architecture/cluster-sharding.md)
@@ -128,11 +128,6 @@
 - **PRDs**
   - [Deepen Correctness Seams](/prd/deepen-correctness-seams.md)
   - [MVCC Read Resolver](/prd/mvcc-read-resolver-table-row-visibility.md)
-
-- **ADRs**
-  - [0001 — RedWire TCP Protocol](../../.red/adr/0001-redwire-tcp-protocol.md)
-  - [0006 — Tiered Blob Cache](../../.red/adr/0006-tiered-blob-cache.md)
-  - [0019 — Rid and Multi-Model Update Surface](../../.red/adr/0019-rid-and-multimodel-update-surface.md)
 
 - **Vector Engine**
   - [HNSW Index](/vectors/hnsw.md)

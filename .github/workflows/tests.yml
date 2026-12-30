@@ -139,7 +139,7 @@ jobs:
           retention-days: 7
       - &residue
         name: Report temp-file residue
-        run: bash scripts/check-temp-residue.sh
+        run: bash scripts/ci/check-temp-residue.sh
       - *storage
 
   shards:

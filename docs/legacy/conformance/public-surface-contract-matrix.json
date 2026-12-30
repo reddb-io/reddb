@@ -1,7 +1,7 @@
 {
   "$schema": "./public-surface-contract-matrix.schema.json",
   "version": "1.0",
-  "description": "Machine-readable public-surface contract matrix. Every public promise is a row; every public surface is a column. A cell marked `supported` or `partial` MUST name at least one automated test that exists on disk; the release gate (scripts/verify-contract-matrix.mjs) fails when it does not. See docs/legacy/conformance/public-surface-contract-matrix.md for the prose ledger and the add/remove-a-promise runbook.",
+  "description": "Machine-readable public-surface contract matrix. Every public promise is a row; every public surface is a column. A cell marked `supported` or `partial` MUST name at least one automated test that exists on disk; the release gate (scripts/ci/verify-contract-matrix.mjs) fails when it does not. See docs/legacy/conformance/public-surface-contract-matrix.md for the prose ledger and the add/remove-a-promise runbook.",
   "surfaces": {
     "sql": "SQL / parser+runtime engine reachable from any client.",
     "http": "Public HTTP query surface.",

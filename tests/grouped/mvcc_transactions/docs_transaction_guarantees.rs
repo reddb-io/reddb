@@ -42,7 +42,7 @@ fn transaction_docs_name_commit_time_observable_effect_contract() {
         "queue message visibility",
         "queue-wait notifications",
         "must not be observable on any\nchannel",
-        "ADR 0071",
+        "EXPLAIN ANALYZE",
         "always aborts",
     ] {
         assert_contains(TRANSACTIONS_DOC, required);
@@ -64,11 +64,8 @@ fn transaction_docs_name_explicit_deferrals() {
 }
 
 #[test]
-fn transaction_docs_link_prd_and_adr() {
-    assert_contains(
-        TRANSACTIONS_DOC,
-        "../.red/adr/0014-mvcc-history-store-and-transaction-recovery.md",
-    );
+fn transaction_docs_link_prd_and_read_resolver() {
+    assert_contains(TRANSACTIONS_DOC, "../architecture/mvcc-read-resolver.md");
     assert_contains(
         TRANSACTIONS_DOC,
         "https://github.com/reddb-io/reddb/issues/432",

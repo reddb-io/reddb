@@ -55,7 +55,7 @@ program is already implemented.
 - This PRD does not claim full multi-model MVCC adoption beyond the explicitly split
   table-row resolver tranche.
 
-Public compatibility expectation: no public syntax, schema, disk-format, or wire-protocol change is assumed. Any future slice that needs one of those changes must record it explicitly in its own issue or ADR.
+Public compatibility expectation: no public syntax, schema, disk-format, or wire-protocol change is assumed. Any future slice that needs one of those changes must record it explicitly in its own issue.
 
 ## Deep Modules and Intended Interfaces
 
@@ -91,7 +91,7 @@ store WAL capture, history-store writes, index deltas, rollback cleanup, snapsho
 publication, and acknowledgment ordering.
 
 Autocommit statements and explicit transactions should enter the same unit. The unit must
-preserve the commit ordering ratified in ADR 0014: validate, build the batch, append WAL,
+preserve the commit ordering: validate, build the batch, append WAL,
 make the batch durable according to the configured durability, apply live state
 synchronously, publish the xid, then acknowledge the client.
 
@@ -165,7 +165,7 @@ discovery source, not separate inventories.
 
 ### Wire catalog translation
 
-Wire catalog translation belongs in each Wire adapter, following ADR 0010. Its intended
+Wire catalog translation belongs in each wire adapter. Its intended
 interface is conceptually:
 
 ```text
@@ -280,12 +280,11 @@ small issues once the MVCC tranche is underway:
 - Creating duplicate GitHub issues for #508-#514.
 - Broad implementation issues for non-MVCC areas before they have concrete split criteria.
 - Changing public syntax, public schema, disk format, or wire protocol.
-- Claiming stronger transaction guarantees than ADR 0014 records.
+- Claiming stronger transaction guarantees than the transaction guide documents.
 - Moving Postgres-specific catalog concepts into the engine.
 
 ## References
 
-- [ADR 0010 - Wire adapters translate, never duplicate](../../../.red/adr/0010-wire-adapters-translate-never-duplicate.md)
-- [ADR 0014 - MVCC history store and transaction recovery](../../../.red/adr/0014-mvcc-history-store-and-transaction-recovery.md)
-- [ADR 0015 - WITH EVENTS Dual-Write Window](../../../.red/adr/0015-events-dual-write-window.md)
-- `CONTEXT.md` domain glossary
+- [Wire catalog translation](../reference/red-schema.md#stability-and-evolution)
+- [MVCC history and transaction recovery](../query/transactions.md)
+- [Event persistence](../data-models/events.md)

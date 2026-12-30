@@ -15,7 +15,7 @@ audit:
 	cargo audit --deny warnings --file drivers/python/Cargo.lock
 	cargo audit --deny warnings --file drivers/node/Cargo.lock
 	cargo audit --deny warnings --file fuzz/Cargo.lock
-	cargo audit --deny warnings --file scripts/primitive_compat/Cargo.lock
+	cargo audit --deny warnings --file tests/primitive_compat/Cargo.lock
 	cargo audit --deny warnings --file crates/reddb-mcu/firmware/nano-esp32/Cargo.lock
 
 coverage-crypto coverage-types:
@@ -37,15 +37,15 @@ coverage-parser:
 FUZZ_SECONDS ?= 2700
 fuzz-parsers:
 	@test "$(FUZZ_SECONDS)" -gt 0 || { echo "FUZZ_SECONDS must be positive" >&2; exit 1; }
-	python3 scripts/seed-parser-fuzz-corpus.py
+	python3 scripts/ci/seed-parser-fuzz-corpus.py
 	for target in sql_parser migration_parser conn_string_parser query_with_params; do \
 		cargo +nightly fuzz run "$$target" -- -max_total_time="$(FUZZ_SECONDS)" \
 			-rss_limit_mb=4096 -malloc_limit_mb=2048 || exit 1; \
 	done
 
 test-grpc:
-	bash scripts/check-versions.sh
-	node --test scripts/release_tooling_contract.test.mjs
+	bash scripts/release/check-versions.sh
+	node --test tests/contracts/release_tooling_contract.test.mjs
 	cargo test --locked -p reddb-io-server --test grpc_compression_smoke
 
 test-park:
@@ -54,14 +54,14 @@ test-park:
 	cargo test --locked -p reddb-io-server --test native_state_recovery
 	cargo test --locked --test grouped_documents_kv_queues test_queue_persistent_reopen_retains_messages_and_pending_ownership
 	cargo build --locked --bin red
-	REDDB_TEST_BINARY=target/debug/red python3 scripts/test-park-migration-regressions.py
+	REDDB_TEST_BINARY=target/debug/red python3 tests/system/test-park-migration-regressions.py
 
 test-native-recovery:
 	cargo test --locked -p reddb-io-server --test single_file_collection_model_recovery -- --test-threads=1
 	cargo build --locked --bin red
 	out=$$(mktemp -d target/recovery.XXXXXX) && \
 	REDDB_TEST_BINARY=target/debug/red$(if $(filter Windows_NT,$(OS)),.exe) \
-		python3 scripts/test-native-kv-crash-recovery.py --output "$$out/report"
+		python3 tests/system/test-native-kv-crash-recovery.py --output "$$out/report"
 
 test-pgwire:
 	cargo build --locked --bin red
@@ -149,7 +149,7 @@ test-client-codecs:
 	REDDB_BENCH_OUTPUT=target/client-frames.json node drivers/js-client/bench/run-frames.mjs
 
 check-sql-reference:
-	python3 scripts/check-sql-reference.py
+	python3 scripts/docs/check-sql-reference.py
 
 check-tla:
 	echo "e20447644bfabd29d6bd0fc2c0eb1473fb301c1a0e4dfe1961938ce5a191edbf  tools/tla2tools.jar" | sha256sum -c -
@@ -170,7 +170,7 @@ bench-kv:
 	bash bench/kv/gate.sh
 
 perf-gate:
-	python3 scripts/perf_gate.py
+	python3 scripts/bench/perf_gate.py
 
 operator-bootstrap:
 	cargo check --locked --example operator_import_bootstrap
@@ -183,5 +183,5 @@ runtime-qualification:
 	mkdir -p target
 	cargo +1.95.0 test --locked --release -p reddb-io-server --lib --no-run --message-format=json > target/runtime-qualification.jsonl
 	out=$$(mktemp -d target/qualification.XXXXXX) && \
-	python3 scripts/prepare-runtime-qualification-artifact.py --cargo-messages target/runtime-qualification.jsonl \
+	python3 scripts/bench/prepare-runtime-qualification-artifact.py --cargo-messages target/runtime-qualification.jsonl \
 		--destination "$$out/runtime"

@@ -4046,7 +4046,7 @@ u.id = 2` read the value `2` as a column name and returned no rows, without an
 - TurboQuant NEON scoring kernel on the canonical blocked-by-32 layout
   ([#692](https://github.com/reddb-io/reddb/issues/692),
   [PRD #688](https://github.com/reddb-io/reddb/issues/688),
-  [ADR 0024](.red/adr/0024-turboquant-encoded-storage-layout.md)). aarch64
+  [ADR 0024](https://github.com/reddb-io/reddb/blob/1761d1cbf8173a77e99499141e2820bb88a9273c/.red/adr/0024-turboquant-encoded-storage-layout.md)). aarch64
   hosts now get SIMD scoring on TurboQuant — `select_scorer()` picks
   `NeonScorer` (NEON is mandatory in the AArch64 base ISA) and falls back to
   scalar on every other arch. The kernel reads aligned 128-bit lanes
@@ -4061,7 +4061,7 @@ u.id = 2` read the value `2` as a column name and returned no rows, without an
 - `QUEUE ACK` / `QUEUE NACK` accept the server-issued opaque `delivery_id`
   alongside the legacy `(queue, group, message_id)` tuple
   ([#627](https://github.com/reddb-io/reddb/issues/627),
-  [ADR 0026](.red/adr/0026-delivery-id-wire-shape.md)). New RQL syntax:
+  [ADR 0026](https://github.com/reddb-io/reddb/blob/1761d1cbf8173a77e99499141e2820bb88a9273c/.red/adr/0026-delivery-id-wire-shape.md)). New RQL syntax:
   `QUEUE ACK <queue> [GROUP <group> '<message_id>'] [WITH delivery_id = '<base32>']`.
   The same wire shape applies to all four transports (redwire, gRPC,
   Postgres-wire, HTTP). When both handles are supplied, `delivery_id` wins

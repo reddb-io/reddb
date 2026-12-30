@@ -27,11 +27,11 @@ uint8_t b(unsigned value) {
 
 std::string read_fixture_manifest() {
     const std::array<const char*, 5> paths = {
-        "testdata/conformance/redwire/params/manifest.json",
-        "../../testdata/conformance/redwire/params/manifest.json",
-        "../../../testdata/conformance/redwire/params/manifest.json",
-        "../../../../testdata/conformance/redwire/params/manifest.json",
-        "../../../../../testdata/conformance/redwire/params/manifest.json",
+        "tests/fixtures/conformance/redwire/params/manifest.json",
+        "../../tests/fixtures/conformance/redwire/params/manifest.json",
+        "../../../tests/fixtures/conformance/redwire/params/manifest.json",
+        "../../../../tests/fixtures/conformance/redwire/params/manifest.json",
+        "../../../../../tests/fixtures/conformance/redwire/params/manifest.json",
     };
 
     for (const char* path : paths) {

@@ -11,7 +11,7 @@ import {
 } from '../src/redwire.js'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PARAM_FIXTURES = JSON.parse(readFileSync(
-  resolve(HERE, '../../../testdata/conformance/redwire/params/manifest.json'),
+  resolve(HERE, '../../../tests/fixtures/conformance/redwire/params/manifest.json'),
   'utf8',
 ))
 let passed = 0

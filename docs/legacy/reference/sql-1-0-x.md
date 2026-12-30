@@ -4,7 +4,7 @@ This page is the compact reference for the SQL/RQL surface shipped in the
 1.0.x and 1.1.x-compatible line. It lists accepted syntax, a minimal example,
 and the current support status. Prefer parameterized `$N` values for user input.
 
-Generated blocks are checked by `scripts/check-sql-reference.py`.
+Generated blocks are checked by `scripts/docs/check-sql-reference.py`.
 
 ## Generated Parser Surface
 

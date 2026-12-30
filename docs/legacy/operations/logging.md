@@ -7,8 +7,8 @@ production. Pairs with:
 - [`docs/deployment/replication.md`](../deployment/replication.md) — how to set up a replica.
 - [`docs/operations/blob-cache-dashboards.md`](blob-cache-dashboards.md) — Grafana dashboard reference.
 - [`docs/operations/blob-cache-backup-restore.md`](blob-cache-backup-restore.md) — backup and restore procedures.
-- [`.red/adr/0006-tiered-blob-cache.md`](../../../.red/adr/0006-tiered-blob-cache.md) — tiered cache design rationale.
-- [`.red/adr/0008-topology-advertisement-security.md`](../../../.red/adr/0008-topology-advertisement-security.md) — auth and identity security model.
+- [Blob Cache](../engine/cache.md#blob-cache) — cache storage layers.
+- [Security overview](../security/overview.md) — authentication and identity.
 
 ---
 
@@ -76,7 +76,7 @@ Each audit line contains:
 `prev_hash` is the SHA-256 of the line before, so a changed or missing line shows.
 
 Adversarial bytes (CRLF, NUL, `"`, `\`) in caller-controlled fields are
-JSON-escaped at the serialization boundary (ADR 0010). A log-injection attack
+JSON-escaped at the serialization boundary. A log-injection attack
 cannot splice a fake audit line.
 
 ### 2.2 Slow-query log
@@ -323,13 +323,9 @@ regardless of the level setting.
   rate and p99 duration as panel metrics derived from the slow-query lines. The `RED_SLOW_QUERY_SAMPLE_PCT` variable affects those panel values —
   lower sampling rates reduce dashboard fidelity.
 - **Security model** — `OperatorEvent::AuthBypass` and
-  `OperatorEvent::AdminCapabilityGranted` are the audit hooks for the
-  threat model described in
-  [ADR 0008](../../../.red/adr/0008-topology-advertisement-security.md). Any auth
-  invariant violation surfaces here before it surfaces anywhere else.
-- **Cache ADR** — [ADR 0006](../../../.red/adr/0006-tiered-blob-cache.md) documents why
-  the blob cache is derived state: it is not included in backups by default,
-  and operator-grade cache events (e.g. namespace corruption) map to
-  `SchemaCorruption` in the audit log.
+  `OperatorEvent::AdminCapabilityGranted` record authentication bypasses and
+  grants of administrative capabilities.
+- **Cache** — The blob cache is derived state, so backups omit it by default.
+  Operator events such as namespace corruption map to `SchemaCorruption` in the audit log.
 - **Replication** — [Replication](../deployment/replication.md) explains how to set up a
   replica and when it copies the whole database again.

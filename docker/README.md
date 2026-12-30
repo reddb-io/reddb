@@ -40,8 +40,8 @@ cp red_client-linux-x86_64-static docker-bin/amd64/red_client
 docker build -f docker/Dockerfile.release -t reddb:gnu .
 docker build -f docker/Dockerfile.musl -t reddb:musl .
 docker build -f docker/Dockerfile.client.release -t reddb:client .
-python3 scripts/test-container-data-path.py reddb:gnu
-python3 scripts/test-container-data-path.py reddb:musl
+python3 tests/system/test-container-data-path.py reddb:gnu
+python3 tests/system/test-container-data-path.py reddb:musl
 ```
 
 Run the persistence tests as a non-root Linux user. Both servers use the same
@@ -54,8 +54,8 @@ on the same builder.
 ## Check published images
 
 ```sh
-python3 scripts/check_images.py
-python3 scripts/check_images.py ghcr.io/reddb-io/reddb:1.61.0 ghcr.io/reddb-io/reddb-client:1.61.0
+python3 scripts/ci/check_images.py
+python3 scripts/ci/check_images.py ghcr.io/reddb-io/reddb:1.61.0 ghcr.io/reddb-io/reddb-client:1.61.0
 ```
 
 Without arguments, the command checks both stable `latest` tags. The manual
@@ -75,7 +75,7 @@ yourself, name the platform each file must contain:
 ```sh
 docker buildx build --platform linux/amd64 --provenance=false \
   -f docker/Dockerfile.musl --output type=docker,dest=server.tar .
-python3 scripts/check_images.py linux/amd64=server.tar
+python3 scripts/ci/check_images.py linux/amd64=server.tar
 ```
 
 The release also measures the actual x86_64 static server artifact in `artifact-sizes.md`.

@@ -14,7 +14,7 @@ runs:
       shell: bash
       run: |
         if [[ -n "$IMAGE" ]]; then
-          python3 scripts/check_images.py "$IMAGE"
+          python3 scripts/ci/check_images.py "$IMAGE"
         else
-          python3 scripts/check_images.py
+          python3 scripts/ci/check_images.py
         fi

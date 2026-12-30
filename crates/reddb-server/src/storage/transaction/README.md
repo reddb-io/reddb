@@ -2,7 +2,7 @@
 
 This module preserves the native paths for transaction isolation types, snapshot
 allocation, and MVCC visibility, re-exported from `reddb-engine::transaction`.
-The canonical implementation is shared with WASM (ADR 0077); durable WAL
+The canonical implementation is shared with WASM. Durable WAL
 publication, recovery and storage-backed execution remain runtime responsibilities.
 This is not the retired transaction coordinator.
 
@@ -13,7 +13,7 @@ This is not the retired transaction coordinator.
   savepoint sub-xids, commit/abort bookkeeping.
 - `visibility.rs` — pure MVCC visibility predicate used by the runtime.
 - `coordinator.rs`, `lock.rs`, `savepoint.rs`, `log.rs` — retired
-  scaffolding, gated out of the normal build with notes pointing at ADR 0065.
+  scaffolding, gated out of the normal build.
 
 ## Invariants
 
@@ -45,7 +45,7 @@ reported from that path.
 Because the transaction protocol is optimistic, it has no transaction lock
 waits and no transaction deadlock detector. The dispatch-time intent-lock
 adapter under `runtime::locking` is separate runtime infrastructure for
-collection/DDL coordination, not the TM coordinator described by ADR 0065.
+collection/DDL coordination.
 
 ### 4. Savepoints are sub-xids
 
@@ -63,7 +63,7 @@ coordinator.
 
 ## Retired scaffolding
 
-ADR 0065 retires, but does not delete, the older coordinator stack:
+The older coordinator stack remains in the tree.
 
 - `coordinator.rs` — dormant `TransactionManager` / `MvccCoordinator`.
 - `lock.rs` — transaction lock manager with wait-for graph and deadlock
@@ -78,13 +78,12 @@ tests retire with them.
 
 - Importing or ungating `coordinator::TransactionManager` for production
   runtime work.
-- Reintroducing a transaction lock manager to implement isolation semantics
-  without reopening ADR 0065.
+- Reintroducing a transaction lock manager for the optimistic protocol.
 - Adding another xid allocator for live MVCC state. Use `SnapshotManager`.
 
 ## See also
 
-- ADR 0065: `.red/adr/0065-transaction-manager-v2-rewrite.md`
+- [Transaction guarantees](../../../../../docs/legacy/query/transactions.md)
 - Live runtime transaction control: `src/runtime/impl_core.rs`
 - Live snapshot context lifecycle: `src/runtime/mvcc_lifecycle.rs`
 - Visibility predicate: `src/storage/transaction/visibility.rs`

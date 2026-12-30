@@ -4,9 +4,8 @@ RedDB implements PostgreSQL-style transaction control with snapshot
 isolation. Every connection can open a transaction, nest savepoints,
 and roll back to any level without affecting other connections.
 
-The v1 table-row guarantee is the MVCC history-store contract from
-[ADR 0014](../../../.red/adr/0014-mvcc-history-store-and-transaction-recovery.md)
-and [PRD #432](https://github.com/reddb-io/reddb/issues/432): SQL
+The v1 table-row guarantee follows the MVCC history-store contract in
+[PRD #432](https://github.com/reddb-io/reddb/issues/432). SQL
 table rows use stable logical identity, versioned `UPDATE`, tombstone
 `DELETE`, first-committer-wins conflict checks, atomic `TxCommitBatch`
 recovery, and later removal of obsolete history.
@@ -79,10 +78,8 @@ while a transaction is executing. If the transaction aborts, those effects
 are discarded with the staged writes and must not be observable on any
 channel.
 
-This is an engine contract, not a best-effort behavior. It is required by
-[ADR 0071](../../../.red/adr/0071-explain-never-commits.md), where
-`EXPLAIN ANALYZE` for mutating statements executes inside a transaction
-that always aborts.
+For a mutating statement, `EXPLAIN ANALYZE` executes inside a transaction
+that always aborts. Its staged writes and events are discarded.
 
 ## Canonical reservation recipe
 
@@ -100,8 +97,8 @@ CREATE TABLE inventory_units (
   reservation_key TEXT
 );
 
--- A concurrent CLAIM must order candidates through a compatible index
--- (ADR 0063). The reservation below claims `ORDER BY unit_id`, so index it.
+-- A concurrent CLAIM needs a compatible index for its ordering.
+-- This reservation uses `ORDER BY unit_id`.
 CREATE INDEX idx_inventory_units_unit_id ON inventory_units (unit_id);
 
 CREATE TABLE reservation_idempotency (
@@ -351,7 +348,7 @@ finishes.
 
 ## See also
 
-- [ADR 0014 — MVCC history store and transaction crash recovery](../../../.red/adr/0014-mvcc-history-store-and-transaction-recovery.md)
+- [MVCC read resolver](../architecture/mvcc-read-resolver.md)
 - [PRD #432 — MVCC history store and transaction crash recovery](https://github.com/reddb-io/reddb/issues/432)
 - [Row Level Security](../security/rls.md)
 - [Multi-Tenancy](../security/multi-tenancy.md)

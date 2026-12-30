@@ -11,8 +11,8 @@ class RoutingTest {
     private val json = ObjectMapper()
     private fun fixtures(): Path {
         var root = Path.of("").toAbsolutePath()
-        while (!Files.exists(root.resolve("testdata/conformance/topology/manifest.json"))) root = root.parent
-        return root.resolve("testdata/conformance/topology")
+        while (!Files.exists(root.resolve("tests/fixtures/conformance/topology/manifest.json"))) root = root.parent
+        return root.resolve("tests/fixtures/conformance/topology")
     }
     @Test fun sharedFixtures() {
         for (case in json.readTree(fixtures().resolve("manifest.json").toFile()).path("cases")) {

@@ -677,21 +677,13 @@ mod tests {
             }
             return;
         }
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join(".red/tmp/admin-intent-log-tests");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!(
-            "reddb-intent-mp-{}-{}.log",
-            std::process::id(),
-            crate::utils::now_unix_nanos()
-        ));
+        let path = tmp_path("mp");
         let log = AdminIntentLog::open(&path).unwrap();
         let exe = std::env::current_exe().unwrap();
         let spawn_child = || {
             std::process::Command::new(&exe)
                 .arg("multi_process_posix_atomicity")
-                .env(LOG_PATH_ENV, &path)
+                .env(LOG_PATH_ENV, path.as_os_str())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -720,7 +712,6 @@ mod tests {
             line_count += 1;
         }
         assert!(line_count >= 120);
-        let _ = std::fs::remove_file(&path);
     }
     fn wait_child_with_deadline(
         child: &mut std::process::Child,

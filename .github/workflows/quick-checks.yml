@@ -49,15 +49,15 @@ jobs:
           VERSION_PR: ${{ github.head_ref == 'changeset-release/main' && github.event.pull_request.head.repo.full_name == github.repository }}
         run: python .github/scripts/pr_rules.py HEAD^ HEAD
       - name: Check that the changesets can be read
-        run: node scripts/check-changeset-workspace.mjs
+        run: node scripts/release/check-changeset-workspace.mjs
       - name: Check the release and pull request rules
         run: |
-          python -B -m unittest discover -s .github/scripts -p test_pr_rules.py
-          node --test scripts/ci-contract.test.mjs
-          python -B scripts/test-changesets-tag-release.py
-          python -B scripts/test-release-next-version.py
+          python -B -m unittest discover -s tests/tooling -p test_pr_rules.py
+          node --test tests/contracts/ci-contract.test.mjs
+          python -B tests/tooling/test-changesets-tag-release.py
+          python -B tests/tooling/test-release-next-version.py
       - name: Reject vulnerable browser build dependencies
-        run: node --test scripts/vite-security.test.mjs
+        run: node --test tests/contracts/vite-security.test.mjs
       - name: Test shared Rust primitives without workspace dependencies
         if: steps.rules.outputs.primitives != 'false'
         working-directory: crates/reddb-types/src
@@ -71,71 +71,71 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
         run: |
-          python scripts/primitive_compat/fuzz_json.py --seed "$GITHUB_RUN_ID"
+          python tests/primitive_compat/fuzz_json.py --seed "$GITHUB_RUN_ID"
           PRIMITIVE_FUZZ_SEED="$GITHUB_RUN_ID" cargo test --release --locked \
-            --manifest-path scripts/primitive_compat/Cargo.toml --test compat differential_mutations
+            --manifest-path tests/primitive_compat/Cargo.toml --test compat differential_mutations
       - name: Check RedDB JSON v1 using the JavaScript and Python RedWire drivers
         if: steps.rules.outputs.primitives != 'false'
         env:
           RUSTUP_TOOLCHAIN: stable
         run: |
           python -m pip install --disable-pip-version-check "httpx[http2]==0.28.1"
-          python -B scripts/primitive_compat/driver_json.py
+          python -B tests/primitive_compat/driver_json.py
       - name: Compare shared primitives and enforce coverage per source file
         if: steps.rules.outputs.primitives != 'false'
         run: |
-          if ! git diff --quiet HEAD^ HEAD -- scripts/primitive_compat .github/workflows/quick-checks.yml \
+          if ! git diff --quiet HEAD^ HEAD -- tests/primitive_compat .github/workflows/quick-checks.yml \
             crates/reddb-types/src/{encoding,encoding.rs,json.rs,numeric.rs,serde_json.rs,text.rs,utils/json.rs}; then
-            cargo +stable test --release --locked --manifest-path scripts/primitive_compat/Cargo.toml
+            cargo +stable test --release --locked --manifest-path tests/primitive_compat/Cargo.toml
             rustup toolchain install 1.95.0 --profile minimal --component llvm-tools-preview
-            python -B scripts/primitive_compat/test_coverage.py
-            rustup run 1.95.0 python scripts/primitive_compat/check_coverage.py
-            RUSTUP_TOOLCHAIN=stable python -B scripts/primitive_compat/mutations.py
+            python -B tests/primitive_compat/test_coverage.py
+            rustup run 1.95.0 python tests/primitive_compat/check_coverage.py
+            RUSTUP_TOOLCHAIN=stable python -B tests/primitive_compat/mutations.py
           fi
       - name: Check Docker packaging and manifest handling offline
         run: |
-          node --test --test-name-pattern 'Docker|container release|release images keep' scripts/release_tooling_contract.test.mjs
-          python -m unittest discover -s scripts -p test_check_images.py
+          node --test --test-name-pattern 'Docker|container release|release images keep' tests/contracts/release_tooling_contract.test.mjs
+          python -m unittest discover -s tests/tooling -p test_check_images.py
       - name: Verify native release promotion offline
-        run: python -B -m unittest discover -s scripts -p test_release_artifacts.py -v
+        run: python -B -m unittest discover -s tests/tooling -p test_release_artifacts.py -v
       - name: Check install commands, documentation assets and bookmarks
         if: steps.rules.outputs.readme == 'true' || steps.rules.outputs.docs == 'true'
-        run: node --test scripts/docs-site.test.mjs
+        run: node --test tests/contracts/docs-site.test.mjs
       - name: Verify published documentation against the contract matrix
         if: steps.rules.outputs.docs == 'true'
         run: |
-          node scripts/gen-docs-from-matrix.mjs --check
-          node --test scripts/docs_matrix_contract.test.mjs scripts/docs-analytics-boundaries.test.mjs
+          node scripts/docs/gen-docs-from-matrix.mjs --check
+          node --test tests/contracts/docs_matrix_contract.test.mjs tests/contracts/docs-analytics-boundaries.test.mjs
       - name: Check that the docs name every type and function
-        run: node --test scripts/docs-coverage.test.mjs
+        run: node --test tests/contracts/docs-coverage.test.mjs
       - name: Verify npm platform executable packaging
-        run: node --test scripts/npm-platform-packages.test.mjs
+        run: node --test tests/contracts/npm-platform-packages.test.mjs
       - name: Check PostgreSQL field fixtures against the RedWire JS encoder
         run: node --test tests/pgwire_clients/params.test.mjs
       - name: Check engine, Browser and driver versions
-        run: bash scripts/check-versions.sh
+        run: bash scripts/release/check-versions.sh
       - name: Validate workflows, manifests and cost policy
         run: |
           python -m pip install --disable-pip-version-check PyYAML==6.0.3
           python .github/scripts/quick-check.py
-          python -m unittest discover -s .github/scripts -p test_runner_policy.py -v
-          python -m unittest discover -s .github/scripts -p test_test_suite_report.py -v
-      - name: Check that a workflow compiles every test behind a feature
-        run: python -B scripts/check_feature_tests.py
+          python -m unittest discover -s tests/tooling -p test_runner_policy.py -v
+          python -m unittest discover -s tests/tooling -p test_test_suite_report.py -v
+      - name: Check root test registration and feature coverage
+        run: python -B scripts/ci/check_feature_tests.py
       - name: Dead-code ratchet
         run: |
-          python -m unittest discover -s .github/scripts -p test_dead_code_ratchet.py -v
+          python -m unittest discover -s tests/tooling -p test_dead_code_ratchet.py -v
           python .github/scripts/dead-code-ratchet.py
       - name: Check that no-auth demos publish only loopback ports
-        run: python -B -m unittest discover -s scripts -p test_no_auth_ports.py -v
+        run: python -B -m unittest discover -s tests/tooling -p test_no_auth_ports.py -v
       - name: Verify performance gate contract
-        run: python -m unittest discover -s scripts -p test_perf_gate.py -v
+        run: python -m unittest discover -s tests/tooling -p test_perf_gate.py -v
       - name: Check benchmark comparisons and pod cleanup offline
         run: python -B -m unittest discover -s bench/lab -p test_lab.py -v
       - name: Verify normalized line counting on fixture trees
         run: |
           python -m pip install --disable-pip-version-check tree-sitter==0.26.1 tree-sitter-rust==0.24.2
-          python -m unittest discover -s scripts -p test_production_rust.py -v
+          python -m unittest discover -s tests/tooling -p test_production_rust.py -v
 
   compile-tests:
     # Tests that do not compile never run, and the quick checks cannot see it.
@@ -205,7 +205,7 @@ jobs:
           version: '28.3'
       - name: Check the server and the client from their packages for crates.io
         if: matrix.os == 'ubuntu-24.04-arm'
-        run: bash scripts/check-crate-packages.sh
+        run: bash scripts/ci/check-crate-packages.sh
       - name: Check the server and the client
         if: matrix.os == 'windows-2025'
         run: |

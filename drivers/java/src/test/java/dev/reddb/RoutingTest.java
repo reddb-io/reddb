@@ -10,8 +10,8 @@ class RoutingTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static Path fixtures() {
         Path root = Path.of("").toAbsolutePath();
-        while (!Files.exists(root.resolve("testdata/conformance/topology/manifest.json"))) root = root.getParent();
-        return root.resolve("testdata/conformance/topology");
+        while (!Files.exists(root.resolve("tests/fixtures/conformance/topology/manifest.json"))) root = root.getParent();
+        return root.resolve("tests/fixtures/conformance/topology");
     }
     @Test void sharedFixtures() throws Exception {
         for (JsonNode fixture : JSON.readTree(fixtures().resolve("manifest.json").toFile()).path("cases")) {

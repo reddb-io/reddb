@@ -19,9 +19,9 @@ runs:
       run: |
         if [[ -n "$VERSION" ]]; then
           node -e "const fs=require('node:fs');const p=require('./package.json');p.version=process.env.VERSION;fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
+          node scripts/release/sync-version.js
         fi
-        bash scripts/check-versions.sh
+        bash scripts/release/check-versions.sh
         echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
     - name: Exercise bounded SQL, flash capacity and recovery on the host
       shell: bash

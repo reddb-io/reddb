@@ -32,7 +32,7 @@ are null, not zero. Main-file size after checkpoint was 141,115,392 bytes in
 both OFF cases versus 17,154,048–17,678,336 bytes ON. This demonstrates history
 reclamation in this fixture, not shrinking an existing large file.
 
-Reproduce each series with `scripts/qualify-maintenance-cost.py`; the JSON
+Reproduce each series with `scripts/bench/qualify-maintenance-cost.py`; the JSON
 contains its numeric arguments. The checkpoint and recovery stages are outside
 the timed load interval. No explicit VACUUM or GC drain is used. Credentials,
 payloads, certificates, raw logs and absolute local paths are excluded here.

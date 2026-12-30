@@ -1,9 +1,9 @@
 // tests/lint-fixtures/violations.rs.fixture
 //
-// One violation per category for `scripts/lint-no-untyped-serialization.sh`.
+// One violation per category for `scripts/ci/lint-no-untyped-serialization.sh`.
 // This file is NOT compiled — `.rs.fixture` keeps it outside the cargo
 // workspace target tree. The lint script is exercised against this file
-// in CI (`bash scripts/lint-no-untyped-serialization.sh
+// in CI (`bash scripts/ci/lint-no-untyped-serialization.sh
 // tests/lint-fixtures/violations.rs.fixture` should exit 1 and name
 // every category).
 //

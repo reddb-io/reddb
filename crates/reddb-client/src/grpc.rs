@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn grpc_params_match_shared_fixtures() {
         let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../testdata/conformance/redwire/params/manifest.json"
+            "../../../tests/fixtures/conformance/redwire/params/manifest.json"
         ))
         .expect("");
         for fixture in manifest["values"].as_array().expect("") {

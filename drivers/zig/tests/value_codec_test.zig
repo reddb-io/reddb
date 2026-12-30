@@ -26,9 +26,9 @@ fn makeVector128() [128]f32 {
 
 fn readFixtureManifest(allocator: std.mem.Allocator) ![]u8 {
     const candidates = [_][]const u8{
-        "../../testdata/conformance/redwire/params/manifest.json",
-        "testdata/conformance/redwire/params/manifest.json",
-        "../../../testdata/conformance/redwire/params/manifest.json",
+        "../../tests/fixtures/conformance/redwire/params/manifest.json",
+        "tests/fixtures/conformance/redwire/params/manifest.json",
+        "../../../tests/fixtures/conformance/redwire/params/manifest.json",
     };
 
     for (candidates) |path| {

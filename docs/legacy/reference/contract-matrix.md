@@ -30,7 +30,7 @@ Companion docs:
 | `KV PUT 'key' = 'val'` and `PUT CONFIG ns key = val` | [docs/data-models/key-value.md](../data-models/key-value.md) | Proven — `tests/e2e_kv_namespaced_keys.rs`, `tests/e2e_config_crud.rs` |
 | `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '1d' [TTL '7d']` | [docs/data-models/hypertables.md](../data-models/hypertables.md) | Proven — `tests/e2e_create_hypertable.rs`, `tests/e2e_hypertable_retention.rs`, `tests/e2e_hypertable_prune.rs` |
 | Hypertable sample fields | [Hypertables](../data-models/hypertables.md#sample-fields) | Set `TIME_COLUMN` at creation and supply fields on insert. |
-| `UPDATE` / `DELETE` row-target conformance pack | [docs/query/update.md](../query/update.md), [docs/query/delete.md](../query/delete.md) | Proven — `tests/e2e_update_conformance_pack.rs`, `tests/e2e_explicit_update_targets.rs` |
+| `UPDATE` / `DELETE` row-target conformance pack | [docs/query/update.md](../query/update.md), [docs/query/delete.md](../query/delete.md) | Proven — `tests/grouped/dml_updates/e2e_update_conformance_pack.rs`, `tests/e2e_explicit_update_targets.rs` |
 | `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` | [docs/query/transactions.md](../query/transactions.md) | Proven — `tests/e2e_savepoints.rs`, `tests/e2e_savepoint_update_reversal.rs` |
 | MVCC isolation (first-committer-wins on conflicting writes) | [docs/architecture/mvcc-read-resolver.md](../architecture/mvcc-read-resolver.md) | Proven — `tests/e2e_isolation_levels.rs`, `tests/e2e_mvcc_first_committer_wins.rs` |
 | `EXPLAIN` plan output | [docs/query/select.md](../query/select.md) | Proven — `tests/e2e_explain.rs` |
@@ -76,7 +76,7 @@ shipped via [#463](https://github.com/reddb-io/reddb/issues/463) and follow-up R
 | JS / JS-client `documents` / `kv` / `queue` namespaces, `RedDBError` codes | js, js-client | Proven — `drivers/js/test/`, `drivers/js-client/test/` (see driver READMEs) |
 | Python sync + asyncio helpers | python, python-asyncio | Proven — pyo3 binding + `drivers/python-asyncio/README.md` (SEARCH SIMILAR example aligned with parser in #465 iter 3) |
 | C++ / Kotlin / Zig helpers | cpp, kotlin, zig | Proven — landed fresh in [#463](https://github.com/reddb-io/reddb/issues/463) iter 3; READMEs under `drivers/{cpp,kotlin,zig}/README.md` |
-| Parameterized query contract (`$1` / `params=`) across all drivers | all | Proven — ADR 0015, `crates/reddb-server/tests/parser_hardening.rs`, `crates/reddb-server/tests/sql_injection_audit.rs` |
+| Parameterized query contract (`$1` / `params=`) across all drivers | all | Proven — `crates/reddb-server/tests/parser_hardening.rs`, `crates/reddb-server/tests/sql_injection_audit.rs` |
 | Scoped queue worker + opaque delivery settlement | all official SDKs | Implemented — `QUEUE EXTEND`, bounded wait, ACK/NACK ordering, and per-driver worker tests; v1.1 conformance promotion remains pending |
 | Queue lease-loss safety | all official SDKs | Implemented — renewal failure never emits ACK or NACK; runtime cancellation mechanics are documented in `docs/clients/application-clients.md` |
 
@@ -96,7 +96,7 @@ shipped via [#463](https://github.com/reddb-io/reddb/issues/463) and follow-up R
 |---|---|---|
 | `SEARCH SIMILAR $1 COLLECTION col LIMIT n` (vector ANN) | [docs/query/search-commands.md](../query/search-commands.md) | Proven — `crates/reddb-server/tests/vector_search_parser.rs`, `vector_search_snapshots.rs` |
 | `SEARCH CONTEXT` bucket coverage + tenant scoping | [docs/guides/ask-your-database.md](../guides/ask-your-database.md) | Proven — `tests/e2e_ask_search_conformance.rs`, `tests/e2e_ask_tenant_scoped.rs`, `crates/reddb-server/tests/ask_parser.rs`, `ask_snapshots.rs` |
-| ASK grounding + citations contract | [ADR 0013](../../../.red/adr/0013-ask-grounding-citations.md) | Proven — `tests/e2e_ask_search_conformance.rs`, closed via [#464](https://github.com/reddb-io/reddb/issues/464) |
+| ASK grounding + citations contract | [Grounding and citations](../guides/ask-your-database.md#grounding-and-citations) | Proven — `tests/e2e_ask_search_conformance.rs`, closed via [#464](https://github.com/reddb-io/reddb/issues/464) |
 | `SEARCH IVF` SQL form | n/a | Unsupported / planned — removed from `docs/query/search-commands.md` in #465 iter 2; runtime auto-picks IVF when present. |
 
 ## Data models — multi-model durability

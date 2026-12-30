@@ -11,7 +11,7 @@ was tested with RedDB 1.63.0 and Collector Contrib 0.167.0. From the repository
 root, run the following command with paths to the two executables.
 
 ```sh
-python3 scripts/reddb_otlp_metrics_smoke.py /path/to/red /path/to/otelcol-contrib
+python3 tests/system/reddb_otlp_metrics_smoke.py /path/to/red /path/to/otelcol-contrib
 ```
 
 The script starts both processes on temporary loopback ports. It creates a

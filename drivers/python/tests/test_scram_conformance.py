@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 FIXTURE = (
     Path(__file__).resolve().parents[3]
-    / "testdata"
+    / "tests"
+    / "fixtures"
     / "conformance"
     / "redwire"
     / "scram"

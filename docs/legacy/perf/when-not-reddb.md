@@ -1,9 +1,8 @@
 # When NOT to use RedDB (yet)
 
 > Historical gap inventory from May 2026. The implementation and linked issue
-> states below have not been revalidated as current by this page. Use
-> [ADR 0076](../../../.red/adr/0076-competitive-leadership-evidence-gate.md) for
-> current competitive targets and remeasure before making adoption claims.
+> states below have not been revalidated. Remeasure against current versions
+> before making adoption claims.
 
 Status: 2026-05-06 — gaps from the canonical `duel-official` lock
 (issue #154). Companion to [`wins.md`](wins.md).
@@ -34,7 +33,7 @@ not single-thread CPU.
 (`rdb-benchmark/benchmarks/history.jsonl`, mongo lock window).
 `BASELINE.md` aggregate: RedDB 241 ops/s vs Mongo 11,844 ops/s.
 
-**Closure issue.** [#157 — WAL lock-free append coordinator](../../../issues/done/157-wal-lock-free-segqueue.md)
+**Closure issue.** [#157 — WAL lock-free append coordinator](https://github.com/reddb-io/reddb/issues/157)
 (now shipped on `main`; re-bench expected to compress this gap
 toward 5–10× of Mongo, full closure tracked in
 [`docs/perf/roadmap.md`](roadmap.md) item 2).
@@ -57,7 +56,7 @@ B-tree per row.
 window). `BASELINE.md` aggregate: RedDB 1,303 ops/s vs PG 39,171
 ops/s, Mongo 5,803 ops/s.
 
-**Closure issue.** [#159 — BTree batch upsert by leaf](../../../issues/done/159-btree-batch-upsert-by-leaf.md)
+**Closure issue.** [#159 — BTree batch upsert by leaf](https://github.com/reddb-io/reddb/issues/159)
 (in flight). Groups updates by target leaf so each leaf is opened,
 mutated, and persisted exactly once per batch.
 
@@ -79,7 +78,7 @@ and pays for each rehydration.
 window). `BASELINE.md` aggregate: RedDB 9 ops/s vs PG 105 ops/s
 (Mongo n/a).
 
-**Closure issue.** [#161 — AggregateQueryPlanner](../../../issues/done/161-aggregate-query-planner.md)
+**Closure issue.** [#161 — AggregateQueryPlanner](https://github.com/reddb-io/reddb/issues/161)
 (in flight). Replaces the per-row HashMap rehydration with a
 columnar group-by over the underlying page representation.
 
@@ -104,10 +103,10 @@ PG 683 ops/s.
 
 **Closure issues.**
 
-- [#156 — UnifiedRecord schema-shared layout](../../../issues/done/156-unifiedrecord-schema-shared.md)
+- [#156 — UnifiedRecord schema-shared layout](https://github.com/reddb-io/reddb/issues/156)
   (in flight). Cuts the per-row `HashMap` allocation that dominates
   scan CPU.
-- [#160 — secondary-index write maintenance](../../../issues/done/160-incremental-index-maintainer.md)
+- [#160 — secondary-index write maintenance](https://github.com/reddb-io/reddb/issues/160)
   (implemented by the live `IndexStore` write paths). The unused standalone
   maintainer prototype was retired rather than kept as a second write path.
 

@@ -12,7 +12,7 @@
 using namespace reddb;
 static helpers::JsonValue fixture(const std::string& name) {
     auto root=std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
-    std::ifstream input(root / "testdata/conformance/topology" / name);
+    std::ifstream input(root / "tests/fixtures/conformance/topology" / name);
     std::stringstream contents; contents<<input.rdbuf();
     return helpers::parse_json_bounded(contents.str());
 }

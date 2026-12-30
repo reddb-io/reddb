@@ -1,12 +1,11 @@
 use crate::common::*;
 
 #[test]
-fn context_declares_file_and_protocol_authority_boundary() {
+fn monorepo_guide_declares_file_and_protocol_authority_boundary() {
     let root = repo_root();
-    let persistence = read(root.join(".red/context/persistence.md"));
+    let guide = read(root.join("docs/legacy/dev/monorepo-structure.md"));
     for required in [
         "File/protocol ownership boundary",
-        "ADR 0046",
         "`reddb-file` is the authority for file contracts",
         "names, paths, sidecars, manifests, superblocks, WAL artifacts, checkpoint artifacts, and recovery metadata",
         "`reddb-wire` is the authority for communication contracts",
@@ -14,8 +13,7 @@ fn context_declares_file_and_protocol_authority_boundary() {
         "`reddb-server` orchestrates runtime, SQL, auth, storage engine policy",
         "must not introduce new persistent file formats or protocol payload formats directly",
     ] {
-        assert!(
-            persistence.contains(required));
+        assert!(guide.contains(required));
     }
 }
 

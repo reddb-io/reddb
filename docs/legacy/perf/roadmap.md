@@ -1,13 +1,9 @@
 # RedDB Performance Roadmap — archived May 2026 program
 
-> **Current policy (2026-09-07):** [ADR 0076](../../../.red/adr/0076-competitive-leadership-evidence-gate.md)
-> supersedes the selective posture below. The active program covers foundations,
-> product experience and the full comparable multimodel matrix; see the
-> [competitive audit and implementation roadmap](../../../.red/researches/2026-09-07-reddb-surrealdb-competitive-audit.md).
-> All “shipped”, “in flight”, ratios and non-goals below describe the May snapshot,
-> not current issue state or current competitive results. Universal leadership is
-> now the target; no storage redesign has been preselected. The old runner alone
-> cannot certify actual Bun SDK or SurrealDB comparisons.
+> **Historical snapshot.** The status, ratios and non-goals below describe
+> the May 2026 program. The September 2026 program expanded its scope to
+> foundations, product experience and comparable multimodel workloads.
+> The original runner alone cannot establish Bun SDK or SurrealDB comparisons.
 
 Historical status: 2026-05-06 — canonical methodology is `make duel-official` per
 issue #154 (`BenchConfigSchema`, `OFFICIAL_PROFILE=standard`,
@@ -22,12 +18,11 @@ remains the dev variant; published numbers must come from
 > closure-issue links). This roadmap explains the engineering work
 > behind both pages.
 
-## Posture (ADR 0009)
+## Posture
 
-PRD #152 ships against the **scenario-specific** posture chosen in
-[ADR 0009](../../../.red/adr/0009-performance-gate-scope.md): RedDB defends the
+PRD #152 set **scenario-specific** targets. RedDB aimed to preserve the
 unified-engine wins (`typed_insert`, `disk_usage`, cross-model
-queries) and narrows — not necessarily inverts — the gap scenarios
+queries) and narrow the gaps in scenarios
 where storage-engine specialisation dominates (`concurrent`,
 `bulk_update`, `aggregate_group`, `update_random`). Universal-20%
 across the grid was rejected because the architectural commitments
@@ -148,7 +143,7 @@ listed here so the roadmap traces every PRD line item.
   lifts the two reproducible wins out of `BASELINE.md`;
   `docs/perf/when-not-reddb.md` is the honest counterpart with
   closure-issue links.
-- **#153 — ADR 0009 posture.** ✅ SHIPPED. Scenario-specific
+- **#153 — Performance targets.** ✅ SHIPPED. Scenario-specific
   posture recorded; see "Posture" section above.
 - **#162 — close #124 not-a-regression.** ✅ SHIPPED inline.
 
@@ -157,13 +152,12 @@ listed here so the roadmap traces every PRD line item.
 Server-advertised topology so clients learn the primary endpoint
 and the replica fleet from whichever node they hit first, instead
 of enumerating the cluster in their seed config. Throughput
-motivation is replica-aware read routing. Security model is
-recorded in [ADR 0008](../../../.red/adr/0008-topology-advertisement-security.md).
+motivation is replica-aware read routing. See [Topology discovery and replica routing](../clients/topology-routing.md).
 
 ### Slice DAG
 
 ```
-#165 ADR 0008 (security model)        ── ✅ SHIPPED
+#165 Topology security model          ── ✅ SHIPPED
         │
 #166 wire payload spec                 ── ✅ SHIPPED
    (canonical Topology in
@@ -187,7 +181,7 @@ recorded in [ADR 0008](../../../.red/adr/0008-topology-advertisement-security.md
 
 ### State
 
-- **#165 ADR 0008.** ✅ SHIPPED. Capability gate
+- **#165 Topology security model.** ✅ SHIPPED. Capability gate
   `cluster:topology:read`, default-on for authenticated principals,
   default-off for anonymous. Seed URI is a hint; advertised
   topology is authoritative on disagreement.
@@ -213,8 +207,7 @@ recorded in [ADR 0008](../../../.red/adr/0008-topology-advertisement-security.md
 
 - **Universal-20% architectural rework** — sharded log structure,
   columnar push-down planner, MVCC redesign. Each is a
-  multi-quarter PRD on its own; ADR 0009 records the explicit
-  decision not to schedule them under PRD #152.
+  multi-quarter PRD and outside the scope of PRD #152.
 
 ## Execution order
 
@@ -229,8 +222,7 @@ Remaining order is determined by gap rather than dependency:
 
 ## Non-goals
 
-- Hitting PG parity on every scenario (we're a different database;
-  ADR 0009 makes the posture explicit).
+- Hitting PostgreSQL parity on every scenario.
 - Maintaining durability guarantees weaker than PG's
   `synchronous_commit=off` — async mode is the floor.
 - Adding feature flags for each optimisation; land them

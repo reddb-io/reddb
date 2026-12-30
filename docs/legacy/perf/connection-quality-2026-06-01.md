@@ -5,25 +5,21 @@ engine): request latency distribution, sequential vs reused-connection
 throughput, the `HttpConnectionLimiter` / 503 behaviour under load, and — added
 for PRD slice #938 — **RedWire-over-WSS**, the browser transport (#935/#937),
 measured alongside HTTP and RedWire-over-TCP. This is the **before/after**
-record for the async-connection-model migration (ADR 0036, PRD #930): the
+record for the async-connection-model migration (PRD #930): the
 harness is the instrument, and the same table carries all three transports so
 the migration's effect is read in one place.
 
-> Numbering note: PRD #930 calls the connection-model ADR "0035". That number
-> was already taken by the leaderboard-rank ADR, so the connection-model record
-> is **[ADR 0036](../../../.red/adr/0036-unified-async-connection-model.md)**.
-
-Harness: [`scripts/connection-quality.mjs`](../../../scripts/connection-quality.mjs)
+Harness: [`scripts/bench/connection-quality.mjs`](../../../scripts/bench/connection-quality.mjs)
 (measurement logic covered by
-[`scripts/connection-quality.test.mjs`](../../../scripts/connection-quality.test.mjs)).
+[`tests/contracts/connection-quality.test.mjs`](../../../tests/contracts/connection-quality.test.mjs)).
 It drives HTTP over raw TCP sockets (`node:net`) so it is independent of any
 driver version, and drives RedWire-over-TCP and RedWire-over-WSS through the
 local js-client so both binary transports are measured by **identical** code —
-only the byte stream differs (ADR 0036: the RedWire frame protocol is decoupled
+only the byte stream differs (the RedWire frame protocol is decoupled
 from the transport).
 
 ```
-node scripts/connection-quality.mjs --http HOST:PORT \
+node scripts/bench/connection-quality.mjs --http HOST:PORT \
      [--wire HOST:PORT] [--ws wss://HOST:PORT/redwire] [--ws-insecure] \
      [--token T] [--requests N] [--concurrency C] [--field sql|query]
 ```
@@ -55,7 +51,7 @@ node scripts/connection-quality.mjs --http HOST:PORT \
 ## Before — `Connection: close`, thread-per-connection HTTP
 
 The shipped HTTP backend (prebuilt `red` 0.1.5) closes after each reply, so this
-is the **`Connection: close` baseline** — the model ADR 0036 removes. RedWire
+is the **`Connection: close` baseline**. RedWire
 rides a separate native listener and the browser has **no** direct binary path
 at all (a browser cannot open raw TCP).
 
@@ -87,16 +83,15 @@ millisecond, is the stable before/after signal.
 
 ## After — async axum/hyper edge + RedWire-over-WSS
 
-ADR 0036 replaces the thread-per-connection HTTP backend with a single async
+The migration replaces the thread-per-connection HTTP backend with a single async
 (axum/hyper) edge on the shared tokio runtime, and adds **RedWire-over-WSS** for
 the browser. To capture the *after*, run the **same** harness against an
 async-edge build whose TLS edge mounts the `/redwire` WebSocket route (i.e.
-`web.websocket_allowed_origins` is non-empty — the route is default-deny, ADR
-0036):
+`web.websocket_allowed_origins` is non-empty because the route denies access by default).
 
 ```
 # after the migration: keep-alive is free, and the browser speaks RedWire-over-WSS
-node scripts/connection-quality.mjs \
+node scripts/bench/connection-quality.mjs \
      --http  127.0.0.1:5000 \
      --wire  127.0.0.1:5050 \
      --ws    wss://127.0.0.1:55555/redwire --ws-insecure \
@@ -127,15 +122,15 @@ the table above is the *before* the migration starts from. The harness itself
 already produces the RedWire-over-WSS row when pointed at such an edge — the
 WSS measurement path (handshake + `stream_id` multiplex + query over a binary
 WebSocket) is exercised end-to-end against the native RedWire codec in
-`scripts/connection-quality.test.mjs`, so the instrument is verified
+`tests/contracts/connection-quality.test.mjs`, so the instrument is verified
 independently of having a TLS edge on hand.
 
-## Why this matters (ADR 0036)
+## Why this matters
 
 The connect-cost tax and the 256-connection cap measured in the *before* exist
 because the HTTP backend was thread-per-connection with `Connection: close`
 (one OS thread per in-flight request, capped at `(2*num_cpus).clamp(8,256)`).
-ADR 0036 unifies **every** transport on one async model: keep-alive becomes
+The migration unifies **every** transport on one async model: keep-alive becomes
 cheap, request admission stays bounded independently from synchronous engine
 execution, and — critically — the
 **100%-in-browser SPA** reaches the server over RedWire-over-WSS, the same
