@@ -230,6 +230,21 @@ for (const trial of ['true', 'false']) {
 """
         subprocess.run(['node', '-e', script], input=json.dumps(jobs), text=True, check=True)
 
+    def test_trial_checks_both_server_copies_around_stripping(self):
+        steps = RELEASE['jobs']['build']['steps']
+        names = [step.get('name') for step in steps]
+        before = names.index('Check trial server before stripping')
+        after = names.index('Check packaged trial server')
+        self.assertLess(names.index('Build'), before)
+        self.assertLess(before, names.index('Strip (Linux native)'))
+        self.assertLess(names.index('Package assets'), after)
+        self.assertLess(after, names.index('Smoke test'))
+        for step in (steps[before], steps[after]):
+            self.assertEqual(step['if'], "runner.environment == 'self-hosted' && needs.plan.outputs.native_trial == 'true'")
+            self.assertIn('cmp ', step['run'])
+            self.assertIn('readelf ', step['run'])
+            self.assertIn(' version', step['run'])
+
     def test_only_arm_static_trial_keeps_pgo_dependencies(self):
         job = RELEASE['jobs']['build-static']
         cache = next(s['with'] for s in job['steps'] if 'Swatinem/rust-cache@' in s.get('uses', ''))
