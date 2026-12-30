@@ -23,6 +23,15 @@ const EDGE_STREAM_USER: RouteGroupDefaults = RouteGroupDefaults {
     middlewares: STANDARD_MIDDLEWARE,
 };
 
+const EDGE_INTERNAL_USER: RouteGroupDefaults = RouteGroupDefaults {
+    family: "streams",
+    audience: RouteAudience::Internal,
+    auth: RouteAuth::UserRequired,
+    surfaces: PUBLIC_SURFACES,
+    stability: RouteStability::Stable,
+    middlewares: STANDARD_MIDDLEWARE,
+};
+
 const EDGE_PUBLIC_ROUTES: &[RouteEntry] = &[RouteEntry::new(
     "streams.edge.custody_key",
     RouteMethod::Get,
@@ -56,6 +65,12 @@ const EDGE_STREAM_ROUTES: &[RouteEntry] = &[
         edge_ingest_relay,
     ),
     RouteEntry::new(
+        "streams.edge.drain",
+        RouteMethod::Post,
+        "/v1/edge/streams/:device/:stream/drain",
+        edge_drain,
+    ),
+    RouteEntry::new(
         "streams.edge.samples.put",
         RouteMethod::Put,
         "/v1/edge/streams/:device/:stream/samples",
@@ -69,9 +84,25 @@ const EDGE_STREAM_ROUTES: &[RouteEntry] = &[
     ),
 ];
 
+const EDGE_INTERNAL_ROUTES: &[RouteEntry] = &[
+    RouteEntry::new(
+        "streams.edge.internal.replicate",
+        RouteMethod::Post,
+        "/v1/edge/internal/streams/:device/:stream/replicate",
+        edge_internal_replicate,
+    ),
+    RouteEntry::new(
+        "streams.edge.internal.status",
+        RouteMethod::Get,
+        "/v1/edge/internal/streams/:device/:stream/status",
+        edge_internal_status,
+    ),
+];
+
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(EDGE_PUBLIC, EDGE_PUBLIC_ROUTES);
     registry.routes(EDGE_STREAM_USER, EDGE_STREAM_ROUTES);
+    registry.routes(EDGE_INTERNAL_USER, EDGE_INTERNAL_ROUTES);
 }
 
 fn edge_custody_key(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -92,6 +123,18 @@ fn edge_ingest_batch(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Htt
 
 fn edge_ingest_relay(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.handle_edge_ingest_relay(req))
+}
+
+fn edge_drain(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_edge_drain(req))
+}
+
+fn edge_internal_replicate(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_edge_internal_replicate(req))
+}
+
+fn edge_internal_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_edge_internal_status(req))
 }
 
 fn edge_reject_cloud_mutation(
