@@ -769,6 +769,7 @@ impl RedDBServer {
             "ops.backup.status" => "backup-status",
             "ops.cluster.drain.status" => "cluster-drain-status",
             "ops.cluster.status" => "cluster-status",
+            "ops.cluster.voters" => "cluster-voters",
             "ops.ec.status" => "eventual-consistency",
             "ops.replication.status" => "replication-status",
             "ops.topology.graph" => "topology-graph",

@@ -193,6 +193,27 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         admin_cluster_remove,
     ),
     RouteEntry::with_aliases(
+        "admin.cluster.voters.add",
+        RouteMethod::Post,
+        "/cluster/voters/add",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/voters/add"),
+        admin_cluster_voters_add,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.voters.remove",
+        RouteMethod::Post,
+        "/cluster/voters/remove",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/voters/remove"),
+        admin_cluster_voters_remove,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.voters.replace",
+        RouteMethod::Post,
+        "/cluster/voters/replace",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/voters/replace"),
+        admin_cluster_voters_replace,
+    ),
+    RouteEntry::with_aliases(
         "admin.cluster.split",
         RouteMethod::Post,
         "/cluster/split",
@@ -462,6 +483,13 @@ const OPS_READ_ROUTES: &[RouteEntry] = &[
         "/cluster/drain/status",
         ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/drain/status"),
         ops_cluster_drain_status,
+    ),
+    RouteEntry::with_aliases(
+        "ops.cluster.voters",
+        RouteMethod::Get,
+        "/cluster/voters",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/voters"),
+        ops_cluster_voters,
     ),
     RouteEntry::with_aliases(
         "ops.deployment.profiles",
@@ -930,6 +958,165 @@ fn admin_cluster_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<
         ) => Some(json_error(409, msg)),
         Err(err) => Some(json_error(500, err.to_string())),
     }
+}
+
+fn parse_optional_voter_policy(
+    body: &serde_json::Value,
+) -> Option<crate::cluster::voter_reconfig::VoterReconfigPolicy> {
+    let require_odd = body
+        .get("require_odd_voters")
+        .and_then(serde_json::Value::as_bool);
+    let require_regional = body
+        .get("require_single_region_survival")
+        .and_then(serde_json::Value::as_bool);
+    if require_odd.is_none() && require_regional.is_none() {
+        return None;
+    }
+    Some(crate::cluster::voter_reconfig::VoterReconfigPolicy {
+        require_odd_voters: require_odd.unwrap_or(false),
+        require_single_region_survival: require_regional.unwrap_or(false),
+    })
+}
+
+fn voter_mutation_response(
+    coord: &crate::cluster::LiveClusterCoordinator,
+    result: crate::api::RedDBResult<crate::cluster::live_coordinator::VoterStatusReport>,
+) -> HttpResponse {
+    match result {
+        Ok(report) => {
+            let mut payload = coord.voter_status_json();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+                obj.insert(
+                    "warnings".to_string(),
+                    serde_json::Value::Array(
+                        report
+                            .warnings
+                            .iter()
+                            .map(|w| serde_json::Value::String(w.to_string()))
+                            .collect(),
+                    ),
+                );
+            }
+            json_response(
+                200,
+                crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+            )
+        }
+        Err(
+            crate::api::RedDBError::InvalidOperation(msg)
+            | crate::api::RedDBError::InvalidConfig(msg),
+        ) => json_error(409, msg),
+        Err(err) => json_error(500, err.to_string()),
+    }
+}
+
+fn admin_cluster_voters_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
+    };
+    let node_id = body
+        .get("node_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if node_id.is_empty() {
+        return Some(json_error(
+            400,
+            "cluster voters add requires a non-empty `node_id`",
+        ));
+    }
+    let result = match parse_optional_voter_policy(&body) {
+        Some(policy) => coord.add_voter_with_policy_blocking(node_id, policy),
+        None => coord.add_voter_blocking(node_id),
+    };
+    Some(voter_mutation_response(&coord, result))
+}
+
+fn admin_cluster_voters_remove(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
+    };
+    let node_id = body
+        .get("node_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if node_id.is_empty() {
+        return Some(json_error(
+            400,
+            "cluster voters remove requires a non-empty `node_id`",
+        ));
+    }
+    let result = match parse_optional_voter_policy(&body) {
+        Some(policy) => coord.remove_voter_with_policy_blocking(node_id, policy),
+        None => coord.remove_voter_blocking(node_id),
+    };
+    Some(voter_mutation_response(&coord, result))
+}
+
+fn admin_cluster_voters_replace(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
+    };
+    let Some(raw_voters) = body
+        .get("new_voter_ids")
+        .or_else(|| body.get("voters"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Some(json_error(
+            400,
+            "cluster voters replace requires a `new_voter_ids` JSON array of node IDs",
+        ));
+    };
+    let mut new_voter_ids = std::collections::BTreeSet::new();
+    for item in raw_voters {
+        let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Some(json_error(
+                400,
+                "cluster voters replace `new_voter_ids` entries must be non-empty strings",
+            ));
+        };
+        new_voter_ids.insert(id.to_owned());
+    }
+    if new_voter_ids.is_empty() {
+        return Some(json_error(
+            400,
+            "cluster voters replace requires at least one voter ID",
+        ));
+    }
+    let result = match parse_optional_voter_policy(&body) {
+        Some(policy) => coord.replace_voters_joint_with_policy_blocking(new_voter_ids, policy),
+        None => coord.replace_voters_joint_blocking(new_voter_ids),
+    };
+    Some(voter_mutation_response(&coord, result))
 }
 
 fn admin_cluster_split(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -1575,6 +1762,23 @@ fn ops_cluster_drain_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Opt
         "draining_peers": draining,
         "statuses": statuses,
     });
+    Some(json_response(
+        200,
+        crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+    ))
+}
+
+fn ops_cluster_voters(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let mut payload = coord.voter_status_json();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+    }
     Some(json_response(
         200,
         crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),

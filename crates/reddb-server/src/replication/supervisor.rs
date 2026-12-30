@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
+use reddb_file::control_store::DurableControlPlaneLogState;
 use reddb_file::{
     DurableControlPlaneEntry, DurableControlPlaneKind, FileControlPlaneLog, FileTermStore,
     FileWatermarkStore,
@@ -24,11 +25,16 @@ use reddb_grpc_proto::supervisor::{
     SupervisorSwitchoverReply, SupervisorSwitchoverRequest, SupervisorVoteReply,
     SupervisorVoteRequest,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tonic::transport::Endpoint;
 use tonic::Request;
 
+use crate::cluster::voter_reconfig::{
+    VoterConfig, VoterMember, VoterReconfigError, VoterReconfigMachine, VoterReconfigPhase,
+    VoterReconfigPolicy, VoterReconfigTransition,
+};
 use crate::cluster::{ClusterVoterIdentity, NodeIdentity, SystemRangeOwnerProof};
 use crate::replication::election::{
     quorum_threshold, randomized_election_timeout, ElectionCoordinator, ElectionOutcome,
@@ -46,6 +52,50 @@ use crate::runtime::RedDBRuntime;
 
 const MAX_RECEIVED_SIGNALS: usize = 512;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 1_000;
+
+/// Durable control-plane payload serialized into
+/// [`DurableControlPlaneKind::MembershipChange`] entries in
+/// [`FileControlPlaneLog`] (ADR 0052 / ADR 0089 Step 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoterReconfigLogEntry {
+    pub config: VoterConfig,
+    pub phase: VoterReconfigPhase,
+    pub policy: VoterReconfigPolicy,
+    pub peer_addrs: BTreeMap<String, String>,
+}
+
+/// Point-in-time snapshot of a supervisor's live voter reconfiguration state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoterReconfigSnapshot {
+    pub active_config: VoterConfig,
+    pub phase: VoterReconfigPhase,
+    pub config_index: u64,
+    pub committed_index: u64,
+    pub policy: VoterReconfigPolicy,
+    pub pending_learners: BTreeMap<String, VoterMember>,
+    pub peer_addrs: BTreeMap<String, String>,
+}
+
+/// Format a [`VoterReconfigError`] prefixed with its exact variant name so
+/// control-plane RPC replies and HTTP error mappers preserve structured
+/// rejection reasons without proto changes.
+pub fn format_voter_reconfig_error(err: &VoterReconfigError) -> String {
+    let tag = match err {
+        VoterReconfigError::ConcurrentReconfigInFlight { .. } => "ConcurrentReconfigInFlight",
+        VoterReconfigError::LearnerNotCaughtUp { .. } => "LearnerNotCaughtUp",
+        VoterReconfigError::ZeroVoters => "ZeroVoters",
+        VoterReconfigError::WitnessOnlyCluster => "WitnessOnlyCluster",
+        VoterReconfigError::EvenVoterCount { .. } => "EvenVoterCount",
+        VoterReconfigError::LeaderNotInNewConfig { .. } => "LeaderNotInNewConfig",
+        VoterReconfigError::CannotSurviveSingleRegionLoss { .. } => "CannotSurviveSingleRegionLoss",
+        VoterReconfigError::InvalidMember { .. } => "InvalidMember",
+        VoterReconfigError::MissingRegion { .. } => "MissingRegion",
+        VoterReconfigError::InsufficientQuorum => "InsufficientQuorum",
+        VoterReconfigError::CandidateNotElectable { .. } => "CandidateNotElectable",
+        VoterReconfigError::InvalidTransition { .. } => "InvalidTransition",
+    };
+    format!("{tag}: {err}")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisorPeer {
@@ -347,6 +397,10 @@ struct SupervisorTracker {
     peer_heartbeat_seq: HashMap<String, u64>,
     peer_range_watermarks: HashMap<(String, String, u64), (u64, u64, u64, bool)>,
     peer_watermark_requested_at: HashMap<String, Instant>,
+    /// Monotonic dispatch timestamp of the newest heartbeat outcome applied
+    /// for each peer so late timeouts from pre-restart heartbeats cannot wipe
+    /// fresher `peer_control_match_index` state.
+    peer_control_outcome_requested_at: HashMap<String, Instant>,
     peer_control_match_index: HashMap<String, (u64, u64)>,
     peer_delta_rejects: HashMap<String, (u64, u8)>,
     peer_requires_full_control_log: HashMap<String, u64>,
@@ -367,6 +421,7 @@ struct PeerHeartbeatPlan {
 impl SupervisorTracker {
     fn clear_leader_control_sync(&mut self) {
         self.peer_control_match_index.clear();
+        self.peer_control_outcome_requested_at.clear();
         self.peer_delta_rejects.clear();
         self.peer_requires_full_control_log.clear();
     }
@@ -382,6 +437,39 @@ impl SupervisorTracker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_peer_control_outcome_at(
+        &mut self,
+        peer_id: &str,
+        requested_at: Instant,
+        term: u64,
+        sent_is_delta: bool,
+        sent_matched_base: u64,
+        sent_last_index: u64,
+        reply: Option<&SupervisorHeartbeatReply>,
+        enforce_peer_id: bool,
+    ) {
+        if self
+            .peer_control_outcome_requested_at
+            .get(peer_id)
+            .is_some_and(|t| *t > requested_at)
+        {
+            return;
+        }
+        self.peer_control_outcome_requested_at
+            .insert(peer_id.to_owned(), requested_at);
+        self.record_peer_control_outcome(
+            peer_id,
+            term,
+            sent_is_delta,
+            sent_matched_base,
+            sent_last_index,
+            reply,
+            enforce_peer_id,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_peer_control_outcome(
         &mut self,
         peer_id: &str,
@@ -484,6 +572,29 @@ pub struct SupervisorNode {
     dynamic_peers: Mutex<Vec<SupervisorPeer>>,
     removed_peers: Mutex<HashSet<String>>,
     cached_cp_commit_index: AtomicU64,
+    /// Active Raft §6 control-plane voter reconfiguration state machine
+    /// hydrated from `DurableControlPlaneKind::MembershipChange` log entries.
+    voter_machine: Mutex<Option<VoterReconfigMachine>>,
+    /// Last committed [`VoterConfig`] used to authorize final commit heartbeats
+    /// from a leader stepping down out of `C_new` (Raft §6).
+    voter_last_committed: Mutex<Option<VoterConfig>>,
+    /// Active [`VoterReconfigPolicy`] mirrored alongside `voter_machine`.
+    voter_policy: Mutex<VoterReconfigPolicy>,
+    /// Reachable gRPC addresses for voters tracked in `voter_machine`.
+    voter_peer_addrs: Mutex<BTreeMap<String, String>>,
+    /// Term of the most recent `MembershipChange` log entry.
+    voter_entry_term: AtomicU64,
+    /// Set on leader election or cold boot recovery when `JointCommitted`
+    /// requires automatic `C_old,new -> C_new` finalization.
+    auto_finalize_joint_pending: AtomicBool,
+    /// Serializes concurrent control-plane voter reconfigurations on leader.
+    voter_reconfig_lock: tokio::sync::Mutex<()>,
+    /// Captured runtime handle from `start_background_loop` so a non-voting
+    /// data node promoted to voter online dynamically starts its loop.
+    runtime_handle: OnceLock<tokio::runtime::Handle>,
+    /// Weak self-handle enabling `&self` log-sync paths to spawn the background
+    /// supervisor loop on dynamic promotion.
+    self_weak: OnceLock<Weak<Self>>,
     outbound_auth: ReplicaRequestAuth,
     shutdown: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -617,7 +728,7 @@ impl SupervisorNode {
         }
         let outbound_auth = ReplicaRequestAuth::from_env().unwrap_or_default();
 
-        Arc::new(Self {
+        let node = Arc::new(Self {
             config,
             inventory_id,
             managed_ballot: Mutex::new(None),
@@ -643,6 +754,7 @@ impl SupervisorNode {
                 peer_heartbeat_seq: HashMap::new(),
                 peer_range_watermarks: HashMap::new(),
                 peer_watermark_requested_at: HashMap::new(),
+                peer_control_outcome_requested_at: HashMap::new(),
                 peer_control_match_index: HashMap::new(),
                 peer_delta_rejects: HashMap::new(),
                 peer_requires_full_control_log: HashMap::new(),
@@ -657,11 +769,23 @@ impl SupervisorNode {
             dynamic_peers: Mutex::new(Vec::new()),
             removed_peers: Mutex::new(HashSet::new()),
             cached_cp_commit_index: AtomicU64::new(initial_cp_commit_index),
+            voter_machine: Mutex::new(None),
+            voter_last_committed: Mutex::new(None),
+            voter_policy: Mutex::new(VoterReconfigPolicy::default()),
+            voter_peer_addrs: Mutex::new(BTreeMap::new()),
+            voter_entry_term: AtomicU64::new(0),
+            auto_finalize_joint_pending: AtomicBool::new(false),
+            voter_reconfig_lock: tokio::sync::Mutex::new(()),
+            runtime_handle: OnceLock::new(),
+            self_weak: OnceLock::new(),
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
             loop_handle: Mutex::new(None),
-        })
+        });
+        let _ = node.self_weak.set(Arc::downgrade(&node));
+        node.sync_voter_config_from_boot();
+        node
     }
 
     pub fn new_witness(state_dir: &Path, config: SupervisorConfig) -> Result<Arc<Self>, String> {
@@ -729,7 +853,7 @@ impl SupervisorNode {
         let initial_cp_commit_index = control_log.commit_index().unwrap_or(0);
         let outbound_auth = ReplicaRequestAuth::from_env().unwrap_or_default();
 
-        Ok(Arc::new(Self {
+        let node = Arc::new(Self {
             config,
             inventory_id: None,
             managed_ballot: Mutex::new(None),
@@ -753,6 +877,7 @@ impl SupervisorNode {
                 peer_heartbeat_seq: HashMap::new(),
                 peer_range_watermarks: HashMap::new(),
                 peer_watermark_requested_at: HashMap::new(),
+                peer_control_outcome_requested_at: HashMap::new(),
                 peer_control_match_index: HashMap::new(),
                 peer_delta_rejects: HashMap::new(),
                 peer_requires_full_control_log: HashMap::new(),
@@ -767,11 +892,23 @@ impl SupervisorNode {
             dynamic_peers: Mutex::new(Vec::new()),
             removed_peers: Mutex::new(HashSet::new()),
             cached_cp_commit_index: AtomicU64::new(initial_cp_commit_index),
+            voter_machine: Mutex::new(None),
+            voter_last_committed: Mutex::new(None),
+            voter_policy: Mutex::new(VoterReconfigPolicy::default()),
+            voter_peer_addrs: Mutex::new(BTreeMap::new()),
+            voter_entry_term: AtomicU64::new(0),
+            auto_finalize_joint_pending: AtomicBool::new(false),
+            voter_reconfig_lock: tokio::sync::Mutex::new(()),
+            runtime_handle: OnceLock::new(),
+            self_weak: OnceLock::new(),
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
             loop_handle: Mutex::new(None),
-        }))
+        });
+        let _ = node.self_weak.set(Arc::downgrade(&node));
+        node.sync_voter_config_from_boot();
+        Ok(node)
     }
 
     pub fn config(&self) -> &SupervisorConfig {
@@ -782,11 +919,435 @@ impl SupervisorNode {
         self.inventory_id.as_deref()
     }
 
-    pub(crate) fn is_voter(&self, id: &str) -> bool {
+    pub fn is_voter(&self, id: &str) -> bool {
         if self.inventory_id.is_some() {
             return self.config.peers.iter().any(|p| p.id == id);
         }
+        if let Some(machine) = self.voter_machine.lock().as_ref() {
+            return machine.active_config().active_voter_ids().contains(id);
+        }
         !self.removed_peers.lock().contains(id)
+    }
+
+    pub fn is_electable_voter(&self, id: &str) -> bool {
+        if self.inventory_id.is_some() {
+            return self
+                .config
+                .peers
+                .iter()
+                .any(|p| p.id == id && matches!(p.kind, MemberKind::Data));
+        }
+        if let Some(machine) = self.voter_machine.lock().as_ref() {
+            return machine.active_config().is_electable_leader(id);
+        }
+        if id == self.config.node_id {
+            return self.boots_data_plane() && !self.removed_peers.lock().contains(id);
+        }
+        if self.removed_peers.lock().contains(id) {
+            return false;
+        }
+        !self
+            .remote_peers()
+            .iter()
+            .any(|p| p.id == id && matches!(p.kind, MemberKind::Witness))
+    }
+
+    pub fn has_voter_quorum(&self, acked_ids: &BTreeSet<String>) -> bool {
+        if self.inventory_id.is_some() {
+            let voters: BTreeSet<&str> = self.config.peers.iter().map(|p| p.id.as_str()).collect();
+            let valid_acks = acked_ids
+                .iter()
+                .filter(|id| voters.contains(id.as_str()))
+                .count();
+            return valid_acks >= quorum_threshold(&self.voting_members());
+        }
+        if let Some(machine) = self.voter_machine.lock().as_ref() {
+            return machine.active_config().has_voting_quorum(acked_ids);
+        }
+        let voting = self.voting_members();
+        let voter_ids: BTreeSet<&str> = voting
+            .iter()
+            .filter(|m| m.is_voter())
+            .map(|m| m.id.as_str())
+            .collect();
+        let valid_acks = acked_ids
+            .iter()
+            .filter(|id| voter_ids.contains(id.as_str()))
+            .count();
+        valid_acks >= quorum_threshold(&voting)
+    }
+
+    /// Snapshot the current dynamic voter reconfiguration machine, if initialized.
+    pub fn voter_reconfig_snapshot(&self) -> Option<VoterReconfigSnapshot> {
+        let machine = self.voter_machine.lock();
+        let m = machine.as_ref()?;
+        let policy = *self.voter_policy.lock();
+        let peer_addrs = self.voter_peer_addrs.lock().clone();
+        Some(VoterReconfigSnapshot {
+            active_config: m.active_config().clone(),
+            phase: m.phase(),
+            config_index: m.config_index(),
+            committed_index: m.committed_index(),
+            policy,
+            pending_learners: m.pending_learners().clone(),
+            peer_addrs,
+        })
+    }
+
+    /// Initialize the supervisor's [`VoterReconfigMachine`] from bootstrap
+    /// membership if no durable `MembershipChange` entry has already hydrated it.
+    pub fn ensure_voter_machine_initialized(
+        &self,
+        initial_voters: BTreeMap<String, VoterMember>,
+        policy: VoterReconfigPolicy,
+        peer_addrs: BTreeMap<String, String>,
+    ) -> Result<VoterReconfigSnapshot, VoterReconfigError> {
+        self.sync_voter_config_from_log();
+        let mut machine_guard = self.voter_machine.lock();
+        if machine_guard.is_none() {
+            let machine = VoterReconfigMachine::new(initial_voters, 0, policy)?;
+            *self.voter_last_committed.lock() = Some(machine.active_config().clone());
+            *self.voter_policy.lock() = policy;
+            *self.voter_peer_addrs.lock() = peer_addrs;
+            *machine_guard = Some(machine);
+        } else {
+            let mut addrs = self.voter_peer_addrs.lock();
+            for (id, addr) in peer_addrs {
+                if !addr.is_empty() {
+                    addrs.entry(id).or_insert(addr);
+                }
+            }
+        }
+        let m = machine_guard
+            .as_ref()
+            .expect("invariant: voter_machine initialized above");
+        let snap = VoterReconfigSnapshot {
+            active_config: m.active_config().clone(),
+            phase: m.phase(),
+            config_index: m.config_index(),
+            committed_index: m.committed_index(),
+            policy: *self.voter_policy.lock(),
+            pending_learners: m.pending_learners().clone(),
+            peer_addrs: self.voter_peer_addrs.lock().clone(),
+        };
+        drop(machine_guard);
+        self.sync_dynamic_peers_from_voter_addrs(&snap.active_config, &snap.peer_addrs);
+        Ok(snap)
+    }
+
+    /// Return the highest control-plane log index durably acknowledged by
+    /// `node_id` in the current term, or `None` if not yet synced on this leader.
+    pub fn peer_control_match_index(&self, node_id: &str) -> Option<u64> {
+        if node_id == self.config.node_id {
+            return Some(self.control_plane_commit_index());
+        }
+        let term = self.current_term();
+        let tracker = self.tracker.lock();
+        match tracker.peer_control_match_index.get(node_id).copied() {
+            Some((matched_term, matched_idx)) if matched_term == term => Some(matched_idx),
+            _ => None,
+        }
+    }
+
+    /// Rehydrate [`VoterReconfigMachine`] and dynamic voter peer addresses from
+    /// [`FileControlPlaneLog`] `MembershipChange` entries (Raft §6 log-driven
+    /// activation and automatic rollback on uncommitted tail truncation).
+    pub fn sync_voter_config_from_log(&self) {
+        if self.inventory_id.is_some() {
+            return;
+        }
+        let Ok(state) = self.control_log().load_state() else {
+            return;
+        };
+        self.sync_voter_config_from_state(&state, false);
+    }
+
+    fn sync_voter_config_from_boot(&self) {
+        if self.inventory_id.is_some() {
+            return;
+        }
+        let Ok(state) = self.control_log().load_state() else {
+            return;
+        };
+        self.sync_voter_config_from_state(&state, true);
+    }
+
+    fn sync_voter_config_from_state(&self, state: &DurableControlPlaneLogState, from_boot: bool) {
+        if self.inventory_id.is_some() {
+            return;
+        }
+        let mut last_committed: Option<(u64, u64, VoterReconfigLogEntry)> = None;
+        let mut last_uncommitted: Option<(u64, u64, VoterReconfigLogEntry)> = None;
+        for entry in &state.entries {
+            if entry.kind != DurableControlPlaneKind::MembershipChange {
+                continue;
+            }
+            let Ok(decoded) = serde_json::from_slice::<VoterReconfigLogEntry>(&entry.payload)
+            else {
+                continue;
+            };
+            if entry.index <= state.commit_index {
+                last_committed = Some((entry.index, entry.term, decoded));
+            } else {
+                last_uncommitted = Some((entry.index, entry.term, decoded));
+            }
+        }
+
+        if last_committed.is_none() && last_uncommitted.is_none() {
+            let mut guard = self.voter_machine.lock();
+            if let Some(machine) = guard.as_mut() {
+                if machine.committed_index() < machine.config_index() {
+                    let _ = machine.rollback_uncommitted();
+                    *self.voter_last_committed.lock() = Some(machine.active_config().clone());
+                }
+            }
+            return;
+        }
+
+        let (committed_cfg, committed_idx, uncommitted_pair, policy, entry_term, mut peer_addrs) =
+            match (last_committed, last_uncommitted) {
+                (Some((c_idx, _c_term, c_entry)), Some((u_idx, u_term, u_entry))) => {
+                    let mut addrs = c_entry.peer_addrs;
+                    for (k, v) in u_entry.peer_addrs {
+                        if !v.is_empty() {
+                            addrs.insert(k, v);
+                        }
+                    }
+                    (
+                        c_entry.config,
+                        c_idx,
+                        Some((u_idx, u_entry.config)),
+                        u_entry.policy,
+                        u_term,
+                        addrs,
+                    )
+                }
+                (Some((c_idx, c_term, c_entry)), None) => (
+                    c_entry.config,
+                    c_idx,
+                    None,
+                    c_entry.policy,
+                    c_term,
+                    c_entry.peer_addrs,
+                ),
+                (None, Some((u_idx, u_term, u_entry))) => {
+                    let baseline = match &u_entry.config {
+                        VoterConfig::Joint { old_voters, .. } => {
+                            VoterConfig::Single(old_voters.clone())
+                        }
+                        VoterConfig::Single(_) => self
+                            .voter_last_committed
+                            .lock()
+                            .clone()
+                            .or_else(|| self.bootstrap_voter_config(&u_entry).ok())
+                            .unwrap_or_else(|| u_entry.config.clone()),
+                    };
+                    (
+                        baseline,
+                        0,
+                        Some((u_idx, u_entry.config)),
+                        u_entry.policy,
+                        u_term,
+                        u_entry.peer_addrs,
+                    )
+                }
+                (None, None) => unreachable!("handled above"),
+            };
+
+        let Ok(mut recovered) = VoterReconfigMachine::recover_from_durable_state(
+            committed_cfg.clone(),
+            committed_idx,
+            uncommitted_pair,
+            policy,
+        ) else {
+            return;
+        };
+
+        let active_cfg = recovered.active_config().clone();
+        let active_phase = recovered.phase();
+        {
+            let mut guard = self.voter_machine.lock();
+            if let Some(existing) = guard.as_ref() {
+                // Preserve registered learners not yet active in the recovered config.
+                let active_ids = active_cfg.active_voter_ids();
+                for (id, learner) in existing.pending_learners() {
+                    if !active_ids.contains(id) {
+                        let _ = recovered.register_learner(learner.clone());
+                        if !learner.catching_up {
+                            let _ = recovered.mark_learner_caught_up(id);
+                        }
+                    }
+                }
+            }
+            *guard = Some(recovered);
+        }
+        *self.voter_last_committed.lock() = Some(committed_cfg);
+        *self.voter_policy.lock() = policy;
+        {
+            let mut stored_addrs = self.voter_peer_addrs.lock();
+            for (k, v) in stored_addrs.iter() {
+                if !v.is_empty() {
+                    peer_addrs.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            *stored_addrs = peer_addrs.clone();
+        }
+        self.voter_entry_term.store(entry_term, Ordering::Release);
+        if from_boot && active_phase == VoterReconfigPhase::JointCommitted {
+            self.auto_finalize_joint_pending
+                .store(true, Ordering::Release);
+        } else if active_phase == VoterReconfigPhase::Stable {
+            self.auto_finalize_joint_pending
+                .store(false, Ordering::Release);
+        }
+
+        self.sync_dynamic_peers_from_voter_addrs(&active_cfg, &peer_addrs);
+
+        // If this node is excluded from electable voters on boot/sync, never
+        // retain stale bootstrap leadership.
+        if !self.is_electable_voter(self.node_id()) {
+            let mut tracker = self.tracker.lock();
+            if tracker.is_control_leader {
+                tracker.is_control_leader = false;
+                tracker.clear_leader_control_sync();
+            }
+            if tracker.leader_id.as_deref() == Some(self.config.node_id.as_str()) {
+                tracker.leader_id = None;
+                tracker.leader_addr = None;
+            }
+        }
+
+        // If this data node was initially non-voting and has now been promoted
+        // online into an electable voter, start its background loop using the
+        // runtime handle captured when `start_background_loop` was invoked.
+        if self.boots_data_plane()
+            && !self.is_stopped()
+            && self.is_electable_voter(self.node_id())
+            && !self.remote_peers().is_empty()
+            && self.loop_handle.lock().is_none()
+        {
+            if let (Some(handle), Some(arc)) = (
+                self.runtime_handle.get(),
+                self.self_weak.get().and_then(Weak::upgrade),
+            ) {
+                arc.start_background_loop(handle);
+            }
+        }
+    }
+
+    fn sync_dynamic_peers_from_voter_addrs(
+        &self,
+        config: &VoterConfig,
+        peer_addrs: &BTreeMap<String, String>,
+    ) {
+        if self.inventory_id.is_some() {
+            return;
+        }
+        let active_ids = config.active_voter_ids();
+        let existing_remotes = self.remote_peers();
+        for id in &active_ids {
+            if id == &self.config.node_id {
+                continue;
+            }
+            self.removed_peers.lock().remove(id);
+            let Some(addr) = peer_addrs.get(id).filter(|a| !a.is_empty()) else {
+                continue;
+            };
+            let normalized = normalize_endpoint_addr(addr);
+            if normalized.is_empty() {
+                continue;
+            }
+            let kind = if config.is_witness(id) {
+                MemberKind::Witness
+            } else {
+                MemberKind::Data
+            };
+            let already_synced = existing_remotes
+                .iter()
+                .any(|p| p.id == *id && p.addr == normalized && p.kind == kind);
+            if !already_synced {
+                self.add_dynamic_peer(SupervisorPeer {
+                    id: id.clone(),
+                    addr: normalized,
+                    kind,
+                });
+            }
+        }
+    }
+
+    fn bootstrap_voter_config(
+        &self,
+        hint: &VoterReconfigLogEntry,
+    ) -> Result<VoterConfig, VoterReconfigError> {
+        let removed = self.removed_peers.lock().clone();
+        let mut voters = BTreeMap::new();
+        let default_region = self
+            .config
+            .failure_domains
+            .get("region")
+            .cloned()
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or_else(|| "default".to_owned());
+
+        let lookup_hint_member = |id: &str| -> Option<VoterMember> {
+            match &hint.config {
+                VoterConfig::Single(map) => map.get(id).cloned(),
+                VoterConfig::Joint {
+                    old_voters,
+                    new_voters,
+                } => old_voters.get(id).or_else(|| new_voters.get(id)).cloned(),
+            }
+        };
+
+        for peer in &self.config.peers {
+            if removed.contains(&peer.id) {
+                continue;
+            }
+            let member = lookup_hint_member(&peer.id).unwrap_or_else(|| {
+                if matches!(peer.kind, MemberKind::Witness) {
+                    VoterMember::witness_voter(peer.id.as_str(), default_region.as_str())
+                } else {
+                    VoterMember::data_voter(peer.id.as_str(), default_region.as_str())
+                }
+            });
+            voters.insert(peer.id.clone(), member);
+        }
+        if !removed.contains(&self.config.node_id) {
+            voters
+                .entry(self.config.node_id.clone())
+                .or_insert_with(|| {
+                    lookup_hint_member(&self.config.node_id).unwrap_or_else(|| {
+                        if self.boots_data_plane() {
+                            VoterMember::data_voter(
+                                self.config.node_id.as_str(),
+                                default_region.as_str(),
+                            )
+                        } else {
+                            VoterMember::witness_voter(
+                                self.config.node_id.as_str(),
+                                default_region.as_str(),
+                            )
+                        }
+                    })
+                });
+        }
+        VoterConfig::single_from_members(voters.into_values())
+    }
+
+    fn is_authorized_heartbeat_leader(&self, leader_id: &str) -> bool {
+        if self.inventory_id.is_some() {
+            return self.is_voter(leader_id);
+        }
+        if self.is_voter(leader_id) {
+            return true;
+        }
+        // Raft §6: a leader removing itself remains authorized to replicate and
+        // commit that membership transition while it still belongs to the last
+        // committed voter configuration.
+        self.voter_last_committed
+            .lock()
+            .as_ref()
+            .is_some_and(|cfg| cfg.is_electable_leader(leader_id))
     }
 
     pub fn remote_peers(&self) -> Vec<SupervisorPeer> {
@@ -864,6 +1425,7 @@ impl SupervisorNode {
             tracker.peer_lease_clock.remove(node_id);
             tracker.peer_heartbeat_seq.remove(node_id);
             tracker.peer_watermark_requested_at.remove(node_id);
+            tracker.peer_control_outcome_requested_at.remove(node_id);
             tracker.peer_control_match_index.remove(node_id);
             tracker.peer_delta_rejects.remove(node_id);
             tracker.peer_requires_full_control_log.remove(node_id);
@@ -1350,7 +1912,7 @@ impl SupervisorNode {
         request: Request<SupervisorVoteRequest>,
     ) -> SupervisorVoteReply {
         let (metadata, _, req) = request.into_parts();
-        if !self.is_voter(self.node_id()) || !self.is_voter(&req.candidate_id) {
+        if !self.is_voter(self.node_id()) || !self.is_electable_voter(&req.candidate_id) {
             return SupervisorVoteReply {
                 voter_id: self.config.node_id.clone(),
                 voter_term: self.current_term(),
@@ -1603,7 +2165,7 @@ impl SupervisorNode {
         } else {
             false
         };
-        if req.term < local_term || !self.is_voter(&req.leader_id) || behind {
+        if req.term < local_term || !self.is_authorized_heartbeat_leader(&req.leader_id) || behind {
             let (known_leader_id, known_leader_addr) = {
                 let tracker = self.tracker.lock();
                 (
@@ -1639,6 +2201,7 @@ impl SupervisorNode {
                 Ok(new_commit) => {
                     self.cached_cp_commit_index
                         .fetch_max(new_commit, Ordering::AcqRel);
+                    self.sync_voter_config_from_log();
                     (
                         self.control_log().last_index().unwrap_or(local_last_index),
                         true,
@@ -1676,6 +2239,7 @@ impl SupervisorNode {
                 Ok(state) => {
                     self.cached_cp_commit_index
                         .fetch_max(state.commit_index, Ordering::AcqRel);
+                    self.sync_voter_config_from_state(&state, false);
                     (state.last_index(), true)
                 }
                 Err(err) if ballot.is_some() => {
@@ -1705,26 +2269,46 @@ impl SupervisorNode {
                 ..Default::default()
             };
         }
+        // If this commit heartbeat just finalized removal of `req.leader_id`
+        // from the committed voter config (Raft §6 step-down), clear leader
+        // tracking so the new voter set elects a replacement promptly without
+        // blocking pre-votes behind `leader_alive`.
+        let leader_excluded_committed = !req.leader_id.is_empty()
+            && self.voter_machine.lock().is_some()
+            && !self.is_voter(&req.leader_id)
+            && !self
+                .voter_last_committed
+                .lock()
+                .as_ref()
+                .is_some_and(|cfg| cfg.is_electable_leader(&req.leader_id));
         let now = Instant::now();
         {
             let mut tracker = self.tracker.lock();
-            tracker.last_leader_contact = now;
-            if !req.leader_id.is_empty() {
-                if req.leader_id != self.config.node_id {
-                    tracker.is_control_leader = false;
-                    tracker.clear_leader_control_sync();
+            if leader_excluded_committed {
+                if tracker.leader_id.as_deref() == Some(req.leader_id.as_str()) {
+                    tracker.leader_id = None;
+                    tracker.leader_addr = None;
                 }
-                tracker.leader_id = Some(req.leader_id.clone());
-                if cp_ok
-                    && (is_full_prefix
-                        || (req_entries_empty && local_last_index == 0)
-                        || synced_with_leader)
-                {
-                    tracker.synced_control_leader = Some((req.leader_id.clone(), req.term));
+                tracker.synced_control_leader = None;
+            } else {
+                tracker.last_leader_contact = now;
+                if !req.leader_id.is_empty() {
+                    if req.leader_id != self.config.node_id {
+                        tracker.is_control_leader = false;
+                        tracker.clear_leader_control_sync();
+                    }
+                    tracker.leader_id = Some(req.leader_id.clone());
+                    if cp_ok
+                        && (is_full_prefix
+                            || (req_entries_empty && local_last_index == 0)
+                            || synced_with_leader)
+                    {
+                        tracker.synced_control_leader = Some((req.leader_id.clone(), req.term));
+                    }
                 }
-            }
-            if !req.leader_addr.is_empty() {
-                tracker.leader_addr = Some(req.leader_addr.clone());
+                if !req.leader_addr.is_empty() {
+                    tracker.leader_addr = Some(req.leader_addr.clone());
+                }
             }
             if req.lease_duration_ms > 0 {
                 let deadline = now + Duration::from_millis(req.lease_duration_ms);
@@ -1864,6 +2448,10 @@ impl SupervisorNode {
             }
         };
 
+        if kind == DurableControlPlaneKind::MembershipChange {
+            return self.handle_propose_membership_change(req.payload).await;
+        }
+
         let coordinator = self.cluster_coordinator();
         let started = Instant::now();
         let placement = match (kind, coordinator.as_ref()) {
@@ -1897,18 +2485,20 @@ impl SupervisorNode {
                 };
             }
         };
-        let needed = quorum_threshold(&self.voting_members());
-        let mut acks = 0usize;
+        let mut acked_ids = BTreeSet::new();
         for attempt in 0..3 {
-            acks = self.broadcast_heartbeat(Some(&entry), false).await;
-            if acks >= needed {
+            acked_ids = self.broadcast_heartbeat(Some(&entry), false).await;
+            if self.has_voter_quorum(&acked_ids) {
                 break;
             }
             if attempt < 2 {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         }
-        if acks >= needed && self.current_term() == term && self.is_control_leader() {
+        if self.has_voter_quorum(&acked_ids)
+            && self.current_term() == term
+            && self.is_control_leader()
+        {
             let state = match self.control_log().commit_entry(&entry) {
                 Ok(state) => state,
                 Err(err) => {
@@ -1944,18 +2534,448 @@ impl SupervisorNode {
                 leader_addr: self.config.advertise_addr.clone(),
             }
         } else {
+            let needed = quorum_threshold(&self.voting_members());
             SupervisorControlPlaneReply {
                 committed: false,
                 index: entry.index,
                 term,
-                error: if acks < needed {
-                    format!("quorum unavailable (acks={acks} needed={needed})")
+                error: if !self.has_voter_quorum(&acked_ids) {
+                    format!(
+                        "quorum unavailable (acks={} needed={needed})",
+                        acked_ids.len()
+                    )
                 } else {
                     "leadership changed during control-plane proposal".into()
                 },
                 leader_id: self.config.node_id.clone(),
                 leader_addr: self.config.advertise_addr.clone(),
             }
+        }
+    }
+
+    async fn handle_propose_membership_change(
+        self: &Arc<Self>,
+        payload: Vec<u8>,
+    ) -> SupervisorControlPlaneReply {
+        let make_err = |index: u64, term: u64, error: String| SupervisorControlPlaneReply {
+            committed: false,
+            index,
+            term,
+            error,
+            leader_id: self
+                .leader_id()
+                .unwrap_or_else(|| self.config.node_id.clone()),
+            leader_addr: self
+                .leader_addr()
+                .unwrap_or_else(|| self.config.advertise_addr.clone()),
+        };
+
+        if self.inventory_id.is_some() {
+            return make_err(
+                0,
+                self.current_term(),
+                "managed inventory clusters do not support dynamic voter reconfiguration".into(),
+            );
+        }
+
+        let Ok(_reconfig_guard) = self.voter_reconfig_lock.try_lock() else {
+            let (config_index, committed_index, phase) = self
+                .voter_machine
+                .lock()
+                .as_ref()
+                .map(|m| (m.config_index(), m.committed_index(), m.phase()))
+                .unwrap_or((0, 0, VoterReconfigPhase::JointPendingCommit));
+            let err = VoterReconfigError::ConcurrentReconfigInFlight {
+                config_index,
+                committed_index,
+                phase,
+            };
+            return make_err(0, self.current_term(), format_voter_reconfig_error(&err));
+        };
+
+        if !self.is_control_leader() {
+            return make_err(0, self.current_term(), "not leader".into());
+        }
+
+        let log_entry: VoterReconfigLogEntry = match serde_json::from_slice(&payload) {
+            Ok(entry) => entry,
+            Err(err) => {
+                return make_err(
+                    0,
+                    self.current_term(),
+                    format!("invalid MembershipChange payload: {err}"),
+                );
+            }
+        };
+
+        if let Err(err) = log_entry.config.verify_quorum_intersection() {
+            return make_err(0, self.current_term(), format_voter_reconfig_error(&err));
+        }
+
+        // Snapshot committed baseline and verify single-in-flight + learner catch-up
+        // BEFORE appending to the durable control-plane log.
+        let (prev_committed_cfg, prev_committed_idx, prev_policy, prev_peer_addrs) = {
+            let machine_guard = self.voter_machine.lock();
+            if let Some(m) = machine_guard.as_ref() {
+                if m.committed_index() < m.config_index() {
+                    let err = VoterReconfigError::ConcurrentReconfigInFlight {
+                        config_index: m.config_index(),
+                        committed_index: m.committed_index(),
+                        phase: m.phase(),
+                    };
+                    return make_err(0, self.current_term(), format_voter_reconfig_error(&err));
+                }
+                (
+                    m.active_config().clone(),
+                    m.committed_index(),
+                    *self.voter_policy.lock(),
+                    self.voter_peer_addrs.lock().clone(),
+                )
+            } else {
+                let baseline = match &log_entry.config {
+                    VoterConfig::Joint { old_voters, .. } => {
+                        VoterConfig::Single(old_voters.clone())
+                    }
+                    VoterConfig::Single(_) => match self.bootstrap_voter_config(&log_entry) {
+                        Ok(cfg) => cfg,
+                        Err(err) => {
+                            return make_err(
+                                0,
+                                self.current_term(),
+                                format_voter_reconfig_error(&err),
+                            );
+                        }
+                    },
+                };
+                (baseline, 0, log_entry.policy, BTreeMap::new())
+            }
+        };
+
+        // Defense-in-depth learner catch-up gate on the leader for any newly
+        // promoted voter IDs.
+        let prev_active_ids = prev_committed_cfg.active_voter_ids();
+        let next_active_ids = log_entry.config.active_voter_ids();
+        let commit_idx = self.control_plane_commit_index();
+        for promoted_id in next_active_ids.difference(&prev_active_ids) {
+            if promoted_id == &self.config.node_id {
+                continue;
+            }
+            if !self
+                .peer_control_match_index(promoted_id)
+                .is_some_and(|matched| matched >= commit_idx)
+            {
+                let err = VoterReconfigError::LearnerNotCaughtUp {
+                    node_id: promoted_id.clone(),
+                };
+                return make_err(0, self.current_term(), format_voter_reconfig_error(&err));
+            }
+        }
+
+        // Dry-run transition validation before touching the durable log.
+        if let Err(err) = stage_voter_transition(
+            self.node_id(),
+            &prev_committed_cfg,
+            prev_committed_idx,
+            &log_entry,
+        ) {
+            return make_err(0, self.current_term(), format_voter_reconfig_error(&err));
+        }
+
+        let term = self.current_term();
+        let entry = match self.control_log().append(
+            term,
+            DurableControlPlaneKind::MembershipChange,
+            payload,
+        ) {
+            Ok(e) => e,
+            Err(err) => {
+                return make_err(0, term, format!("persist control-plane entry: {err}"));
+            }
+        };
+
+        // Raft §6: activate uncommitted config immediately using `entry.index - 1`
+        // as base so `staged.config_index() == entry.index` and `current_leader`
+        // is preserved for `leader_step_down` detection on commit.
+        let base_idx = entry.index.saturating_sub(1);
+        let staged =
+            match stage_voter_transition(self.node_id(), &prev_committed_cfg, base_idx, &log_entry)
+            {
+                Ok(m) => m,
+                Err(err) => {
+                    return make_err(entry.index, term, format_voter_reconfig_error(&err));
+                }
+            };
+        assert_eq!(
+            staged.config_index(),
+            entry.index,
+            "invariant: staged voter config_index must match appended log index"
+        );
+
+        let mut merged_peer_addrs = prev_peer_addrs.clone();
+        for (id, addr) in &log_entry.peer_addrs {
+            if !addr.is_empty() {
+                merged_peer_addrs.insert(id.clone(), addr.clone());
+            }
+        }
+        {
+            *self.voter_machine.lock() = Some(staged);
+            *self.voter_last_committed.lock() = Some(prev_committed_cfg.clone());
+            *self.voter_peer_addrs.lock() = merged_peer_addrs.clone();
+        }
+        self.sync_dynamic_peers_from_voter_addrs(&log_entry.config, &merged_peer_addrs);
+
+        // Replicate until quorum of the newly active configuration (including
+        // BOTH C_old and C_new majorities during Joint Consensus).
+        let mut acked_ids = BTreeSet::new();
+        for attempt in 0..5 {
+            acked_ids = self.broadcast_heartbeat(Some(&entry), false).await;
+            if self.has_voter_quorum(&acked_ids)
+                || self.current_term() != term
+                || !self.is_control_leader()
+            {
+                break;
+            }
+            if attempt < 4 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+
+        if self.has_voter_quorum(&acked_ids)
+            && self.current_term() == term
+            && self.is_control_leader()
+        {
+            let state = match self.control_log().commit_entry(&entry) {
+                Ok(state) => state,
+                Err(err) => {
+                    self.rollback_failed_membership_change(
+                        &prev_committed_cfg,
+                        prev_committed_idx,
+                        prev_policy,
+                        prev_peer_addrs,
+                    );
+                    return make_err(
+                        entry.index,
+                        term,
+                        format!("persist control-plane commit: {err}"),
+                    );
+                }
+            };
+            self.cached_cp_commit_index
+                .fetch_max(state.commit_index, Ordering::AcqRel);
+
+            let (commit_phase, should_step_down) = {
+                let mut guard = self.voter_machine.lock();
+                let Some(machine) = guard.as_mut() else {
+                    return make_err(
+                        entry.index,
+                        term,
+                        "voter state machine unexpectedly absent at commit".into(),
+                    );
+                };
+                match machine.commit_config(entry.index, &acked_ids) {
+                    Ok(outcome) => {
+                        *self.voter_last_committed.lock() = Some(machine.active_config().clone());
+                        *self.voter_policy.lock() = log_entry.policy;
+                        self.voter_entry_term.store(term, Ordering::Release);
+                        (outcome.phase, outcome.leader_step_down.is_some())
+                    }
+                    Err(err) => {
+                        let _ = machine.rollback_uncommitted();
+                        drop(guard);
+                        self.rollback_failed_membership_change(
+                            &prev_committed_cfg,
+                            prev_committed_idx,
+                            prev_policy,
+                            prev_peer_addrs,
+                        );
+                        return make_err(entry.index, term, format_voter_reconfig_error(&err));
+                    }
+                }
+            };
+
+            if commit_phase == VoterReconfigPhase::Stable {
+                self.auto_finalize_joint_pending
+                    .store(false, Ordering::Release);
+            }
+            if let Some(coord) = self.cluster_coordinator() {
+                coord.apply_committed_entries(state.commit_index, &state.entries);
+            }
+
+            // Broadcast commit heartbeat once so followers advance commit_index
+            // (and if stepping down, C_new learns commit_index before we demote).
+            let _ = self.broadcast_heartbeat_once().await;
+
+            if should_step_down {
+                tracing::info!(
+                    target: "reddb::replication::supervisor",
+                    node_id = %self.config.node_id,
+                    commit_index = entry.index,
+                    term,
+                    "control leader excluded from committed voter config; stepping down cleanly"
+                );
+                let mut tracker = self.tracker.lock();
+                tracker.is_control_leader = false;
+                tracker.leader_id = None;
+                tracker.leader_addr = None;
+                tracker.clear_leader_control_sync();
+            }
+
+            SupervisorControlPlaneReply {
+                committed: true,
+                index: entry.index,
+                term,
+                error: String::new(),
+                leader_id: self.config.node_id.clone(),
+                leader_addr: self.config.advertise_addr.clone(),
+            }
+        } else {
+            self.rollback_failed_membership_change(
+                &prev_committed_cfg,
+                prev_committed_idx,
+                prev_policy,
+                prev_peer_addrs,
+            );
+            let error = if !self.has_voter_quorum(&acked_ids) {
+                format!(
+                    "quorum unavailable for voter reconfiguration (acks={})",
+                    acked_ids.len()
+                )
+            } else {
+                "leadership changed during voter reconfiguration".into()
+            };
+            make_err(entry.index, term, error)
+        }
+    }
+
+    fn rollback_failed_membership_change(
+        &self,
+        prev_committed_cfg: &VoterConfig,
+        prev_committed_idx: u64,
+        prev_policy: VoterReconfigPolicy,
+        prev_peer_addrs: BTreeMap<String, String>,
+    ) {
+        let mut guard = self.voter_machine.lock();
+        if let Some(machine) = guard.as_mut() {
+            if machine.committed_index() < machine.config_index() {
+                let _ = machine.rollback_uncommitted();
+            }
+            if let Ok(restored) = VoterReconfigMachine::recover_from_durable_state(
+                prev_committed_cfg.clone(),
+                prev_committed_idx,
+                None,
+                prev_policy,
+            ) {
+                *machine = restored;
+            }
+        }
+        *self.voter_last_committed.lock() = Some(prev_committed_cfg.clone());
+        *self.voter_policy.lock() = prev_policy;
+        *self.voter_peer_addrs.lock() = prev_peer_addrs;
+    }
+
+    fn has_uncommitted_voter_config(&self) -> bool {
+        if self.inventory_id.is_some() {
+            return false;
+        }
+        self.voter_machine
+            .lock()
+            .as_ref()
+            .is_some_and(|m| m.committed_index() < m.config_index())
+    }
+
+    async fn try_commit_pending_voter_config(self: &Arc<Self>, round_term: u64) {
+        let Ok(state) = self.control_log().load_state() else {
+            return;
+        };
+        let Some(last_entry) = state.entries.last().cloned() else {
+            return;
+        };
+        if last_entry.index <= state.commit_index || last_entry.term != round_term {
+            return;
+        }
+        let acked_ids = self.broadcast_heartbeat(Some(&last_entry), false).await;
+        if self.has_voter_quorum(&acked_ids)
+            && self.current_term() == round_term
+            && self.is_control_leader()
+        {
+            if let Ok(committed) = self.control_log().commit_entry(&last_entry) {
+                self.cached_cp_commit_index
+                    .fetch_max(committed.commit_index, Ordering::AcqRel);
+                self.sync_voter_config_from_state(&committed, false);
+                if let Some(coord) = self.cluster_coordinator() {
+                    coord.apply_committed_entries(committed.commit_index, &committed.entries);
+                }
+                let _ = self.broadcast_heartbeat_once().await;
+            }
+        }
+    }
+
+    fn should_auto_finalize_joint(&self) -> bool {
+        if self.inventory_id.is_some() || !self.is_control_leader() {
+            return false;
+        }
+        let guard = self.voter_machine.lock();
+        let Some(machine) = guard.as_ref() else {
+            return false;
+        };
+        if machine.phase() != VoterReconfigPhase::JointCommitted {
+            return false;
+        }
+        let entry_term = self.voter_entry_term.load(Ordering::Acquire);
+        self.auto_finalize_joint_pending.load(Ordering::Acquire)
+            || (entry_term > 0 && self.current_term() > entry_term)
+    }
+
+    async fn auto_finalize_joint_config(self: &Arc<Self>) {
+        let finalize_entry = {
+            let guard = self.voter_machine.lock();
+            let Some(machine) = guard.as_ref() else {
+                return;
+            };
+            if machine.phase() != VoterReconfigPhase::JointCommitted {
+                self.auto_finalize_joint_pending
+                    .store(false, Ordering::Release);
+                return;
+            }
+            let mut staged = machine.clone();
+            let Ok(outcome) = staged.finalize_joint_to_new() else {
+                return;
+            };
+            let peer_addrs = self.voter_peer_addrs.lock().clone();
+            let policy = *self.voter_policy.lock();
+            VoterReconfigLogEntry {
+                config: outcome.active_config,
+                phase: outcome.phase,
+                policy,
+                peer_addrs,
+            }
+        };
+        let Ok(payload) = serde_json::to_vec(&finalize_entry) else {
+            return;
+        };
+        let reply = self
+            .handle_propose_control_plane_entry(SupervisorControlPlaneProposal {
+                kind: u32::from(DurableControlPlaneKind::MembershipChange.as_u8()),
+                payload,
+            })
+            .await;
+        if reply.committed {
+            self.auto_finalize_joint_pending
+                .store(false, Ordering::Release);
+            tracing::info!(
+                target: "reddb::replication::supervisor",
+                node_id = %self.config.node_id,
+                index = reply.index,
+                term = reply.term,
+                "auto-finalized committed joint voter configuration to C_new"
+            );
+        } else {
+            tracing::warn!(
+                target: "reddb::replication::supervisor",
+                node_id = %self.config.node_id,
+                error = %reply.error,
+                "auto-finalization of joint voter configuration deferred for retry"
+            );
         }
     }
 
@@ -2172,6 +3192,32 @@ impl SupervisorNode {
                 .map(SupervisorPeer::to_member)
                 .collect();
         }
+        if let Some(machine) = self.voter_machine.lock().as_ref() {
+            let mut by_id: BTreeMap<String, VoterMember> = BTreeMap::new();
+            match machine.active_config() {
+                VoterConfig::Single(voters) => {
+                    for (id, member) in voters {
+                        if member.is_active_voter() {
+                            by_id.insert(id.clone(), member.clone());
+                        }
+                    }
+                }
+                VoterConfig::Joint {
+                    old_voters,
+                    new_voters,
+                } => {
+                    for (id, member) in old_voters.iter().chain(new_voters.iter()) {
+                        if member.is_active_voter() {
+                            by_id.insert(id.clone(), member.clone());
+                        }
+                    }
+                }
+            }
+            return by_id
+                .values()
+                .map(VoterMember::to_election_member)
+                .collect();
+        }
         let remotes = self.remote_peers();
         let mut members = Vec::with_capacity(remotes.len() + 1);
         let self_member = match self.profile() {
@@ -2186,9 +3232,10 @@ impl SupervisorNode {
     }
 
     pub fn start_background_loop(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        let _ = self.runtime_handle.set(handle.clone());
         if !self.boots_data_plane()
-            || !self.is_voter(self.node_id())
-            || self.config.remote_peers().is_empty()
+            || !self.is_electable_voter(self.node_id())
+            || self.remote_peers().is_empty()
         {
             return;
         }
@@ -2250,10 +3297,9 @@ impl SupervisorNode {
             if self.config.mode == SupervisorMode::ShardedCluster {
                 if self.is_control_leader() {
                     let round_term = self.current_term();
-                    let acks = self.broadcast_heartbeat_once().await;
-                    let needed = quorum_threshold(&self.voting_members());
+                    let acked_ids = self.broadcast_heartbeat(None, false).await;
                     let now = Instant::now();
-                    if acks >= needed {
+                    if self.has_voter_quorum(&acked_ids) {
                         if let Some((ref id, contact, baseline_seq)) = predecessor {
                             if self.retain_leader_contact(id, contact, baseline_seq) {
                                 predecessor = None;
@@ -2274,6 +3320,19 @@ impl SupervisorNode {
                             tracker.cluster_lease_deadline = Some(deadline);
                             tracker.leader_id = Some(self.config.node_id.clone());
                             tracker.leader_addr = Some(self.config.advertise_addr.clone());
+                        }
+                        // Commit any uncommitted voter config inherited from a
+                        // crashed leader and auto-finalize `JointCommitted` ->
+                        // `C_new` so a leader crash between Phase 1 and Phase 2
+                        // never stalls the cluster in Joint Consensus.
+                        if self.has_uncommitted_voter_config() {
+                            self.try_commit_pending_voter_config(round_term).await;
+                        }
+                        if self.should_auto_finalize_joint() {
+                            self.auto_finalize_joint_config().await;
+                            if !self.is_control_leader() {
+                                continue;
+                            }
                         }
                         if let Some(coord) = self.cluster_coordinator() {
                             let threshold =
@@ -2304,7 +3363,7 @@ impl SupervisorNode {
                             });
                         }
                     }
-                } else {
+                } else if self.is_electable_voter(self.node_id()) {
                     predecessor = None;
                     let (election, prepare) = {
                         let tracker = self.tracker.lock();
@@ -2370,14 +3429,15 @@ impl SupervisorNode {
                             }
                         }
                     }
+                } else {
+                    predecessor = None;
                 }
             } else {
                 match runtime.replication_role() {
                     ReplicationRole::Primary => {
-                        let acks = self.broadcast_heartbeat_once().await;
-                        let needed = quorum_threshold(&self.voting_members());
+                        let acked_ids = self.broadcast_heartbeat(None, false).await;
                         let now = Instant::now();
-                        if acks >= needed {
+                        if self.has_voter_quorum(&acked_ids) {
                             let deadline =
                                 now + Duration::from_millis(self.config.lease_safety_margin_ms);
                             if self.config.self_fence_on_quorum_loss {
@@ -2395,9 +3455,10 @@ impl SupervisorNode {
                                 .map(|d| now >= d)
                                 .unwrap_or(true);
                             if expired {
+                                let needed = quorum_threshold(&self.voting_members());
                                 tracing::warn!(
                                     target: "reddb::replication::supervisor",
-                                    acks,
+                                    acks = acked_ids.len(),
                                     needed,
                                     "primary lost quorum beyond lease safety margin; self-fencing writes"
                                 );
@@ -2519,6 +3580,26 @@ impl SupervisorNode {
                     + Duration::from_millis(offset);
             }
         }
+        if let Some(machine) = self.voter_machine.lock().as_ref() {
+            let active_ids = machine.active_config().active_voter_ids();
+            let voter_count = u64::try_from(active_ids.len()).unwrap_or(0);
+            if voter_count > 0 && active_ids.contains(self.node_id()) {
+                let slot = self.config.election_timeout_jitter_ms / voter_count;
+                if slot > 0 {
+                    let rank = u64::try_from(
+                        active_ids
+                            .iter()
+                            .filter(|id| id.as_str() < self.node_id())
+                            .count(),
+                    )
+                    .unwrap_or(0);
+                    let spread = (slot / 4).max(1);
+                    let offset = rank.saturating_mul(slot).saturating_add(seed % spread);
+                    return Duration::from_millis(self.config.election_timeout_base_ms)
+                        + Duration::from_millis(offset);
+                }
+            }
+        }
         randomized_election_timeout(
             Duration::from_millis(self.config.election_timeout_base_ms),
             Duration::from_millis(self.config.election_timeout_jitter_ms),
@@ -2530,8 +3611,8 @@ impl SupervisorNode {
         self: &Arc<Self>,
         marker: &DurableControlPlaneEntry,
     ) -> bool {
-        let acks = self.broadcast_heartbeat(Some(marker), true).await;
-        if acks < quorum_threshold(&self.voting_members()) {
+        let acked_ids = self.broadcast_heartbeat(Some(marker), true).await;
+        if !self.has_voter_quorum(&acked_ids) {
             return false;
         }
         let state = {
@@ -2546,6 +3627,7 @@ impl SupervisorNode {
                 .fetch_max(state.commit_index, Ordering::AcqRel);
             state
         };
+        self.sync_voter_config_from_state(&state, false);
         if let Some(coord) = self.cluster_coordinator() {
             coord.apply_committed_entries(state.commit_index, &state.entries);
         }
@@ -2553,7 +3635,7 @@ impl SupervisorNode {
     }
 
     pub async fn broadcast_heartbeat_once(self: &Arc<Self>) -> usize {
-        self.broadcast_heartbeat(None, false).await
+        self.broadcast_heartbeat(None, false).await.len()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2663,13 +3745,13 @@ impl SupervisorNode {
         self: &Arc<Self>,
         proposal: Option<&DurableControlPlaneEntry>,
         activating: bool,
-    ) -> usize {
+    ) -> BTreeSet<String> {
         let term = self.current_term();
         let watermark = self.advance_watermark(self.heartbeat_watermark());
         let head_lsn = self.heartbeat_applied_lsn();
         let (cp_commit_index, cp_last_index, _) = match self.control_log().summary() {
             Ok(summary) => summary,
-            Err(_) if self.inventory_id.is_some() => return 0,
+            Err(_) if self.inventory_id.is_some() => return BTreeSet::new(),
             Err(_) => (0, 0, 0),
         };
         if proposal.is_some_and(|entry| {
@@ -2677,7 +3759,7 @@ impl SupervisorNode {
                 || (!activating && !self.is_control_leader())
                 || !self.control_log().contains_entry(entry).unwrap_or(false)
         }) {
-            return 0;
+            return BTreeSet::new();
         }
         let in_cluster = self.config.mode == SupervisorMode::ShardedCluster;
         let lease_duration_ms = if activating || (in_cluster && !self.has_valid_cluster_lease()) {
@@ -2719,8 +3801,9 @@ impl SupervisorNode {
                     .await;
                 {
                     let mut tracker = node.tracker.lock();
-                    tracker.record_peer_control_outcome(
+                    tracker.record_peer_control_outcome_at(
                         &peer.id,
+                        requested_at,
                         term,
                         sent_is_delta,
                         sent_matched_base,
@@ -2762,8 +3845,10 @@ impl SupervisorNode {
         }
         drop(tx);
 
-        let needed = quorum_threshold(&self.voting_members());
-        let mut acks = usize::from(self.is_voter(self.node_id()));
+        let mut acked_ids = BTreeSet::new();
+        if self.is_voter(self.node_id()) {
+            acked_ids.insert(self.config.node_id.clone());
+        }
         let mut reachable = 0u32;
         let mut higher_term: Option<(u64, String)> = None;
         let mut lease_renewed_early = false;
@@ -2794,8 +3879,8 @@ impl SupervisorNode {
                     && (self.inventory_id.is_none() || reply.peer_term == term)
                     && acknowledges(&reply, proposal)
                 {
-                    acks += 1;
-                    if !lease_renewed_early && acks >= needed {
+                    acked_ids.insert(peer.id.clone());
+                    if !lease_renewed_early && self.has_voter_quorum(&acked_ids) {
                         lease_renewed_early = true;
                         post_quorum_deadline = Some(Instant::now() + quorum_grace);
                         if activating {
@@ -2811,7 +3896,7 @@ impl SupervisorNode {
                             if self.inventory_id.is_some()
                                 && (self.current_term() != term || !self.is_control_leader())
                             {
-                                return 0;
+                                return BTreeSet::new();
                             }
                             let mut tracker = self.tracker.lock();
                             tracker.lease_deadline = Some(deadline);
@@ -2854,13 +3939,13 @@ impl SupervisorNode {
                     }
                 }
             }
-            return 0;
+            return BTreeSet::new();
         }
-        acks
+        acked_ids
     }
 
     pub async fn run_election_round(self: &Arc<Self>) -> ElectionOutcome {
-        if !self.is_voter(self.node_id()) {
+        if !self.is_electable_voter(self.node_id()) {
             return ElectionOutcome::NotElectable;
         }
         let SupervisorProfileInner::Data { runtime, .. } = &self.profile else {
@@ -2890,8 +3975,13 @@ impl SupervisorNode {
                 queue_us = queued.elapsed().as_micros() as u64,
                 "election candidate ready"
             );
+            let use_voter_machine = node.voter_machine.lock().is_some();
             let mut tx = GrpcElectionTransport::new(node, handle, timeout);
-            let result = ElectionCoordinator::run(&req, &mut tx, timeout);
+            let result = if use_voter_machine {
+                tx.run_voter_config_election(&req, timeout)
+            } else {
+                ElectionCoordinator::run(&req, &mut tx, timeout)
+            };
             if result.is_elected() && tx.node.inventory_id.is_some() && !tx.node.is_control_leader()
             {
                 return ElectionOutcome::NotElectable;
@@ -3512,6 +4602,9 @@ struct GrpcElectionTransport {
     started_at: Instant,
     rpc_timeout: Duration,
     prefetched: HashMap<(u64, bool), HashMap<String, VoteDecision>>,
+    /// Granted voter IDs (including self) collected during `prefetch_round` for
+    /// joint-consensus quorum evaluation (`VoterConfig::Joint`).
+    prefetched_granted: HashMap<(u64, bool), BTreeSet<String>>,
     bump_failed: bool,
 }
 
@@ -3523,6 +4616,7 @@ impl GrpcElectionTransport {
             started_at: Instant::now(),
             rpc_timeout: timeout.min(Duration::from_millis(DEFAULT_RPC_TIMEOUT_MS)),
             prefetched: HashMap::new(),
+            prefetched_granted: HashMap::new(),
             bump_failed: false,
         }
     }
@@ -3534,7 +4628,6 @@ impl GrpcElectionTransport {
         }
         let mut peers = self.node.remote_peers();
         peers.retain(|peer| self.node.is_voter(&peer.id));
-        let needed = quorum_threshold(&self.node.voting_members());
         let node = Arc::clone(&self.node);
         let rpc_timeout = self.rpc_timeout;
         let req_term = req.term;
@@ -3546,7 +4639,7 @@ impl GrpcElectionTransport {
             dry_run: req.dry_run,
             candidate_addr: node.config.advertise_addr.clone(),
         };
-        let results = self.handle.block_on(async move {
+        let (results, granted_ids) = self.handle.block_on(async move {
             let mut set = JoinSet::new();
             for peer in peers {
                 let n = Arc::clone(&node);
@@ -3620,22 +4713,100 @@ impl GrpcElectionTransport {
                 });
             }
             let mut map = HashMap::new();
-            let mut grants = 1usize;
-            while let Some(joined) = set.join_next().await {
-                if let Ok((peer_id, decision)) = joined {
-                    if decision.is_granted() {
-                        grants += 1;
-                    }
-                    map.insert(peer_id, decision);
-                    if grants >= needed {
-                        set.abort_all();
-                        break;
+            let mut granted_ids = BTreeSet::new();
+            if node.is_voter(node.node_id()) {
+                granted_ids.insert(node.config.node_id.clone());
+            }
+            if !node.has_voter_quorum(&granted_ids) {
+                while let Some(joined) = set.join_next().await {
+                    if let Ok((peer_id, decision)) = joined {
+                        if decision.is_granted() {
+                            granted_ids.insert(peer_id.clone());
+                        }
+                        map.insert(peer_id, decision);
+                        if node.has_voter_quorum(&granted_ids) {
+                            set.abort_all();
+                            break;
+                        }
                     }
                 }
+            } else {
+                set.abort_all();
             }
-            map
+            (map, granted_ids)
         });
         self.prefetched.insert(key, results);
+        self.prefetched_granted.insert(key, granted_ids);
+    }
+
+    fn run_voter_config_election(
+        &mut self,
+        req: &ElectionRequest,
+        timeout: Duration,
+    ) -> ElectionOutcome {
+        if !self.node.is_electable_voter(&req.candidate.id)
+            || req.last_log_lsn < req.commit_watermark
+        {
+            return ElectionOutcome::NotElectable;
+        }
+        let needed = quorum_threshold(&self.members());
+        let new_term = req.new_term();
+
+        let probe = VoteRequest::probe(req.candidate.id.as_str(), new_term, req.last_log_lsn);
+        self.prefetch_round(&probe);
+        let probe_granted = self
+            .prefetched_granted
+            .get(&(probe.term, probe.dry_run))
+            .cloned()
+            .unwrap_or_default();
+        if !self.node.has_voter_quorum(&probe_granted) {
+            return if self.elapsed() >= timeout {
+                ElectionOutcome::TimedOut {
+                    votes: probe_granted.len(),
+                    needed,
+                }
+            } else {
+                ElectionOutcome::ProbeFailed {
+                    votes: probe_granted.len(),
+                    needed,
+                }
+            };
+        }
+
+        self.bump_term(new_term);
+        if self.bump_failed {
+            return ElectionOutcome::Lost {
+                term: new_term,
+                votes: 0,
+                needed,
+            };
+        }
+        let ballot = VoteRequest::real(req.candidate.id.as_str(), new_term, req.last_log_lsn);
+        self.prefetch_round(&ballot);
+        let ballot_granted = self
+            .prefetched_granted
+            .get(&(ballot.term, ballot.dry_run))
+            .cloned()
+            .unwrap_or_default();
+        if self.node.has_voter_quorum(&ballot_granted) {
+            self.promote(new_term);
+            ElectionOutcome::Elected {
+                term: new_term,
+                votes: ballot_granted.len(),
+                needed,
+            }
+        } else if self.elapsed() >= timeout {
+            ElectionOutcome::TimedOut {
+                votes: ballot_granted.len(),
+                needed,
+            }
+        } else {
+            ElectionOutcome::Lost {
+                term: new_term,
+                votes: ballot_granted.len(),
+                needed,
+            }
+        }
     }
 }
 
@@ -3735,6 +4906,18 @@ impl ElectionTransport for GrpcElectionTransport {
                     .peer_watermark_requested_at
                     .insert(peer.id.clone(), now);
                 tracker.peer_last_seen.insert(peer.id, now);
+            }
+            drop(tracker);
+            if self
+                .node
+                .voter_machine
+                .lock()
+                .as_ref()
+                .is_some_and(VoterReconfigMachine::has_in_flight_reconfig)
+            {
+                self.node
+                    .auto_finalize_joint_pending
+                    .store(true, Ordering::Release);
             }
             return;
         }
@@ -3896,6 +5079,136 @@ pub fn decode_signal_message(msg: &SupervisorSignalMessage) -> Option<SignalPlan
             failure_domain: msg.str_c.clone(),
         })),
         _ => None,
+    }
+}
+
+fn stage_voter_transition(
+    leader_id: &str,
+    prev_committed: &VoterConfig,
+    base_index: u64,
+    entry: &VoterReconfigLogEntry,
+) -> Result<VoterReconfigMachine, VoterReconfigError> {
+    let mut staged = VoterReconfigMachine::recover_from_durable_state(
+        prev_committed.clone(),
+        base_index,
+        None,
+        entry.policy,
+    )?;
+    let prev_active_ids = prev_committed.active_voter_ids();
+    staged.elect_leader(leader_id, &prev_active_ids)?;
+
+    match (prev_committed, &entry.config, entry.phase) {
+        (
+            VoterConfig::Single(old_voters),
+            VoterConfig::Single(new_voters),
+            VoterReconfigPhase::Stable,
+        ) => {
+            let added: Vec<(&String, &VoterMember)> = new_voters
+                .iter()
+                .filter(|(id, _)| !old_voters.contains_key(*id))
+                .collect();
+            let removed: Vec<&String> = old_voters
+                .keys()
+                .filter(|id| !new_voters.contains_key(*id))
+                .collect();
+            if added.len() == 1 && removed.is_empty() {
+                let (add_id, add_member) = added[0];
+                if add_member.catching_up {
+                    return Err(VoterReconfigError::LearnerNotCaughtUp {
+                        node_id: add_id.clone(),
+                    });
+                }
+                staged.register_learner(VoterMember::learner(
+                    add_id.as_str(),
+                    add_member.region.as_str(),
+                    add_member.is_witness,
+                ))?;
+                staged.mark_learner_caught_up(add_id)?;
+                staged.propose_as_leader(
+                    leader_id,
+                    VoterReconfigTransition::AddSingleVoter {
+                        node_id: add_id.clone(),
+                    },
+                )?;
+                Ok(staged)
+            } else if removed.len() == 1 && added.is_empty() {
+                let rem_id = removed[0];
+                staged.propose_as_leader(
+                    leader_id,
+                    VoterReconfigTransition::RemoveSingleVoter {
+                        node_id: rem_id.clone(),
+                    },
+                )?;
+                Ok(staged)
+            } else {
+                Err(VoterReconfigError::InvalidTransition {
+                    reason: "single-step voter change must add or remove exactly one voter; \
+                             use Joint Consensus for replacements"
+                        .to_owned(),
+                })
+            }
+        }
+        (
+            VoterConfig::Single(old_voters),
+            VoterConfig::Joint {
+                old_voters: req_old,
+                new_voters,
+            },
+            VoterReconfigPhase::JointPendingCommit,
+        ) => {
+            if req_old != old_voters {
+                return Err(VoterReconfigError::InvalidTransition {
+                    reason: "joint old_voters does not match active voter configuration".to_owned(),
+                });
+            }
+            for (id, member) in new_voters {
+                if !old_voters.get(id).is_some_and(VoterMember::is_active_voter) {
+                    if member.catching_up {
+                        return Err(VoterReconfigError::LearnerNotCaughtUp {
+                            node_id: id.clone(),
+                        });
+                    }
+                    staged.register_learner(VoterMember::learner(
+                        id.as_str(),
+                        member.region.as_str(),
+                        member.is_witness,
+                    ))?;
+                    staged.mark_learner_caught_up(id)?;
+                }
+            }
+            staged.propose_as_leader(
+                leader_id,
+                VoterReconfigTransition::ReplaceJoint {
+                    new_voters: new_voters.clone(),
+                },
+            )?;
+            Ok(staged)
+        }
+        (
+            VoterConfig::Joint { new_voters, .. },
+            VoterConfig::Single(target_voters),
+            VoterReconfigPhase::Stable,
+        ) => {
+            if target_voters != new_voters {
+                return Err(VoterReconfigError::InvalidTransition {
+                    reason: "joint finalization target does not match committed new_voters"
+                        .to_owned(),
+                });
+            }
+            staged.finalize_joint_to_new()?;
+            Ok(staged)
+        }
+        (VoterConfig::Joint { .. }, _, _) => Err(VoterReconfigError::ConcurrentReconfigInFlight {
+            config_index: base_index,
+            committed_index: base_index,
+            phase: VoterReconfigPhase::JointCommitted,
+        }),
+        _ => Err(VoterReconfigError::InvalidTransition {
+            reason: format!(
+                "unsupported voter reconfiguration transition to phase {:?}",
+                entry.phase
+            ),
+        }),
     }
 }
 
@@ -5462,5 +6775,161 @@ mod tests {
         sup.remove_dynamic_peer("node-2");
         assert!(!sup.remote_peers().iter().any(|p| p.id == "node-2"));
         assert!(!sup.is_voter("node-2"));
+    }
+
+    #[test]
+    fn voter_reconfig_log_hydration_enforces_joint_quorum_and_rolls_back_on_truncation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("n2.rdb")))
+            .expect("runtime");
+        let cfg = SupervisorConfig::from_failover_profile(
+            "n2",
+            "http://127.0.0.1:56202",
+            vec![
+                SupervisorPeer::data("n1", "http://127.0.0.1:56201"),
+                SupervisorPeer::data("n2", "http://127.0.0.1:56202"),
+                SupervisorPeer::data("n3", "http://127.0.0.1:56203"),
+            ],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let sup = SupervisorNode::new_data(rt, cfg);
+
+        let old_voters: BTreeMap<String, VoterMember> = [
+            ("n1", VoterMember::data_voter("n1", "r1")),
+            ("n2", VoterMember::data_voter("n2", "r2")),
+            ("n3", VoterMember::data_voter("n3", "r3")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let new_voters: BTreeMap<String, VoterMember> = [
+            ("n1", VoterMember::data_voter("n1", "r1")),
+            ("n2", VoterMember::data_voter("n2", "r2")),
+            ("n4", VoterMember::data_voter("n4", "r3")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let peer_addrs: BTreeMap<String, String> = [
+            ("n1", "http://127.0.0.1:56201"),
+            ("n2", "http://127.0.0.1:56202"),
+            ("n3", "http://127.0.0.1:56203"),
+            ("n4", "http://127.0.0.1:56204"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+
+        sup.ensure_voter_machine_initialized(
+            old_voters.clone(),
+            VoterReconfigPolicy::default(),
+            peer_addrs.clone(),
+        )
+        .expect("init baseline");
+
+        // Replicate uncommitted Joint config (index 1, commit_index 0).
+        let joint_entry = VoterReconfigLogEntry {
+            config: VoterConfig::Joint {
+                old_voters: old_voters.clone(),
+                new_voters,
+            },
+            phase: VoterReconfigPhase::JointPendingCommit,
+            policy: VoterReconfigPolicy::default(),
+            peer_addrs: peer_addrs.clone(),
+        };
+        let payload = serde_json::to_vec(&joint_entry).expect("serialize joint");
+        let reply = sup.handle_heartbeat(SupervisorHeartbeatRequest {
+            leader_id: "n1".into(),
+            leader_addr: "http://127.0.0.1:56201".into(),
+            term: 1,
+            control_plane_commit_index: 0,
+            control_plane_entries: vec![SupervisorControlPlaneEntry {
+                index: 1,
+                term: 1,
+                kind: u32::from(DurableControlPlaneKind::MembershipChange.as_u8()),
+                payload,
+            }],
+            ..Default::default()
+        });
+        assert!(reply.accepted);
+        let snap = sup.voter_reconfig_snapshot().expect("snapshot");
+        assert_eq!(snap.phase, VoterReconfigPhase::JointPendingCommit);
+        assert!(sup.is_voter("n4"));
+        assert!(sup.remote_peers().iter().any(|p| p.id == "n4"));
+
+        // Joint quorum requires BOTH C_old majority AND C_new majority.
+        let id_set =
+            |ids: &[&str]| -> BTreeSet<String> { ids.iter().map(|s| (*s).to_owned()).collect() };
+        assert!(!sup.has_voter_quorum(&id_set(&["n1", "n3"])));
+        assert!(!sup.has_voter_quorum(&id_set(&["n2", "n4"])));
+        assert!(sup.has_voter_quorum(&id_set(&["n1", "n2"])));
+        assert!(sup.has_voter_quorum(&id_set(&["n2", "n3", "n4"])));
+
+        // New term leader overwrites uncommitted index 1 -> automatic rollback to C_old!
+        let truncate_reply = sup.handle_heartbeat(SupervisorHeartbeatRequest {
+            leader_id: "n1".into(),
+            leader_addr: "http://127.0.0.1:56201".into(),
+            term: 2,
+            control_plane_commit_index: 1,
+            control_plane_entries: vec![SupervisorControlPlaneEntry {
+                index: 1,
+                term: 2,
+                kind: u32::from(DurableControlPlaneKind::LeaderConfiguration.as_u8()),
+                payload: b"term=2;leader=n1".to_vec(),
+            }],
+            ..Default::default()
+        });
+        assert!(truncate_reply.accepted);
+        let rolled = sup.voter_reconfig_snapshot().expect("rolled back");
+        assert_eq!(rolled.phase, VoterReconfigPhase::Stable);
+        assert_eq!(rolled.active_config, VoterConfig::Single(old_voters));
+        assert!(!sup.is_voter("n4"));
+    }
+
+    #[test]
+    fn witness_voter_counts_in_quorum_but_is_refused_as_election_candidate() {
+        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let cfg = SupervisorConfig::from_failover_profile(
+            "n1",
+            "http://127.0.0.1:56301",
+            vec![
+                SupervisorPeer::data("n2", "http://127.0.0.1:56302"),
+                SupervisorPeer::witness("w1", "http://127.0.0.1:56303"),
+            ],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let sup = SupervisorNode::new_data(rt, cfg);
+        let voters: BTreeMap<String, VoterMember> = [
+            ("n1", VoterMember::data_voter("n1", "r1")),
+            ("n2", VoterMember::data_voter("n2", "r2")),
+            ("w1", VoterMember::witness_voter("w1", "r3")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        sup.ensure_voter_machine_initialized(
+            voters,
+            VoterReconfigPolicy::default(),
+            BTreeMap::new(),
+        )
+        .expect("init witness config");
+
+        assert!(sup.is_voter("w1"));
+        assert!(!sup.is_electable_voter("w1"));
+        assert!(sup.is_electable_voter("n2"));
+        let quorum: BTreeSet<String> = ["n1", "w1"].into_iter().map(str::to_owned).collect();
+        assert!(sup.has_voter_quorum(&quorum));
+
+        let refused = sup.handle_request_vote(SupervisorVoteRequest {
+            candidate_id: "w1".into(),
+            term: 2,
+            last_log_lsn: 100,
+            dry_run: false,
+            candidate_addr: "http://127.0.0.1:56303".into(),
+        });
+        assert!(!refused.granted);
+        assert_eq!(refused.refusal_reason, "not_voter");
     }
 }
