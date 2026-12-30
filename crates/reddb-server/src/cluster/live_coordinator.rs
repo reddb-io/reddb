@@ -3212,6 +3212,7 @@ pub struct LiveClusterCoordinator {
     routing_policy: RwLock<RoutingPolicy>,
     forward_coordinator: ForwardCoordinator,
     applied_cp_index: AtomicU64,
+    boot_uncommitted_cp_entries: RwLock<BTreeSet<(u64, u64)>>,
     apply_cp_lock: Mutex<()>,
     catalog_applied: tokio::sync::Notify,
     active_writes: Arc<AtomicU64>,
@@ -3350,6 +3351,7 @@ impl LiveClusterCoordinator {
             routing_policy,
             forward_coordinator,
             applied_cp_index: AtomicU64::new(0),
+            boot_uncommitted_cp_entries: RwLock::new(BTreeSet::new()),
             apply_cp_lock: Mutex::new(()),
             catalog_applied: tokio::sync::Notify::new(),
             active_writes: Arc::new(AtomicU64::new(0)),
@@ -3501,6 +3503,17 @@ impl LiveClusterCoordinator {
             .set_index_provider(Some(Arc::new(RuntimeIndexStoreProvider {
                 runtime: runtime.clone(),
             })));
+        if runtime.db().options().data_path.is_some() {
+            if let Ok((commit_index, entries)) = self.supervisor.control_log_entries() {
+                let mut boot_uncommitted = self.boot_uncommitted_cp_entries.write();
+                boot_uncommitted.clear();
+                for entry in &entries {
+                    if entry.index > commit_index {
+                        boot_uncommitted.insert((entry.index, entry.term));
+                    }
+                }
+            }
+        }
         self.sync_from_supervisor_log();
         self.replay_missing_persisted_ddls(&runtime);
         if runtime.db().options().data_path.is_some()
@@ -4436,15 +4449,21 @@ impl LiveClusterCoordinator {
         let mut evictions = Evictions::new();
         let mut max_applied = already;
         let mut saw_membership_change = false;
+        let boot_uncommitted = self.boot_uncommitted_cp_entries.read().clone();
         for entry in entries {
             if entry.index <= already || entry.index > commit_index {
                 continue;
             }
+            let from_pre_restart_log = boot_uncommitted.contains(&(entry.index, entry.term));
             match entry.kind {
                 DurableControlPlaneKind::OwnershipTransition => {
                     if let Ok(event) = serde_json::from_slice::<ClusterCatalogEvent>(&entry.payload)
                     {
-                        self.apply_catalog_change(event, &mut evictions);
+                        self.apply_catalog_change_inner(
+                            event,
+                            from_pre_restart_log,
+                            &mut evictions,
+                        );
                     }
                 }
                 DurableControlPlaneKind::MembershipChange => {
@@ -4453,6 +4472,11 @@ impl LiveClusterCoordinator {
                 DurableControlPlaneKind::LeaderConfiguration => {}
             }
             max_applied = max_applied.max(entry.index);
+        }
+        if !boot_uncommitted.is_empty() && max_applied > already {
+            self.boot_uncommitted_cp_entries
+                .write()
+                .retain(|&(index, _)| index > max_applied);
         }
         if saw_membership_change {
             self.supervisor.sync_voter_config_from_log();
@@ -4476,6 +4500,15 @@ impl LiveClusterCoordinator {
     }
 
     fn apply_catalog_change(&self, event: ClusterCatalogEvent, evictions: &mut Evictions) {
+        self.apply_catalog_change_inner(event, false, evictions);
+    }
+
+    fn apply_catalog_change_inner(
+        &self,
+        event: ClusterCatalogEvent,
+        from_pre_restart_log: bool,
+        evictions: &mut Evictions,
+    ) {
         match event {
             ClusterCatalogEvent::EstablishCollection {
                 collection,
@@ -4584,10 +4617,10 @@ impl LiveClusterCoordinator {
                 self.invalidate_bloom_collection(&collection);
             }
             ClusterCatalogEvent::UpdateRange { range } => {
-                self.apply_range_updates_batch(vec![range], false, evictions);
+                self.apply_range_updates_batch(vec![range], false, false, evictions);
             }
             ClusterCatalogEvent::FailoverRanges { ranges } => {
-                self.apply_range_updates_batch(ranges, true, evictions);
+                self.apply_range_updates_batch(ranges, true, from_pre_restart_log, evictions);
                 self.repair_cursor.store(0, Ordering::Relaxed);
             }
             ClusterCatalogEvent::RegisterPeers { peers } => {
@@ -4685,11 +4718,16 @@ impl LiveClusterCoordinator {
                 replica_drops,
             } => {
                 if !promoted_ranges.is_empty() {
-                    self.apply_range_updates_batch(promoted_ranges, true, evictions);
+                    self.apply_range_updates_batch(
+                        promoted_ranges,
+                        true,
+                        from_pre_restart_log,
+                        evictions,
+                    );
                     self.repair_cursor.store(0, Ordering::Relaxed);
                 }
                 if !replica_drops.is_empty() {
-                    self.apply_range_updates_batch(replica_drops, false, evictions);
+                    self.apply_range_updates_batch(replica_drops, false, false, evictions);
                 }
                 if !node_id.is_empty() {
                     tracing::warn!(
@@ -4715,6 +4753,7 @@ impl LiveClusterCoordinator {
         &self,
         ranges: Vec<WireRangeOwnership>,
         failover: bool,
+        from_pre_restart_log: bool,
         evictions: &mut Evictions,
     ) {
         let mut resume_epochs = Vec::new();
@@ -4759,7 +4798,8 @@ impl LiveClusterCoordinator {
                         .map(|old| old.epoch().value());
                     let promoted_from = prior
                         .filter(|old| {
-                            failover
+                            from_pre_restart_log
+                                && failover
                                 && previous == RangeRole::Replica
                                 && current == RangeRole::Owner
                                 && old.bounds() == entry.bounds()
