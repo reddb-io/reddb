@@ -290,6 +290,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
 
         tokio::spawn(async move {
             const MAX_DRAIN_FRAMES: usize = 64;
+            let mut assembly = crate::cluster::live_coordinator::range_frames::Assembly::default();
             loop {
                 if node.is_stopped() {
                     let _ = ack_tx
@@ -297,7 +298,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
                         .await;
                     break;
                 }
-                let first = match inbound.message().await {
+                let first = match assembly.next(&mut inbound).await {
                     Ok(Some(frame)) => frame,
                     Ok(None) => break,
                     Err(status) => {
@@ -312,7 +313,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
                 while frames.len() < MAX_DRAIN_FRAMES {
                     tokio::select! {
                         biased;
-                        res = inbound.message() => match res {
+                        res = assembly.next(&mut inbound) => match res {
                             Ok(Some(frame)) => frames.push(frame),
                             Ok(None) => {
                                 stream_eof = true;

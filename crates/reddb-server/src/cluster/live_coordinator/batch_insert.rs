@@ -107,9 +107,17 @@ pub(crate) fn record_skipped_row(query: &InsertQuery, id: EntityId) {
 
 pub(crate) fn capture_insert_ids(query: &InsertQuery) -> bool {
     CAPTURE.with_borrow(|slot| {
-        slot.as_ref()
-            .is_some_and(|c| query.table == c.table && conflict_on_shard(query, &c.shard))
+        slot.as_ref().is_some_and(|c| {
+            query.table == c.table
+                && (query.on_conflict.is_none() || conflict_on_shard(query, &c.shard))
+        })
     })
+}
+
+pub(super) fn needs_insert_ids(query: &InsertQuery) -> bool {
+    query.on_conflict.is_some()
+        || query.source.is_some()
+        || query.values.len().max(query.value_exprs.len()) > super::range_frames::ROWS_PER_PART
 }
 
 pub(crate) fn record_insert_ids(ids: impl Iterator<Item = EntityId>) {
