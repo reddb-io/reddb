@@ -62,7 +62,9 @@ gh variable set AUTOMATIC_RELEASES --body pause
 The tag names the version commit. What reaches main while its checks run is in
 the next version. A new major version is never merged automatically. During a
 pause a manual run of `changesets.yml` opens the version PR, or tags the version
-that was merged. A pause does not stop a run that has started: cancel it too.
+that was merged. Changesets with no package bumps do not block that manual
+release. The tag still points to the version commit, even if later changes
+landed on main. A pause does not stop a run that has started: cancel it too.
 Do not tag by hand while automatic releases are on.
 
 If a release fails before it is published, its tag stays and its number is lost.
