@@ -452,6 +452,9 @@ jobs:
         shell: bash
         run: |
           VERSION="${{ needs.plan.outputs.package_version }}"
+          if [[ "$GITHUB_JOB" == verify-cargo-packages && "${{ needs.plan.outputs.native_trial }}" == true ]]; then
+            VERSION="${VERSION%.*}.${GITHUB_RUN_ID}"
+          fi
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
           node scripts/sync-version.js
           bash scripts/check-versions.sh

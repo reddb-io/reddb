@@ -445,6 +445,24 @@ for (const native_trial of ['true', 'false', '']) {
         self.assertEqual(output['should_skip'], 'false')
         self.assertEqual(output['publish_cargo'], 'false')
 
+    def test_only_native_trial_package_verification_uses_a_unique_patch(self):
+        for job in ('verify-cargo-packages', 'build', 'build-static', 'build-addon'):
+            sync, = (s for s in RELEASE['jobs'][job]['steps'] if s.get('name') == 'Sync release version')
+            for trial in ('true', 'false', ''):
+                with self.subTest(job=job, trial=trial), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / 'package.json').write_text('{"version":"1.64.1"}')
+                    (root / 'scripts').mkdir()
+                    for name in ('sync-version.js', 'check-versions.sh'):
+                        (root / 'scripts' / name).touch()
+                    script = sync['run'].replace('${{ needs.plan.outputs.package_version }}', '1.64.1')
+                    script = script.replace('${{ needs.plan.outputs.native_trial }}', trial)
+                    subprocess.run(['bash', '-ec', script], cwd=root, check=True,
+                                   env={**os.environ, 'GITHUB_JOB': job, 'GITHUB_RUN_ID': '52704433321'})
+                    isolated = job == 'verify-cargo-packages' and trial == 'true'
+                    self.assertEqual(json.loads((root / 'package.json').read_text())['version'],
+                                     '1.64.52704433321' if isolated else '1.64.1')
+
     def test_normal_manual_release_still_requires_a_version(self):
         self.assertNotEqual(self.plan(False)[0].returncode, 0)
         result, output = self.plan(False, version='1.2.4')

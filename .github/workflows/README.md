@@ -262,6 +262,11 @@ no version override. Restore the prior value when finished. Only the GNU
 Linux x64 server and minimal client move to the organization runner. This
 trial cannot produce a `RedDB-Build` receipt.
 
+Only the trial's crates.io verification job substitutes the run ID for the
+patch number in its checkout. This lets Cargo verify changed packages on
+main when the checked-in version already exists on crates.io. The binaries
+keep their checked-in version. Publication always verifies the real version.
+
 In the trial, each native platform builds its embedded library on a separate
 hosted runner alongside the server. This keeps Cargo from enabling server
 features in library dependencies. Check both the `ffi-<platform>` and
