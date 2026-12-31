@@ -120,6 +120,7 @@ pub use dist_txn_recovery::{
 mod drain_member;
 pub use drain_member::LiveDrainReport;
 pub(crate) use drain_member::{drain_status_json, force_remove_audit_json};
+mod e2e_wiring;
 mod failure_domains;
 mod identity_binding;
 mod managed;
@@ -2629,6 +2630,19 @@ struct MirrorShipItem {
     ack_tx: Option<MirrorAckSender>,
 }
 
+struct MergedFrame {
+    collection: String,
+    range_id: u64,
+    term: u64,
+    ownership_epoch: u64,
+    epoch_start: EpochStart,
+    known_committed_lsn: u64,
+    total_records: u32,
+    expected_peers: u8,
+    fragments: Vec<Arc<Vec<u8>>>,
+    waiters: Vec<MirrorAckSender>,
+}
+
 const MAX_REUSED_ZSTD_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_RETAINED_MIRROR_SCRATCH_BYTES: usize = 256 * 1024;
 const MAX_RETAINED_ZSTD_CTX_BYTES: usize = 512 * 1024;
@@ -3543,6 +3557,7 @@ pub struct LiveClusterCoordinator {
     placement_telemetry: Arc<placement_advice_live::LivePlacementTelemetryHub>,
     last_synced_peer_rtt: Mutex<HashMap<String, (Instant, u64)>>,
     hlc: Arc<reddb_engine::hlc::HybridLogicalClock>,
+    hlc_safe_time: Arc<crate::cluster::range_causal_wait::HlcSafeTimeTracker>,
     dist_txn_participant: Arc<dist_txn_participant::DistTxnParticipantEngine>,
     dist_txn_client: Arc<dist_txn_client::DistTxnRpcClient>,
     dist_txn_coordinator: Arc<dist_txn_coordinator::DistTxnCoordinator>,
@@ -3606,6 +3621,7 @@ impl LiveClusterCoordinator {
         let snapshot_send_limiter = Arc::new(SnapshotBandwidthLimiter::new(snapshot_throttle_cfg));
         let snapshot_recv_limiter = Arc::new(SnapshotBandwidthLimiter::new(snapshot_throttle_cfg));
         let hlc = Arc::new(reddb_engine::hlc::HybridLogicalClock::new());
+        let hlc_safe_time = Arc::new(crate::cluster::range_causal_wait::HlcSafeTimeTracker::new());
         let dist_txn_participant = Arc::new(dist_txn_participant::DistTxnParticipantEngine::new());
         let dist_txn_client = Arc::new(dist_txn_client::DistTxnRpcClient::from_supervisor(
             &supervisor,
@@ -3714,6 +3730,7 @@ impl LiveClusterCoordinator {
             )),
             last_synced_peer_rtt: Mutex::new(HashMap::new()),
             hlc,
+            hlc_safe_time,
             dist_txn_participant,
             dist_txn_client,
             dist_txn_coordinator,
@@ -3942,6 +3959,9 @@ impl LiveClusterCoordinator {
     }
     pub fn hlc(&self) -> &Arc<reddb_engine::hlc::HybridLogicalClock> {
         &self.hlc
+    }
+    pub fn hlc_safe_time(&self) -> &Arc<crate::cluster::range_causal_wait::HlcSafeTimeTracker> {
+        &self.hlc_safe_time
     }
     pub fn dist_txn_participant(&self) -> &Arc<dist_txn_participant::DistTxnParticipantEngine> {
         &self.dist_txn_participant
@@ -4267,10 +4287,27 @@ impl LiveClusterCoordinator {
         &self,
         req: reddb_grpc_proto::dist_txn::CommitRangeRequest,
     ) -> reddb_grpc_proto::dist_txn::CommitRangeReply {
-        let authority = self.dist_txn_range_authority(&req.collection, req.range_id);
-        self.dist_txn_participant
+        let collection = req.collection.clone();
+        let range_id = req.range_id;
+        let commit_hlc = req
+            .commit_hlc
+            .as_ref()
+            .map(|ts| reddb_engine::hlc::HlcTimestamp::new(ts.physical_ms, ts.logical));
+        let authority = self.dist_txn_range_authority(&collection, range_id);
+        let reply = self
+            .dist_txn_participant
             .commit_range(req, authority, &self.hlc)
-            .reply
+            .reply;
+        let committed_hlc = reply
+            .committed
+            .then_some(commit_hlc)
+            .flatten()
+            .filter(|ts| !ts.is_zero());
+        if let Some(ts) = committed_hlc {
+            self.hlc_safe_time
+                .advance_range_hlc(&collection, range_id, ts);
+        }
+        reply
     }
     pub fn dist_txn_abort_range(
         &self,
@@ -13781,14 +13818,21 @@ impl LiveClusterCoordinator {
                         )?;
                         self.clear_local_txn_tracking(connection_id);
                         return match outcome {
-                            Ok(committed) => Ok(Some(RuntimeQueryResult::ok_message(
-                                sql.to_string(),
-                                &format!(
-                                    "COMMIT (2PC txn={} commit_hlc={})",
-                                    committed.txn_id, committed.commit_hlc
-                                ),
-                                "commit",
-                            ))),
+                            Ok(committed) => {
+                                let mut res = RuntimeQueryResult::ok_message(
+                                    sql.to_string(),
+                                    &format!(
+                                        "COMMIT (2PC txn={} commit_hlc={})",
+                                        committed.txn_id, committed.commit_hlc
+                                    ),
+                                    "commit",
+                                );
+                                res.bookmark = committed
+                                    .bookmark
+                                    .as_ref()
+                                    .map(RangeCausalBookmark::encode_token);
+                                Ok(Some(res))
+                            }
                             Err(err) => Err(RedDBError::InvalidOperation(err)),
                         };
                     }
@@ -13831,12 +13875,17 @@ impl LiveClusterCoordinator {
                     let _guard = LocalExecGuard::enter();
                     runtime.execute_query_with_params(sql, params)?
                 };
+                if let Some(QueryExpr::AlterTable(alter)) = parsed_expr.as_ref() {
+                    e2e_wiring::apply_alter_table_placement_ddl(self, alter)?;
+                }
                 if !local_only {
                     if is_create {
                         let sql = with_its_tenant(sql);
-                        let create_partition_by = match parsed_expr.as_ref() {
-                            Some(QueryExpr::CreateTable(ct)) => ct.partition_by.clone(),
-                            _ => None,
+                        let (create_partition_by, create_placement) = match parsed_expr.as_ref() {
+                            Some(QueryExpr::CreateTable(ct)) => {
+                                (ct.partition_by.clone(), ct.placement.clone())
+                            }
+                            _ => (None, None),
                         };
                         self.block_on_cluster(self.broadcast_ddl_and_place(
                             &collection,
@@ -13844,6 +13893,7 @@ impl LiveClusterCoordinator {
                             &shard_column,
                             time_bucket_ns,
                             create_partition_by.as_ref(),
+                            create_placement.as_ref(),
                         ))??;
                     } else {
                         let broadcast_sql = if !params.is_empty() {
@@ -13958,7 +14008,7 @@ impl LiveClusterCoordinator {
                                 )?;
                                 return Ok(Some(res));
                             }
-                            if Self::active_cluster_snapshot_isolation(runtime).is_some() {
+                            if self.active_cluster_snapshot_isolation(runtime).is_some() {
                                 self.txn_aborted.lock().insert(connection_id);
                                 return Err(RedDBError::InvalidOperation(decision.to_string()));
                             }
@@ -13973,7 +14023,7 @@ impl LiveClusterCoordinator {
                 let mut reroute_to_owner = false;
                 if !is_write && read_pref.uses_mirrors() {
                     if !local_only {
-                        if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
+                        if let Some(isolation) = self.active_cluster_snapshot_isolation(runtime) {
                             return Err(self.reject_cluster_snapshot_read(
                                 connection_id,
                                 isolation,
@@ -14158,7 +14208,7 @@ impl LiveClusterCoordinator {
                     ClusterReadContextGuard::enter(ClusterReadPreference::OwnerStrong, true)
                 });
                 let snapshot_read = (!is_write)
-                    .then(|| Self::active_cluster_snapshot_isolation(runtime))
+                    .then(|| self.active_cluster_snapshot_isolation(runtime))
                     .flatten();
                 let operation = if in_transaction && (is_write || snapshot_read.is_some()) {
                     RequestOperation::Transaction
@@ -14800,7 +14850,7 @@ impl LiveClusterCoordinator {
                     return Ok(None);
                 }
                 if !local_only {
-                    if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
+                    if let Some(isolation) = self.active_cluster_snapshot_isolation(runtime) {
                         let has_remote_owner = self
                             .catalog
                             .read()
@@ -14904,7 +14954,7 @@ impl LiveClusterCoordinator {
                     )));
                 }
                 if !local_only {
-                    if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
+                    if let Some(isolation) = self.active_cluster_snapshot_isolation(runtime) {
                         let has_remote = self.catalog.read().ranges_for(&coll_id).any(|range| {
                             if read_pref.uses_mirrors() {
                                 range.role_of(&self.local_identity) != RangeRole::Replica
@@ -14936,8 +14986,12 @@ impl LiveClusterCoordinator {
         }
     }
     fn active_cluster_snapshot_isolation(
+        &self,
         runtime: &RedDBRuntime,
     ) -> Option<crate::storage::transaction::IsolationLevel> {
+        if self.config.enable_distributed_txn {
+            return None;
+        }
         use crate::storage::transaction::IsolationLevel;
         match runtime.transaction_characteristics() {
             Some((iso @ (IsolationLevel::SnapshotIsolation | IsolationLevel::Serializable), _)) => {
@@ -18233,7 +18287,7 @@ impl LiveClusterCoordinator {
                 return Ok(single);
             }
             if !local_only {
-                if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
+                if let Some(isolation) = self.active_cluster_snapshot_isolation(runtime) {
                     let connection_id = crate::runtime::execution_context::current_connection_id();
                     return Err(self.reject_cluster_snapshot_read(
                         connection_id,
@@ -21064,7 +21118,7 @@ impl LiveClusterCoordinator {
                 read_pref,
             );
         }
-        if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
+        if let Some(isolation) = self.active_cluster_snapshot_isolation(runtime) {
             let connection_id = crate::runtime::execution_context::current_connection_id();
             return Err(self.reject_cluster_snapshot_read(connection_id, isolation, coll_name));
         }
@@ -22714,67 +22768,26 @@ impl LiveClusterCoordinator {
         shard_column: &str,
         time_bucket_ns: Option<u64>,
         partition_by: Option<&reddb_rql::ast::PartitionSpec>,
+        placement: Option<&reddb_rql::ast::PlacementOptionsSpec>,
     ) -> RedDBResult<()> {
-        if let Some(ast_spec) = partition_by {
-            let already_registered = self
-                .collection_partition_schemes
-                .read()
-                .contains_key(collection)
-                || self
-                    .partition_catalog
-                    .read()
-                    .collection_spec(collection)
-                    .is_some();
-            if !already_registered {
-                let data_peer_count = {
-                    let draining = self.draining_peers.read();
-                    self.peers
-                        .read()
-                        .values()
-                        .filter(|p| !p.is_witness && !draining.contains(&p.node_id))
-                        .count()
-                };
-                let default_buckets = if self.config.ranges_per_collection > 0 {
-                    self.config.ranges_per_collection
-                } else {
-                    data_peer_count.max(1)
-                }
-                .clamp(1, usize::from(PRODUCTION_HASH_SLOT_COUNT));
-                let bucket_count = u16::try_from(default_buckets).unwrap_or(1);
-                let level = match ast_spec.kind {
-                    reddb_rql::ast::PartitionKind::Hash => {
-                        crate::cluster::partitioning::PartitionLevel::Hash {
-                            column: ast_spec.column.clone(),
-                            bucket_count,
-                        }
-                    }
-                    reddb_rql::ast::PartitionKind::Range => {
-                        crate::cluster::partitioning::PartitionLevel::TimeRange {
-                            column: ast_spec.column.clone(),
-                            window_ns: 3_600_000_000_000,
-                            retention_cutoff_ns: None,
-                        }
-                    }
-                    reddb_rql::ast::PartitionKind::List => {
-                        crate::cluster::partitioning::PartitionLevel::List {
-                            column: ast_spec.column.clone(),
-                            groups: BTreeMap::new(),
-                            allow_default: true,
-                        }
-                    }
-                };
-                let scheme =
-                    crate::cluster::partitioning::CompositePartitionScheme::new(vec![level])
-                        .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
-                self.register_collection_partition_scheme(collection, scheme)?;
-            }
-        }
+        let rollback_state = e2e_wiring::apply_create_table_declarative_ddl(
+            self,
+            collection,
+            partition_by,
+            placement,
+        )?;
         self.known_ddl_sqls.write().insert(
             collection.to_string(),
             (sql.to_string(), shard_column.to_string()),
         );
-        self.ensure_collection_placed_with_options(collection, shard_column, time_bucket_ns)
-            .await?;
+        if let Err(err) = self
+            .ensure_collection_placed_with_options(collection, shard_column, time_bucket_ns)
+            .await
+        {
+            e2e_wiring::rollback_create_table_declarative_ddl(self, collection, rollback_state);
+            self.known_ddl_sqls.write().remove(collection);
+            return Err(err);
+        }
         self.persist_ddl_catalog_event(ClusterCatalogEvent::RecordDdl {
             collection: collection.to_string(),
             sql: sql.to_string(),
@@ -25855,6 +25868,31 @@ impl LiveClusterCoordinator {
         let _guard = LocalExecGuard::enter();
         match runtime.execute_query_with_params(&req.sql, &[]) {
             Ok(_) => {
+                if let Some(QueryExpr::AlterTable(ref alter)) = statement {
+                    if let Err(err) = e2e_wiring::apply_alter_table_placement_ddl(self, alter) {
+                        return ClusterDdlSyncReply {
+                            ok: false,
+                            error: err.to_string(),
+                        };
+                    }
+                } else if let Some(QueryExpr::CreateTable(ref ct)) = statement {
+                    let target_coll = if req.collection.is_empty() {
+                        ct.name.as_str()
+                    } else {
+                        req.collection.as_str()
+                    };
+                    if let Err(err) = e2e_wiring::apply_replicated_create_table_placement_ddl(
+                        self,
+                        target_coll,
+                        ct.partition_by.as_ref(),
+                        ct.placement.as_ref(),
+                    ) {
+                        return ClusterDdlSyncReply {
+                            ok: false,
+                            error: err.to_string(),
+                        };
+                    }
+                }
                 if !req.collection.is_empty()
                     && matches!(
                         statement,
@@ -26280,18 +26318,6 @@ impl LiveClusterCoordinator {
         mut rx: tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
     ) {
         const MAX_INFLIGHT_STREAM_FRAMES: usize = 64;
-        struct MergedFrame {
-            collection: String,
-            range_id: u64,
-            term: u64,
-            ownership_epoch: u64,
-            epoch_start: EpochStart,
-            known_committed_lsn: u64,
-            total_records: u32,
-            expected_peers: u8,
-            fragments: Vec<Arc<Vec<u8>>>,
-            waiters: Vec<MirrorAckSender>,
-        }
         struct InflightBatch {
             collection: String,
             range_id: u64,
@@ -26378,57 +26404,7 @@ impl LiveClusterCoordinator {
             first: MirrorShipItem,
             rx: &mut tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
         ) -> Vec<MergedFrame> {
-            let mut merged: Vec<MergedFrame> = Vec::with_capacity(4);
-            let mut push_item = |item: MirrorShipItem| {
-                if let Some(last) = merged.last_mut() {
-                    if last.collection == item.collection
-                        && last.range_id == item.range_id
-                        && last.term == item.term
-                        && last.ownership_epoch == item.ownership_epoch
-                        && last.total_records < 4096
-                    {
-                        last.total_records = last.total_records.saturating_add(item.record_count);
-                        last.expected_peers = last.expected_peers.min(item.expected_peers);
-                        last.known_committed_lsn =
-                            last.known_committed_lsn.max(item.known_committed_lsn);
-                        last.fragments.push(item.encoded_fragments);
-                        if let Some(tx) = item.ack_tx {
-                            last.waiters.push(tx);
-                        }
-                        return;
-                    }
-                }
-                let mut waiters = Vec::with_capacity(4);
-                if let Some(tx) = item.ack_tx {
-                    waiters.push(tx);
-                }
-                merged.push(MergedFrame {
-                    collection: item.collection,
-                    range_id: item.range_id,
-                    term: item.term,
-                    ownership_epoch: item.ownership_epoch,
-                    epoch_start: item.epoch_start,
-                    known_committed_lsn: item.known_committed_lsn,
-                    total_records: item.record_count,
-                    expected_peers: item.expected_peers,
-                    fragments: vec![item.encoded_fragments],
-                    waiters,
-                });
-            };
-            let mut total_items = 1usize;
-            let mut total_records = first.record_count;
-            push_item(first);
-            while total_items < 64 && total_records < 4096 {
-                match rx.try_recv() {
-                    Ok(next) => {
-                        total_items += 1;
-                        total_records = total_records.saturating_add(next.record_count);
-                        push_item(next);
-                    }
-                    Err(_) => break,
-                }
-            }
-            merged
+            e2e_wiring::drain_and_merge_mirror_items(first, rx)
         }
         async fn frame_merged(
             batch: &MergedFrame,
