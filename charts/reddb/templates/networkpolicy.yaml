@@ -151,6 +151,11 @@ spec:
             matchLabels:
               {{- include "reddb.router.selectorLabels" . | nindent 14 }}
         {{- end }}
+        {{- if .Values.cluster.witness.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "reddb.witness.selectorLabels" . | nindent 14 }}
+        {{- end }}
     # Rule 2: Client ports ONLY (RedWire, HTTP/HTTPS, optional PGWire).
     # When routing is enabled, only cluster members may reach data client ports.
     - ports:
@@ -183,6 +188,39 @@ spec:
               kubernetes.io/metadata.name: {{ .Release.Namespace }}
         {{- end }}
         {{- end }}
+{{- if .Values.cluster.witness.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "reddb.witness.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "reddb.labels" . | nindent 4 }}
+    app.kubernetes.io/component: witness
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "reddb.witness.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    # Witness accepts internal cluster/supervisor gRPC ONLY from cluster data and witness pods.
+    - ports:
+        - port: {{ .Values.cluster.service.grpcPort }}
+          protocol: TCP
+        {{- if .Values.grpc.tls.enabled }}
+        - port: {{ .Values.cluster.service.grpcTlsPort }}
+          protocol: TCP
+        {{- end }}
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "reddb.cluster.selectorLabels" . | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "reddb.witness.selectorLabels" . | nindent 14 }}
+{{- end }}
 {{- end }}
 {{- if .Values.router.enabled }}
 ---

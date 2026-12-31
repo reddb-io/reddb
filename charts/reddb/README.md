@@ -201,6 +201,48 @@ client TLS at a trusted proxy and isolate the internal network. Use a direct
 data connection for sessions that need transactions. Read-only sessions
 require a healthy hot mirror by default.
 
+Optional router operability settings:
+
+- **`router.region`:** Sets `REDDB_ROUTER_REGION` so the router prefers local-region hot mirrors for read-only queries.
+- **Internal gRPC TLS (`grpc.tls.enabled=true`):** Automatically mounts `grpc.tls.secretName` (and optional `grpc.tls.clientCa.secretName`) onto router pods and wires `REDDB_GRPC_TLS_CERT`, `REDDB_GRPC_TLS_KEY`, and `REDDB_GRPC_TLS_CLIENT_CA` to match data pods.
+- **Router metrics (`GET /metrics`):** Router pods emit `prometheus.io/{scrape,port,path}` annotations (overridable via `router.podAnnotations`) and receive a dedicated router `ServiceMonitor` when `metrics.serviceMonitor.enabled=true`.
+
+## Cluster witness tier
+
+Set `cluster.witness.enabled=true` in `mode=cluster` to deploy a lightweight
+quorum tie-breaker `StatefulSet` (`red server --role witness`) with a private
+headless Service and optional `PodDisruptionBudget` (`cluster.witness.pdb.enabled`).
+Witness pods run only the internal supervisor/control gRPC plane (no data plane
+and no client HTTP/RedWire listeners) and store Raft vote/term state on a small
+persistent volume (`cluster.witness.persistence.size`, default `1Gi`).
+
+```sh
+helm upgrade --install my-db ./charts/reddb \
+  --set auth.enabled=false \
+  --set mode=cluster \
+  --set cluster.replicaCount=2 \
+  --set cluster.replicationFactor=2 \
+  --set cluster.region=us-east-1 \
+  --set 'cluster.zones={us-east-1a,us-east-1b}' \
+  --set 'cluster.voters={my-db-reddb-cluster-0,my-db-reddb-cluster-1}' \
+  --set cluster.witness.enabled=true \
+  --set cluster.witness.replicas=1 \
+  --set cluster.witness.zone=us-east-1c
+```
+
+When enabled, the chart automatically:
+
+- Appends witness pods to `REDDB_CLUSTER_PEERS` and `REDDB_SUPERVISOR_PEERS` with the `|witness` role suffix.
+- Appends witness pod IDs to `REDDB_CLUSTER_VOTERS` when explicit `cluster.voters` is configured.
+- Maps `cluster.witness.failureDomain` (or `cluster.witness.zone`) into `REDDB_CLUSTER_FAILURE_DOMAINS`.
+- Isolates witness gRPC traffic in `NetworkPolicy` strictly to cluster data and witness pods.
+
+## Observability (ServiceMonitor, PrometheusRule & Grafana Dashboard)
+
+- **`metrics.serviceMonitor.enabled=true`:** Creates a `ServiceMonitor` for RedDB data Services (`reddb.io/service-role: client`) and, when `router.enabled=true`, a dedicated router `ServiceMonitor`, both scraping `port: http` at `/metrics` with consistent `app.kubernetes.io/{component,instance,name}` labels.
+- **`monitoring.prometheusRule.enabled=true`:** Creates a `PrometheusRule` (`monitoring.coreos.com/v1`) with production alerts (`RedDBClusterLeaseLost`, `RedDBClusterNodeNotAdmitted`, `RedDBClusterDegradedRanges`, `RedDBClusterDegradedRangesCritical`, `RedDBRouterInventoryMismatch`, `RedDBClusterSnapshotThrottleSustained`, `RedDBReplicaApplyHalted`, `RedDBReplicaHighLag`, `RedDBWalArchiveLagHigh`, `RedDBVolumeSpaceLow`). Customize discovery labels via `monitoring.prometheusRule.additionalLabels`, target namespace via `monitoring.prometheusRule.namespace`, and alert windows/limits via `monitoring.prometheusRule.thresholds.*`.
+- **`monitoring.grafanaDashboard.enabled=true`:** Creates a `ConfigMap` containing `reddb-cluster-overview.json` labeled `grafana_dashboard: "1"` (configurable via `monitoring.grafanaDashboard.label` / `labelValue`) and annotated `grafana_folder: "RedDB"` (configurable via `monitoring.grafanaDashboard.folderAnnotation` / `folder`) for `kube-prometheus-stack` sidecar auto-discovery.
+
 ## Strict Network Separation
 
 The chart enforces strict separation between client-facing and internal control/replication planes across every mode:

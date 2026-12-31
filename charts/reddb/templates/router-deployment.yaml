@@ -1,5 +1,6 @@
 {{- include "reddb.validateMode" . -}}
 {{- if .Values.router.enabled -}}
+{{- $routerAnnotations := merge (deepCopy (default (dict) .Values.router.podAnnotations)) (deepCopy (default (dict) .Values.podAnnotations)) (dict "prometheus.io/scrape" "true" "prometheus.io/port" (toString .Values.router.service.httpPort) "prometheus.io/path" (default "/metrics" .Values.metrics.serviceMonitor.path)) -}}
 # Stateless RedDB Router Deployment (`red server --role router`, zero PVC).
 # Terminates client RedWire/HTTP traffic and forwards over authenticated private
 # gRPC (55055) while keeping data StatefulSet pods strictly private ClusterIP.
@@ -27,7 +28,7 @@ spec:
         {{- end }}
       annotations:
         checksum/supervisor-name: {{ include "reddb.supervisorSecretName" . | sha256sum }}
-        {{- with .Values.podAnnotations }}
+        {{- with $routerAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
@@ -91,6 +92,20 @@ spec:
               value: {{ .Values.router.topologyPollMs | quote }}
             - name: REDDB_ROUTER_RPC_TIMEOUT_MS
               value: {{ .Values.router.rpcTimeoutMs | quote }}
+            {{- with .Values.router.region }}
+            - name: REDDB_ROUTER_REGION
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.grpc.tls.enabled }}
+            - name: REDDB_GRPC_TLS_CERT
+              value: {{ printf "%s/%s" .Values.grpc.tls.mountPath .Values.grpc.tls.certKey | quote }}
+            - name: REDDB_GRPC_TLS_KEY
+              value: {{ printf "%s/%s" .Values.grpc.tls.mountPath .Values.grpc.tls.keyKey | quote }}
+            {{- if .Values.grpc.tls.clientCa.secretName }}
+            - name: REDDB_GRPC_TLS_CLIENT_CA
+              value: {{ printf "%s/%s" .Values.grpc.tls.clientCa.mountPath .Values.grpc.tls.clientCa.key | quote }}
+            {{- end }}
+            {{- end }}
             {{- include "reddb.supervisorSecretEnv" . | nindent 12 }}
             {{- include "reddb.anonymousEnv" . | nindent 12 }}
             {{- with .Values.config.extraEnv }}
@@ -110,7 +125,29 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.grpc.tls.enabled }}
+            - name: grpc-tls
+              mountPath: {{ .Values.grpc.tls.mountPath }}
+              readOnly: true
+            {{- if .Values.grpc.tls.clientCa.secretName }}
+            - name: grpc-tls-client-ca
+              mountPath: {{ .Values.grpc.tls.clientCa.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if .Values.grpc.tls.enabled }}
+        - name: grpc-tls
+          secret:
+            secretName: {{ required "grpc.tls.secretName is required when grpc.tls.enabled" .Values.grpc.tls.secretName }}
+            defaultMode: 0o400
+        {{- if .Values.grpc.tls.clientCa.secretName }}
+        - name: grpc-tls-client-ca
+          secret:
+            secretName: {{ .Values.grpc.tls.clientCa.secretName }}
+            defaultMode: 0o444
+        {{- end }}
+        {{- end }}
 {{- end }}
