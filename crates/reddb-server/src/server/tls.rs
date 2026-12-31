@@ -282,7 +282,8 @@ pub(crate) fn build_reloadable_server_config_with_profile(
         config.cert_path.clone(),
         config.key_path.clone(),
     ));
-    let cert_resolver: Arc<dyn ResolvesServerCert> = Arc::clone(&resolver);
+    let resolver_handle = Arc::clone(&resolver);
+    let cert_resolver: Arc<dyn ResolvesServerCert> = resolver_handle;
     let mut server_config = if let Some(ca_path) = &config.client_ca_path {
         let ca_pem = std::fs::read(ca_path)
             .map_err(|err| format!("read mTLS client CA {}: {err}", ca_path.display()))?;
