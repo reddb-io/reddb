@@ -546,7 +546,7 @@ jobs:
               rm -rf "$PGO_GEN_TARGET"
             fi
 
-            echo "=== PGO Pass 2: release-pgo (opt-level=3, fat LTO, cgu=1, profile-use) ==="
+            echo "=== PGO Pass 2: release-pgo (opt-level=s + hot-crate opt-level=3, fat LTO, cgu=1, profile-use) ==="
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -Cprofile-use=${PGO_DIR}/merged.profdata" \
               CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -Cprofile-use=${PGO_DIR}/merged.profdata" \
               "${measure[@]}" cargo build --locked --profile release-pgo --target ${{ matrix.target }} --bin red
@@ -808,7 +808,7 @@ jobs:
             rm -rf "$PGO_GEN_TARGET"
           fi
 
-          echo "=== Static Pass 2: release-pgo (opt-level=3, fat LTO, cgu=1, PGO=${PGO_READY}) ==="
+          echo "=== Static Pass 2: release-pgo (opt-level=s + hot-crate opt-level=3, fat LTO, cgu=1, PGO=${PGO_READY}) ==="
           docker run --rm \
             -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL -e PGO_READY="$PGO_READY" \
             -v "$CARGO_CACHE_DIR/registry:/root/.cargo/registry" \
