@@ -138,7 +138,7 @@ impl OpenEngine {
     fn execute_prepared_batch(
         &self,
         handle: &PreparedHandle,
-        rows: Vec<Vec<Value>>,
+        mut rows: Vec<Vec<Value>>,
     ) -> Result<u64> {
         if rows.is_empty() {
             return Ok(0);
@@ -151,6 +151,13 @@ impl OpenEngine {
                 ));
             }
             let nested = self.runtime.connection_in_transaction(self.sql_tx_conn_id);
+            if !nested {
+                if let Some(result) =
+                    direct::try_execute_fast_insert_batch(&self.runtime, handle, &mut rows)
+                {
+                    return result;
+                }
+            }
             let control = |sql| {
                 self.runtime
                     .execute_query(sql)
@@ -664,18 +671,45 @@ impl NativeStatement {
         with_sync_params(env, params, |values| {
             let engine = self.slot.get_open()?;
             let handle = self.state.get_fresh(&engine.runtime, &engine.prepared)?;
-            if matches!(shape, ResultShape::GetRaw | ResultShape::GetObject)
-                && !handle.flags.session_scoped
-                && !engine.tx_active()
-            {
-                if let Some(row) = direct::try_sync_point_get(
-                    env,
-                    &engine.runtime,
-                    &handle,
-                    values,
-                    shape == ResultShape::GetRaw,
-                )? {
-                    return Ok(row);
+            if !handle.flags.session_scoped {
+                if !engine.tx_active() {
+                    if matches!(shape, ResultShape::GetRaw | ResultShape::GetObject) {
+                        if let Some(row) = direct::try_sync_point_get(
+                            env,
+                            &engine.runtime,
+                            &handle,
+                            values,
+                            shape == ResultShape::GetRaw,
+                            false,
+                        )? {
+                            return Ok(row);
+                        }
+                    }
+                    if let Some(page) =
+                        direct::try_sync_ordered_page(env, &engine.runtime, &handle, values, shape)?
+                    {
+                        return Ok(page);
+                    }
+                } else if matches!(shape, ResultShape::GetRaw | ResultShape::GetObject)
+                    && !engine.rpc_tx_active.load(Ordering::Acquire)
+                    && engine.sql_tx_active()
+                {
+                    let fast = engine.with_sql_tx_connection(|| {
+                        if engine.rpc_tx_active.load(Ordering::Acquire) || !engine.sql_tx_active() {
+                            return Ok(None);
+                        }
+                        direct::try_sync_point_get(
+                            env,
+                            &engine.runtime,
+                            &handle,
+                            values,
+                            shape == ResultShape::GetRaw,
+                            true,
+                        )
+                    })?;
+                    if let Some(row) = fast {
+                        return Ok(row);
+                    }
                 }
             }
             let outcome = engine.execute_handle(&handle, values, shape)?;

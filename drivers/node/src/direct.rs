@@ -811,6 +811,7 @@ pub(crate) fn try_sync_point_get<'env>(
     handle: &PreparedHandle,
     params: &[Value],
     raw: bool,
+    in_sql_tx: bool,
 ) -> Result<Option<Unknown<'env>>> {
     let (FastSelectSlot::Compiled { epoch, token, keys }, [param]) = (&handle.fast_select, params)
     else {
@@ -819,11 +820,151 @@ pub(crate) fn try_sync_point_get<'env>(
     if *epoch != handle.ddl_epoch || handle.parameter_count != 1 {
         return Ok(None);
     }
+    let mut built_row: Option<sys::napi_value> = None;
+    if let Some(outcome) = runtime.try_visit_prepared_fast_get_token(
+        token.as_ref(),
+        param,
+        &handle.sql,
+        in_sql_tx,
+        |columns, values| {
+            built_row = Some(build_fast_select_borrowed_row(
+                env,
+                columns,
+                values,
+                raw,
+                Some(keys),
+            )?);
+            Ok::<(), Error>(())
+        },
+    ) {
+        let found = outcome?.map_err(map_runtime_error)?;
+        let value = if found {
+            built_row.expect("invariant: found row built a JS value")
+        } else {
+            create_undefined(env)?
+        };
+        return Ok(Some(unsafe { Unknown::from_raw_unchecked(env, value) }));
+    }
+    if in_sql_tx {
+        return Ok(None);
+    }
     let Some(result) = runtime.try_execute_prepared_fast_get_token(token.as_ref(), param) else {
         return Ok(None);
     };
     let (columns, row) = result.map_err(map_runtime_error)?;
     let value = build_fast_select_first_row(env, columns, row.as_deref(), raw, Some(keys))?;
+    Ok(Some(unsafe { Unknown::from_raw_unchecked(env, value) }))
+}
+
+pub(crate) fn try_sync_ordered_page<'env>(
+    env: sys::napi_env,
+    runtime: &RedDBRuntime,
+    handle: &PreparedHandle,
+    params: &[Value],
+    shape: ResultShape,
+) -> Result<Option<Unknown<'env>>> {
+    if !matches!(
+        shape,
+        ResultShape::AllObjects
+            | ResultShape::AllRaw
+            | ResultShape::GetObject
+            | ResultShape::GetRaw
+    ) {
+        return Ok(None);
+    }
+    let (FastSelectSlot::Page(token), [param]) = (&handle.fast_select, params) else {
+        return Ok(None);
+    };
+    if handle.parameter_count != 1 {
+        return Ok(None);
+    }
+    let raw = matches!(shape, ResultShape::AllRaw | ResultShape::GetRaw);
+    let first_only = matches!(shape, ResultShape::GetObject | ResultShape::GetRaw);
+    let mut js_rows = [ptr::null_mut(); RedDBRuntime::PREPARED_PAGE_MAX_IDS];
+    let mut hoisted_stack = [ptr::null_mut(); 16];
+    let mut hoisted_stack_len = 0usize;
+    let mut hoisted_spill: Option<Vec<sys::napi_value>> = None;
+    let Some(outcome) = runtime.try_visit_prepared_fast_page_token(
+        token.as_ref(),
+        param,
+        |slot, columns, values| {
+            if slot >= js_rows.len() {
+                return Err(Error::from_reason(
+                    "REDDB_ERR:INTERNAL:prepared ordered page slot out of bounds",
+                ));
+            }
+            if first_only && slot != 0 {
+                return Ok::<(), Error>(());
+            }
+            let js_row = if raw {
+                let row_arr = create_array(env, values.len())?;
+                for (col_idx, value) in values.iter().enumerate() {
+                    let js_val = value_to_napi(env, value)?;
+                    set_element(env, row_arr, col_idx, js_val)?;
+                }
+                row_arr
+            } else {
+                let keys: &[sys::napi_value] = if columns.len() <= hoisted_stack.len() {
+                    if hoisted_stack_len == 0 {
+                        for (dst, name) in hoisted_stack.iter_mut().zip(columns.iter()) {
+                            *dst = create_string(env, name.as_ref())?;
+                        }
+                        hoisted_stack_len = columns.len();
+                    }
+                    &hoisted_stack[..hoisted_stack_len]
+                } else {
+                    match &hoisted_spill {
+                        Some(keys) => keys.as_slice(),
+                        None => {
+                            hoisted_spill =
+                                Some(create_hoisted_keys(env, columns.iter().map(Arc::as_ref))?);
+                            hoisted_spill.as_deref().expect("hoisted keys initialized")
+                        }
+                    }
+                };
+                let row_obj = create_object(env)?;
+                for (&js_key, value) in keys.iter().zip(values.iter()) {
+                    let js_val = value_to_napi(env, value)?;
+                    set_property(env, row_obj, js_key, js_val)?;
+                }
+                row_obj
+            };
+            js_rows[slot] = js_row;
+            Ok(())
+        },
+    ) else {
+        return Ok(None);
+    };
+    let count = outcome?.map_err(map_runtime_error)?;
+    if count > js_rows.len() {
+        return Err(Error::from_reason(
+            "REDDB_ERR:INTERNAL:prepared ordered page count out of bounds",
+        ));
+    }
+    let value = if first_only {
+        if count > 0 {
+            let row = js_rows[0];
+            if row.is_null() {
+                return Err(Error::from_reason(
+                    "REDDB_ERR:INTERNAL:prepared ordered page first row missing",
+                ));
+            }
+            row
+        } else {
+            create_undefined(env)?
+        }
+    } else {
+        let rows_array = create_array(env, count)?;
+        for (idx, &js_row) in js_rows[..count].iter().enumerate() {
+            if js_row.is_null() {
+                return Err(Error::from_reason(
+                    "REDDB_ERR:INTERNAL:prepared ordered page row missing",
+                ));
+            }
+            set_element(env, rows_array, idx, js_row)?;
+        }
+        rows_array
+    };
     Ok(Some(unsafe { Unknown::from_raw_unchecked(env, value) }))
 }
 
@@ -915,12 +1056,31 @@ pub(crate) fn execute_prepared_handle(
     Ok(DirectQueryOutcome::Direct(Box::new(result)))
 }
 
+pub(crate) fn try_execute_fast_insert_batch(
+    runtime: &RedDBRuntime,
+    handle: &PreparedHandle,
+    rows: &mut Vec<Vec<Value>>,
+) -> Option<Result<u64>> {
+    let FastInsertSlot::Compiled { epoch, token } = &handle.fast_insert else {
+        return None;
+    };
+    if *epoch != handle.ddl_epoch {
+        return None;
+    }
+    runtime
+        .try_execute_prepared_fast_insert_batch(token.as_ref(), rows)
+        .map(|result| result.map_err(map_runtime_error))
+}
+
 pub(crate) fn execute_prepared_batch(
     runtime: &RedDBRuntime,
     registry: &PreparedRegistry,
     handle: &PreparedHandle,
-    rows: Vec<Vec<Value>>,
+    mut rows: Vec<Vec<Value>>,
 ) -> Result<u64> {
+    if let Some(result) = try_execute_fast_insert_batch(runtime, handle, &mut rows) {
+        return result;
+    }
     let insert = match &handle.fast_insert {
         FastInsertSlot::Compiled { epoch, token } if *epoch == handle.ddl_epoch => {
             Some(token.as_ref())
@@ -1689,6 +1849,52 @@ fn build_fast_select_rows(
         })?;
     }
     Ok(rows_array)
+}
+
+fn build_fast_select_borrowed_row(
+    env: sys::napi_env,
+    columns: &[Arc<str>],
+    row_values: &[&Value],
+    raw: bool,
+    keys: Option<&PointKeys>,
+) -> Result<sys::napi_value> {
+    if raw {
+        let row_arr = create_array(env, columns.len())?;
+        for col_idx in 0..columns.len() {
+            let value = row_values.get(col_idx).copied().unwrap_or(&Value::Null);
+            let js_val = value_to_napi(env, value)?;
+            set_element(env, row_arr, col_idx, js_val)?;
+        }
+        Ok(row_arr)
+    } else {
+        let row_obj = create_object(env)?;
+        let keys = keys.map(|cache| {
+            cache.get_or_init(|| {
+                columns
+                    .iter()
+                    .map(|name| CString::new(name.as_bytes()).ok())
+                    .collect()
+            })
+        });
+        for (col_idx, col_name) in columns.iter().enumerate() {
+            let value = row_values.get(col_idx).copied().unwrap_or(&Value::Null);
+            let js_val = value_to_napi(env, value)?;
+            if let Some(name) = keys.and_then(|names| names[col_idx].as_deref()) {
+                set_c_named_property(env, row_obj, name, js_val)?;
+                continue;
+            }
+            let mut name = [0u8; 64];
+            if col_name.len() < name.len() && !col_name.as_bytes().contains(&0) {
+                name[..col_name.len()].copy_from_slice(col_name.as_bytes());
+                check_status!(unsafe {
+                    sys::napi_set_named_property(env, row_obj, name.as_ptr().cast(), js_val)
+                })?;
+            } else {
+                set_property(env, row_obj, create_string(env, col_name)?, js_val)?;
+            }
+        }
+        Ok(row_obj)
+    }
 }
 
 fn build_fast_select_first_row(
