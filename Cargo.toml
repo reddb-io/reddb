@@ -341,19 +341,39 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 
-# Performance-maximized profile for distributed `red` server release binaries
-# (Wave 6 Clean-Room PGO + fat LTO). Kept separate from `[profile.release]` so
-# ESP32 `nano`, browser WASM, `reddb-io-ffi`, `red_client`, and dev/test builds
-# remain strictly untouched with zero size or compile-time regression.
+# Hybrid size/performance profile for distributed `red` server release binaries
+# (Wave 6 Clean-Room PGO + fat LTO): base `opt-level = "s"` shrinks cold code
+# across the workspace while hot storage, query execution, parsing, hashing,
+# and compression crates stay at `opt-level = 3`. Kept separate from
+# `[profile.release]` so ESP32 `nano`, browser WASM, `reddb-io-ffi`,
+# `red_client`, and dev/test builds remain strictly untouched with zero size or
+# compile-time regression.
 [profile.release-pgo]
 inherits = "release"
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
 debug = false
 panic = "abort"
 incremental = false
+
+# Keep hot storage, query execution, parsing, hashing, and compression crates
+# at `opt-level = 3` under `[profile.release-pgo]`.
+[profile.release-pgo.package]
+reddb-io-engine = { opt-level = 3 }
+reddb-io-file = { opt-level = 3 }
+reddb-io-types = { opt-level = 3 }
+reddb-io-rql = { opt-level = 3 }
+lz4_flex = { opt-level = 3 }
+zstd-sys = { opt-level = 3 }
+blake3 = { opt-level = 3 }
+crc32fast = { opt-level = 3 }
+roaring = { opt-level = 3 }
+memchr = { opt-level = 3 }
+ahash = { opt-level = 3 }
+hashbrown = { opt-level = 3 }
+snap = { opt-level = 3 }
 
 # Opt-level 3: more aggressive inlining + loop unrolling vs release (opt=2).
 [profile.release-opt3]
