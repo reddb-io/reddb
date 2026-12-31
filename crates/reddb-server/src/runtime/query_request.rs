@@ -919,6 +919,69 @@ impl<'a> QueryRequestExecutor<'a> {
 pub(crate) const DIRECT_WRITE_IN_CLUSTER: &str = "this call can't be used in a cluster: it writes on one server only, and the rows would be lost. Send the change as SQL, with query() of the client or with POST /query";
 
 impl RedDBRuntime {
+    #[doc(hidden)]
+    pub fn try_execute_prepared_tx_point(
+        &self,
+        registry: &PreparedRegistry,
+        id: PreparedId,
+        params: &[Value],
+    ) -> Option<RedDBResult<(Arc<[Arc<str>]>, Vec<Vec<Value>>, bool)>> {
+        use crate::telemetry::slow_query_logger::QueryKind;
+        use reddb_rql::ast::{Expr, SelectItem};
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some() {
+            return None;
+        }
+        if self.current_xid().is_none()
+            || self
+                .resource_limits()
+                .max_result_bytes
+                .is_some_and(|n| n > 0)
+        {
+            return None;
+        }
+        let prepared = registry.current(self, id).ok()?;
+        let QueryExpr::Table(table) = &prepared.shape else {
+            return None;
+        };
+        if prepared.parameter_count != params.len()
+            || table.select_items.is_empty()
+            || !table.select_items.iter().all(|item| {
+                matches!(
+                    item,
+                    SelectItem::Expr {
+                        expr: Expr::Column { .. },
+                        alias: None,
+                        ..
+                    }
+                )
+            })
+        {
+            return None;
+        }
+        let (_, token) = self
+            .resolve_prepared_fast_select_token(&prepared.sql)
+            .ok()??;
+        let started = std::time::Instant::now();
+        self.inner.node_load_telemetry.query_start();
+        let result = self.try_execute_prepared_fast_select_token(token.as_ref(), params);
+        let Some(result) = result.filter(|r| match r {
+            Ok((_, _, document)) => {
+                !document && matches!(self.ensure_integrity_tombstones_loaded(), Ok(false))
+            }
+            Err(_) => true,
+        }) else {
+            self.inner.node_load_telemetry.query_finish();
+            return None;
+        };
+        let kind = if result.is_ok() {
+            QueryKind::Select
+        } else {
+            QueryKind::Internal
+        };
+        self.finish_query_telemetry(&prepared.sql, started, kind, result.is_err());
+        Some(result)
+    }
     pub fn execute_prepared_direct(
         &self,
         registry: &PreparedRegistry,
@@ -2301,6 +2364,33 @@ mod fast_classify_tests {
             );
         }
     }
+    #[test]
+    fn prepared_tx_point_respects_projection_and_own_writes() {
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::memory_only()).unwrap();
+        rt.exec("CREATE TABLE point_tx (id INTEGER PRIMARY KEY, val TEXT)");
+        rt.exec("INSERT INTO point_tx (id, val) VALUES (1, 'first')");
+        let registry = PreparedRegistry::new();
+        let prepare = |sql| registry.prepare(&rt, sql).unwrap().id;
+        let id = prepare("SELECT id, val FROM point_tx WHERE id = $1");
+        let alias = prepare("SELECT id AS x, val AS x FROM point_tx WHERE id = $1");
+        let star = prepare("SELECT * FROM point_tx WHERE id = $1");
+        let read = |stmt| rt.try_execute_prepared_tx_point(&registry, stmt, &[Value::Integer(1)]);
+        assert!(read(id).is_none());
+        rt.exec("BEGIN");
+        let (_, rows, _) = read(id).expect("transaction point path").unwrap();
+        assert_eq!(rows, [vec![Value::Integer(1), Value::text("first")]]);
+        assert!(read(alias).is_none());
+        assert!(read(star).is_none());
+        rt.exec("UPDATE point_tx SET val = 'second' WHERE id = 1");
+        assert!(read(id).is_none());
+        rt.exec("ROLLBACK");
+        rt.exec("BEGIN READ ONLY");
+        assert_eq!(read(id).unwrap().unwrap().1, rows);
+        registry.release(id);
+        assert!(read(id).is_none());
+        rt.exec("COMMIT");
+    }
+
     #[test]
     fn prepared_registry_shares_arc_and_executes_direct_with_parity() {
         use super::super::execution_context::SessionReadOnlyGuard;

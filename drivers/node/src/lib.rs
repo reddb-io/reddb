@@ -18,7 +18,8 @@ use reddb_types::Value;
 pub use crate::direct::DirectQueryOutcome;
 use crate::direct::{
     decode_js_params, execute_prepared_handle, execute_with_cached_plan, outcome_to_napi,
-    outcome_to_napi_with_shape, reddb_error, PlanCache, PreparedState, PreparedTable, ResultShape,
+    outcome_to_napi_with_shape, reddb_error, with_sync_params, PlanCache, PreparedHandle,
+    PreparedState, PreparedTable, PreparedTransaction, ResultShape,
 };
 
 struct ConnIdGuard {
@@ -54,7 +55,7 @@ struct OpenEngine {
 impl OpenEngine {
     fn new(runtime: RedDBRuntime) -> Self {
         let runtime = Arc::new(runtime);
-        let session = EmbeddedRpcSession::new(Arc::clone(&runtime));
+        let session = EmbeddedRpcSession::with_owner_checkpoint(Arc::clone(&runtime));
         let sql_tx_conn_id = session.connection_id();
         Self {
             runtime,
@@ -129,17 +130,10 @@ impl OpenEngine {
         &self,
         state: &PreparedState,
         params: &[Value],
+        shape: ResultShape,
     ) -> Result<DirectQueryOutcome> {
         let handle = state.get_fresh(&self.runtime, &self.prepared)?;
-        let tx_active = self.tx_active();
-        if handle.flags.session_scoped || tx_active {
-            self.with_sql_tx_connection(|| {
-                let in_tx = self.tx_active();
-                execute_prepared_handle(&self.runtime, &self.prepared, &handle, params, in_tx)
-            })
-        } else {
-            execute_prepared_handle(&self.runtime, &self.prepared, &handle, params, false)
-        }
+        self.execute_handle(&handle, params, shape)
     }
     fn prepare(&self, sql: &str) -> Result<u32> {
         self.prepared_table
@@ -149,22 +143,36 @@ impl OpenEngine {
         let handle = self
             .prepared_table
             .get_fresh(&self.runtime, &self.prepared, stmt_id)?;
-        let tx_active = self.tx_active();
-        if handle.flags.session_scoped || tx_active {
-            self.with_sql_tx_connection(|| {
-                let in_tx = self.tx_active();
-                execute_prepared_handle(&self.runtime, &self.prepared, &handle, params, in_tx)
-            })
-        } else {
-            execute_prepared_handle(&self.runtime, &self.prepared, &handle, params, false)
+        self.execute_handle(&handle, params, ResultShape::Envelope)
+    }
+    fn execute_handle(
+        &self,
+        handle: &PreparedHandle,
+        params: &[Value],
+        shape: ResultShape,
+    ) -> Result<DirectQueryOutcome> {
+        let execute =
+            |tx| execute_prepared_handle(&self.runtime, &self.prepared, handle, params, tx);
+        if !handle.flags.session_scoped && !self.tx_active() {
+            return execute(PreparedTransaction::None);
         }
+        self.with_sql_tx_connection(|| {
+            let tx = if self.rpc_tx_active.load(Ordering::Acquire) {
+                PreparedTransaction::Rpc
+            } else if self.sql_tx_active() {
+                PreparedTransaction::Sql(shape)
+            } else {
+                PreparedTransaction::None
+            };
+            execute(tx)
+        })
     }
     fn release_prepared(&self, stmt_id: u32) -> Result<bool> {
         self.prepared_table.release(&self.prepared, stmt_id)
     }
-    fn shutdown(&self) {
+    fn shutdown(&self) -> Result<()> {
         if self.closed.swap(true, Ordering::AcqRel) {
-            return;
+            return Ok(());
         }
         self.plan_cache.clear();
         self.prepared_table.clear(&self.prepared);
@@ -173,7 +181,7 @@ impl OpenEngine {
         if let Ok(mut guard) = self.session.lock() {
             let _ = guard.take();
         }
-        let _ = self.runtime.checkpoint();
+        self.runtime.checkpoint().map_err(direct::map_runtime_error)
     }
 }
 
@@ -200,7 +208,7 @@ impl EngineSlot {
         let (response, closed) = engine.call_rpc(request)?;
         drop(engine);
         if closed {
-            self.shutdown();
+            self.shutdown()?;
         }
         Ok(response)
     }
@@ -216,9 +224,10 @@ impl EngineSlot {
         &self,
         state: &PreparedState,
         params: &[Value],
+        shape: ResultShape,
     ) -> Result<DirectQueryOutcome> {
         let engine = self.get_open()?;
-        engine.execute_prepared_state(state, params)
+        engine.execute_prepared_state(state, params, shape)
     }
     fn prepared_registry(&self) -> Option<Arc<PreparedRegistry>> {
         self.open
@@ -233,17 +242,18 @@ impl EngineSlot {
             .and_then(|guard| guard.as_ref().map(|engine| engine.tx_active()))
             .unwrap_or(false)
     }
-    fn shutdown(&self) {
-        let taken = self.open.write().ok().and_then(|mut guard| guard.take());
+    fn shutdown(&self) -> Result<()> {
+        let taken = self.open.write().map_err(|_| closed_error())?.take();
         if let Some(engine) = taken {
-            engine.shutdown();
+            engine.shutdown()?;
         }
+        Ok(())
     }
 }
 
 impl Drop for EngineSlot {
     fn drop(&mut self) {
-        self.shutdown();
+        let _ = self.shutdown();
     }
 }
 
@@ -288,17 +298,18 @@ pub struct Engine {
 impl Engine {
     #[napi(factory)]
     pub fn open(path: Option<String>) -> Result<Engine> {
-        let runtime = match path.filter(|p| !p.is_empty()) {
-            Some(path) if path == "tmp://" => {
-                RedDBRuntime::in_memory().map_err(|e| Error::from_reason(e.to_string()))?
-            }
-            Some(path) => {
-                let options = persistent_options(&path).map_err(Error::from_reason)?;
-                RedDBRuntime::with_options(options)
-                    .map_err(|e| Error::from_reason(format!("open {path}: {e}")))?
-            }
-            None => RedDBRuntime::memory_only().map_err(|e| Error::from_reason(e.to_string()))?,
+        let path = path.as_deref().filter(|p| !p.is_empty());
+        let options = match path {
+            Some("tmp://") => RedDBOptions::temporary(),
+            Some(path) => persistent_options(path).map_err(Error::from_reason)?,
+            None => RedDBOptions::memory_only(),
         };
+        let runtime = RedDBRuntime::with_options(options.for_embedded_driver()).map_err(|e| {
+            Error::from_reason(match path {
+                Some(path) if path != "tmp://" => format!("open {path}: {e}"),
+                _ => e.to_string(),
+            })
+        })?;
         Ok(Engine {
             slot: Arc::new(EngineSlot::new(OpenEngine::new(runtime))),
         })
@@ -389,8 +400,7 @@ impl Engine {
     }
     #[napi]
     pub fn close(&self) -> Result<()> {
-        self.slot.shutdown();
-        Ok(())
+        self.slot.shutdown()
     }
 }
 
@@ -594,10 +604,9 @@ impl NativeStatement {
         params: Option<Unknown<'_>>,
         shape: ResultShape,
     ) -> Result<Unknown<'env>> {
-        let bind_values = decode_js_params(env, params)?;
-        let outcome = self
-            .slot
-            .execute_prepared_state(&self.state, &bind_values)?;
+        let outcome = with_sync_params(env, params, |values| {
+            self.slot.execute_prepared_state(&self.state, values, shape)
+        })?;
         outcome_to_napi_with_shape(env, outcome, shape)
     }
 }
@@ -613,7 +622,8 @@ impl<'task> ScopedTask<'task> for StatementQueryTask {
     type Output = DirectQueryOutcome;
     type JsValue = Unknown<'task>;
     fn compute(&mut self) -> Result<Self::Output> {
-        self.slot.execute_prepared_state(&self.state, &self.params)
+        self.slot
+            .execute_prepared_state(&self.state, &self.params, self.shape)
     }
     fn resolve(&mut self, env: &'task Env, output: Self::Output) -> Result<Self::JsValue> {
         outcome_to_napi_with_shape(env.raw(), output, self.shape)

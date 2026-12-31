@@ -27,6 +27,7 @@ pub use reddb_topology::placement_advisor;
 pub use reddb_topology::placement_apply;
 pub use reddb_topology::placement_ddl;
 pub use reddb_topology::placement_policy;
+pub mod placement_reconciler;
 pub mod range_causal_wait;
 pub use reddb_topology::range_trace;
 pub mod regional_failover;

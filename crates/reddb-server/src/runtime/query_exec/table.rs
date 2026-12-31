@@ -15,6 +15,8 @@ use reddb_engine::query::runtime::table_plan::table_scan_cap;
 use std::borrow::Cow;
 use std::sync::Arc;
 
+#[path = "ordered_range.rs"]
+mod ordered_range;
 #[path = "rid_lookup.rs"]
 mod rid_lookup;
 
@@ -3135,6 +3137,13 @@ fn execute_runtime_canonical_table_query_inner(
         } else {
             query.order_by.as_slice()
         };
+        if !scatter_scoped && key_order.len() == 1 && query.limit.is_some() {
+            if let Some(records) =
+                ordered_range::try_read(db, query, idx_store, filter, &effective_projections)?
+            {
+                return Ok(records);
+            }
+        }
         let prefix_range = like_prefix_candidates(db, &query.table, filter);
         let lookup_filter = prefix_range.as_ref().unwrap_or(filter);
         let defer_btree_to_hash = super::helpers::hash_only_conjunct_beats_paged_btree(
@@ -7611,6 +7620,150 @@ mod tests {
             ids,
             vec![Value::BigInt(5), Value::BigInt(250), Value::BigInt(599)]
         );
+    }
+
+    #[test]
+    fn ordered_integer_page_bounds_hash_and_sparse_btree_candidates() {
+        use super::ordered_range::LAST_PAGE;
+        let rt = rt();
+        exec_all(
+            &rt,
+            &[
+                "CREATE TABLE ordered_page (id INTEGER PRIMARY KEY, label TEXT, score INTEGER)",
+                "INSERT INTO ordered_page (id, label, score) VALUES (4,'e',9),(2,'c',8),(0,'a',6),(3,'d',7),(1,'b',10),(100,'z',1),(-1,'n',3),(101,'x',11)",
+            ],
+        );
+        LAST_PAGE.set(None);
+        assert_eq!(
+            text_values(
+                &rt,
+                "SELECT label FROM ordered_page WHERE id >= 0 ORDER BY id LIMIT 3 OFFSET 1",
+                "label"
+            ),
+            ["b", "c", "d"]
+        );
+        assert_eq!(LAST_PAGE.take(), Some((true, 4)));
+        assert_eq!(
+            int_vals(
+                &rt,
+                "SELECT id FROM ordered_page WHERE id >= -1 ORDER BY id LIMIT 2",
+                "id"
+            ),
+            [-1, 0]
+        );
+        rt.exec("DELETE FROM ordered_page WHERE id = 2");
+        LAST_PAGE.set(None);
+        assert_eq!(
+            int_vals(
+                &rt,
+                "SELECT id FROM ordered_page WHERE id > 0 ORDER BY id LIMIT 3",
+                "id"
+            ),
+            [1, 3, 4]
+        );
+        assert_eq!(LAST_PAGE.take(), None);
+        rt.exec("CREATE INDEX ordered_page_id ON ordered_page (id) USING BTREE");
+        assert_eq!(
+            int_vals(
+                &rt,
+                "SELECT id FROM ordered_page WHERE id >= 1 ORDER BY id LIMIT 3",
+                "id"
+            ),
+            [1, 3, 4]
+        );
+        LAST_PAGE.set(None);
+        assert_eq!(
+            int_vals(
+                &rt,
+                "SELECT id FROM ordered_page WHERE id >= 3 ORDER BY id LIMIT 3",
+                "id"
+            ),
+            [3, 4, 100]
+        );
+        assert_eq!(LAST_PAGE.take(), Some((false, 3)));
+        assert_eq!(
+            int_vals(
+                &rt,
+                "SELECT id FROM ordered_page WHERE id >= 0 ORDER BY score LIMIT 2",
+                "id"
+            ),
+            [100, 0]
+        );
+        assert_eq!(
+            int_vals(
+                &rt,
+                "SELECT id FROM ordered_page WHERE id >= 0 AND score < 9 ORDER BY id DESC LIMIT 2",
+                "id"
+            ),
+            [100, 3]
+        );
+        assert_eq!(LAST_PAGE.take(), None);
+        assert!(rt
+            .rows("SELECT id FROM ordered_page WHERE id > 9223372036854775807 ORDER BY id LIMIT 2")
+            .is_empty());
+        rt.exec("CREATE INDEX ordered_page_score ON ordered_page (score) USING BTREE");
+        rt.exec("INSERT INTO ordered_page (id, label, score) VALUES (5,'f',7),(6,'g',7)");
+        LAST_PAGE.set(None);
+        assert_eq!(
+            int_vals(
+                &rt,
+                "SELECT score FROM ordered_page WHERE score >= 6 ORDER BY score LIMIT 2 OFFSET 1",
+                "score"
+            ),
+            [7, 7]
+        );
+        assert_eq!(LAST_PAGE.take(), Some((false, 3)));
+    }
+
+    #[test]
+    fn ordered_integer_page_rechecks_bound_keys_after_reopen() {
+        use super::ordered_range::LAST_PAGE;
+        let directory = tempfile::tempdir().unwrap();
+        let opts = bounded_opts(&directory.path().join("ordered_page.rdb"));
+        let sql = "SELECT id, label FROM pk_page WHERE id >= $1 ORDER BY id LIMIT 25";
+        let check = |rt: &RedDBRuntime| {
+            LAST_PAGE.set(None);
+            let rows = rt.exec_params(sql, &[Value::Integer(150)]).result.records;
+            assert_eq!(rows.len(), 25);
+            for (offset, row) in rows.iter().enumerate() {
+                let id = 150 + offset as i64;
+                assert_eq!(row.get("id"), Some(&Value::Integer(id)));
+                assert_eq!(row.get("label"), Some(&Value::text(format!("item-{id}"))));
+            }
+            assert_eq!(LAST_PAGE.take(), Some((true, 25)));
+            assert!(rt
+                .exec_params(sql, &[Value::Integer(400)])
+                .result
+                .records
+                .is_empty());
+            assert!(rt
+                .exec_params(sql, &[Value::Null])
+                .result
+                .records
+                .is_empty());
+            assert_eq!(LAST_PAGE.take(), None);
+        };
+        {
+            let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
+            rt.exec("CREATE TABLE pk_page (id INTEGER PRIMARY KEY, label TEXT NOT NULL)");
+            let values: Vec<_> = (1..=300)
+                .rev()
+                .map(|i| format!("({i}, 'item-{i}')"))
+                .collect();
+            rt.exec(&format!(
+                "INSERT INTO pk_page (id, label) VALUES {}",
+                values.join(", ")
+            ));
+            check(&rt);
+            rt.checkpoint().unwrap();
+        }
+        let rt = RedDBRuntime::with_options(opts).unwrap();
+        check(&rt);
+        rt.exec("DELETE FROM pk_page WHERE id = 151");
+        let rows = rt.exec_params(sql, &[Value::Integer(150)]).result.records;
+        assert_eq!(rows.len(), 25);
+        assert_eq!(rows[1].get("id"), Some(&Value::Integer(152)));
+        assert_eq!(rows[24].get("id"), Some(&Value::Integer(175)));
     }
 
     #[test]

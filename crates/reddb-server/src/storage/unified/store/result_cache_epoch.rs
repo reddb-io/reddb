@@ -96,6 +96,7 @@ pub(super) struct ResultCacheEpochState {
     id: AtomicU64,
     pending: AtomicUsize,
     poisoned: AtomicBool,
+    volatile: AtomicBool,
     format_fenced: AtomicBool,
     ranges_enabled: AtomicBool,
     snapshot_format_current: AtomicBool,
@@ -170,9 +171,10 @@ impl UnifiedStore {
         let _publication = self.vault_publication_lock.lock();
         if self.get_collection(CACHE_COLLECTION).is_some() {
             self.drop_collection(CACHE_COLLECTION)?;
-            self.load_result_cache_epoch()?;
+        } else if !self.result_cache_epoch.volatile.load(Ordering::Acquire) {
+            return Ok(());
         }
-        Ok(())
+        self.load_result_cache_epoch()
     }
     #[cfg(test)]
     pub(crate) fn set_result_cache_pending_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
@@ -223,6 +225,9 @@ impl UnifiedStore {
     pub(crate) fn load_result_cache_epoch(&self) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         self.result_cache_epoch.history.lock().clear();
+        self.result_cache_epoch
+            .volatile
+            .store(false, Ordering::Release);
         if let Some((id, epoch, marker_fenced)) = self.read_result_cache_epoch_marker()? {
             self.result_cache_epoch.id.store(id.raw(), Ordering::SeqCst);
             self.result_cache_epoch.epoch.store(epoch, Ordering::SeqCst);
@@ -315,9 +320,9 @@ impl UnifiedStore {
                 && scopes.contains(&range.table)
                 && state.pending.load(Ordering::SeqCst) == 0
         });
-        let mut next = epoch + 1;
-        for publication in history.iter().filter(|entry| entry.epoch > epoch) {
-            if publication.epoch != next
+        let mut expected = current;
+        for publication in history.iter().rev().take_while(|entry| entry.epoch > epoch) {
+            if publication.epoch != expected
                 || publication.collections.as_ref().is_none_or(|changed| {
                     changed.iter().any(|collection| {
                         scopes.iter().any(|scope| {
@@ -344,9 +349,31 @@ impl UnifiedStore {
             {
                 return false;
             }
-            next = publication.epoch.saturating_add(1);
+            expected -= 1;
         }
-        next == current.saturating_add(1)
+        expected == epoch
+    }
+    pub(crate) fn try_start_volatile_result_cache(&self) -> Result<bool, StoreError> {
+        let _publication = self.vault_publication_lock.lock();
+        let state = &self.result_cache_epoch;
+        if self.db_path.is_some()
+            || self.pager.is_some()
+            || self.commit.is_some()
+            || self.config.data_dir.is_some()
+            || self.config.embedded_wal_path.is_some()
+            || self.config.enable_wal
+            || self.is_read_only()
+            || state.epoch.load(Ordering::SeqCst) != 0
+            || state.pending.load(Ordering::SeqCst) != 0
+            || state.poisoned.load(Ordering::SeqCst)
+            || self.read_result_cache_epoch_marker()?.is_some()
+        {
+            return Ok(false);
+        }
+        state.volatile.store(true, Ordering::Release);
+        state.epoch.store(1, Ordering::SeqCst);
+        state.format_fenced.store(true, Ordering::Release);
+        Ok(true)
     }
     pub(crate) fn ensure_result_cache_epoch(&self) -> Result<u64, StoreError> {
         if let Some(epoch) = self.result_cache_epoch() {
@@ -421,13 +448,48 @@ impl UnifiedStore {
             return Ok(());
         }
         let _publication = self.vault_publication_lock.lock();
-        let mut actions = vec![StoreWalAction::DeleteEntityRecord {
-            collection: collection.to_string(),
-            entity_id: 0,
-        }];
-        if let Some(guard) = self.append_result_cache_epoch_action(&mut actions)? {
+        if let Some(guard) =
+            self.append_result_cache_epoch_action_for_collection(collection, &mut Vec::new())?
+        {
             guard.commit();
         }
+        Ok(())
+    }
+    fn update_result_cache_epoch_marker(
+        &self,
+        next: u64,
+        out: &mut Vec<StoreWalAction>,
+    ) -> Result<(), StoreError> {
+        let state = &self.result_cache_epoch;
+        if state.volatile.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let id = EntityId::new(state.id.load(Ordering::SeqCst));
+        let Some(mut entity) = self.try_get(CACHE_COLLECTION, id, usize::MAX)? else {
+            return Err(StoreError::Io(std::io::Error::other(
+                "result-cache epoch marker disappeared",
+            )));
+        };
+        let fenced = matches!(
+            entity
+                .data
+                .as_row()
+                .and_then(|row| row.get_field("format_fenced")),
+            Some(Value::Boolean(true))
+        );
+        entity.data = Self::result_cache_epoch_data(next, fenced);
+        let action =
+            StoreWalAction::upsert_entity(CACHE_COLLECTION, &entity, None, self.format_version());
+        if self.pager.is_none() || self.immutable_paged_base().unwrap_or(false) {
+            if let Some(manager) = self.get_collection(CACHE_COLLECTION) {
+                manager.update(entity)?;
+            } else {
+                self.apply_replayed_action(&action, true)?;
+            }
+        } else {
+            self.apply_replayed_action(&action, true)?;
+        }
+        out.push(action);
         Ok(())
     }
     pub(super) fn append_result_cache_epoch_action(
@@ -473,31 +535,7 @@ impl UnifiedStore {
         let next = epoch
             .checked_add(1)
             .ok_or_else(|| StoreError::Io(std::io::Error::other("result-cache epoch exhausted")))?;
-        let id = EntityId::new(state.id.load(Ordering::SeqCst));
-        let Some(mut entity) = self.try_get(CACHE_COLLECTION, id, usize::MAX)? else {
-            return Err(StoreError::Io(std::io::Error::other(
-                "result-cache epoch marker disappeared",
-            )));
-        };
-        let fenced = matches!(
-            entity
-                .data
-                .as_row()
-                .and_then(|row| row.get_field("format_fenced")),
-            Some(Value::Boolean(true))
-        );
-        entity.data = Self::result_cache_epoch_data(next, fenced);
-        let action =
-            StoreWalAction::upsert_entity(CACHE_COLLECTION, &entity, None, self.format_version());
-        if self.pager.is_none() || self.immutable_paged_base().unwrap_or(false) {
-            if let Some(manager) = self.get_collection(CACHE_COLLECTION) {
-                manager.update(entity)?;
-            } else {
-                self.apply_replayed_action(&action, true)?;
-            }
-        } else {
-            self.apply_replayed_action(&action, true)?;
-        }
+        self.update_result_cache_epoch_marker(next, out)?;
         let mut changed = HashSet::new();
         let scoped = actions.iter().all(|action| {
             let collection = match action {
@@ -541,7 +579,6 @@ impl UnifiedStore {
             history.pop_front();
         }
         state.epoch.store(next, Ordering::SeqCst);
-        out.push(action);
         drop(history);
         #[cfg(test)]
         let hook = state.on_pending.lock().clone();
@@ -570,31 +607,7 @@ impl UnifiedStore {
         let next = epoch
             .checked_add(1)
             .ok_or_else(|| StoreError::Io(std::io::Error::other("result-cache epoch exhausted")))?;
-        let id = EntityId::new(state.id.load(Ordering::SeqCst));
-        let Some(mut entity) = self.try_get(CACHE_COLLECTION, id, usize::MAX)? else {
-            return Err(StoreError::Io(std::io::Error::other(
-                "result-cache epoch marker disappeared",
-            )));
-        };
-        let fenced = matches!(
-            entity
-                .data
-                .as_row()
-                .and_then(|row| row.get_field("format_fenced")),
-            Some(Value::Boolean(true))
-        );
-        entity.data = Self::result_cache_epoch_data(next, fenced);
-        let action =
-            StoreWalAction::upsert_entity(CACHE_COLLECTION, &entity, None, self.format_version());
-        if self.pager.is_none() || self.immutable_paged_base().unwrap_or(false) {
-            if let Some(manager) = self.get_collection(CACHE_COLLECTION) {
-                manager.update(entity)?;
-            } else {
-                self.apply_replayed_action(&action, true)?;
-            }
-        } else {
-            self.apply_replayed_action(&action, true)?;
-        }
+        self.update_result_cache_epoch_marker(next, out)?;
         let canonical =
             reddb_engine::storage::system_collection_names::canonical_or_self(collection);
         let scoped = !canonical.starts_with("red.") && collection.len() <= 256;
@@ -612,7 +625,6 @@ impl UnifiedStore {
             history.pop_front();
         }
         state.epoch.store(next, Ordering::SeqCst);
-        out.push(action);
         drop(history);
         #[cfg(test)]
         let hook = state.on_pending.lock().clone();
@@ -627,6 +639,52 @@ impl UnifiedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn volatile_epoch_tracks_writes_without_persisting_a_marker() {
+        let store = UnifiedStore::new();
+        store.load_result_cache_epoch().unwrap();
+        assert!(store.try_start_volatile_result_cache().unwrap());
+        assert!(store.result_cache_format_fenced());
+        let epoch = store.result_cache_epoch().unwrap();
+        store
+            .note_in_memory_result_mutation(CACHE_COLLECTION)
+            .unwrap();
+        assert_eq!(store.result_cache_epoch(), Some(epoch));
+        store.note_in_memory_result_mutation("items").unwrap();
+        assert_eq!(store.result_cache_epoch(), Some(epoch + 1));
+        assert!(!store.result_cache_unchanged_since(epoch, &HashSet::from(["items".into()])));
+        assert!(store.result_cache_unchanged_since(epoch, &HashSet::from(["other".into()])));
+        assert!(store.read_result_cache_epoch_marker().unwrap().is_none());
+        let bytes = store.to_binary_dump_bytes().unwrap();
+        let restored = UnifiedStore::load_from_bytes(&bytes).unwrap();
+        assert!(!restored.result_cache_format_fenced());
+        assert_eq!(restored.result_cache_epoch(), None);
+        store.drop_result_cache().unwrap();
+        assert!(!store.result_cache_format_fenced());
+        assert_eq!(store.result_cache_epoch(), None);
+    }
+    #[test]
+    fn volatile_epoch_fences_pending_and_failed_publications_without_extra_wal_actions() {
+        let store = UnifiedStore::new();
+        assert!(store.try_start_volatile_result_cache().unwrap());
+        let _publication = store.vault_publication_lock.lock();
+        let mut actions = vec![StoreWalAction::DeleteEntityRecord {
+            collection: "items".into(),
+            entity_id: 1,
+        }];
+        let guard = store
+            .append_result_cache_epoch_action(&mut actions)
+            .unwrap()
+            .unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(store.result_cache_epoch(), None);
+        assert_eq!(store.result_cache_read_epoch(), Some(2));
+        assert!(!store.result_cache_unchanged_since(1, &HashSet::from(["items".into()])));
+        assert!(store.result_cache_unchanged_since(1, &HashSet::from(["other".into()])));
+        drop(guard);
+        assert_eq!(store.result_cache_read_epoch(), None);
+        assert!(!store.try_start_volatile_result_cache().unwrap());
+    }
     #[test]
     fn missing_epoch_reserves_one_marker_identity_during_load() {
         let store = UnifiedStore::new();
@@ -756,6 +814,7 @@ mod tests {
         let path = directory.path().join("epoch-transaction.rdb");
         {
             let store = UnifiedStore::open(&path).expect("");
+            assert!(!store.try_start_volatile_result_cache().unwrap());
             assert_eq!(store.ensure_result_cache_epoch().expect(""), 1);
             UnifiedStore::begin_deferred_store_wal_capture();
             store

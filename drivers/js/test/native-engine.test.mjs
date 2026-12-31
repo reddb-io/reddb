@@ -61,6 +61,16 @@ test('one failing request does not wedge the queue', async () => {
   assert.equal(b.status, 'fulfilled')
 })
 
+test('close propagates a failed checkpoint and still releases the engine', async () => {
+  const engine = fakeEngine(() => {
+    throw new Error('REDDB_ERR:IO_ERROR:checkpoint failed')
+  })
+  const client = new NativeRpcClient(engine)
+  await assert.rejects(client.close(), { code: 'IO_ERROR', message: /checkpoint failed/ })
+  assert.equal(engine.closed, 1)
+  await assert.rejects(client.call('version'), { code: 'CLIENT_CLOSED' })
+})
+
 test('close sends the close RPC, releases the engine once, and rejects later calls', async () => {
   const engine = fakeEngine()
   const client = new NativeRpcClient(engine)
