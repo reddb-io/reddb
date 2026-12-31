@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+package reddb.topology.v1;
+
+service RedDbTopology {
+  rpc WatchTopology(WatchTopologyRequest) returns (stream TopologyDeltaEvent);
+}
+
+message WatchTopologyRequest {
+  uint64 since_catalog_version = 1;
+  string subscriber_id = 2;
+  string filter_collection = 3;
+}
+
+message TopologyPeerEntry {
+  string node_id = 1;
+  string grpc_addr = 2;
+  string http_addr = 3;
+  string redwire_addr = 4;
+  bool is_witness = 5;
+  string region = 6;
+  bool draining = 7;
+}
+
+message TopologyRangeKey {
+  string collection = 1;
+  uint64 range_id = 2;
+}
+
+message TopologyRangeEntry {
+  string collection = 1;
+  uint64 range_id = 2;
+  string shard_key_mode = 3;
+  string shard_column = 4;
+  uint32 slot_start = 5;
+  uint32 slot_end = 6;
+  bool has_lower_bound = 7;
+  bytes lower_bound = 8;
+  bool has_upper_bound = 9;
+  bytes upper_bound = 10;
+  string logical_partition_id = 11;
+  string owner_id = 12;
+  string owner_grpc_addr = 13;
+  repeated string hot_mirror_replicas = 14;
+  uint64 ownership_epoch = 15;
+  uint64 catalog_version = 16;
+}
+
+message TopologyListPartitionMap {
+  string collection = 1;
+  string column = 2;
+  map<string, string> value_to_partition = 3;
+  string default_partition = 4;
+}
+
+message TopologyDeltaEvent {
+  uint64 catalog_version = 1;
+  string cluster_id = 2;
+  string inventory_id = 3;
+  uint64 supervisor_term = 4;
+  string supervisor_leader_id = 5;
+  bool is_full_snapshot = 6;
+  repeated TopologyPeerEntry upserted_peers = 7;
+  repeated string removed_peer_ids = 8;
+  repeated TopologyRangeEntry upserted_ranges = 9;
+  repeated TopologyRangeKey removed_ranges = 10;
+  repeated TopologyListPartitionMap list_partitions = 11;
+}
