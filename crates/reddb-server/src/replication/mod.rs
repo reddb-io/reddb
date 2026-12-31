@@ -13,6 +13,7 @@ pub mod lease;
 pub mod logical;
 pub mod lsn_wait;
 pub(crate) mod metadata;
+pub mod mirror_shipper;
 pub mod primary;
 pub mod quorum;
 pub mod reconnect;
