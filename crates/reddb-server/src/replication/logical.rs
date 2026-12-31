@@ -194,10 +194,32 @@ fn classify_lsn(
 pub(crate) type ReplicaProgressPublisher<'a> =
     dyn FnMut(DeferredStoreWalActions) -> RedDBResult<()> + 'a;
 
+struct IndexedInsertBatch {
+    collection: String,
+    schema: Arc<Vec<String>>,
+    ids: Vec<EntityId>,
+    values: Vec<Vec<Value>>,
+}
+
+impl IndexedInsertBatch {
+    fn undo(self, rt: &RedDBRuntime) -> Result<(), String> {
+        let indexes = rt.index_store_ref();
+        for (id, values) in self.ids.into_iter().zip(self.values) {
+            let fields: Vec<_> = self.schema.iter().cloned().zip(values).collect();
+            if let Err(error) = indexes.index_entity_delete(&self.collection, id, &fields) {
+                drop_collection_indexes(rt, &self.collection);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct ReplayUndo {
     replacements: Vec<(String, UnifiedEntity, Option<Metadata>)>,
     indexes: Vec<(String, Vec<UnifiedEntity>, Vec<UnifiedEntity>)>,
+    indexed_inserts: Option<IndexedInsertBatch>,
     track_insertions: bool,
 }
 
@@ -231,6 +253,11 @@ impl ReplayUndo {
             }
         }
         if let Some(rt) = rt {
+            if let Some(batch) = self.indexed_inserts {
+                if let Err(e) = batch.undo(rt) {
+                    fail.get_or_insert(RedDBError::Internal(e));
+                }
+            }
             for (c, prev, cur) in self.indexes.into_iter().rev() {
                 if let Err(e) = replace_indexed_entities(rt, &c, &cur, &prev) {
                     drop_collection_indexes(rt, &c);
@@ -1265,11 +1292,16 @@ impl LogicalChangeApplier {
     }
     fn decode_replica_inserts(
         records: &[&ChangeRecord],
-        schema: &[String],
+        schema: &Arc<Vec<String>>,
         format_version: u32,
         budget: usize,
     ) -> Option<(Vec<UnifiedEntity>, usize)> {
-        use reddb_types::Value;
+        let mut decode = reddb_engine::storage::entity_codec::table_row_batch_decoder(
+            &records.first()?.collection,
+            Arc::clone(schema),
+            format_version,
+        );
+        let name_bytes = schema.iter().map(String::len).sum::<usize>();
         let mut rows = Vec::with_capacity(records.len());
         let mut payload_bytes = 0usize;
         let mut resident_bytes = 0usize;
@@ -1280,11 +1312,11 @@ impl LogicalChangeApplier {
             if payload_bytes > budget {
                 return None;
             }
-            let row = UnifiedStore::deserialize_entity(bytes, format_version).ok()?;
+            let row = decode(bytes).ok()?;
             let EntityKind::TableRow { table, row_id } = &row.kind else {
                 return None;
             };
-            let fields = row.data.as_row()?.named.as_ref()?;
+            let fields = row.data.as_row()?;
             if table.as_ref() != record.collection
                 || *row_id == 0
                 || row.id.raw() != record.entity_id
@@ -1292,13 +1324,13 @@ impl LogicalChangeApplier {
                 || row.xmax != 0
                 || row.branch_version().is_some()
                 || !row.cross_refs().is_empty()
-                || fields.len() != schema.len()
+                || !Arc::ptr_eq(fields.schema.as_ref()?, schema)
+                || fields.columns.len() != schema.len()
                 || !row.embeddings().is_empty()
             {
                 return None;
             }
-            for (index, column) in schema.iter().enumerate() {
-                let value = fields.get(column)?;
+            for (index, value) in fields.columns.iter().enumerate() {
                 if rows.is_empty() {
                     if !matches!(
                         value,
@@ -1315,6 +1347,7 @@ impl LogicalChangeApplier {
                 }
             }
             resident_bytes = resident_bytes
+                .saturating_add(name_bytes)
                 .saturating_add(reddb_engine::storage::memory_size::entity_bytes(&row));
             if resident_bytes > budget {
                 return None;
@@ -1422,21 +1455,35 @@ impl LogicalChangeApplier {
         for row in &mut rows {
             row.set_xmin(xid);
         }
-        let indexed = has_indexes.then(|| rows.clone());
-        store.bulk_insert(collection, rows)?;
-        if let Some(rows) = indexed {
-            let entries: Vec<_> = rows
-                .iter()
-                .map(|row| (row.id, crate::runtime::index_fields_snapshot(row)))
-                .collect();
-            let indexes = runtime.index_store_ref();
-            if let Err(error) = indexes.index_entity_insert_batch(collection, &entries) {
-                for index in indexes.list_indices(collection) {
-                    indexes.drop_index(&index.name, collection);
-                }
+        let indexed = has_indexes.then(|| {
+            fn data(row: &UnifiedEntity) -> &crate::storage::RowData {
+                row.data.as_row().expect("validated table row")
+            }
+            let schema = data(&rows[0]).schema.clone().expect("validated schema");
+            let values = rows.iter().map(|row| data(row).columns.clone()).collect();
+            (schema, values)
+        });
+        let ids = store.bulk_insert(collection, rows)?;
+        if let Some((schema, values)) = indexed {
+            let batch = IndexedInsertBatch {
+                collection: collection.to_owned(),
+                schema,
+                ids,
+                values,
+            };
+            if let Err(error) = runtime
+                .index_store_ref()
+                .index_entity_insert_columnar_batch(
+                    collection,
+                    &batch.ids,
+                    &batch.schema,
+                    &batch.values,
+                )
+            {
+                drop_collection_indexes(runtime, collection);
                 return Err(RedDBError::Internal(error));
             }
-            undo.indexes.push((collection.to_owned(), Vec::new(), rows));
+            undo.indexed_inserts = Some(batch);
         }
         #[cfg(test)]
         self.metrics
@@ -3435,7 +3482,7 @@ mod tests {
         let fits = |left, right, budget| {
             LogicalChangeApplier::decode_replica_inserts(
                 &[&insert(1, left), &insert(2, right)],
-                &["id".to_owned()],
+                &Arc::new(vec!["id".to_owned()]),
                 version,
                 budget,
             )
@@ -3447,6 +3494,83 @@ mod tests {
         assert!(!fits(Value::Float(f64::NAN), Value::Float(9.0), 4096));
     }
     #[test]
+    fn replica_insert_batch_decodes_in_schema_order_and_rejects_other_shapes() {
+        let rt = RedDBRuntime::mem();
+        let version = rt.db().store().format_version();
+        let schema = Arc::new(vec!["note".to_owned(), "id".to_owned()]);
+        let record = |id, name| {
+            let fields = [
+                ("id", Value::Integer(id as i64)),
+                (name, Value::text("open")),
+            ];
+            let row = row_entity("users", id, id, 100, id, &fields);
+            row_rec(id, Op::Insert, "users", "row", &row, version)
+        };
+        let decode = |second| {
+            LogicalChangeApplier::decode_replica_inserts(
+                &[&record(1, "note"), &second],
+                &schema,
+                version,
+                4096,
+            )
+        };
+        let (rows, _) = decode(record(2, "note")).unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            let data = row.data.as_row().unwrap();
+            assert!(data.named.is_none());
+            assert!(Arc::ptr_eq(data.schema.as_ref().unwrap(), &schema));
+            assert_eq!(
+                data.columns,
+                [Value::text("open"), Value::Integer(i as i64 + 1)]
+            );
+            assert_eq!(
+                UnifiedStore::serialize_entity(row, version),
+                record(i as u64 + 1, "note").entity_bytes.unwrap()
+            );
+        }
+        assert!(decode(record(2, "other")).is_none());
+        let mut broken = record(2, "note");
+        broken.entity_bytes.as_mut().unwrap().truncate(4);
+        assert!(decode(broken).is_none());
+    }
+    #[test]
+    fn replica_insert_batch_preserves_wide_rows_at_the_decoder_boundary() {
+        let version = RedDBRuntime::mem().db().store().format_version();
+        for width in [64, 65] {
+            let schema = Arc::new(
+                (0..width)
+                    .rev()
+                    .map(|i| format!("c{i:02}"))
+                    .collect::<Vec<_>>(),
+            );
+            let mut fields: Vec<_> = schema
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (name.as_str(), Value::Integer(i as i64)))
+                .collect();
+            let record = |fields: &[(&str, Value)]| {
+                let row = row_entity("wide", 1, 1, 100, 1, fields);
+                row_rec(1, Op::Insert, "wide", "row", &row, version)
+            };
+            let decode = |r: &ChangeRecord| {
+                LogicalChangeApplier::decode_replica_inserts(&[r], &schema, version, 65536)
+            };
+            let good = record(&fields);
+            let (rows, _) = decode(&good).unwrap();
+            let data = rows[0].data.as_row().unwrap();
+            assert!(Arc::ptr_eq(data.schema.as_ref().unwrap(), &schema));
+            for (i, value) in data.columns.iter().enumerate() {
+                assert_eq!(*value, Value::Integer(i as i64));
+            }
+            assert_eq!(
+                UnifiedStore::serialize_entity(&rows[0], version),
+                good.entity_bytes.unwrap()
+            );
+            fields[0].0 = "unexpected";
+            assert!(decode(&record(&fields)).is_none());
+        }
+    }
+    #[test]
     fn replica_inserts_publish_indexed_rows_and_progress_together() {
         check_replica_inserts(false);
         check_replica_inserts(true);
@@ -3456,8 +3580,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let options = dev_opts(dir.path().join("replica.rdb"));
         let seed = RedDBRuntime::with_options(options.clone()).unwrap();
-        seed.exec("CREATE TABLE users (id INT)");
+        seed.exec("CREATE TABLE users (team TEXT, id INT, note TEXT)");
         seed.exec("CREATE INDEX users_id ON users (id) USING HASH");
+        seed.exec("CREATE INDEX users_team_id ON users (team, id) USING BTREE");
         seed.checkpoint().unwrap();
         drop(seed);
         let options = options.with_replication(ReplicationConfig::replica("127.0.0.1:1"));
@@ -3470,7 +3595,11 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, id)| {
-                let cols = [("id", Value::Integer(id as i64))];
+                let cols = [
+                    ("id", Value::Integer(id as i64)),
+                    ("note", Value::text("unindexed")),
+                    ("team", Value::text("red")),
+                ];
                 let row = row_entity("users", start + id, start + id, 100, id, &cols);
                 change_record_from_entity(
                     i as u64 + 1,
@@ -3486,6 +3615,22 @@ mod tests {
             .collect();
         let check = |rt: &RedDBRuntime, rows: usize| {
             assert_eq!(rt.exec("SELECT id FROM users").result.records.len(), rows);
+            let indexes = rt.index_store_ref();
+            let composite = indexes
+                .list_indices("users")
+                .into_iter()
+                .find(|index| index.name == "users_team_id")
+                .unwrap();
+            assert_eq!(indexes.entries_indexed(&composite), Some(rows as u64));
+            assert_eq!(
+                rt.exec(
+                    "SELECT id FROM users WHERE team = 'red' AND id = 2 AND note = 'unindexed'"
+                )
+                .result
+                .records
+                .len(),
+                usize::from(rows > 0)
+            );
             assert_eq!(
                 rt.exec("SELECT id FROM users WHERE id = 2")
                     .result

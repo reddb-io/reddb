@@ -532,6 +532,28 @@ pub fn read_entity_binary(
     read_entity_from_reader(&mut NativeReader::new(bytes, position), format_version)
 }
 
+#[cfg(feature = "full")]
+pub fn table_row_batch_decoder(
+    table: &str,
+    schema: std::sync::Arc<Vec<String>>,
+    format_version: u32,
+) -> impl FnMut(&[u8]) -> RdbFileResult<UnifiedEntity> {
+    let mut context = SnapshotRowDecodeContext::default();
+    context.reset_collection(table, Some(std::sync::Arc::clone(&schema)));
+    move |bytes| {
+        let mut position = 0;
+        let mut reader = NativeReader::new(bytes, &mut position);
+        if schema.len() > 64 {
+            let mut entity = read_entity_from_reader(&mut reader, format_version)?;
+            if let EntityData::Row(row) = &mut entity.data {
+                row.compact_with_schema(&schema);
+            }
+            return Ok(entity);
+        }
+        read_entity_from_reader_with_context(&mut reader, format_version, &mut context)
+    }
+}
+
 pub fn read_entity_binary_with_budget(
     bytes: &[u8],
     position: &mut usize,

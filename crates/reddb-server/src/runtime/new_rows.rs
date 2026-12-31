@@ -154,20 +154,41 @@ impl RedDBRuntime {
             ..Default::default()
         };
         self.capture_publication(&mut record);
-        let mut records = Vec::with_capacity(ids.len());
-        for ids in ids.chunks(ROWS_PER_READ) {
-            for (id, row) in ids.iter().zip(store.get_batch(collection, ids)) {
-                let row = row.ok_or_else(|| {
-                    RedDBError::Internal(format!("new row {id} of {collection} cannot be read"))
-                })?;
-                let mut record = record.clone();
+        let mut records = vec![record; ids.len()];
+        let version = store.format_version();
+        let manager = store.get_collection(collection);
+        for (ids, batch) in ids
+            .chunks(ROWS_PER_READ)
+            .zip(records.chunks_mut(ROWS_PER_READ))
+        {
+            if let Some(manager) = &manager {
+                let schema = manager.column_schema();
+                manager.for_each_id(ids, |i, row| {
+                    let mut owned;
+                    let entity = if row.data.as_row().is_some_and(|r| {
+                        r.named.is_none() && r.schema.is_none() && schema.is_some()
+                    }) {
+                        owned = row.clone();
+                        if let crate::storage::EntityData::Row(data) = &mut owned.data {
+                            data.schema = schema.clone();
+                        }
+                        &owned
+                    } else {
+                        row
+                    };
+                    batch[i].entity_bytes = Some(UnifiedStore::serialize_entity(entity, version));
+                });
+            }
+            for (id, record) in ids.iter().zip(batch) {
+                if record.entity_bytes.is_none() {
+                    return Err(RedDBError::Internal(format!(
+                        "new row {id} of {collection} cannot be read"
+                    )));
+                }
                 record.entity_id = id.raw();
-                record.entity_bytes =
-                    Some(UnifiedStore::serialize_entity(&row, store.format_version()));
                 if with_metadata {
                     record.metadata = self.latest_metadata_for(collection, id.raw());
                 }
-                records.push(record);
             }
         }
         Ok(records)
