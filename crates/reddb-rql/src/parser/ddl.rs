@@ -4,8 +4,8 @@ use crate::ast::{
     AlterOperation, AlterTableQuery, CreateCollectionQuery, CreateColumnDef, CreateTableQuery,
     CreateUniqueConstraint, CreateVcsRefQuery, CreateVectorQuery, DropCollectionQuery,
     DropDocumentQuery, DropGraphQuery, DropKvQuery, DropTableQuery, DropVcsRefQuery,
-    DropVectorQuery, ExplainAlterQuery, ExplainFormat, PartitionKind, PartitionSpec, QueryExpr,
-    TruncateQuery, VcsRefKind,
+    DropVectorQuery, ExplainAlterQuery, ExplainFormat, ListPartitionDef, PartitionKind,
+    PartitionSpec, PlacementOptionsSpec, QueryExpr, TruncateQuery, VcsRefKind,
 };
 use crate::lexer::Token;
 use reddb_types::catalog::{
@@ -15,60 +15,31 @@ use reddb_types::catalog::{EmbedPolicy, ModeratePolicy, SchemaMode, VisionPolicy
 use reddb_types::types::{SqlTypeName, TypeModifier, Value};
 
 const MAX_VECTOR_PARTITION_COLUMNS: usize = 32;
+const MAX_PLACEMENT_REGIONS: usize = 64;
+const MAX_INLINE_LIST_PARTITIONS: usize = 1024;
+const MAX_LIST_PARTITION_VALUES: usize = 4096;
+
+#[derive(Default)]
+struct CreateTableWithOptions {
+    default_ttl_ms: Option<u64>,
+    context_index_fields: Vec<String>,
+    context_index_enabled: bool,
+    timestamps: bool,
+    tenant_by: Option<String>,
+    append_only: bool,
+    subscriptions: Vec<SubscriptionDescriptor>,
+    ai_policy: reddb_types::catalog::AiPolicy,
+    description: Option<String>,
+    durability: Option<String>,
+    schema_mode: Option<SchemaMode>,
+    placement: PlacementOptionsSpec,
+}
 
 impl<'a> Parser<'a> {
     pub fn parse_create_table_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Create)?;
         self.expect(Token::Table)?;
-        let if_not_exists = self.match_if_not_exists()?;
-        let name = self.parse_collection_name()?;
-        let (columns, unique_constraints, foreign_keys) =
-            self.parse_create_table_elements(&name)?;
-        let mut default_ttl_ms = None;
-        let mut context_index_fields = Vec::new();
-        let mut context_index_enabled = false;
-        let mut timestamps = false;
-        let mut subscriptions = Vec::new();
-        while self.consume(&Token::With)? {
-            if self.consume_ident_ci("EVENTS")? {
-                subscriptions.push(self.parse_subscription_descriptor(name.clone())?);
-            } else if self.consume_ident_ci("CONTEXT_INDEX")? {
-                context_index_enabled = self.parse_bool_assign()?;
-            } else if self.consume_ident_ci("CONTEXT")? {
-                crate::bail_if!(
-                    !self.consume(&Token::Index)?,
-                    ParseError::expected(vec!["INDEX"], self.peek(), self.position(),)
-                );
-                self.expect(Token::On)?;
-                self.expect(Token::LParen)?;
-                loop {
-                    context_index_fields.push(self.expect_ident()?);
-                    if !self.consume(&Token::Comma)? {
-                        break;
-                    }
-                }
-                self.expect(Token::RParen)?;
-                context_index_enabled = true;
-            } else if self.consume_ident_ci("TIMESTAMPS")? {
-                timestamps = self.parse_bool_assign()?;
-            } else {
-                default_ttl_ms = self.parse_create_table_ttl_clause()?;
-            }
-        }
-        Ok(QueryExpr::CreateTable(CreateTableQuery {
-            collection_model: CollectionModel::TABLE,
-            name,
-            columns,
-            unique_constraints,
-            foreign_keys,
-            if_not_exists,
-            default_ttl_ms,
-            context_index_fields,
-            context_index_enabled,
-            timestamps,
-            subscriptions,
-            ..Default::default()
-        }))
+        self.parse_create_table_body()
     }
     fn parse_create_table_elements(
         &mut self,
@@ -216,163 +187,34 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_create_table_elements(&name)?
         };
-        let mut default_ttl_ms = None;
-        let mut context_index_fields = Vec::new();
-        let mut context_index_enabled = false;
-        let mut timestamps = false;
-        let mut tenant_by: Option<String> = None;
-        let mut append_only = false;
-        let mut subscriptions = Vec::new();
-        let mut ai_policy = reddb_types::catalog::AiPolicy::default();
-        let mut description = None;
-        let mut durability: Option<String> = None;
-        let mut schema_mode: Option<SchemaMode> = None;
+        let mut with_opts = CreateTableWithOptions::default();
         if as_select.is_none() {
             if self.consume_ident_ci("FLEXIBLE")? {
-                self.assign_schema_mode(&mut schema_mode, SchemaMode::SemiStructured)?;
+                self.assign_schema_mode(&mut with_opts.schema_mode, SchemaMode::SemiStructured)?;
             } else if self.consume_ident_ci("STRICT")? {
-                self.assign_schema_mode(&mut schema_mode, SchemaMode::Strict)?;
+                self.assign_schema_mode(&mut with_opts.schema_mode, SchemaMode::Strict)?;
             }
         }
         while as_select.is_none() && self.consume(&Token::With)? {
-            if self.consume_ident_ci("EVENTS")? {
-                subscriptions.push(self.parse_subscription_descriptor(name.clone())?);
-                continue;
-            }
-            let has_parens = self.consume(&Token::LParen)?;
-            loop {
-                if self.consume_ident_ci("CONTEXT_INDEX")? {
-                    context_index_enabled = self.parse_bool_assign()?;
-                } else if self.consume_ident_ci("CONTEXT")? {
-                    crate::bail_if!(
-                        !self.consume(&Token::Index)?,
-                        ParseError::expected(vec!["INDEX"], self.peek(), self.position(),)
-                    );
-                    self.expect(Token::On)?;
-                    self.expect(Token::LParen)?;
-                    loop {
-                        context_index_fields.push(self.expect_ident()?);
-                        if !self.consume(&Token::Comma)? {
-                            break;
-                        }
-                    }
-                    self.expect(Token::RParen)?;
-                    context_index_enabled = true;
-                } else if self.consume_ident_ci("TIMESTAMPS")? {
-                    timestamps = self.parse_bool_assign()?;
-                } else if self.consume_ident_ci("DESCRIPTION")? {
-                    self.expect(Token::Eq)?;
-                    description = Some(self.parse_description()?);
-                } else if self.consume_ident_ci("EMBED")? {
-                    crate::bail_if!(
-                        ai_policy.embed.is_some(),
-                        ParseError::new(
-                            "duplicate EMBED clause in AI policy".to_string(),
-                            self.position(),
-                        )
-                    );
-                    ai_policy.embed = Some(self.parse_ai_embed_policy()?);
-                } else if self.consume_ident_ci("MODERATE")? {
-                    crate::bail_if!(
-                        ai_policy.moderate.is_some(),
-                        ParseError::new(
-                            "duplicate MODERATE clause in AI policy".to_string(),
-                            self.position(),
-                        )
-                    );
-                    ai_policy.moderate = Some(self.parse_ai_moderate_policy()?);
-                } else if self.consume_ident_ci("VISION")? {
-                    crate::bail_if!(
-                        ai_policy.vision.is_some(),
-                        ParseError::new(
-                            "duplicate VISION clause in AI policy".to_string(),
-                            self.position(),
-                        )
-                    );
-                    ai_policy.vision = Some(self.parse_ai_vision_policy()?);
-                } else if self.consume_ident_ci("APPEND_ONLY")? {
-                    append_only = self.parse_bool_assign()?;
-                } else if self.consume_ident_ci("TENANT_BY")? {
-                    let _ = self.consume(&Token::Eq)?;
-                    let value = self.parse_literal_value()?;
-                    match value {
-                        Value::Text(col) => tenant_by = Some(col.to_string()),
-                        other => {
-                            return Err(ParseError::new(
-                                format!("WITH tenant_by expects a text literal, got {other:?}"),
-                                self.position(),
-                            ));
-                        }
-                    }
-                } else if self.consume_ident_ci("DURABILITY")? {
-                    let _ = self.consume(&Token::Eq)?;
-                    durability = Some(self.parse_durability_option()?);
-                } else if self.consume_ident_ci("FLEXIBLE")? {
-                    let on = self.parse_bool_assign()?;
-                    let mode = if on {
-                        SchemaMode::SemiStructured
-                    } else {
-                        SchemaMode::Strict
-                    };
-                    self.assign_schema_mode(&mut schema_mode, mode)?;
-                } else if self.consume_ident_ci("STRICT")? {
-                    let on = self.parse_bool_assign()?;
-                    let mode = if on {
-                        SchemaMode::Strict
-                    } else {
-                        SchemaMode::SemiStructured
-                    };
-                    self.assign_schema_mode(&mut schema_mode, mode)?;
-                } else if self.consume_ident_ci("SCHEMA_MODE")? {
-                    let _ = self.consume(&Token::Eq)?;
-                    let mode = self.parse_schema_mode_option()?;
-                    self.assign_schema_mode(&mut schema_mode, mode)?;
-                } else {
-                    default_ttl_ms = self.parse_create_table_ttl_clause()?;
-                }
-                if has_parens {
-                    if self.consume(&Token::Comma)? {
-                        continue;
-                    }
-                    self.expect(Token::RParen)?;
-                }
-                break;
-            }
+            self.parse_create_table_with_clause(&name, &mut with_opts)?;
         }
         let partition_by = if self.consume(&Token::Partition)? {
-            self.expect(Token::By)?;
-            let kind = if self.consume(&Token::Range)? {
-                PartitionKind::Range
-            } else if self.consume(&Token::List)? {
-                PartitionKind::List
-            } else if self.consume(&Token::Hash)? {
-                PartitionKind::Hash
-            } else {
-                return Err(ParseError::expected(
-                    vec!["RANGE", "LIST", "HASH"],
-                    self.peek(),
-                    self.position(),
-                ));
-            };
-            self.expect(Token::LParen)?;
-            let column = self.expect_column_ident()?;
-            self.expect(Token::RParen)?;
-            Some(PartitionSpec { kind, column })
+            Some(self.parse_partition_by_clause()?)
         } else {
             None
         };
         loop {
-            if !append_only && self.consume_ident_ci("APPEND")? {
+            if !with_opts.append_only && self.consume_ident_ci("APPEND")? {
                 crate::bail_if!(
                     !self.consume_ident_ci("ONLY")?,
                     ParseError::expected(vec!["ONLY"], self.peek(), self.position(),)
                 );
-                append_only = true;
+                with_opts.append_only = true;
             } else if as_select.is_none() && self.consume_ident_ci("FLEXIBLE")? {
-                self.assign_schema_mode(&mut schema_mode, SchemaMode::SemiStructured)?;
+                self.assign_schema_mode(&mut with_opts.schema_mode, SchemaMode::SemiStructured)?;
             } else if as_select.is_none() && self.consume_ident_ci("STRICT")? {
-                self.assign_schema_mode(&mut schema_mode, SchemaMode::Strict)?;
-            } else if tenant_by.is_none() && self.consume_ident_ci("TENANT")? {
+                self.assign_schema_mode(&mut with_opts.schema_mode, SchemaMode::Strict)?;
+            } else if with_opts.tenant_by.is_none() && self.consume_ident_ci("TENANT")? {
                 self.expect(Token::By)?;
                 self.expect(Token::LParen)?;
                 let mut path = self.expect_ident_or_keyword()?;
@@ -381,34 +223,495 @@ impl<'a> Parser<'a> {
                     path = format!("{path}.{next}");
                 }
                 self.expect(Token::RParen)?;
-                tenant_by = Some(path);
+                with_opts.tenant_by = Some(path);
+            } else if as_select.is_none() && self.consume(&Token::With)? {
+                self.parse_create_table_with_clause(&name, &mut with_opts)?;
             } else {
                 break;
             }
         }
+        let ai_policy = (!with_opts.ai_policy.is_empty()).then_some(with_opts.ai_policy);
+        let placement = (!with_opts.placement.is_empty()).then_some(with_opts.placement);
         Ok(QueryExpr::CreateTable(CreateTableQuery {
             temporary,
             as_select,
             collection_model: CollectionModel::TABLE,
             name,
-            description,
+            description: with_opts.description,
             columns,
             unique_constraints,
             foreign_keys,
             if_not_exists,
-            default_ttl_ms,
-            context_index_fields,
-            context_index_enabled,
-            timestamps,
+            default_ttl_ms: with_opts.default_ttl_ms,
+            context_index_fields: with_opts.context_index_fields,
+            context_index_enabled: with_opts.context_index_enabled,
+            timestamps: with_opts.timestamps,
             partition_by,
-            tenant_by,
-            append_only,
-            subscriptions,
-            ai_policy: (!ai_policy.is_empty()).then_some(ai_policy),
-            durability,
-            schema_mode,
+            tenant_by: with_opts.tenant_by,
+            append_only: with_opts.append_only,
+            subscriptions: with_opts.subscriptions,
+            ai_policy,
+            durability: with_opts.durability,
+            schema_mode: with_opts.schema_mode,
+            placement,
             ..Default::default()
         }))
+    }
+    fn parse_create_table_with_clause(
+        &mut self,
+        table_name: &str,
+        opts: &mut CreateTableWithOptions,
+    ) -> Result<(), ParseError> {
+        if self.consume_ident_ci("EVENTS")? {
+            opts.subscriptions
+                .push(self.parse_subscription_descriptor(table_name.to_string())?);
+            return Ok(());
+        }
+        let has_parens = self.consume(&Token::LParen)?;
+        loop {
+            if self.consume_ident_ci("CONTEXT_INDEX")? {
+                opts.context_index_enabled = self.parse_bool_assign()?;
+            } else if self.consume_ident_ci("CONTEXT")? {
+                crate::bail_if!(
+                    !self.consume(&Token::Index)?,
+                    ParseError::expected(vec!["INDEX"], self.peek(), self.position(),)
+                );
+                self.expect(Token::On)?;
+                self.expect(Token::LParen)?;
+                loop {
+                    opts.context_index_fields.push(self.expect_ident()?);
+                    if !self.consume(&Token::Comma)? {
+                        break;
+                    }
+                }
+                self.expect(Token::RParen)?;
+                opts.context_index_enabled = true;
+            } else if self.consume_ident_ci("TIMESTAMPS")? {
+                opts.timestamps = self.parse_bool_assign()?;
+            } else if self.consume_ident_ci("DESCRIPTION")? {
+                self.expect(Token::Eq)?;
+                opts.description = Some(self.parse_description()?);
+            } else if self.consume_ident_ci("EMBED")? {
+                crate::bail_if!(
+                    opts.ai_policy.embed.is_some(),
+                    ParseError::new(
+                        "duplicate EMBED clause in AI policy".to_string(),
+                        self.position(),
+                    )
+                );
+                opts.ai_policy.embed = Some(self.parse_ai_embed_policy()?);
+            } else if self.consume_ident_ci("MODERATE")? {
+                crate::bail_if!(
+                    opts.ai_policy.moderate.is_some(),
+                    ParseError::new(
+                        "duplicate MODERATE clause in AI policy".to_string(),
+                        self.position(),
+                    )
+                );
+                opts.ai_policy.moderate = Some(self.parse_ai_moderate_policy()?);
+            } else if self.consume_ident_ci("VISION")? {
+                crate::bail_if!(
+                    opts.ai_policy.vision.is_some(),
+                    ParseError::new(
+                        "duplicate VISION clause in AI policy".to_string(),
+                        self.position(),
+                    )
+                );
+                opts.ai_policy.vision = Some(self.parse_ai_vision_policy()?);
+            } else if self.consume_ident_ci("APPEND_ONLY")? {
+                opts.append_only = self.parse_bool_assign()?;
+            } else if self.consume_ident_ci("TENANT_BY")? {
+                let _ = self.consume(&Token::Eq)?;
+                let value = self.parse_literal_value()?;
+                match value {
+                    Value::Text(col) => opts.tenant_by = Some(col.to_string()),
+                    other => {
+                        return Err(ParseError::new(
+                            format!("WITH tenant_by expects a text literal, got {other:?}"),
+                            self.position(),
+                        ));
+                    }
+                }
+            } else if self.consume_ident_ci("DURABILITY")? {
+                let _ = self.consume(&Token::Eq)?;
+                opts.durability = Some(self.parse_durability_option()?);
+            } else if self.consume_ident_ci("FLEXIBLE")? {
+                let on = self.parse_bool_assign()?;
+                let mode = if on {
+                    SchemaMode::SemiStructured
+                } else {
+                    SchemaMode::Strict
+                };
+                self.assign_schema_mode(&mut opts.schema_mode, mode)?;
+            } else if self.consume_ident_ci("STRICT")? {
+                let on = self.parse_bool_assign()?;
+                let mode = if on {
+                    SchemaMode::Strict
+                } else {
+                    SchemaMode::SemiStructured
+                };
+                self.assign_schema_mode(&mut opts.schema_mode, mode)?;
+            } else if self.consume_ident_ci("SCHEMA_MODE")? {
+                let _ = self.consume(&Token::Eq)?;
+                let mode = self.parse_schema_mode_option()?;
+                self.assign_schema_mode(&mut opts.schema_mode, mode)?;
+            } else if !self.try_parse_placement_option(&mut opts.placement)? {
+                opts.default_ttl_ms = self.parse_create_table_ttl_clause()?;
+            }
+            if has_parens {
+                if self.consume(&Token::Comma)? {
+                    continue;
+                }
+                self.expect(Token::RParen)?;
+            }
+            break;
+        }
+        Ok(())
+    }
+    fn parse_partition_by_clause(&mut self) -> Result<PartitionSpec, ParseError> {
+        self.expect(Token::By)?;
+        let kind = if self.consume(&Token::Range)? {
+            PartitionKind::Range
+        } else if self.consume(&Token::List)? {
+            PartitionKind::List
+        } else if self.consume(&Token::Hash)? {
+            PartitionKind::Hash
+        } else {
+            return Err(ParseError::expected(
+                vec!["RANGE", "LIST", "HASH"],
+                self.peek(),
+                self.position(),
+            ));
+        };
+        self.expect(Token::LParen)?;
+        let column = self.expect_column_ident()?;
+        self.expect(Token::RParen)?;
+        let mut list_partitions = Vec::new();
+        let mut hash_partitions = None;
+        match kind {
+            PartitionKind::List => {
+                if self.consume(&Token::LParen)? {
+                    list_partitions = self.parse_inline_list_partitions()?;
+                }
+            }
+            PartitionKind::Hash => {
+                if self.consume_ident_ci("PARTITIONS")? {
+                    let raw = self.parse_positive_integer("PARTITIONS")?;
+                    let count = u16::try_from(raw).map_err(|_| {
+                        ParseError::value_out_of_range(
+                            "PARTITIONS",
+                            "must be between 1 and 65535",
+                            self.position(),
+                        )
+                    })?;
+                    hash_partitions = Some(count);
+                }
+            }
+            PartitionKind::Range => {}
+        }
+        Ok(PartitionSpec {
+            kind,
+            column,
+            list_partitions,
+            hash_partitions,
+        })
+    }
+    fn parse_inline_list_partitions(&mut self) -> Result<Vec<ListPartitionDef>, ParseError> {
+        crate::bail_if!(
+            self.check(&Token::RParen),
+            ParseError::new(
+                "PARTITION BY LIST (...) requires at least one PARTITION definition".to_string(),
+                self.position(),
+            )
+        );
+        let mut partitions = Vec::new();
+        loop {
+            crate::bail_if!(
+                partitions.len() >= MAX_INLINE_LIST_PARTITIONS,
+                ParseError::new(
+                    format!(
+                        "PARTITION BY LIST supports at most {MAX_INLINE_LIST_PARTITIONS} inline partitions"
+                    ),
+                    self.position(),
+                )
+            );
+            self.expect(Token::Partition)?;
+            let name = self.expect_ident()?;
+            let (values, is_default) = if self.consume(&Token::Default)? {
+                (Vec::new(), true)
+            } else {
+                self.expect(Token::Values)?;
+                if self.consume(&Token::Default)? {
+                    (Vec::new(), true)
+                } else {
+                    let _ = self.consume(&Token::In)?;
+                    (self.parse_list_partition_values()?, false)
+                }
+            };
+            let placement = if self.consume(&Token::With)? {
+                Some(self.parse_placement_options_parens()?)
+            } else {
+                None
+            };
+            partitions.push(ListPartitionDef {
+                name,
+                values,
+                is_default,
+                placement,
+            });
+            if !self.consume(&Token::Comma)? {
+                break;
+            }
+        }
+        self.expect(Token::RParen)?;
+        Ok(partitions)
+    }
+    fn parse_list_partition_values(&mut self) -> Result<Vec<String>, ParseError> {
+        self.expect(Token::LParen)?;
+        crate::bail_if!(
+            self.check(&Token::RParen),
+            ParseError::new(
+                "PARTITION VALUES (...) requires at least one value".to_string(),
+                self.position(),
+            )
+        );
+        let mut values = Vec::new();
+        loop {
+            crate::bail_if!(
+                values.len() >= MAX_LIST_PARTITION_VALUES,
+                ParseError::new(
+                    format!(
+                        "PARTITION VALUES supports at most {MAX_LIST_PARTITION_VALUES} values per partition"
+                    ),
+                    self.position(),
+                )
+            );
+            let value = match self.peek() {
+                Token::String(_) => self.parse_string()?,
+                Token::Integer(_) => self.parse_integer()?.to_string(),
+                other => {
+                    return Err(ParseError::expected(
+                        vec!["string literal", "integer"],
+                        other,
+                        self.position(),
+                    ));
+                }
+            };
+            values.push(value);
+            if !self.consume(&Token::Comma)? {
+                break;
+            }
+        }
+        self.expect(Token::RParen)?;
+        Ok(values)
+    }
+    fn parse_placement_options_parens(&mut self) -> Result<PlacementOptionsSpec, ParseError> {
+        self.expect(Token::LParen)?;
+        crate::bail_if!(
+            self.check(&Token::RParen),
+            ParseError::new(
+                "placement options clause requires at least one option".to_string(),
+                self.position(),
+            )
+        );
+        let mut spec = PlacementOptionsSpec::default();
+        loop {
+            if !self.try_parse_placement_option(&mut spec)? {
+                return Err(ParseError::expected(
+                    vec![
+                        "PRIMARY_REGION",
+                        "REGIONS",
+                        "OWNER_REGIONS",
+                        "REPLICA_REGIONS",
+                        "SURVIVE",
+                        "MIN_REPLICAS",
+                        "MIN_REGIONS",
+                        "COLOCATE_WITH",
+                        "LOCALITY",
+                        "SPREAD_KEY",
+                    ],
+                    self.peek(),
+                    self.position(),
+                ));
+            }
+            if !self.consume(&Token::Comma)? {
+                break;
+            }
+        }
+        self.expect(Token::RParen)?;
+        Ok(spec)
+    }
+    fn try_parse_placement_option(
+        &mut self,
+        spec: &mut PlacementOptionsSpec,
+    ) -> Result<bool, ParseError> {
+        if self.consume_ident_ci("PRIMARY_REGION")? {
+            crate::bail_if!(
+                spec.primary_region.is_some(),
+                ParseError::new(
+                    "duplicate PRIMARY_REGION option in placement clause".to_string(),
+                    self.position(),
+                )
+            );
+            self.expect(Token::Eq)?;
+            spec.primary_region = Some(self.parse_string()?);
+            return Ok(true);
+        }
+        if self.consume_ident_ci("REGIONS")? {
+            crate::bail_if!(
+                spec.regions.is_some(),
+                ParseError::new(
+                    "duplicate REGIONS option in placement clause".to_string(),
+                    self.position(),
+                )
+            );
+            self.expect(Token::Eq)?;
+            spec.regions = Some(self.parse_placement_region_list("REGIONS")?);
+            return Ok(true);
+        }
+        if self.consume_ident_ci("OWNER_REGIONS")? {
+            crate::bail_if!(
+                spec.owner_regions.is_some(),
+                ParseError::new(
+                    "duplicate OWNER_REGIONS option in placement clause".to_string(),
+                    self.position(),
+                )
+            );
+            self.expect(Token::Eq)?;
+            spec.owner_regions = Some(self.parse_placement_region_list("OWNER_REGIONS")?);
+            return Ok(true);
+        }
+        if self.consume_ident_ci("REPLICA_REGIONS")? {
+            crate::bail_if!(
+                spec.replica_regions.is_some(),
+                ParseError::new(
+                    "duplicate REPLICA_REGIONS option in placement clause".to_string(),
+                    self.position(),
+                )
+            );
+            self.expect(Token::Eq)?;
+            spec.replica_regions = Some(self.parse_placement_region_list("REPLICA_REGIONS")?);
+            return Ok(true);
+        }
+        if self.consume_ident_ci("SURVIVE")? {
+            crate::bail_if!(
+                spec.survive.is_some(),
+                ParseError::new(
+                    "duplicate SURVIVE option in placement clause".to_string(),
+                    self.position(),
+                )
+            );
+            self.expect(Token::Eq)?;
+            spec.survive = Some(self.parse_placement_string_value()?);
+            return Ok(true);
+        }
+        if self.consume_ident_ci("MIN_REPLICAS")? {
+            crate::bail_if!(
+                spec.min_replicas.is_some(),
+                ParseError::new(
+                    "duplicate MIN_REPLICAS option in placement clause".to_string(),
+                    self.position(),
+                )
+            );
+            self.expect(Token::Eq)?;
+            spec.min_replicas = Some(self.parse_placement_positive_usize("MIN_REPLICAS")?);
+            return Ok(true);
+        }
+        if self.consume_ident_ci("MIN_REGIONS")? {
+            crate::bail_if!(
+                spec.min_regions.is_some(),
+                ParseError::new(
+                    "duplicate MIN_REGIONS option in placement clause".to_string(),
+                    self.position(),
+                )
+            );
+            self.expect(Token::Eq)?;
+            spec.min_regions = Some(self.parse_placement_positive_usize("MIN_REGIONS")?);
+            return Ok(true);
+        }
+        if self.consume_ident_ci("COLOCATE_WITH")? {
+            crate::bail_if!(
+                spec.colocate_with.is_some(),
+                ParseError::new(
+                    "duplicate COLOCATE_WITH option in placement clause".to_string(),
+                    self.position(),
+                )
+            );
+            self.expect(Token::Eq)?;
+            spec.colocate_with = Some(self.parse_placement_string_value()?);
+            return Ok(true);
+        }
+        if self.consume_ident_ci("LOCALITY")? {
+            crate::bail_if!(
+                spec.locality.is_some(),
+                ParseError::new(
+                    "duplicate LOCALITY option in placement clause".to_string(),
+                    self.position(),
+                )
+            );
+            self.expect(Token::Eq)?;
+            spec.locality = Some(self.parse_placement_string_value()?);
+            return Ok(true);
+        }
+        if self.consume_ident_ci("SPREAD_KEY")? {
+            crate::bail_if!(
+                spec.spread_key.is_some(),
+                ParseError::new(
+                    "duplicate SPREAD_KEY option in placement clause".to_string(),
+                    self.position(),
+                )
+            );
+            self.expect(Token::Eq)?;
+            spec.spread_key = Some(self.parse_placement_string_value()?);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn parse_placement_string_value(&mut self) -> Result<String, ParseError> {
+        match self.peek() {
+            Token::String(_) => self.parse_string(),
+            Token::Ident(_) | Token::QuotedIdent(_) => self.expect_ident(),
+            other => Err(ParseError::expected(
+                vec!["string literal"],
+                other,
+                self.position(),
+            )),
+        }
+    }
+    fn parse_placement_region_list(&mut self, option: &str) -> Result<Vec<String>, ParseError> {
+        if self.consume(&Token::LParen)? {
+            crate::bail_if!(
+                self.check(&Token::RParen),
+                ParseError::new(
+                    format!("{option} requires at least one region"),
+                    self.position(),
+                )
+            );
+            let mut regions = Vec::new();
+            loop {
+                crate::bail_if!(
+                    regions.len() >= MAX_PLACEMENT_REGIONS,
+                    ParseError::new(
+                        format!("{option} supports at most {MAX_PLACEMENT_REGIONS} regions"),
+                        self.position(),
+                    )
+                );
+                regions.push(self.parse_string()?);
+                if !self.consume(&Token::Comma)? {
+                    break;
+                }
+            }
+            self.expect(Token::RParen)?;
+            Ok(regions)
+        } else {
+            Ok(vec![self.parse_string()?])
+        }
+    }
+    fn parse_placement_positive_usize(&mut self, field: &'static str) -> Result<usize, ParseError> {
+        let raw = self.parse_positive_integer(field)?;
+        usize::try_from(raw).map_err(|_| {
+            ParseError::value_out_of_range(field, "exceeds supported range", self.position())
+        })
     }
     fn assign_schema_mode(
         &self,
@@ -1049,6 +1352,19 @@ impl<'a> Parser<'a> {
             let to = self.expect_column_ident()?;
             Ok(AlterOperation::RenameColumn { from, to })
         } else if self.consume(&Token::Alter)? {
+            if self.consume(&Token::Partition)? {
+                let partition = self.expect_ident()?;
+                self.expect(Token::Set)?;
+                crate::bail_if!(
+                    !self.consume_ident_ci("PLACEMENT")?,
+                    ParseError::expected(vec!["PLACEMENT"], self.peek(), self.position(),)
+                );
+                let options = self.parse_placement_options_parens()?;
+                return Ok(AlterOperation::SetPlacement {
+                    partition: Some(partition),
+                    options,
+                });
+            }
             let _ = self.consume(&Token::Column)?;
             let column = self.expect_column_ident()?;
             if self.consume(&Token::Set)? {
@@ -1114,6 +1430,18 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ))
             }
+        } else if self.consume(&Token::Partition)? {
+            let partition = self.expect_ident()?;
+            self.expect(Token::Set)?;
+            crate::bail_if!(
+                !self.consume_ident_ci("PLACEMENT")?,
+                ParseError::expected(vec!["PLACEMENT"], self.peek(), self.position(),)
+            );
+            let options = self.parse_placement_options_parens()?;
+            Ok(AlterOperation::SetPlacement {
+                partition: Some(partition),
+                options,
+            })
         } else if self.consume(&Token::Attach)? {
             self.expect(Token::Partition)?;
             let child = self.expect_ident()?;
@@ -1202,6 +1530,12 @@ impl<'a> Parser<'a> {
                     duration_ms: (value * unit) as u64,
                     column,
                 })
+            } else if self.consume_ident_ci("PLACEMENT")? {
+                let options = self.parse_placement_options_parens()?;
+                Ok(AlterOperation::SetPlacement {
+                    partition: None,
+                    options,
+                })
             } else {
                 Err(ParseError::expected(
                     vec![
@@ -1212,6 +1546,7 @@ impl<'a> Parser<'a> {
                         "SCHEMA_MODE",
                         "VERSIONED",
                         "RETENTION",
+                        "PLACEMENT",
                     ],
                     self.peek(),
                     self.position(),
@@ -1230,7 +1565,15 @@ impl<'a> Parser<'a> {
         } else {
             Err(ParseError::expected(
                 vec![
-                    "ADD", "DROP", "RENAME", "ATTACH", "DETACH", "ENABLE", "DISABLE", "SET",
+                    "ADD",
+                    "DROP",
+                    "RENAME",
+                    "PARTITION",
+                    "ATTACH",
+                    "DETACH",
+                    "ENABLE",
+                    "DISABLE",
+                    "SET",
                     "UNSET",
                 ],
                 self.peek(),
@@ -3023,5 +3366,211 @@ mod tests {
         ] {
             assert!(crate::parser::parse(invalid).is_err());
         }
+    }
+    #[test]
+    fn parse_create_table_with_placement_options_and_durability_compat() {
+        let QueryExpr::CreateTable(table) = reddb_rql_parse(
+            "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT) \
+             WITH ( \
+               PRIMARY_REGION = 'us-east', \
+               REGIONS = ('us-east', 'eu-west', 'ap-south'), \
+               OWNER_REGIONS = ('us-east'), \
+               REPLICA_REGIONS = ('us-east', 'eu-west'), \
+               SURVIVE = 'region', \
+               MIN_REPLICAS = 3, \
+               MIN_REGIONS = 2, \
+               COLOCATE_WITH = 'customers', \
+               LOCALITY = 'REGIONAL BY TABLE', \
+               SPREAD_KEY = 'zone', \
+               DURABILITY = 'strict' \
+             )",
+        ) else {
+            panic!();
+        };
+        assert_eq!(table.durability.as_deref(), Some("strict"));
+        let placement = table.placement.expect("placement parsed");
+        assert_eq!(placement.primary_region.as_deref(), Some("us-east"));
+        assert_eq!(
+            placement.regions.as_deref(),
+            Some(
+                &[
+                    "us-east".to_string(),
+                    "eu-west".to_string(),
+                    "ap-south".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(
+            placement.owner_regions.as_deref(),
+            Some(&["us-east".to_string()][..])
+        );
+        assert_eq!(
+            placement.replica_regions.as_deref(),
+            Some(&["us-east".to_string(), "eu-west".to_string()][..])
+        );
+        assert_eq!(placement.survive.as_deref(), Some("region"));
+        assert_eq!(placement.min_replicas, Some(3));
+        assert_eq!(placement.min_regions, Some(2));
+        assert_eq!(placement.colocate_with.as_deref(), Some("customers"));
+        assert_eq!(placement.locality.as_deref(), Some("REGIONAL BY TABLE"));
+        assert_eq!(placement.spread_key.as_deref(), Some("zone"));
+        let QueryExpr::CreateTable(single_region) = reddb_rql_parse(
+            "CREATE TABLE local_cfg (id INT PRIMARY KEY) \
+             WITH (regions = 'us-east', survive = 'zone', locality = 'GLOBAL')",
+        ) else {
+            panic!();
+        };
+        let single_placement = single_region.placement.expect("single-region placement");
+        assert_eq!(
+            single_placement.regions.as_deref(),
+            Some(&["us-east".to_string()][..])
+        );
+        assert_eq!(single_placement.survive.as_deref(), Some("zone"));
+        assert_eq!(single_placement.locality.as_deref(), Some("GLOBAL"));
+        for invalid in [
+            "CREATE TABLE t (id INT) WITH (PRIMARY_REGION = 'us-east', PRIMARY_REGION = 'eu-west')",
+            "CREATE TABLE t (id INT) WITH (REGIONS = ())",
+            "CREATE TABLE t (id INT) WITH (MIN_REPLICAS = 0)",
+            "CREATE TABLE t (id INT) WITH (MIN_REGIONS = -1)",
+        ] {
+            assert!(
+                crate::parser::parse(invalid).is_err(),
+                "expected parse error for {invalid}"
+            );
+        }
+    }
+    #[test]
+    fn parse_create_table_inline_list_partitions_and_hash_partition_count() {
+        let QueryExpr::CreateTable(orders) = reddb_rql_parse(
+            "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT) \
+             PARTITION BY LIST (region) ( \
+               PARTITION us VALUES ('us-east', 'us-west') WITH (PRIMARY_REGION = 'us-east'), \
+               PARTITION eu VALUES ('eu-west', 'eu-central') WITH (PRIMARY_REGION = 'eu-west', REGIONS = ('eu-west', 'eu-central')), \
+               PARTITION rest DEFAULT \
+             ) \
+             WITH (SURVIVE = 'region', MIN_REPLICAS = 3)",
+        ) else {
+            panic!();
+        };
+        let table_placement = orders.placement.expect("trailing table placement");
+        assert_eq!(table_placement.survive.as_deref(), Some("region"));
+        assert_eq!(table_placement.min_replicas, Some(3));
+        let part = orders.partition_by.expect("partition spec");
+        assert_eq!(part.kind, PartitionKind::List);
+        assert_eq!(part.column, "region");
+        assert_eq!(part.hash_partitions, None);
+        assert_eq!(part.list_partitions.len(), 3);
+        assert_eq!(part.list_partitions[0].name, "us");
+        assert_eq!(part.list_partitions[0].values, vec!["us-east", "us-west"]);
+        assert!(!part.list_partitions[0].is_default);
+        assert_eq!(
+            part.list_partitions[0]
+                .placement
+                .as_ref()
+                .and_then(|p| p.primary_region.as_deref()),
+            Some("us-east")
+        );
+        assert_eq!(part.list_partitions[1].name, "eu");
+        assert_eq!(
+            part.list_partitions[1].values,
+            vec!["eu-west", "eu-central"]
+        );
+        assert_eq!(
+            part.list_partitions[1]
+                .placement
+                .as_ref()
+                .and_then(|p| p.regions.as_deref()),
+            Some(&["eu-west".to_string(), "eu-central".to_string()][..])
+        );
+        assert_eq!(part.list_partitions[2].name, "rest");
+        assert!(part.list_partitions[2].values.is_empty());
+        assert!(part.list_partitions[2].is_default);
+        assert!(part.list_partitions[2].placement.is_none());
+        let QueryExpr::CreateTable(hashed) = reddb_rql_parse(
+            "CREATE TABLE events (id INT PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 8",
+        ) else {
+            panic!();
+        };
+        let hash_spec = hashed.partition_by.expect("hash partition spec");
+        assert_eq!(hash_spec.kind, PartitionKind::Hash);
+        assert_eq!(hash_spec.column, "id");
+        assert_eq!(hash_spec.hash_partitions, Some(8));
+        assert!(hash_spec.list_partitions.is_empty());
+        let QueryExpr::CreateTable(legacy_list) =
+            reddb_rql_parse("CREATE TABLE legacy_list (region TEXT) PARTITION BY LIST (region)")
+        else {
+            panic!();
+        };
+        let legacy_spec = legacy_list.partition_by.expect("legacy list spec");
+        assert_eq!(legacy_spec.kind, PartitionKind::List);
+        assert!(legacy_spec.list_partitions.is_empty());
+        for invalid in [
+            "CREATE TABLE t (region TEXT) PARTITION BY LIST (region) ()",
+            "CREATE TABLE t (region TEXT) PARTITION BY LIST (region) (PARTITION us VALUES ())",
+            "CREATE TABLE t (id INT) PARTITION BY HASH (id) PARTITIONS 0",
+            "CREATE TABLE t (id INT) PARTITION BY HASH (id) PARTITIONS 70000",
+        ] {
+            assert!(
+                crate::parser::parse(invalid).is_err(),
+                "expected parse error for {invalid}"
+            );
+        }
+    }
+    #[test]
+    fn parse_alter_table_set_placement_table_and_partition() {
+        let QueryExpr::AlterTable(alter) = reddb_rql_parse(
+            "ALTER TABLE orders \
+             SET PLACEMENT (PRIMARY_REGION = 'us-east', REGIONS = ('us-east', 'eu-west'), SURVIVE = 'region', MIN_REPLICAS = 3), \
+             PARTITION eu SET PLACEMENT (PRIMARY_REGION = 'eu-west', OWNER_REGIONS = ('eu-west'))",
+        ) else {
+            panic!();
+        };
+        assert_eq!(alter.name, "orders");
+        assert_eq!(alter.operations.len(), 2);
+        match &alter.operations[0] {
+            AlterOperation::SetPlacement { partition, options } => {
+                assert!(partition.is_none());
+                assert_eq!(options.primary_region.as_deref(), Some("us-east"));
+                assert_eq!(
+                    options.regions.as_deref(),
+                    Some(&["us-east".to_string(), "eu-west".to_string()][..])
+                );
+                assert_eq!(options.survive.as_deref(), Some("region"));
+                assert_eq!(options.min_replicas, Some(3));
+            }
+            other => panic!("unexpected alter op: {other:?}"),
+        }
+        match &alter.operations[1] {
+            AlterOperation::SetPlacement { partition, options } => {
+                assert_eq!(partition.as_deref(), Some("eu"));
+                assert_eq!(options.primary_region.as_deref(), Some("eu-west"));
+                assert_eq!(
+                    options.owner_regions.as_deref(),
+                    Some(&["eu-west".to_string()][..])
+                );
+            }
+            other => panic!("unexpected alter op: {other:?}"),
+        }
+        assert!(crate::parser::parse("ALTER TABLE orders SET PLACEMENT ()").is_err());
+        assert!(crate::parser::parse("ALTER TABLE orders PARTITION eu SET PLACEMENT ()").is_err());
+    }
+    #[test]
+    fn placement_ddl_keywords_remain_contextual_identifiers_in_queries() {
+        let QueryExpr::Table(select) = reddb_rql_parse(
+            "SELECT region, regions, placement, survive, locality, partitions, colocate_with, \
+                    primary_region, owner_regions, replica_regions, min_replicas, min_regions, spread_key \
+             FROM region WHERE placement = 'us-east' AND survive = 'zone'",
+        ) else {
+            panic!();
+        };
+        assert_eq!(select.table, "region");
+        assert_eq!(select.columns.len(), 13);
+        let QueryExpr::CreateTable(table) = reddb_rql_parse(
+            "CREATE TABLE placement (region TEXT, survive TEXT, locality TEXT, partitions INT)",
+        ) else {
+            panic!();
+        };
+        assert_eq!(table.name, "placement");
+        assert_eq!(table.columns.len(), 4);
     }
 }
