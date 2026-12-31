@@ -325,6 +325,7 @@ impl BootedNode {
             context.grpc_server =
                 peer.map(|peer| build_shared_grpc_server(&context, peer, supervisor));
             let mut primary: Option<TransportFuture> = None;
+            let mut maintenance = start_server_maintenance(&context.runtime, &context.auth_store);
             for bound in transports {
                 let kind = bound.descriptor.kind;
                 let role = bound.descriptor.role;
@@ -346,7 +347,9 @@ impl BootedNode {
             if context.http_limits.is_some() {
                 spawn_admin_metrics_listeners(&context.runtime, &context.auth_store);
             }
-            primary.await
+            let result = primary.await;
+            maintenance.shutdown().await;
+            result
         })
     }
 }
@@ -1429,6 +1432,25 @@ fn keep_owners_for_their_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deferred_bind_failure_releases_the_bootstrapped_auth_store() {
+        if crate::ran_with_test_env(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("data directory");
+        let occupied = TcpListener::bind("127.0.0.1:0").expect("reserve port");
+        let mut config = super::super::tests::no_auth_test_config(true);
+        config.router_bind_addr = None;
+        config.wire_bind_addr = Some(occupied.local_addr().expect("reserved address").to_string());
+        config.wire_bind_explicit = true;
+        config.path = Some(dir.path().join("server.rdb"));
+        config.workers = Some(1);
+        let node = bootstrap_server(config).expect("front listeners are not needed for wire");
+        let store = Arc::downgrade(&node.auth_store);
+        let error = node.run().expect_err("explicit wire bind must fail");
+        assert!(error.contains("bind"), "{error}");
+        assert!(store.upgrade().is_none());
+    }
     #[test]
     fn startup_coordination_follows_topology_and_peer_configuration() {
         if crate::ran_with_test_env(&[

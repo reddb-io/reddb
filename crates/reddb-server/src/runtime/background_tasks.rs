@@ -27,6 +27,16 @@ pub(super) struct RuntimeBackgroundTasks {
     first_publication_queue: parking_lot::Mutex<Option<Arc<FirstPublicationQueue>>>,
 }
 
+#[cfg(not(target_family = "wasm"))]
+impl super::RedDBRuntime {
+    pub(crate) fn register_shutdown_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        self.background_tasks
+            .as_ref()
+            .expect("foreground runtime")
+            .register_shutdown_hook(hook);
+    }
+}
+
 impl RuntimeBackgroundTasks {
     pub(super) fn new(enabled: bool) -> Self {
         let tasks = Self::default();
@@ -121,11 +131,13 @@ impl RuntimeBackgroundTasks {
         Ok(())
     }
     pub(super) fn register_shutdown_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        let mut hooks = self.shutdown_hooks.lock();
         if self.stopped.load(Ordering::Acquire) {
+            drop(hooks);
             hook();
             return;
         }
-        self.shutdown_hooks.lock().push(Box::new(hook));
+        hooks.push(Box::new(hook));
     }
     pub(super) fn spawn(
         &self,
