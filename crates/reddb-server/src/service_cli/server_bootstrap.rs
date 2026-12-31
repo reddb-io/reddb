@@ -325,6 +325,7 @@ impl BootedNode {
             context.grpc_server =
                 peer.map(|peer| build_shared_grpc_server(&context, peer, supervisor));
             let mut primary: Option<TransportFuture> = None;
+            let mut maintenance = start_server_maintenance(&context.runtime, &context.auth_store);
             for bound in transports {
                 let kind = bound.descriptor.kind;
                 let role = bound.descriptor.role;
@@ -346,7 +347,6 @@ impl BootedNode {
             if context.http_limits.is_some() {
                 spawn_admin_metrics_listeners(&context.runtime, &context.auth_store);
             }
-            let mut maintenance = start_server_maintenance(&context.runtime, &context.auth_store);
             let result = primary.await;
             maintenance.shutdown().await;
             result

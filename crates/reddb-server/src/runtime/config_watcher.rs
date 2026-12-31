@@ -31,6 +31,7 @@ pub(super) fn environment_variable(key: &str) -> Option<&'static str> {
 #[derive(Clone)]
 pub struct ConfigWatcher {
     path: PathBuf,
+    initial_mtime: Option<std::time::SystemTime>,
     store_provider: Arc<dyn Fn() -> Arc<UnifiedStore> + Send + Sync>,
     stopped: Arc<parking_lot::Mutex<bool>>,
 }
@@ -43,8 +44,10 @@ impl ConfigWatcher {
     where
         F: Fn() -> Arc<UnifiedStore> + Send + Sync + 'static,
     {
+        let path = path.into();
         Self {
-            path: path.into(),
+            initial_mtime: path.metadata().and_then(|m| m.modified()).ok(),
+            path,
             store_provider: Arc::new(provider),
             stopped: Arc::default(),
         }
@@ -77,8 +80,13 @@ impl ConfigWatcher {
         let Some(file_name) = self.path.file_name() else {
             return;
         };
-        let path = self.path.clone();
-        let Ok(Some(watcher)) = tokio::task::spawn_blocking(move || open_inotify(&path)).await
+        let config = self.clone();
+        let Ok(Some(watcher)) = tokio::task::spawn_blocking(move || {
+            let watcher = open_inotify(&config.path)?;
+            config.reload_if_changed(config.initial_mtime);
+            Some(watcher)
+        })
+        .await
         else {
             return;
         };
@@ -98,23 +106,25 @@ impl ConfigWatcher {
         }
     }
     async fn run_poll(&self, interval: Duration) {
-        let mut last_mtime = None;
+        let mut last_mtime = self.initial_mtime;
         loop {
             tokio::time::sleep(interval).await;
             let watcher = self.clone();
-            match tokio::task::spawn_blocking(move || {
-                let mtime = watcher.path.metadata().ok().and_then(|m| m.modified().ok());
-                if mtime.is_some() && last_mtime.is_some() && mtime != last_mtime {
-                    watcher.reload();
-                }
-                mtime.or(last_mtime)
-            })
-            .await
-            {
+            match tokio::task::spawn_blocking(move || watcher.reload_if_changed(last_mtime)).await {
                 Ok(mtime) => last_mtime = mtime,
                 Err(error) => tracing::warn!(%error, "config watcher poll failed"),
             }
         }
+    }
+    fn reload_if_changed(
+        &self,
+        previous: Option<std::time::SystemTime>,
+    ) -> Option<std::time::SystemTime> {
+        let modified = self.path.metadata().and_then(|m| m.modified()).ok();
+        if modified.is_some() && modified != previous {
+            self.reload();
+        }
+        modified
     }
     fn reload(&self) {
         let stopped = self.stopped.lock();
@@ -294,23 +304,21 @@ mod tests {
         let interval = Duration::from_millis(20);
         let start = tokio::time::Instant::now();
         let task = tokio::spawn(async move { watcher.run_poll(interval).await });
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open config")
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+            .expect("change timestamp before first poll");
         tokio::time::timeout(Duration::from_secs(5), async {
-            let mut modified = std::time::SystemTime::now();
             while runtime.config_u64(CRITICAL_PCT_KEY, 90) != 47 {
                 tokio::time::sleep(interval).await;
-                modified += Duration::from_secs(5);
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .expect("open config")
-                    .set_modified(modified)
-                    .expect("change timestamp");
             }
         })
         .await
         .expect("config change detected");
         let worker = rx.try_recv().expect("reload worker");
-        assert!(start.elapsed() >= 2 * interval);
+        assert!(start.elapsed() >= interval);
         assert_ne!(worker, std::thread::current().id());
         task.abort();
         assert!(task.await.expect_err("cancel poll").is_cancelled());
@@ -326,15 +334,15 @@ mod tests {
         let task = tokio::spawn(watcher.clone().run());
         for threshold in [41, 42] {
             let json = crate::json!({"disk_space": {"critical_pct": threshold}}).to_string();
+            if threshold == 41 {
+                std::fs::write(&path, &json).expect("close config");
+            } else {
+                let pending = path.with_extension("tmp");
+                std::fs::write(&pending, &json).expect("stage config");
+                std::fs::rename(&pending, &path).expect("replace config");
+            }
             tokio::time::timeout(Duration::from_secs(4), async {
                 while runtime.config_u64(CRITICAL_PCT_KEY, 90) != threshold {
-                    if threshold == 41 {
-                        std::fs::write(&path, &json).expect("close config");
-                    } else {
-                        let pending = path.with_extension("tmp");
-                        std::fs::write(&pending, &json).expect("stage config");
-                        std::fs::rename(&pending, &path).expect("replace config");
-                    }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
