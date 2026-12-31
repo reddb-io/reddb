@@ -132,6 +132,7 @@ pub fn check_current_statement_not_condemned() -> RedDBResult<()> {
 #[derive(Debug)]
 pub struct OomRescue {
     configured_reserve_bytes: AtomicUsize,
+    policy_epoch: AtomicU64,
     reserve_armed: AtomicBool,
     rescue_releases_total: AtomicU64,
     rescue_rearms_total: AtomicU64,
@@ -146,6 +147,7 @@ impl OomRescue {
         let armed = buf.is_some();
         Self {
             configured_reserve_bytes: AtomicUsize::new(aligned),
+            policy_epoch: AtomicU64::new(0),
             reserve_armed: AtomicBool::new(armed),
             rescue_releases_total: AtomicU64::new(0),
             rescue_rearms_total: AtomicU64::new(0),
@@ -155,10 +157,11 @@ impl OomRescue {
     }
     pub fn configure_for_budget(&self, memory_budget_bytes: u64, profile: DeployProfile) {
         let target = compute_rescue_reserve_bytes(memory_budget_bytes, profile);
+        let mut guard = self.reserve_buf.lock();
+        self.policy_epoch.fetch_add(1, Ordering::AcqRel);
         self.configured_reserve_bytes
             .store(target, Ordering::Relaxed);
         if target == 0 {
-            let mut guard = self.reserve_buf.lock();
             if let Some(mut old) = guard.take() {
                 let _ = reddb_file::advise_discardable_slice_pmd_safe(&mut old);
             }
@@ -167,7 +170,6 @@ impl OomRescue {
         }
         #[cfg(not(test))]
         {
-            let mut guard = self.reserve_buf.lock();
             if guard.as_ref().is_none_or(|b| b.len() != target) {
                 if let Some(mut old) = guard.take() {
                     let _ = reddb_file::advise_discardable_slice_pmd_safe(&mut old);
@@ -176,6 +178,43 @@ impl OomRescue {
                 self.reserve_armed.store(guard.is_some(), Ordering::Release);
             }
         }
+    }
+    pub(crate) fn begin_driver_reserve(&self, budget: u64) -> u64 {
+        let mut guard = self.reserve_buf.lock();
+        let epoch = self.policy_epoch.load(Ordering::Acquire);
+        self.grow_for_driver_locked(&mut guard, budget, 0);
+        epoch
+    }
+    pub(crate) fn grow_for_driver(&self, expected_epoch: u64, budget: u64, used: u64) {
+        let target = driver_reserve_target(budget, used);
+        if target == 0
+            || self.policy_epoch.load(Ordering::Acquire) != expected_epoch
+            || self.configured_reserve_bytes.load(Ordering::Acquire) >= target
+        {
+            return;
+        }
+        let mut guard = self.reserve_buf.lock();
+        if self.policy_epoch.load(Ordering::Acquire) != expected_epoch {
+            return;
+        }
+        self.grow_for_driver_locked(&mut guard, budget, used);
+    }
+    fn grow_for_driver_locked(&self, guard: &mut Option<Vec<u8>>, budget: u64, used: u64) {
+        let target = driver_reserve_target(budget, used);
+        if target == 0 {
+            return;
+        }
+        let current = self.configured_reserve_bytes.load(Ordering::Relaxed);
+        if current >= target || (current != 0 && guard.is_none()) {
+            return;
+        }
+        let buf = guard.get_or_insert_with(Vec::new);
+        if !grow_and_touch_reserve(buf, target) {
+            return;
+        }
+        self.configured_reserve_bytes
+            .store(target, Ordering::Release);
+        self.reserve_armed.store(true, Ordering::Release);
     }
     #[inline]
     pub fn is_armed(&self) -> bool {
@@ -202,11 +241,14 @@ impl OomRescue {
         freed
     }
     pub fn rearm_reserve(&self) -> bool {
-        let target = self.configured_reserve_bytes.load(Ordering::Relaxed);
-        if target == 0 || self.reserve_armed.load(Ordering::Acquire) {
+        if self.reserve_armed.load(Ordering::Acquire) {
             return false;
         }
         let mut guard = self.reserve_buf.lock();
+        let target = self.configured_reserve_bytes.load(Ordering::Relaxed);
+        if target == 0 {
+            return false;
+        }
         if guard.is_some() {
             self.reserve_armed.store(true, Ordering::Release);
             return false;
@@ -247,22 +289,41 @@ pub fn global_oom_rescue() -> &'static OomRescue {
     GLOBAL.get_or_init(|| OomRescue::with_reserve_bytes(0))
 }
 
+fn driver_reserve_target(budget: u64, used: u64) -> usize {
+    let minimum =
+        compute_rescue_reserve_bytes(MIN_BUDGET_FOR_OOM_RESCUE_BYTES, DeployProfile::Embedded);
+    let ceiling = compute_rescue_reserve_bytes(budget, DeployProfile::Embedded);
+    if used < minimum as u64 {
+        minimum.min(ceiling)
+    } else {
+        ceiling
+    }
+}
+
 fn allocate_and_touch_reserve(bytes: usize) -> Option<Vec<u8>> {
     if bytes == 0 {
         return None;
     }
     let mut buf = Vec::new();
-    if buf.try_reserve_exact(bytes).is_err() {
-        return None;
+    grow_and_touch_reserve(&mut buf, bytes).then_some(buf)
+}
+
+fn grow_and_touch_reserve(buf: &mut Vec<u8>, bytes: usize) -> bool {
+    let previous = buf.len();
+    if previous >= bytes {
+        return true;
+    }
+    if buf.try_reserve_exact(bytes - previous).is_err() {
+        return false;
     }
     buf.resize(bytes, 0u8);
     let mut checksum = 0u8;
-    for idx in (0..bytes).step_by(RESCUE_TOUCH_PAGE_BYTES) {
+    for idx in (previous..bytes).step_by(RESCUE_TOUCH_PAGE_BYTES) {
         buf[idx] = 0xA5;
         checksum ^= buf[idx];
     }
     std::hint::black_box(checksum);
-    Some(buf)
+    true
 }
 
 #[cfg(test)]
@@ -291,6 +352,60 @@ mod tests {
         assert_eq!(
             compute_rescue_reserve_bytes(8 * GIB, DeployProfile::Cluster),
             MAX_OOM_RESCUE_RESERVE_BYTES
+        );
+    }
+    #[test]
+    fn driver_starts_armed_grows_and_never_shrinks_a_shared_reserve() {
+        let rescue = OomRescue::with_reserve_bytes(0);
+        let epoch = rescue.begin_driver_reserve(128 * MIB);
+        assert!(!rescue.is_armed());
+        rescue.grow_for_driver(epoch, GIB, 0);
+        assert_eq!(rescue.snapshot().armed_reserve_bytes, (8 * MIB) as usize);
+        assert_eq!(rescue.release_reserve(), (8 * MIB) as usize);
+        rescue.grow_for_driver(epoch, GIB, 8 * MIB);
+        assert!(!rescue.is_armed());
+        assert!(rescue.rearm_reserve());
+        rescue.grow_for_driver(epoch, GIB, 8 * MIB);
+        assert_eq!(rescue.snapshot().armed_reserve_bytes, (16 * MIB) as usize);
+        rescue.grow_for_driver(epoch, 256 * MIB, 0);
+        assert_eq!(rescue.release_reserve(), (16 * MIB) as usize);
+        rescue.grow_for_driver(epoch, GIB, 0);
+        assert!(!rescue.is_armed());
+        assert!(rescue.rearm_reserve());
+        assert_eq!(rescue.snapshot().armed_reserve_bytes, (16 * MIB) as usize);
+    }
+    #[test]
+    fn stale_driver_epoch_cannot_override_newer_explicit_policy() {
+        let rescue = OomRescue::with_reserve_bytes(0);
+        let first_epoch = rescue.begin_driver_reserve(GIB);
+        assert_eq!(rescue.snapshot().armed_reserve_bytes, (8 * MIB) as usize);
+
+        rescue.configure_for_budget(512 * MIB, DeployProfile::Serverless);
+        assert!(!rescue.is_armed());
+        assert_eq!(rescue.snapshot().configured_reserve_bytes, 0);
+        rescue.grow_for_driver(first_epoch, GIB, 8 * MIB);
+        assert!(!rescue.is_armed());
+        assert_eq!(rescue.snapshot().configured_reserve_bytes, 0);
+
+        let second_epoch = rescue.begin_driver_reserve(GIB);
+        assert_eq!(rescue.snapshot().armed_reserve_bytes, (8 * MIB) as usize);
+        rescue.configure_for_budget(128 * MIB, DeployProfile::Embedded);
+        assert!(!rescue.is_armed());
+        rescue.grow_for_driver(second_epoch, GIB, 8 * MIB);
+        assert!(!rescue.is_armed());
+        assert_eq!(rescue.snapshot().configured_reserve_bytes, 0);
+
+        let third_epoch = rescue.begin_driver_reserve(GIB);
+        assert_eq!(rescue.snapshot().armed_reserve_bytes, (8 * MIB) as usize);
+        rescue.configure_for_budget(256 * MIB, DeployProfile::Embedded);
+        assert_eq!(
+            rescue.snapshot().configured_reserve_bytes,
+            (8 * MIB) as usize
+        );
+        rescue.grow_for_driver(third_epoch, GIB, 8 * MIB);
+        assert_eq!(
+            rescue.snapshot().configured_reserve_bytes,
+            (8 * MIB) as usize
         );
     }
     #[test]

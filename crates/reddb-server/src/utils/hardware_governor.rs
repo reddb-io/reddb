@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 
 use crate::storage::profile::DeployProfile;
 use crate::utils::hardware_envelope::{AutoTuningPlan, HardwareEnvelope, StorageTier};
-use crate::utils::oom_rescue::{global_oom_rescue, OomRescueSnapshot};
+use crate::utils::oom_rescue::{global_oom_rescue, OomRescue, OomRescueSnapshot};
 
 pub const GOVERNOR_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -164,6 +164,8 @@ pub struct HardwareGovernor {
     memory_budget_bytes: u64,
     storage_tier: StorageTier,
     is_serverless: bool,
+    adaptive_driver_reserve: bool,
+    oom_rescue_epoch: u64,
     mode_code: AtomicU8,
     shed_background: AtomicBool,
     pressure_trim: AtomicBool,
@@ -208,6 +210,34 @@ fn write_governor_params_for_mode(
 
 impl HardwareGovernor {
     pub fn new(envelope: &HardwareEnvelope, plan: &AutoTuningPlan, profile: DeployProfile) -> Self {
+        Self::for_runtime(envelope, plan, profile, false)
+    }
+    pub(crate) fn for_runtime(
+        envelope: &HardwareEnvelope,
+        plan: &AutoTuningPlan,
+        profile: DeployProfile,
+        embedded_driver_with_maintenance: bool,
+    ) -> Self {
+        let adaptive_driver_reserve = cfg!(target_os = "linux")
+            && embedded_driver_with_maintenance
+            && profile == DeployProfile::Embedded
+            && envelope.memory_budget.source
+                != crate::storage::memory_budget::MemoryBudgetSource::Config;
+        Self::for_runtime_with_rescue(
+            envelope,
+            plan,
+            profile,
+            adaptive_driver_reserve,
+            global_oom_rescue(),
+        )
+    }
+    fn for_runtime_with_rescue(
+        envelope: &HardwareEnvelope,
+        plan: &AutoTuningPlan,
+        profile: DeployProfile,
+        adaptive_driver_reserve: bool,
+        rescue: &OomRescue,
+    ) -> Self {
         let is_serverless = matches!(profile, DeployProfile::Serverless);
         let initial_posture = posture_for_mode(
             HardwareGreedMode::Balanced,
@@ -222,7 +252,12 @@ impl HardwareGovernor {
             is_serverless,
         );
         reddb_file::global_write_governor().reconfigure(dirty_ceiling, kick_window);
-        global_oom_rescue().configure_for_budget(envelope.memory_budget_bytes, profile);
+        let oom_rescue_epoch = if adaptive_driver_reserve {
+            rescue.begin_driver_reserve(envelope.memory_budget_bytes)
+        } else {
+            rescue.configure_for_budget(envelope.memory_budget_bytes, profile);
+            0
+        };
         let snapshot = HardwareGovernorSnapshot {
             mode: initial_posture.mode,
             bottleneck_hint: BottleneckHint::None,
@@ -252,6 +287,8 @@ impl HardwareGovernor {
             memory_budget_bytes: envelope.memory_budget_bytes,
             storage_tier: envelope.storage_tier,
             is_serverless,
+            adaptive_driver_reserve,
+            oom_rescue_epoch,
             mode_code: AtomicU8::new(HardwareGreedMode::Balanced.as_u8()),
             shed_background: AtomicBool::new(false),
             pressure_trim: AtomicBool::new(false),
@@ -482,15 +519,13 @@ impl HardwareGovernor {
             );
             reddb_file::global_write_governor().reconfigure(dirty_ceiling, kick_window);
         }
-        if mem_psi_full >= 5.0 || mem_util >= 0.95 {
-            let _ = global_oom_rescue().release_reserve();
-        } else if next_mode != HardwareGreedMode::Yielding
-            && mem_util < 0.75
-            && mem_psi_some < 2.0
-            && mem_psi_full < 0.5
-        {
-            let _ = global_oom_rescue().rearm_reserve();
-        }
+        self.apply_oom_rescue_sample(
+            global_oom_rescue(),
+            next_mode,
+            mem_psi_some,
+            mem_psi_full,
+            mem_util,
+        );
         if transitioned {
             tracing::info!(
                 from = prev_mode.as_str(),
@@ -505,6 +540,28 @@ impl HardwareGovernor {
             );
         }
         posture
+    }
+    fn apply_oom_rescue_sample(
+        &self,
+        rescue: &OomRescue,
+        next_mode: HardwareGreedMode,
+        mem_psi_some: f64,
+        mem_psi_full: f64,
+        mem_util: f64,
+    ) {
+        if mem_psi_full >= 5.0 || mem_util >= 0.95 {
+            let _ = rescue.release_reserve();
+        } else if next_mode != HardwareGreedMode::Yielding
+            && mem_util < 0.75
+            && mem_psi_some < 2.0
+            && mem_psi_full < 0.5
+        {
+            if self.adaptive_driver_reserve {
+                let used = (self.memory_budget_bytes as f64 * mem_util) as u64;
+                rescue.grow_for_driver(self.oom_rescue_epoch, self.memory_budget_bytes, used);
+            }
+            let _ = rescue.rearm_reserve();
+        }
     }
 }
 
@@ -850,6 +907,79 @@ mod tests {
                 nr_throttled: 0,
             }),
         }
+    }
+    #[test]
+    fn only_automatically_sized_drivers_with_live_samples_use_the_adaptive_reserve() {
+        let governor = |profile, source, driver| {
+            let envelope = HardwareEnvelope::from_parts(
+                2.0,
+                CpuQuotaSource::CgroupV2,
+                2,
+                MemoryBudget {
+                    resolved_bytes: GIB,
+                    source,
+                },
+                StorageHardwareProbe::in_memory(),
+            );
+            let plan = envelope.derive_tuning_plan(profile);
+            HardwareGovernor::for_runtime(&envelope, &plan, profile, driver).adaptive_driver_reserve
+        };
+        let detected = MemoryBudgetSource::PhysicalFraction;
+        assert_eq!(
+            governor(DeployProfile::Embedded, detected, true),
+            cfg!(target_os = "linux")
+        );
+        assert!(!governor(DeployProfile::Embedded, detected, false));
+        assert!(!governor(
+            DeployProfile::Embedded,
+            MemoryBudgetSource::Config,
+            true
+        ));
+        assert!(!governor(DeployProfile::Cluster, detected, true));
+        assert!(!governor(DeployProfile::PrimaryReplica, detected, true));
+        assert!(!governor(DeployProfile::Serverless, detected, true));
+    }
+    #[test]
+    fn stale_adaptive_governor_cannot_rearm_after_newer_explicit_disable() {
+        let rescue = OomRescue::with_reserve_bytes(0);
+        let mk_env = |bytes, source| {
+            HardwareEnvelope::from_parts(
+                2.0,
+                CpuQuotaSource::CgroupV2,
+                2,
+                MemoryBudget {
+                    resolved_bytes: bytes,
+                    source,
+                },
+                StorageHardwareProbe::in_memory(),
+            )
+        };
+        let auto_env = mk_env(GIB, MemoryBudgetSource::PhysicalFraction);
+        let auto_plan = auto_env.derive_tuning_plan(DeployProfile::Embedded);
+        let first = HardwareGovernor::for_runtime_with_rescue(
+            &auto_env,
+            &auto_plan,
+            DeployProfile::Embedded,
+            true,
+            &rescue,
+        );
+        assert_eq!(rescue.snapshot().armed_reserve_bytes, (8 * MIB) as usize);
+
+        let small_env = mk_env(128 * MIB, MemoryBudgetSource::Config);
+        let small_plan = small_env.derive_tuning_plan(DeployProfile::Embedded);
+        let _second = HardwareGovernor::for_runtime_with_rescue(
+            &small_env,
+            &small_plan,
+            DeployProfile::Embedded,
+            false,
+            &rescue,
+        );
+        assert!(!rescue.is_armed());
+        assert_eq!(rescue.snapshot().configured_reserve_bytes, 0);
+
+        first.apply_oom_rescue_sample(&rescue, HardwareGreedMode::Balanced, 0.0, 0.0, 0.25);
+        assert!(!rescue.is_armed());
+        assert_eq!(rescue.snapshot().configured_reserve_bytes, 0);
     }
     #[test]
     fn parses_linux_psi_loadavg_and_cgroup_cpu_stat() {

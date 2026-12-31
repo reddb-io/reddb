@@ -492,6 +492,23 @@ export class PreparedStatement {
     }
     return formatRunSummary(this.db.client.executePreparedSync(this.stmtId, rawParams))
   }
+  runManySync(rows) {
+    if (this.closed) {
+      throw new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed')
+    }
+    if (typeof this.nativeStmt?.runManySync !== 'function') {
+      throw new RedDBError(
+        'UNSUPPORTED_TRANSPORT',
+        'runManySync() requires a native RedDB addon with batch support',
+      )
+    }
+    return this.db.client.executeNativeStatementSync(
+      this.nativeStmt,
+      this.info,
+      'runManySync',
+      rows,
+    )
+  }
   raw(enabled = true) {
     if (this.closed) {
       throw new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed')

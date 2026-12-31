@@ -50,6 +50,7 @@ export class PreparedStatement<TRow = Record<string, unknown>> {
   runSync(): RunResult
   runSync(params: QueryParam[]): RunResult
   runSync(...params: QueryParam[]): RunResult
+  runManySync(rows: readonly (readonly QueryParam[])[]): RunResult
   raw(): PreparedStatement<unknown[]>
   raw(enabled: true): PreparedStatement<unknown[]>
   raw(enabled: false): PreparedStatement<Record<string, unknown>>
