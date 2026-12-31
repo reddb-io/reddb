@@ -63,7 +63,56 @@ Strong success criteria enable independent execution. Weak requests like "make i
 
 ## Project structure and checks
 
-The engine and server live in `crates/reddb-engine/` and `crates/reddb-server/`. The root `src/` contains the umbrella library and CLI entry points. See the [test guide](tests/README.md) for suite locations, placement rules and commands.
+### Repository layout
+
+| Path | Role |
+| --- | --- |
+| `src/` | Umbrella `reddb` library re-export and `red` CLI binary entry point. |
+| `crates/` | Rust workspace crates (see table below). |
+| `tests/` | Repository-wide Rust grouped suites (`tests/grouped/`), Node contracts, Python tooling tests, Compose/PGWire/system/chaos suites, and cross-driver fixtures. |
+| `drivers/` | Language drivers (`js`, `js-client`, `node`, `bun`, `python`, `python-asyncio`, `go`, `dotnet`, `java`, `kotlin`, `php`, `dart`, `cpp`, `zig`). |
+| `packages/` | JS/TS workspace packages (`browser`, `browser-example`, `docs-site`, `mcp`, `internal-asset-fetcher`, `internal-bin-resolver`). |
+| `docs/` | Published docs site pages (`docs/pages/`), archived references/quickstarts/contract matrices (`docs/legacy/`), and release notes (`docs/release/`). |
+| `charts/`, `docker/` | Production Helm chart (`charts/reddb/`) and container image configuration. |
+| `scripts/`, `bench/` | CI/release/docs/benchmark scripts and regression benchmarks. |
+
+### Workspace crates
+
+| Crate | Responsibility |
+| --- | --- |
+| `crates/reddb-types` | Logical type vocabulary (`Value`, `DataType`, `Row`, `SqlTypeName`); depends on no other workspace crate. |
+| `crates/reddb-crypto` | Per-page encryption-at-rest envelope (AES-256-GCM) and key parsing. |
+| `crates/reddb-rql` | RQL/SQL front-end lexer, DoS limits, and SQLite-corpus conformance authority. |
+| `crates/reddb-wire` | Wire protocol vocabulary: connection strings, RedWire frames, codecs, PG wire codecs, replication messages. |
+| `crates/reddb-grpc-proto` | Generated gRPC protobuf types and Tonic client/server stubs. |
+| `crates/reddb-file` | Single-file `.rdb` artifact layout, WAL, snapshots, checkpoints, locks, and recovery. |
+| `crates/reddb-engine` | Shared query execution and storage primitives for native and WebAssembly runtimes. |
+| `crates/reddb-topology` | Pure, zero-IO cluster topology, membership, ownership, partitioning, routing, and placement domain authority. |
+| `crates/reddb-server` | Server engine: storage, runtime, cluster coordinator, replication, auth/vault, MCP, AI, and HTTP/gRPC/RedWire/PGWire servers (see `crates/reddb-server/AGENTS.md`). |
+| `crates/reddb-client` | Official Rust client (embedded, gRPC, HTTP, RedWire) plus REPL/`red_client` connector. |
+| `crates/reddb-client-connector` | Deprecated compatibility shim superseded by `crates/reddb-grpc-proto`. |
+| `crates/reddb-ffi` | Stable C ABI (`include/reddb.h`) for embedding the single-file engine. |
+| `crates/reddb-wasm` | WebAssembly browser bindings for local `.rdb` artifacts, SQL, and transactions. |
+| `crates/reddb-mcu` | Experimental bounded embedded storage host package. |
+| `crates/reddb-cluster-sim` | Single-threaded deterministic simulation testing (DST) crate for distributed primitives. |
+| `crates/unreliable-libc` | `LD_PRELOAD` libc fault-injection shim and WAL recovery-invariant oracle for DST. |
+
+### Test layout and placement rules
+
+**Search before creating a new test file.** For server or SQL behavior, check existing tests in `tests/grouped/<domain>/`, `crates/<crate>/tests/`, and `crates/<crate>/src/` first, and extend the matching test module instead of creating a parallel suite in a different directory.
+
+| What you are testing | Where it belongs | How to run it |
+| --- | --- | --- |
+| Private module internals | `#[cfg(test)] mod tests` inside the owning file in `crates/<crate>/src/` or `src/` | `cargo test --locked -p <pkg> --lib <filter>` |
+| Public API of one focused crate (`types`, `crypto`, `rql`, `wire`, `file`, `engine`, `client`, `mcu`, `unreliable-libc`) | `crates/<crate>/tests/` | `cargo test --locked -p <pkg> --test <target>` |
+| Cross-crate, SQL, runtime, CLI, auth, replication, HTTP/gRPC/RedWire, persistence, or chaos integration | `tests/grouped/<domain>/` registered via `#[path = "..."] mod ...;` in its `tests/grouped/<harness>.rs` (reuse `tests/support/` and `tests/common/`) | `cargo test --locked --test grouped_<harness> <mod>::` |
+| Server integration needing `reddb-server`-only dev-dependencies (`insta`, `proptest`, `tokio-tungstenite`) or `crates/reddb-server/tests/support/` (parser hardening, snapshots, multi-node cluster E2E, `primary_replica_file`) | `crates/reddb-server/tests/` (extend an existing flow file before creating a new binary) | `cargo test --locked -p reddb-io-server --test <name>` |
+| CI, docs, release, or script contracts | `tests/contracts/*.test.mjs` (Node) or `tests/tooling/test_*.py` (Python) | `node --test tests/contracts/<file>` or `python3 -m unittest discover -s tests/tooling` |
+| Language drivers, JS/TS packages, Docker/Compose, PGWire, or shared fixtures | `drivers/<lang>/`, `packages/<pkg>/`, `tests/compose/`, `tests/pgwire_clients/`, `tests/system/`, `tests/cluster-chaos/` (share inputs via `tests/fixtures/conformance/`) | Native runner per directory (see [test guide](tests/README.md)) |
+
+- **Never leave loose `.rs` files under `tests/`.** Root `Cargo.toml` sets `autotests = false`, and `tests/contracts/ci-contract.test.mjs` fails if any Rust test file under `tests/` is not owned by a declared harness.
+- **Avoid adding new standalone files to `crates/reddb-server/tests/`** when the case fits an existing domain in `tests/grouped/`; each top-level file there compiles and links as a separate binary.
+- See the [test guide](tests/README.md) for the complete list of grouped harnesses, shared helpers, and manual/Docker suites.
 
 Run `cargo check` after non-trivial changes. Prefer `make test-fast` for the default Rust checks and run the suite that covers your change. Use `make fmt` and `make lint` for formatting and Clippy. See [development checks](.github/workflows/README.md) for CI and release policy.
 
