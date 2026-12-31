@@ -65,6 +65,13 @@ pub fn required_format_version(entity: &UnifiedEntity) -> u32 {
 }
 
 const COMPACT_NAME_VOCAB_BUDGET: usize = 127;
+const V14_AUX_FLAG_BRANCH: u8 = 1 << 0;
+const V14_AUX_FLAG_COMMIT_HLC: u8 = 1 << 1;
+const V14_AUX_FLAGS_KNOWN: u8 = V14_AUX_FLAG_BRANCH | V14_AUX_FLAG_COMMIT_HLC;
+
+const _: () = assert!(V14_AUX_FLAG_BRANCH == 0x01);
+const _: () = assert!(V14_AUX_FLAG_COMMIT_HLC == 0x02);
+const _: () = assert!(V14_AUX_FLAGS_KNOWN == 0x03);
 
 fn varu32_encoded_len(n: usize) -> usize {
     if n < 128 {
@@ -495,7 +502,14 @@ fn write_entity_impl(
         write_varu64(buf, entity.xmax);
     }
     if format_version >= STORE_VERSION_V14 {
-        buf.push(u8::from(entity.branch_version().is_some()));
+        let mut aux_flags = 0u8;
+        if entity.branch_version().is_some() {
+            aux_flags |= V14_AUX_FLAG_BRANCH;
+        }
+        if entity.commit_hlc().is_some() {
+            aux_flags |= V14_AUX_FLAG_COMMIT_HLC;
+        }
+        buf.push(aux_flags);
         if let Some(branch) = entity.branch_version() {
             write_varu64(buf, branch.origin);
             write_varu32(buf, branch.deletions.len() as u32);
@@ -503,6 +517,9 @@ fn write_entity_impl(
                 write_varu64(buf, epoch);
                 write_varu64(buf, xid);
             }
+        }
+        if let Some(commit_hlc) = entity.commit_hlc() {
+            buf.extend_from_slice(&commit_hlc.to_be_bytes());
         }
     }
 }
@@ -1136,27 +1153,7 @@ fn read_entity_from_reader_inner(
         entity.set_xmax(reader.variable_u64()?);
     }
     if format_version >= STORE_VERSION_V14 && reader.remaining() != 0 {
-        match reader.byte()? {
-            0 => {}
-            1 => {
-                let origin = reader.variable_u64()?;
-                reader.reserve_elements::<EntityAux>(1)?;
-                entity.set_branch_origin(origin);
-                let count = reader.count(2)?;
-                reader.reserve_elements::<(u64, u64)>(count)?;
-                let mut previous = None;
-                for _ in 0..count {
-                    let epoch = reader.variable_u64()?;
-                    let xid = reader.variable_u64()?;
-                    if epoch == origin || xid == 0 || previous.is_some_and(|old| old >= epoch) {
-                        return Err(invalid("invalid branch deletion stamp"));
-                    }
-                    entity.set_branch_xmax(epoch, xid);
-                    previous = Some(epoch);
-                }
-            }
-            _ => return Err(invalid("invalid branch provenance flag")),
-        }
+        read_v14_aux_tail(reader, &mut entity)?;
     }
     if !embeddings.is_empty() || !cross_refs.is_empty() {
         reader.reserve_elements::<EntityAux>(1)?;
@@ -1164,6 +1161,41 @@ fn read_entity_from_reader_inner(
         entity.cross_refs_mut().extend(cross_refs);
     }
     Ok(entity)
+}
+
+fn read_v14_aux_tail(
+    reader: &mut NativeReader<'_, '_>,
+    entity: &mut UnifiedEntity,
+) -> RdbFileResult<()> {
+    let aux_flags = reader.byte()?;
+    if (aux_flags & !V14_AUX_FLAGS_KNOWN) != 0 {
+        return Err(invalid("invalid branch provenance flag"));
+    }
+    if (aux_flags & V14_AUX_FLAG_BRANCH) != 0 {
+        let origin = reader.variable_u64()?;
+        reader.reserve_elements::<EntityAux>(1)?;
+        entity.set_branch_origin(origin);
+        let count = reader.count(2)?;
+        reader.reserve_elements::<(u64, u64)>(count)?;
+        let mut previous = None;
+        for _ in 0..count {
+            let epoch = reader.variable_u64()?;
+            let xid = reader.variable_u64()?;
+            if epoch == origin || xid == 0 || previous.is_some_and(|old| old >= epoch) {
+                return Err(invalid("invalid branch deletion stamp"));
+            }
+            entity.set_branch_xmax(epoch, xid);
+            previous = Some(epoch);
+        }
+    }
+    if (aux_flags & V14_AUX_FLAG_COMMIT_HLC) != 0 {
+        let bytes = reader.fixed::<{ crate::hlc::HlcTimestamp::BYTE_LEN }>()?;
+        if !entity.has_aux() {
+            reader.reserve_elements::<EntityAux>(1)?;
+        }
+        entity.set_commit_hlc(crate::hlc::HlcTimestamp::from_be_bytes(bytes));
+    }
+    Ok(())
 }
 
 fn read_properties(
@@ -1897,27 +1929,7 @@ fn read_projected_entity_trailer(
         entity.set_xmax(reader.variable_u64()?);
     }
     if format_version >= STORE_VERSION_V14 && reader.remaining() != 0 {
-        match reader.byte()? {
-            0 => {}
-            1 => {
-                let origin = reader.variable_u64()?;
-                reader.reserve_elements::<EntityAux>(1)?;
-                entity.set_branch_origin(origin);
-                let count = reader.count(2)?;
-                reader.reserve_elements::<(u64, u64)>(count)?;
-                let mut previous = None;
-                for _ in 0..count {
-                    let epoch = reader.variable_u64()?;
-                    let xid = reader.variable_u64()?;
-                    if epoch == origin || xid == 0 || previous.is_some_and(|old| old >= epoch) {
-                        return Err(invalid("invalid branch deletion stamp"));
-                    }
-                    entity.set_branch_xmax(epoch, xid);
-                    previous = Some(epoch);
-                }
-            }
-            _ => return Err(invalid("invalid branch provenance flag")),
-        }
+        read_v14_aux_tail(reader, &mut entity)?;
     }
     if !embeddings.is_empty() || !cross_refs.is_empty() {
         reader.reserve_elements::<EntityAux>(1)?;
@@ -2954,5 +2966,116 @@ mod projected_table_decode_tests {
             .expect(""),
             ProjectedEntityOutcome::NeedFullDecode
         ));
+    }
+}
+
+#[cfg(test)]
+mod commit_hlc_codec_tests {
+    use super::*;
+    use crate::hlc::HlcTimestamp;
+    use reddb_types::Value;
+
+    #[test]
+    fn commit_hlc_none_is_byte_identical_to_legacy_v14_and_some_round_trips() {
+        let mut legacy = UnifiedEntity::from_decoded(
+            EntityId::new(42),
+            EntityKind::TableRow {
+                table: std::sync::Arc::from("accounts"),
+                row_id: 42,
+            },
+            EntityData::Row(RowData::new(vec![Value::Integer(100)])),
+            1_700_000_000,
+            1_700_000_010,
+            5,
+        );
+        legacy.set_xmin(11);
+        legacy.set_xmax(0);
+
+        let mut legacy_bytes = Vec::new();
+        write_entity_binary(&mut legacy_bytes, &legacy, STORE_VERSION_V14);
+        assert_eq!(legacy_bytes.last().copied(), Some(0));
+
+        let mut pos = 0;
+        let decoded_legacy =
+            read_entity_binary(&legacy_bytes, &mut pos, STORE_VERSION_V14).expect("legacy decode");
+        assert_eq!(pos, legacy_bytes.len());
+        assert_eq!(decoded_legacy.commit_hlc(), None);
+        assert!(!decoded_legacy.has_aux());
+        assert_eq!(decoded_legacy, legacy);
+
+        let mut v13_bytes = Vec::new();
+        write_entity_binary(&mut v13_bytes, &legacy, STORE_VERSION_V13);
+        assert_eq!(legacy_bytes.len(), v13_bytes.len() + 1);
+        let upgraded =
+            read_entity_binary(&v13_bytes, &mut 0, STORE_VERSION_V14).expect("v13 on v14 decode");
+        assert_eq!(upgraded.commit_hlc(), None);
+
+        let ts = HlcTimestamp::new(1_700_000_000_000, 7);
+        let mut stamped = legacy;
+        stamped.set_commit_hlc(ts);
+
+        let mut stamped_bytes = Vec::new();
+        write_entity_binary(&mut stamped_bytes, &stamped, STORE_VERSION_V14);
+        assert_eq!(
+            stamped_bytes.len(),
+            legacy_bytes.len() + HlcTimestamp::BYTE_LEN
+        );
+        assert_eq!(
+            stamped_bytes[legacy_bytes.len() - 1],
+            V14_AUX_FLAG_COMMIT_HLC
+        );
+        assert_eq!(
+            &stamped_bytes[legacy_bytes.len()..],
+            ts.to_be_bytes().as_slice()
+        );
+
+        let mut stamped_pos = 0;
+        let decoded_stamped =
+            read_entity_binary(&stamped_bytes, &mut stamped_pos, STORE_VERSION_V14)
+                .expect("stamped decode");
+        assert_eq!(stamped_pos, stamped_bytes.len());
+        assert_eq!(decoded_stamped.commit_hlc(), Some(ts));
+        assert_eq!(decoded_stamped, stamped);
+
+        // Combining branch provenance and commit_hlc preserves both fields.
+        let mut branched = stamped;
+        branched.set_branch_origin(3);
+        branched.set_branch_xmax(5, 88);
+        let mut branched_bytes = Vec::new();
+        write_entity_binary(&mut branched_bytes, &branched, STORE_VERSION_V14);
+        let mut branched_pos = 0;
+        let decoded_branched =
+            read_entity_binary(&branched_bytes, &mut branched_pos, STORE_VERSION_V14)
+                .expect("branch + commit_hlc decode");
+        assert_eq!(branched_pos, branched_bytes.len());
+        assert_eq!(decoded_branched.commit_hlc(), Some(ts));
+        assert_eq!(decoded_branched.branch_version(), branched.branch_version());
+        assert_eq!(decoded_branched, branched);
+    }
+
+    #[test]
+    fn entity_codec_commit_hlc_torn_write_truncation_fails_closed() {
+        let ts = HlcTimestamp::new(1_700_000_000_000, 7);
+        let mut entity =
+            UnifiedEntity::table_row(EntityId::new(77), "ledger", 77, vec![Value::Integer(500)]);
+        entity.set_xmin(21);
+        entity.set_commit_hlc(ts);
+
+        let mut bytes = Vec::new();
+        write_entity_binary(&mut bytes, &entity, STORE_VERSION_V14);
+
+        // Every torn truncation cutting off 1..=12 bytes of the HLC trailer must fail closed.
+        let hlc_start = bytes.len() - HlcTimestamp::BYTE_LEN;
+        for end in hlc_start..bytes.len() {
+            assert!(
+                read_entity_binary(&bytes[..end], &mut 0, STORE_VERSION_V14).is_err(),
+                "truncated commit_hlc at length {end} must fail closed"
+            );
+        }
+
+        // Unknown high bits in the v14 aux flag byte must also fail closed.
+        let mut corrupted = bytes;
+        corrupted[hlc_start - 1] |= 0x80;
+        assert!(read_entity_binary(&corrupted, &mut 0, STORE_VERSION_V14).is_err());
     }
 }

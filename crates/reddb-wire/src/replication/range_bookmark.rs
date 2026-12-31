@@ -10,6 +10,8 @@ pub const RANGE_BOOKMARK_BINARY_MAGIC: [u8; 4] = *b"RBM2";
 
 pub const RANGE_BOOKMARK_BINARY_VERSION: u8 = 1;
 
+pub const RANGE_BOOKMARK_BINARY_VERSION_HLC: u8 = 2;
+
 pub const RANGE_BOOKMARK_TOKEN_MAX_BYTES: usize = 4096;
 
 const LEGACY_BOOKMARK_PREFIX: &str = "rbm1.";
@@ -17,6 +19,8 @@ const LEGACY_BOOKMARK_PAYLOAD_HEX_LEN: usize = 32;
 
 const CATALOG_VERSION_HEX_LEN: usize = 16;
 const RANGE_BOOKMARK_ENTRY_HEX_LEN: usize = 64;
+const RANGE_BOOKMARK_HLC_EXT_PREFIX: &str = "h";
+const RANGE_BOOKMARK_HLC_HEX_LEN: usize = 24;
 const RANGE_BOOKMARK_BINARY_HEADER_LEN: usize = 4 + 1 + 8 + 2;
 const RANGE_BOOKMARK_ENTRY_BINARY_LEN: usize = 8 + 8 + 8 + 8;
 
@@ -26,6 +30,54 @@ const _: () = assert!(RANGE_BOOKMARK_TOKEN_MAX_BYTES == 4096);
 const _: () = assert!(RANGE_BOOKMARK_BINARY_HEADER_LEN == 15);
 const _: () = assert!(RANGE_BOOKMARK_ENTRY_BINARY_LEN == 32);
 const _: () = assert!(RANGE_BOOKMARK_ENTRY_HEX_LEN == RANGE_BOOKMARK_ENTRY_BINARY_LEN * 2);
+const _: () = assert!(BookmarkHlc::BYTE_LEN == 12);
+const _: () = assert!(RANGE_BOOKMARK_HLC_HEX_LEN == BookmarkHlc::BYTE_LEN * 2);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BookmarkHlc {
+    pub physical_ms: u64,
+    pub logical: u32,
+}
+
+impl BookmarkHlc {
+    pub const BYTE_LEN: usize = 12;
+
+    pub const fn new(physical_ms: u64, logical: u32) -> Self {
+        Self {
+            physical_ms,
+            logical,
+        }
+    }
+
+    pub const fn to_be_bytes(self) -> [u8; Self::BYTE_LEN] {
+        let phys = self.physical_ms.to_be_bytes();
+        let log = self.logical.to_be_bytes();
+        [
+            phys[0], phys[1], phys[2], phys[3], phys[4], phys[5], phys[6], phys[7], log[0], log[1],
+            log[2], log[3],
+        ]
+    }
+
+    pub const fn from_be_bytes(bytes: [u8; Self::BYTE_LEN]) -> Self {
+        let physical_ms = u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let logical = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        Self {
+            physical_ms,
+            logical,
+        }
+    }
+}
+
+#[inline]
+fn max_optional_hlc(a: Option<BookmarkHlc>, b: Option<BookmarkHlc>) -> Option<BookmarkHlc> {
+    match (a, b) {
+        (Some(left), Some(right)) => Some(left.max(right)),
+        (Some(ts), None) | (None, Some(ts)) => Some(ts),
+        (None, None) => None,
+    }
+}
 
 #[inline]
 pub fn collection_bookmark_hash(collection: &str) -> [u8; 8] {
@@ -189,6 +241,7 @@ impl std::error::Error for RangeBookmarkError {}
 pub struct RangeCausalBookmark {
     pub catalog_version: u64,
     pub entries: Vec<RangeBookmarkEntry>,
+    pub min_hlc_ts: Option<BookmarkHlc>,
 }
 
 impl RangeCausalBookmark {
@@ -200,6 +253,7 @@ impl RangeCausalBookmark {
         Ok(Self {
             catalog_version,
             entries,
+            min_hlc_ts: None,
         })
     }
     pub fn single(
@@ -207,6 +261,14 @@ impl RangeCausalBookmark {
         entry: RangeBookmarkEntry,
     ) -> Result<Self, RangeBookmarkError> {
         Self::new(catalog_version, vec![entry])
+    }
+    pub fn with_min_hlc_ts(mut self, min_hlc_ts: BookmarkHlc) -> Self {
+        self.min_hlc_ts = Some(min_hlc_ts);
+        self
+    }
+    #[inline]
+    pub fn min_hlc_ts(&self) -> Option<BookmarkHlc> {
+        self.min_hlc_ts
     }
     pub fn validate(&self) -> Result<(), RangeBookmarkError> {
         validate_entries(&self.entries)
@@ -222,6 +284,9 @@ impl RangeCausalBookmark {
         self.entries
             .iter()
             .find(|entry| entry.collection_hash == collection_hash && entry.range_id == range_id)
+    }
+    pub fn merge(&mut self, other: &Self) -> Result<(), RangeBookmarkError> {
+        self.merge_frontier(other)
     }
     pub fn merge_frontier(&mut self, other: &Self) -> Result<(), RangeBookmarkError> {
         self.validate()?;
@@ -253,7 +318,9 @@ impl RangeCausalBookmark {
             )
             .collect();
         let catalog_version = self.catalog_version.max(other.catalog_version);
-        let validated = Self::new(catalog_version, entries)?;
+        let min_hlc_ts = max_optional_hlc(self.min_hlc_ts, other.min_hlc_ts);
+        let mut validated = Self::new(catalog_version, entries)?;
+        validated.min_hlc_ts = min_hlc_ts;
         *self = validated;
         Ok(())
     }
@@ -262,10 +329,16 @@ impl RangeCausalBookmark {
             self.validate().is_ok(),
             "invariant: cannot encode invalid RangeCausalBookmark token"
         );
+        let hlc_extra = if self.min_hlc_ts.is_some() {
+            1 + RANGE_BOOKMARK_HLC_EXT_PREFIX.len() + RANGE_BOOKMARK_HLC_HEX_LEN
+        } else {
+            0
+        };
         let capacity = RANGE_BOOKMARK_PREFIX.len()
             + CATALOG_VERSION_HEX_LEN
             + 1
-            + self.entries.len() * (RANGE_BOOKMARK_ENTRY_HEX_LEN + 1);
+            + self.entries.len() * (RANGE_BOOKMARK_ENTRY_HEX_LEN + 1)
+            + hlc_extra;
         let mut out = String::with_capacity(capacity);
         out.push_str(RANGE_BOOKMARK_PREFIX);
         write!(out, "{:016x}.", self.catalog_version)
@@ -284,13 +357,21 @@ impl RangeCausalBookmark {
             )
             .expect("invariant: writing to String is infallible");
         }
+        if let Some(hlc) = self.min_hlc_ts {
+            write!(
+                out,
+                ".{RANGE_BOOKMARK_HLC_EXT_PREFIX}{:016x}{:08x}",
+                hlc.physical_ms, hlc.logical
+            )
+            .expect("invariant: writing to String is infallible");
+        }
         out
     }
     pub fn decode_token(raw: &str) -> Result<Self, RangeBookmarkError> {
         let Some(rest) = raw.strip_prefix(RANGE_BOOKMARK_PREFIX) else {
             return Err(RangeBookmarkError::InvalidPrefix);
         };
-        let Some((catalog_hex, entries_csv)) = rest.split_once('.') else {
+        let Some((catalog_hex, rest_after_catalog)) = rest.split_once('.') else {
             return Err(RangeBookmarkError::InvalidFormat);
         };
         let catalog_raw = catalog_hex.as_bytes();
@@ -298,6 +379,10 @@ impl RangeCausalBookmark {
             return Err(RangeBookmarkError::InvalidFormat);
         }
         let catalog_version = decode_hex_u64(catalog_raw)?;
+        let (entries_csv, min_hlc_ts) = match rest_after_catalog.split_once('.') {
+            None => (rest_after_catalog, None),
+            Some((entries_part, ext_part)) => (entries_part, Some(decode_hlc_extension(ext_part)?)),
+        };
         if entries_csv.is_empty() {
             return Err(RangeBookmarkError::EmptyEntries);
         }
@@ -311,7 +396,9 @@ impl RangeCausalBookmark {
             }
             entries.push(decode_entry_hex(entry_hex)?);
         }
-        Self::new(catalog_version, entries)
+        let mut bookmark = Self::new(catalog_version, entries)?;
+        bookmark.min_hlc_ts = min_hlc_ts;
+        Ok(bookmark)
     }
     pub fn encode_binary(&self) -> Vec<u8> {
         assert!(
@@ -320,11 +407,16 @@ impl RangeCausalBookmark {
         );
         let entry_count = u16::try_from(self.entries.len())
             .expect("invariant: validated entry count <= RANGE_BOOKMARK_ENTRIES_MAX fits in u16");
-        let total_len =
-            RANGE_BOOKMARK_BINARY_HEADER_LEN + self.entries.len() * RANGE_BOOKMARK_ENTRY_BINARY_LEN;
+        let (version, hlc_len) = match self.min_hlc_ts {
+            Some(_) => (RANGE_BOOKMARK_BINARY_VERSION_HLC, BookmarkHlc::BYTE_LEN),
+            None => (RANGE_BOOKMARK_BINARY_VERSION, 0),
+        };
+        let total_len = RANGE_BOOKMARK_BINARY_HEADER_LEN
+            + self.entries.len() * RANGE_BOOKMARK_ENTRY_BINARY_LEN
+            + hlc_len;
         let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(&RANGE_BOOKMARK_BINARY_MAGIC);
-        out.push(RANGE_BOOKMARK_BINARY_VERSION);
+        out.push(version);
         out.extend_from_slice(&self.catalog_version.to_le_bytes());
         out.extend_from_slice(&entry_count.to_le_bytes());
         for entry in &self.entries {
@@ -332,6 +424,9 @@ impl RangeCausalBookmark {
             out.extend_from_slice(&entry.range_id.to_le_bytes());
             out.extend_from_slice(&entry.ownership_epoch.to_le_bytes());
             out.extend_from_slice(&entry.range_lsn.to_le_bytes());
+        }
+        if let Some(hlc) = self.min_hlc_ts {
+            out.extend_from_slice(&hlc.to_be_bytes());
         }
         assert_eq!(out.len(), total_len);
         out
@@ -344,9 +439,11 @@ impl RangeCausalBookmark {
             return Err(RangeBookmarkError::InvalidBinaryMagic);
         }
         let version = bytes[4];
-        if version != RANGE_BOOKMARK_BINARY_VERSION {
-            return Err(RangeBookmarkError::UnsupportedBinaryVersion(version));
-        }
+        let has_hlc = match version {
+            RANGE_BOOKMARK_BINARY_VERSION => false,
+            RANGE_BOOKMARK_BINARY_VERSION_HLC => true,
+            _ => return Err(RangeBookmarkError::UnsupportedBinaryVersion(version)),
+        };
         let catalog_version = u64::from_le_bytes(
             bytes[5..13]
                 .try_into()
@@ -366,8 +463,10 @@ impl RangeCausalBookmark {
                 max: RANGE_BOOKMARK_ENTRIES_MAX,
             });
         }
-        let expected_len =
-            RANGE_BOOKMARK_BINARY_HEADER_LEN + entry_count * RANGE_BOOKMARK_ENTRY_BINARY_LEN;
+        let hlc_len = if has_hlc { BookmarkHlc::BYTE_LEN } else { 0 };
+        let expected_len = RANGE_BOOKMARK_BINARY_HEADER_LEN
+            + entry_count * RANGE_BOOKMARK_ENTRY_BINARY_LEN
+            + hlc_len;
         if bytes.len() < expected_len {
             return Err(RangeBookmarkError::TruncatedBinary);
         }
@@ -383,7 +482,18 @@ impl RangeCausalBookmark {
             entries.push(decode_entry_binary(slice));
             cursor += RANGE_BOOKMARK_ENTRY_BINARY_LEN;
         }
-        Self::new(catalog_version, entries)
+        let min_hlc_ts = if has_hlc {
+            let hlc_bytes: [u8; BookmarkHlc::BYTE_LEN] = bytes
+                [cursor..cursor + BookmarkHlc::BYTE_LEN]
+                .try_into()
+                .expect("invariant: 12-byte min_hlc_ts slice");
+            Some(BookmarkHlc::from_be_bytes(hlc_bytes))
+        } else {
+            None
+        };
+        let mut bookmark = Self::new(catalog_version, entries)?;
+        bookmark.min_hlc_ts = min_hlc_ts;
+        Ok(bookmark)
     }
 }
 
@@ -448,7 +558,9 @@ pub fn merge_bookmarks(
         )
         .collect();
     let catalog_version = a.catalog_version.max(b.catalog_version);
-    RangeCausalBookmark::new(catalog_version, entries)
+    let mut merged_bookmark = RangeCausalBookmark::new(catalog_version, entries)?;
+    merged_bookmark.min_hlc_ts = max_optional_hlc(a.min_hlc_ts, b.min_hlc_ts);
+    Ok(merged_bookmark)
 }
 
 pub fn decode_bookmark_compat(raw: &str) -> Result<DecodedBookmark, RangeBookmarkError> {
@@ -593,6 +705,36 @@ fn decode_hex_bytes_8(raw: &[u8]) -> Result<[u8; 8], RangeBookmarkError> {
 
 fn decode_hex_u64(raw: &[u8]) -> Result<u64, RangeBookmarkError> {
     Ok(u64::from_be_bytes(decode_hex_bytes_8(raw)?))
+}
+
+fn decode_hex_bytes_4(raw: &[u8]) -> Result<[u8; 4], RangeBookmarkError> {
+    if raw.len() != 8 {
+        return Err(RangeBookmarkError::InvalidHex);
+    }
+    let mut out = [0u8; 4];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let hi = decode_hex_nibble(raw[index * 2])?;
+        let lo = decode_hex_nibble(raw[index * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn decode_hex_u32(raw: &[u8]) -> Result<u32, RangeBookmarkError> {
+    Ok(u32::from_be_bytes(decode_hex_bytes_4(raw)?))
+}
+
+fn decode_hlc_extension(ext: &str) -> Result<BookmarkHlc, RangeBookmarkError> {
+    let Some(hex) = ext.strip_prefix(RANGE_BOOKMARK_HLC_EXT_PREFIX) else {
+        return Err(RangeBookmarkError::InvalidFormat);
+    };
+    let raw = hex.as_bytes();
+    if raw.len() != RANGE_BOOKMARK_HLC_HEX_LEN {
+        return Err(RangeBookmarkError::InvalidFormat);
+    }
+    let physical_ms = decode_hex_u64(&raw[0..16])?;
+    let logical = decode_hex_u32(&raw[16..24])?;
+    Ok(BookmarkHlc::new(physical_ms, logical))
 }
 
 #[cfg(test)]
@@ -956,5 +1098,91 @@ mod tests {
                 max: RANGE_BOOKMARK_TOKEN_MAX_BYTES,
             }
         );
+    }
+    #[test]
+    fn min_hlc_ts_preserves_legacy_rbm2_decode_round_trips_and_merges_monotonically() {
+        // Legacy rbm2 token without HLC suffix decodes cleanly with min_hlc_ts == None.
+        let legacy_token = concat!(
+            "rbm2.000000000000002a.",
+            "0123456789abcdef000000000000000700000000000000030000000000001234"
+        );
+        let decoded_legacy =
+            RangeCausalBookmark::decode_token(legacy_token).expect("legacy rbm2 decodes");
+        assert_eq!(decoded_legacy.min_hlc_ts, None);
+        assert_eq!(decoded_legacy.encode_token(), legacy_token);
+
+        // Encoding with min_hlc_ts round-trips through both token and binary formats.
+        let hlc_a = BookmarkHlc::new(1_700_000_000_000, 7);
+        let hlc_b = BookmarkHlc::new(1_700_000_000_000, 19);
+        let hlc_c = BookmarkHlc::new(1_700_000_000_500, 0);
+        let with_hlc = RangeCausalBookmark::single(10, fixed_entry(1, 5, 2, 100))
+            .expect("valid bookmark")
+            .with_min_hlc_ts(hlc_a);
+        let token = with_hlc.encode_token();
+        assert!(token.ends_with(".h0000018bcfe5680000000007"));
+        assert_eq!(
+            RangeCausalBookmark::decode_token(&token).expect("hlc token decodes"),
+            with_hlc
+        );
+        assert_eq!(
+            decode_bookmark_compat(&token).expect("compat decode handles hlc token"),
+            DecodedBookmark::Sharded(with_hlc.clone())
+        );
+
+        let bin = with_hlc.encode_binary();
+        assert_eq!(bin[4], RANGE_BOOKMARK_BINARY_VERSION_HLC);
+        assert_eq!(bin.len(), 15 + 32 + BookmarkHlc::BYTE_LEN);
+        assert_eq!(
+            RangeCausalBookmark::decode_binary(&bin).expect("v2 binary decodes"),
+            with_hlc
+        );
+        assert_eq!(
+            RangeCausalBookmark::decode_binary(&bin[..bin.len() - 1])
+                .expect_err("truncated v2 hlc fails closed"),
+            RangeBookmarkError::TruncatedBinary
+        );
+
+        // Malformed HLC suffix fails closed.
+        let bad_prefix = format!("{legacy_token}.x0000018bcfe5680000000007");
+        assert_eq!(
+            RangeCausalBookmark::decode_token(&bad_prefix).expect_err("unknown ext prefix"),
+            RangeBookmarkError::InvalidFormat
+        );
+        let bad_len = format!("{legacy_token}.h1234");
+        assert_eq!(
+            RangeCausalBookmark::decode_token(&bad_len).expect_err("short hlc suffix"),
+            RangeBookmarkError::InvalidFormat
+        );
+        let bad_hex = format!("{legacy_token}.hzzzzzzzzzzzzzzzzzzzzzzzz");
+        assert_eq!(
+            RangeCausalBookmark::decode_token(&bad_hex).expect_err("invalid hlc hex"),
+            RangeBookmarkError::InvalidHex
+        );
+
+        // merge() / merge_frontier() / merge_bookmarks() all take monotonic max(min_hlc_ts).
+        let mut session = with_hlc;
+        let no_hlc = RangeCausalBookmark::single(11, fixed_entry(2, 6, 1, 50)).expect("valid");
+        session.merge(&no_hlc).expect("merge with None keeps Some");
+        assert_eq!(session.min_hlc_ts(), Some(hlc_a));
+
+        let higher_logical = RangeCausalBookmark::single(12, fixed_entry(1, 5, 2, 120))
+            .expect("valid")
+            .with_min_hlc_ts(hlc_b);
+        session
+            .merge(&higher_logical)
+            .expect("merge advances logical");
+        assert_eq!(session.min_hlc_ts(), Some(hlc_b));
+
+        let older = RangeCausalBookmark::single(9, fixed_entry(1, 5, 2, 80))
+            .expect("valid")
+            .with_min_hlc_ts(hlc_a);
+        session.merge(&older).expect("older hlc does not regress");
+        assert_eq!(session.min_hlc_ts(), Some(hlc_b));
+
+        let higher_phys = RangeCausalBookmark::single(15, fixed_entry(3, 9, 1, 10))
+            .expect("valid")
+            .with_min_hlc_ts(hlc_c);
+        let combined = merge_bookmarks(&session, &higher_phys).expect("merge_bookmarks succeeds");
+        assert_eq!(combined.min_hlc_ts(), Some(hlc_c));
     }
 }

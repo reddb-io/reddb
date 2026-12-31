@@ -43,6 +43,38 @@ impl SnapshotContext {
             &self.own_xids,
         )
     }
+    pub fn with_hlc_read(
+        self,
+        hlc_read: Option<super::snapshot::HlcReadSnapshot>,
+    ) -> HlcSnapshotContext {
+        HlcSnapshotContext {
+            context: self,
+            hlc_read,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct HlcSnapshotContext {
+    pub context: SnapshotContext,
+    pub hlc_read: Option<super::snapshot::HlcReadSnapshot>,
+}
+
+impl HlcSnapshotContext {
+    pub fn new(
+        context: SnapshotContext,
+        hlc_read: Option<super::snapshot::HlcReadSnapshot>,
+    ) -> Self {
+        Self { context, hlc_read }
+    }
+    pub fn check_entity(&self, entity: &UnifiedEntity) -> super::snapshot::HlcVisibilityOutcome {
+        entity_hlc_visibility_check(&self.context, entity, self.hlc_read.as_ref())
+    }
+    pub fn bump_read_ts(&mut self, version_ts: crate::hlc::HlcTimestamp) {
+        if let Some(hlc_read) = &mut self.hlc_read {
+            hlc_read.bump_for_uncertainty(version_ts);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +141,23 @@ pub fn entity_visibility_check(ctx: &SnapshotContext, entity: &UnifiedEntity) ->
             .deletions
             .iter()
             .any(|&(epoch, xid)| visible_xid(epoch, xid))
+}
+
+pub fn entity_hlc_visibility_check(
+    ctx: &SnapshotContext,
+    entity: &UnifiedEntity,
+    hlc_read: Option<&super::snapshot::HlcReadSnapshot>,
+) -> super::snapshot::HlcVisibilityOutcome {
+    if !entity_visibility_check(ctx, entity) {
+        return super::snapshot::HlcVisibilityOutcome::Invisible;
+    }
+    if entity.xmin != 0 && ctx.own_xids.contains(&entity.xmin) {
+        return super::snapshot::HlcVisibilityOutcome::Visible;
+    }
+    match hlc_read {
+        Some(hlc_snap) => super::snapshot::evaluate_hlc_visibility(entity.commit_hlc(), hlc_snap),
+        None => super::snapshot::HlcVisibilityOutcome::Visible,
+    }
 }
 
 pub fn record_serializable_read(ctx: &SnapshotContext, entity: &UnifiedEntity) {
@@ -307,5 +356,122 @@ mod branch_tests {
         assert!(!entity_visibility_check(&reader, &entity));
         reader.manager.rollback(40);
         assert!(entity_visibility_check(&reader, &entity));
+    }
+}
+
+#[cfg(test)]
+mod hlc_read_tests {
+    use super::*;
+    use crate::hlc::HlcTimestamp;
+    use crate::storage::entity::{EntityId, UnifiedEntity};
+    use crate::storage::entity_codec::{read_entity_binary, write_entity_binary};
+    use crate::transaction::snapshot::{
+        HlcReadSnapshot, HlcVisibilityOutcome, Snapshot, SnapshotManager,
+    };
+    use reddb_file::native_store::STORE_VERSION_CURRENT;
+    use std::collections::HashSet;
+
+    fn local_context(snapshot_xid: u64) -> SnapshotContext {
+        SnapshotContext {
+            branch: None,
+            snapshot: Snapshot {
+                xid: snapshot_xid,
+                in_progress: HashSet::new(),
+            },
+            manager: Arc::new(SnapshotManager::new()),
+            own_xids: HashSet::new(),
+            requires_index_fallback: false,
+            hidden_writers_only: false,
+            serializable_reader: None,
+        }
+    }
+
+    #[test]
+    fn entity_hlc_visibility_handles_uncertainty_restart_and_legacy_versions() {
+        let base_ctx = local_context(100);
+        let read_ts = HlcTimestamp::new(1_700_000_000_000, 0);
+        let mut hlc_ctx = base_ctx.with_hlc_read(Some(HlcReadSnapshot::new(read_ts, 500)));
+
+        let mut before = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![]);
+        before.set_xmin(10);
+        before.set_commit_hlc(HlcTimestamp::new(1_699_999_999_900, 3));
+        assert_eq!(hlc_ctx.check_entity(&before), HlcVisibilityOutcome::Visible);
+
+        let uncertain_ts = HlcTimestamp::new(1_700_000_000_250, 4);
+        let mut uncertain = UnifiedEntity::table_row(EntityId::new(2), "items", 2, vec![]);
+        uncertain.set_xmin(20);
+        uncertain.set_commit_hlc(uncertain_ts);
+        assert_eq!(
+            hlc_ctx.check_entity(&uncertain),
+            HlcVisibilityOutcome::Uncertain {
+                version_ts: uncertain_ts
+            }
+        );
+
+        let mut future = UnifiedEntity::table_row(EntityId::new(3), "items", 3, vec![]);
+        future.set_xmin(30);
+        future.set_commit_hlc(HlcTimestamp::new(1_700_000_000_501, 0));
+        assert_eq!(
+            hlc_ctx.check_entity(&future),
+            HlcVisibilityOutcome::Invisible
+        );
+
+        // Legacy entity with commit_hlc == None obeys local Xid visibility.
+        let mut legacy = UnifiedEntity::table_row(EntityId::new(4), "items", 4, vec![]);
+        legacy.set_xmin(40);
+        assert_eq!(hlc_ctx.check_entity(&legacy), HlcVisibilityOutcome::Visible);
+        legacy.set_xmin(150);
+        assert_eq!(
+            hlc_ctx.check_entity(&legacy),
+            HlcVisibilityOutcome::Invisible
+        );
+
+        // Bumping read_ts after Uncertain makes the uncertain version Visible on restart.
+        hlc_ctx.bump_read_ts(uncertain_ts);
+        assert_eq!(
+            hlc_ctx.check_entity(&uncertain),
+            HlcVisibilityOutcome::Visible
+        );
+        // The previously far-future version (501ms ahead of original, 251ms ahead of bumped)
+        // now enters the bumped read's uncertainty window.
+        assert_eq!(
+            hlc_ctx.check_entity(&future),
+            HlcVisibilityOutcome::Uncertain {
+                version_ts: HlcTimestamp::new(1_700_000_000_501, 0)
+            }
+        );
+    }
+
+    #[test]
+    fn hlc_snapshot_crash_corrupted_aux_fails_closed() {
+        let version_ts = HlcTimestamp::new(1_700_000_000_250, 3);
+        let mut entity = UnifiedEntity::table_row(EntityId::new(10), "ledger", 10, vec![]);
+        entity.set_xmin(12);
+        entity.set_commit_hlc(version_ts);
+
+        let mut encoded = Vec::new();
+        write_entity_binary(&mut encoded, &entity, STORE_VERSION_CURRENT);
+
+        // Simulated crash tearing the commit_hlc payload must fail closed rather than
+        // silently decoding as commit_hlc = None and bypassing uncertainty checks.
+        let hlc_offset = encoded.len() - HlcTimestamp::BYTE_LEN;
+        for end in hlc_offset..encoded.len() {
+            assert!(read_entity_binary(&encoded[..end], &mut 0, STORE_VERSION_CURRENT).is_err());
+        }
+
+        // Simulated corrupted v14 aux flag bit also fails closed.
+        let mut corrupted = encoded.clone();
+        corrupted[hlc_offset - 1] |= 0x40;
+        assert!(read_entity_binary(&corrupted, &mut 0, STORE_VERSION_CURRENT).is_err());
+
+        // Intact entity decodes its commit_hlc and triggers Uncertain as expected.
+        let decoded = read_entity_binary(&encoded, &mut 0, STORE_VERSION_CURRENT)
+            .expect("intact entity decodes");
+        let hlc_snap = HlcReadSnapshot::new(HlcTimestamp::new(1_700_000_000_000, 0), 500);
+        let ctx = local_context(100);
+        assert_eq!(
+            entity_hlc_visibility_check(&ctx, &decoded, Some(&hlc_snap)),
+            HlcVisibilityOutcome::Uncertain { version_ts }
+        );
     }
 }
