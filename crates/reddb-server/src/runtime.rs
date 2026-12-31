@@ -2205,6 +2205,22 @@ pub mod serverless_wal_archive;
 #[cfg(test)]
 mod session_policy_index_tests;
 #[cfg(test)]
+fn with_large_stack(test: fn()) {
+    use crate::storage::query::nesting::STATEMENT_STACK_BYTES;
+    let stack = if cfg!(debug_assertions) {
+        8 * STATEMENT_STACK_BYTES
+    } else {
+        STATEMENT_STACK_BYTES
+    };
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(test)
+        .expect("")
+        .join()
+        .expect("");
+}
+
+#[cfg(test)]
 mod view_name_tests;
 pub use owned_query_result::OwnedQueryResult;
 pub(crate) mod primary_queue_store;

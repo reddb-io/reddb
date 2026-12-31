@@ -1216,25 +1216,27 @@ mod view_scheduler_tests {
 
     #[test]
     fn adaptive_view_scheduler_follows_periodic_definitions() {
-        let runtime = RedDBRuntime::mem();
-        assert!(!running(&runtime));
-        runtime.exec("CREATE TABLE sales (id INT)");
-        runtime.exec("INSERT INTO sales (id) VALUES (1)");
-        runtime.exec("CREATE MATERIALIZED VIEW manual_view AS SELECT id FROM sales");
-        assert!(!running(&runtime));
-        for _ in 0..2 {
-            runtime.exec(SCHEDULE);
-            assert!(running(&runtime));
-            wait_until(|| {
-                runtime.materialized_view_metadata().iter().any(|entry| {
-                    entry.name == "recent"
-                        && entry.last_refresh_at_ms > 0
-                        && entry.current_row_count == 1
-                })
-            });
-            runtime.exec("DROP MATERIALIZED VIEW recent");
-            wait_until(|| !running(&runtime));
-        }
+        with_large_stack(|| {
+            let runtime = RedDBRuntime::mem();
+            assert!(!running(&runtime));
+            runtime.exec("CREATE TABLE sales (id INT)");
+            runtime.exec("INSERT INTO sales (id) VALUES (1)");
+            runtime.exec("CREATE MATERIALIZED VIEW manual_view AS SELECT id FROM sales");
+            assert!(!running(&runtime));
+            for _ in 0..2 {
+                runtime.exec(SCHEDULE);
+                assert!(running(&runtime));
+                wait_until(|| {
+                    runtime.materialized_view_metadata().iter().any(|entry| {
+                        entry.name == "recent"
+                            && entry.last_refresh_at_ms > 0
+                            && entry.current_row_count == 1
+                    })
+                });
+                runtime.exec("DROP MATERIALIZED VIEW recent");
+                wait_until(|| !running(&runtime));
+            }
+        });
     }
 
     #[test]
@@ -1255,58 +1257,63 @@ mod view_scheduler_tests {
 
     #[test]
     fn eager_view_scheduler_wakes_for_new_views_and_stops_on_shutdown() {
-        let mut options = RedDBOptions::temporary();
-        options.startup_policy = StartupPolicy {
-            policy: StartupMode::Eager,
-            ..Default::default()
-        };
-        let runtime = RedDBRuntime::with_options(options).expect("eager runtime");
-        assert!(running(&runtime));
-        runtime.exec("CREATE TABLE sales (id INT)");
-        runtime.exec(SCHEDULE);
-        wait_until(|| runtime.materialized_view_metadata()[0].last_refresh_at_ms > 0);
-        runtime.graceful_shutdown(false).expect("shutdown");
-        assert!(!running(&runtime));
+        with_large_stack(|| {
+            let mut options = RedDBOptions::temporary();
+            options.startup_policy = StartupPolicy {
+                policy: StartupMode::Eager,
+                ..Default::default()
+            };
+            let runtime = RedDBRuntime::with_options(options).expect("eager runtime");
+            assert!(running(&runtime));
+            runtime.exec("CREATE TABLE sales (id INT)");
+            runtime.exec(SCHEDULE);
+            wait_until(|| runtime.materialized_view_metadata()[0].last_refresh_at_ms > 0);
+            runtime.graceful_shutdown(false).expect("shutdown");
+            assert!(!running(&runtime));
+        });
     }
 
     #[test]
     fn lazy_view_scheduler_restores_a_schedule_and_observes_the_write_gate() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let mut options = RedDBOptions::persistent(directory.path().join("views.rdb"));
-        options.startup_policy = StartupPolicy {
-            policy: StartupMode::Lazy,
-            ..Default::default()
-        };
-        {
-            let runtime = RedDBRuntime::with_options(options.clone().with_background_work(false))
-                .expect("runtime without background work");
-            runtime.exec("CREATE TABLE sales (id INT)");
-            runtime.exec("INSERT INTO sales (id) VALUES (1)");
-            runtime.exec(SCHEDULE);
-            assert!(!running(&runtime));
-            runtime.checkpoint().expect("save view");
-        }
-        {
-            let runtime = RedDBRuntime::with_options(options.clone().with_read_only(true))
-                .expect("read-only scheduled view");
-            wait_until(|| {
-                !runtime
-                    .inner
-                    .materialized_views
-                    .read()
-                    .due_for_refresh()
-                    .is_empty()
-            });
-            runtime.refresh_due_materialized_views();
-            assert_eq!(
-                runtime.materialized_view_metadata()[0].last_refresh_at_ms,
-                0
-            );
-        }
-        let runtime = RedDBRuntime::with_options(options).expect("reopen scheduled view");
-        assert!(running(&runtime));
-        wait_until(|| runtime.materialized_view_metadata()[0].last_refresh_at_ms > 0);
-        assert_eq!(runtime.rows("SELECT id FROM recent").len(), 1);
+        with_large_stack(|| {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let mut options = RedDBOptions::persistent(directory.path().join("views.rdb"));
+            options.startup_policy = StartupPolicy {
+                policy: StartupMode::Lazy,
+                ..Default::default()
+            };
+            {
+                let runtime =
+                    RedDBRuntime::with_options(options.clone().with_background_work(false))
+                        .expect("runtime without background work");
+                runtime.exec("CREATE TABLE sales (id INT)");
+                runtime.exec("INSERT INTO sales (id) VALUES (1)");
+                runtime.exec(SCHEDULE);
+                assert!(!running(&runtime));
+                runtime.checkpoint().expect("save view");
+            }
+            {
+                let runtime = RedDBRuntime::with_options(options.clone().with_read_only(true))
+                    .expect("read-only scheduled view");
+                wait_until(|| {
+                    !runtime
+                        .inner
+                        .materialized_views
+                        .read()
+                        .due_for_refresh()
+                        .is_empty()
+                });
+                runtime.refresh_due_materialized_views();
+                assert_eq!(
+                    runtime.materialized_view_metadata()[0].last_refresh_at_ms,
+                    0
+                );
+            }
+            let runtime = RedDBRuntime::with_options(options).expect("reopen scheduled view");
+            assert!(running(&runtime));
+            wait_until(|| runtime.materialized_view_metadata()[0].last_refresh_at_ms > 0);
+            assert_eq!(runtime.rows("SELECT id FROM recent").len(), 1);
+        });
     }
 }
 
