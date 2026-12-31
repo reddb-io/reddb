@@ -1539,6 +1539,7 @@ impl RedDBRuntime {
                 own_xids: own_xids.clone(),
                 requires_index_fallback: false,
                 hidden_writers_only: false,
+                is_as_of: false,
                 serializable_reader: None,
             };
             for key in keys {

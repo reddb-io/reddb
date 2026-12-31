@@ -9,6 +9,7 @@ pub struct SnapshotContext {
     pub own_xids: std::collections::HashSet<super::snapshot::Xid>,
     pub requires_index_fallback: bool,
     pub hidden_writers_only: bool,
+    pub is_as_of: bool,
     pub serializable_reader: Option<super::snapshot::Xid>,
 }
 
@@ -310,6 +311,7 @@ mod branch_tests {
             own_xids: HashSet::new(),
             requires_index_fallback: true,
             hidden_writers_only: false,
+            is_as_of: false,
             serializable_reader: None,
         }
     }
@@ -382,6 +384,7 @@ mod hlc_read_tests {
             own_xids: HashSet::new(),
             requires_index_fallback: false,
             hidden_writers_only: false,
+            is_as_of: false,
             serializable_reader: None,
         }
     }

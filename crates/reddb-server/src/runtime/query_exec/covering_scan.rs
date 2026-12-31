@@ -1209,4 +1209,321 @@ mod tests {
         let expected_final = query_full_scan_reference(&reopened2, hero_sql, &["id", "title"]);
         assert_eq!(actual_final, expected_final);
     }
+
+    #[test]
+    fn readonly_tx_and_isolated_writers_covering_scan_mvcc_invariants() {
+        let _conn_guard = ConnGuard;
+        let dir = tempfile::tempdir().expect("invariant: tempdir must succeed");
+        let path = dir.path().join("readonly_covering_mvcc.rdb");
+        let runtime = open_persistent(path);
+        run(
+            &runtime,
+            "CREATE TABLE target (id INTEGER, rank INTEGER, grp INTEGER, payload TEXT)",
+        );
+        run(
+            &runtime,
+            "CREATE INDEX idx_target_rank_id ON target (rank, id) USING BTREE",
+        );
+        run(
+            &runtime,
+            "CREATE INDEX idx_target_grp_rank ON target (grp, rank) USING BTREE",
+        );
+        run(
+            &runtime,
+            "CREATE INDEX idx_target_grp ON target (grp) USING BTREE",
+        );
+        run(&runtime, "CREATE TABLE other (id INTEGER, val TEXT)");
+        let pad = "x".repeat(512);
+        for id in 1..=60_i64 {
+            run(
+                &runtime,
+                &format!(
+                    "INSERT INTO target (id, rank, grp, payload) VALUES ({id}, {}, {}, '{pad}')",
+                    1_000 + id,
+                    id % 5,
+                ),
+            );
+        }
+        run(&runtime, "INSERT INTO other (id, val) VALUES (1, 'init')");
+        runtime
+            .flush()
+            .expect("invariant: initial flush must succeed");
+        runtime
+            .flush()
+            .expect("invariant: second flush must succeed");
+
+        let scan_sql = "SELECT id, rank FROM target ORDER BY rank DESC LIMIT 10";
+        let agg_sql =
+            "SELECT grp, COUNT(*), SUM(rank) FROM target GROUP BY grp ORDER BY grp ASC LIMIT 2";
+        let count_eq_sql = "SELECT COUNT(*) FROM target WHERE grp = 1";
+        let subtree_sql =
+            "SELECT SUM(rank) FROM target WHERE grp = 1 AND rank BETWEEN 1000 AND 1060";
+        let baseline_scan = query_full_scan_reference(&runtime, scan_sql, &["id", "rank"]);
+        let baseline_agg =
+            query_full_scan_reference(&runtime, agg_sql, &["grp", "COUNT(*)", "SUM(rank)"]);
+        let baseline_count = query_full_scan_reference(&runtime, count_eq_sql, &["COUNT(*)"]);
+        let baseline_subtree = query_full_scan_reference(&runtime, subtree_sql, &["SUM(rank)"]);
+
+        // Install the zero-heap guard first (it bumps backing_revision), then warm
+        // equality proof certification while heap scans are still permitted.
+        install_zero_heap_guard(&runtime, "target");
+        HEAP_SCANS_FORBIDDEN.with(|f| f.set(false));
+        assert_eq!(
+            query_tuples(&runtime, count_eq_sql, &["COUNT(*)"]),
+            baseline_count
+        );
+
+        // 1. BEGIN READ ONLY on conn A hits covering_btree_scan (zero heap fetches)
+        //    and covering aggregates, AND does not block autocommit covering scan on conn B.
+        set_current_connection_id(93_001);
+        run(&runtime, "BEGIN READ ONLY");
+        HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
+        HEAP_POINT_FETCHES.with(|c| c.set(0));
+        let hits_before = COVERING_READS.with(Cell::get);
+        let ro_rows = query_tuples(&runtime, scan_sql, &["id", "rank"]);
+        assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 1);
+        assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0);
+        assert_eq!(ro_rows, baseline_scan);
+        crate::runtime::paged_btree_index::reset_test_covering_btree_agg_trace();
+        assert_eq!(
+            query_tuples(&runtime, agg_sql, &["grp", "COUNT(*)", "SUM(rank)"]),
+            baseline_agg
+        );
+        assert_eq!(
+            query_tuples(&runtime, count_eq_sql, &["COUNT(*)"]),
+            baseline_count
+        );
+        assert_eq!(
+            crate::runtime::paged_btree_index::test_covering_btree_agg_trace().0,
+            2,
+            "invariant: both covering ordered agg and covering eq count must hit in BEGIN READ ONLY"
+        );
+        assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0);
+        HEAP_SCANS_FORBIDDEN.with(|f| f.set(false));
+        assert_eq!(
+            query_tuples(&runtime, subtree_sql, &["SUM(rank)"]),
+            baseline_subtree
+        );
+        HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
+
+        set_current_connection_id(93_002);
+        HEAP_POINT_FETCHES.with(|c| c.set(0));
+        let hits_before = COVERING_READS.with(Cell::get);
+        let auto_rows = query_tuples(&runtime, scan_sql, &["id", "rank"]);
+        assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 1);
+        assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0);
+        assert_eq!(auto_rows, baseline_scan);
+
+        // 2. Active write tx on unrelated `other` does NOT disable covering_btree_scan on `target`.
+        set_current_connection_id(93_003);
+        run(&runtime, "BEGIN");
+        run(&runtime, "UPDATE other SET val = 'dirty' WHERE id = 1");
+
+        set_current_connection_id(93_002);
+        HEAP_POINT_FETCHES.with(|c| c.set(0));
+        let hits_before = COVERING_READS.with(Cell::get);
+        assert_eq!(
+            query_tuples(&runtime, scan_sql, &["id", "rank"]),
+            baseline_scan
+        );
+        assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 1);
+        assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0);
+
+        set_current_connection_id(93_001);
+        HEAP_POINT_FETCHES.with(|c| c.set(0));
+        let hits_before = COVERING_READS.with(Cell::get);
+        assert_eq!(
+            query_tuples(&runtime, scan_sql, &["id", "rank"]),
+            baseline_scan
+        );
+        assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 1);
+        assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0);
+
+        set_current_connection_id(93_003);
+        run(&runtime, "ROLLBACK");
+
+        // 3. Committed DELETE + autocommit INSERT + CHECKPOINT on `target` after conn A's
+        //    BEGIN READ ONLY opened MUST force fallback and preserve exact SI (zero phantoms,
+        //    zero lost rows) across covering scan AND covering aggregates.
+        HEAP_SCANS_FORBIDDEN.with(|f| f.set(false));
+        set_current_connection_id(93_002);
+        run(&runtime, "DELETE FROM target WHERE id = 60");
+        run(
+            &runtime,
+            &format!("INSERT INTO target (id, rank, grp, payload) VALUES (999, 9999, 1, '{pad}')"),
+        );
+        runtime
+            .flush()
+            .expect("invariant: flush after mutations must succeed");
+
+        set_current_connection_id(93_001);
+        let hits_before = COVERING_READS.with(Cell::get);
+        let si_scan = query_tuples(&runtime, scan_sql, &["id", "rank"]);
+        assert_eq!(COVERING_READS.with(Cell::get), hits_before);
+        assert_eq!(si_scan, baseline_scan);
+        assert_eq!(
+            query_tuples(&runtime, agg_sql, &["grp", "COUNT(*)", "SUM(rank)"]),
+            baseline_agg
+        );
+        assert_eq!(
+            query_tuples(&runtime, count_eq_sql, &["COUNT(*)"]),
+            baseline_count
+        );
+        assert_eq!(
+            query_tuples(&runtime, subtree_sql, &["SUM(rank)"]),
+            baseline_subtree
+        );
+        run(&runtime, "COMMIT");
+
+        // 3b. Pure autocommit INSERT + CHECKPOINT alone (no UPDATE/DELETE) after BEGIN READ ONLY
+        //     must STILL force fallback so zero phantom rows leak from published B-tree!
+        let post_delete_scan = query_full_scan_reference(&runtime, scan_sql, &["id", "rank"]);
+        let post_delete_subtree = query_full_scan_reference(&runtime, subtree_sql, &["SUM(rank)"]);
+        set_current_connection_id(93_001);
+        run(&runtime, "BEGIN READ ONLY");
+        set_current_connection_id(93_002);
+        run(
+            &runtime,
+            &format!(
+                "INSERT INTO target (id, rank, grp, payload) VALUES (1000, 10050, 1, '{pad}')"
+            ),
+        );
+        runtime
+            .flush()
+            .expect("invariant: flush after autocommit insert must succeed");
+        set_current_connection_id(93_001);
+        let hits_before = COVERING_READS.with(Cell::get);
+        assert_eq!(
+            query_tuples(&runtime, scan_sql, &["id", "rank"]),
+            post_delete_scan
+        );
+        assert_eq!(COVERING_READS.with(Cell::get), hits_before);
+        assert_eq!(
+            query_tuples(&runtime, subtree_sql, &["SUM(rank)"]),
+            post_delete_subtree
+        );
+        run(&runtime, "COMMIT");
+
+        // 4. Caller's own write to `target` (including rolled-back savepoint) falls back cleanly.
+        let before_own = query_full_scan_reference(&runtime, scan_sql, &["id", "rank"]);
+        set_current_connection_id(93_004);
+        run(&runtime, "BEGIN");
+        let hits_before = COVERING_READS.with(Cell::get);
+        assert_eq!(
+            query_tuples(&runtime, scan_sql, &["id", "rank"]),
+            before_own
+        );
+        assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 1);
+
+        run(&runtime, "SAVEPOINT sp_w");
+        run(
+            &runtime,
+            &format!(
+                "INSERT INTO target (id, rank, grp, payload) VALUES (2000, 20000, 1, '{pad}')"
+            ),
+        );
+        let hits_before = COVERING_READS.with(Cell::get);
+        let own_rows = query_tuples(&runtime, scan_sql, &["id", "rank"]);
+        assert_eq!(COVERING_READS.with(Cell::get), hits_before);
+        assert_eq!(own_rows[0][0], Some(Value::Integer(2000)));
+        run(&runtime, "ROLLBACK TO SAVEPOINT sp_w");
+        let hits_before = COVERING_READS.with(Cell::get);
+        let after_sp_rows = query_tuples(&runtime, scan_sql, &["id", "rank"]);
+        assert_eq!(COVERING_READS.with(Cell::get), hits_before);
+        assert_eq!(after_sp_rows, before_own);
+        run(&runtime, "ROLLBACK");
+
+        // 5. SERIALIZABLE (both RW and READ ONLY) stays excluded from covering_btree_scan.
+        for begin_sql in [
+            "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            "BEGIN READ ONLY ISOLATION LEVEL SERIALIZABLE",
+        ] {
+            set_current_connection_id(93_005);
+            run(&runtime, begin_sql);
+            let hits_before = COVERING_READS.with(Cell::get);
+            let ssi_rows = query_tuples(&runtime, scan_sql, &["id", "rank"]);
+            assert_eq!(COVERING_READS.with(Cell::get), hits_before);
+            assert_eq!(ssi_rows, before_own);
+            run(&runtime, "COMMIT");
+        }
+    }
+
+    #[test]
+    fn concurrent_writers_and_checkpoint_preserve_si_under_readonly_covering_scan() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().expect("invariant: tempdir must succeed");
+        let runtime = open_persistent(dir.path().join("conc_covering_si.rdb"));
+        run(
+            &runtime,
+            "CREATE TABLE items (id INTEGER, rank INTEGER, payload TEXT)",
+        );
+        run(
+            &runtime,
+            "CREATE INDEX idx_items_rank_id ON items (rank, id) USING BTREE",
+        );
+        for id in 1..=40_i64 {
+            run(
+                &runtime,
+                &format!("INSERT INTO items (id, rank, payload) VALUES ({id}, {id}, 'pad')"),
+            );
+        }
+        runtime.flush().expect("invariant: flush must succeed");
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_rt = runtime.clone();
+        let writer_stop = Arc::clone(&stop);
+        let writer = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let _guard = ConnGuard;
+                set_current_connection_id(94_000);
+                let mut next_id = 100_i64;
+                while !writer_stop.load(Ordering::Relaxed) {
+                    let target = (next_id % 40) + 1;
+                    run(
+                        &writer_rt,
+                        &format!("UPDATE items SET rank = {} WHERE id = {target}", next_id),
+                    );
+                    run(
+                        &writer_rt,
+                        &format!(
+                            "INSERT INTO items (id, rank, payload) VALUES ({next_id}, {next_id}, 'pad')"
+                        ),
+                    );
+                    if next_id % 8 == 0 {
+                        let _ = writer_rt.flush();
+                    }
+                    next_id += 1;
+                }
+            })
+            .expect("invariant: writer spawn must succeed");
+        let readers: Vec<_> = (0..2_u64)
+            .map(|idx| {
+                let r_rt = runtime.clone();
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        let _guard = ConnGuard;
+                        set_current_connection_id(94_100 + idx);
+                        let sql = "SELECT id, rank FROM items ORDER BY rank DESC LIMIT 10";
+                        for _ in 0..40 {
+                            run(&r_rt, "BEGIN READ ONLY");
+                            let first = query_tuples(&r_rt, sql, &["id", "rank"]);
+                            std::thread::yield_now();
+                            let second = query_tuples(&r_rt, sql, &["id", "rank"]);
+                            run(&r_rt, "COMMIT");
+                            assert_eq!(
+                                first, second,
+                                "covering scan broke Snapshot Isolation inside BEGIN READ ONLY"
+                            );
+                        }
+                    })
+                    .expect("invariant: reader spawn must succeed")
+            })
+            .collect();
+        for handle in readers {
+            handle.join().expect("invariant: reader must not panic");
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("invariant: writer must not panic");
+    }
 }

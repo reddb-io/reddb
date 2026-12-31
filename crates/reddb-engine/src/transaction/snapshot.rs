@@ -198,6 +198,7 @@ pub struct SnapshotManager {
     replays_changes: std::sync::atomic::AtomicBool,
     active_waiters: CachePadded<std::sync::atomic::AtomicUsize>,
     active_count: CachePadded<AtomicU64>,
+    active_real_writers: CachePadded<AtomicU64>,
     aborted_count: CachePadded<AtomicU64>,
     min_active_xid: CachePadded<AtomicU64>,
     autocommit_issued: CachePadded<AtomicU64>,
@@ -243,6 +244,7 @@ impl AutocommitPool {
 struct ManagerState {
     contested_predecessors: HashMap<Xid, HashSet<(EntityId, Option<u64>)>>,
     active: BTreeSet<Xid>,
+    active_real_writer_count: u64,
     cache_coherent_updates: HashSet<Xid>,
     snapshot_horizons: HashMap<Xid, Xid>,
     statement_horizons: HashMap<Xid, usize>,
@@ -275,6 +277,12 @@ impl WriterScope {
 struct OpenTransaction {
     since: std::time::Instant,
     changed: HashMap<Arc<str>, FirstChange>,
+    read_only: bool,
+}
+
+enum FinishedTransaction {
+    ReadOnly,
+    ReadWrite { had_changes: bool },
 }
 
 struct FirstChange {
@@ -393,10 +401,14 @@ impl ManagerState {
         }
         self.scopes.insert(xid, scope);
     }
-    fn finish_transaction(&mut self, xid: Xid) {
-        if let Some(transaction) = self.transactions.remove(&xid) {
-            self.remember_scope(xid, WriterScope::Many(transaction.changed));
+    fn finish_transaction(&mut self, xid: Xid) -> Option<FinishedTransaction> {
+        let transaction = self.transactions.remove(&xid)?;
+        if transaction.read_only {
+            return Some(FinishedTransaction::ReadOnly);
         }
+        let had_changes = !transaction.changed.is_empty();
+        self.remember_scope(xid, WriterScope::Many(transaction.changed));
+        Some(FinishedTransaction::ReadWrite { had_changes })
     }
 }
 
@@ -438,6 +450,7 @@ impl SnapshotManager {
             replays_changes: std::sync::atomic::AtomicBool::new(false),
             active_waiters: CachePadded::new(std::sync::atomic::AtomicUsize::new(0)),
             active_count: CachePadded::new(AtomicU64::new(0)),
+            active_real_writers: CachePadded::new(AtomicU64::new(0)),
             aborted_count: CachePadded::new(AtomicU64::new(0)),
             min_active_xid: CachePadded::new(AtomicU64::new(u64::MAX)),
             autocommit_issued: CachePadded::new(AtomicU64::new(0)),
@@ -451,12 +464,23 @@ impl SnapshotManager {
     }
     #[inline]
     fn sync_fast_visibility_atomics(&self, state: &ManagerState) {
+        debug_assert_eq!(
+            state.active_real_writer_count as usize,
+            state
+                .active
+                .iter()
+                .filter(|xid| state.may_have_changed(**xid))
+                .count(),
+            "invariant: active_real_writer_count matches active real writers"
+        );
         let min_active = state.active.first().copied().unwrap_or(u64::MAX);
         self.aborted_count
             .store(state.aborted.len() as u64, Ordering::SeqCst);
         self.min_active_xid.store(min_active, Ordering::SeqCst);
         self.active_count
             .store(state.active.len() as u64, Ordering::SeqCst);
+        self.active_real_writers
+            .store(state.active_real_writer_count, Ordering::SeqCst);
     }
     #[inline]
     fn notify_active_waiters(&self) {
@@ -497,12 +521,34 @@ impl SnapshotManager {
             OpenTransaction {
                 since: std::time::Instant::now(),
                 changed: HashMap::new(),
+                read_only: false,
             },
         );
         state.active.insert(xid);
         self.sync_fast_visibility_atomics(&state);
         self.visibility_revision.fetch_add(1, Ordering::Release);
         xid
+    }
+    pub fn begin_read_only_transaction(&self) -> (Xid, Snapshot) {
+        let mut state = self.state.write();
+        let mut pool = self.autocommit_pool.lock();
+        if pool.next < pool.end {
+            pool.next = pool.end;
+            self.autocommit_issued.fetch_add(1, Ordering::Release);
+        }
+        let xid = self.next_xid.fetch_add(1, Ordering::Relaxed);
+        state.transactions.insert(
+            xid,
+            OpenTransaction {
+                since: std::time::Instant::now(),
+                changed: HashMap::new(),
+                read_only: true,
+            },
+        );
+        let in_progress: HashSet<Xid> = state.active.iter().copied().collect();
+        let horizon = in_progress.iter().copied().fold(xid, Xid::min);
+        state.snapshot_horizons.insert(xid, horizon);
+        (xid, Snapshot { xid, in_progress })
     }
     pub fn will_change(&self, xid: Xid, collection: &str) {
         self.will_change_inner(xid, collection, false);
@@ -543,13 +589,39 @@ impl SnapshotManager {
         if !listed {
             state.note_unlisted(&name, began);
         }
+        let mut became_real_writer = false;
         if let Some(transaction) = state.transactions.get_mut(&xid) {
+            assert!(
+                !transaction.read_only,
+                "invariant: read-only transaction must not mutate collections"
+            );
+            let was_clean = transaction.changed.is_empty();
             let first = FirstChange {
                 began,
                 previous: previous.unwrap_or(0),
                 listed,
             };
             transaction.changed.insert(name, first);
+            if was_clean && state.active.contains(&xid) {
+                became_real_writer = true;
+            }
+        }
+        if became_real_writer {
+            state.active_real_writer_count = state
+                .active_real_writer_count
+                .checked_add(1)
+                .expect("invariant: active_real_writer_count overflow");
+            debug_assert_eq!(
+                state.active_real_writer_count as usize,
+                state
+                    .active
+                    .iter()
+                    .filter(|active_xid| state.may_have_changed(**active_xid))
+                    .count(),
+                "invariant: active_real_writer_count matches active real writers"
+            );
+            self.active_real_writers
+                .store(state.active_real_writer_count, Ordering::SeqCst);
         }
         self.visibility_revision.fetch_add(1, Ordering::Release);
     }
@@ -688,6 +760,10 @@ impl SnapshotManager {
             }
         }
         state.active.insert(xid);
+        state.active_real_writer_count = state
+            .active_real_writer_count
+            .checked_add(1)
+            .expect("invariant: active_real_writer_count overflow");
         if cache_coherent {
             state.cache_coherent_updates.insert(xid);
         }
@@ -949,7 +1025,7 @@ impl SnapshotManager {
         let mut in_progress: HashSet<Xid> =
             state.active.iter().copied().filter(|&x| x != xid).collect();
         in_progress.extend(pool.next..pool.end);
-        if state.active.contains(&xid) {
+        if state.active.contains(&xid) || state.transactions.contains_key(&xid) {
             let horizon = in_progress.iter().copied().fold(xid, Xid::min);
             state
                 .snapshot_horizons
@@ -964,7 +1040,17 @@ impl SnapshotManager {
         self.logged.lock().remove(&xid);
         state.contested_predecessors.remove(&xid);
         let was_active = state.active.remove(&xid);
-        state.finish_transaction(xid);
+        let was_real_writer = match state.finish_transaction(xid) {
+            Some(FinishedTransaction::ReadOnly) => false,
+            Some(FinishedTransaction::ReadWrite { had_changes }) => was_active && had_changes,
+            None => was_active,
+        };
+        if was_real_writer {
+            state.active_real_writer_count = state
+                .active_real_writer_count
+                .checked_sub(1)
+                .expect("invariant: active_real_writer_count underflow on commit");
+        }
         state.cache_coherent_updates.remove(&xid);
         state.snapshot_horizons.remove(&xid);
         let was_aborted = state.aborted.remove(&xid);
@@ -1005,19 +1091,33 @@ impl SnapshotManager {
         state.contested_predecessors.remove(&xid);
         state.snapshot_horizons.remove(&xid);
         let was_active = state.active.remove(&xid);
-        state.finish_transaction(xid);
-        state.cache_coherent_updates.remove(&xid);
-        let newly_aborted = state.aborted.insert(xid);
-        self.undoing.lock().remove(&xid);
-        if newly_aborted && !was_active {
-            state.untracked_visibility_revision = state
-                .untracked_visibility_revision
-                .checked_add(1)
-                .expect("visibility invalidation counter must not overflow");
+        let (was_read_only, was_real_writer) = match state.finish_transaction(xid) {
+            Some(FinishedTransaction::ReadOnly) => (true, false),
+            Some(FinishedTransaction::ReadWrite { had_changes }) => {
+                (false, was_active && had_changes)
+            }
+            None => (false, was_active),
+        };
+        if was_real_writer {
+            state.active_real_writer_count = state
+                .active_real_writer_count
+                .checked_sub(1)
+                .expect("invariant: active_real_writer_count underflow on rollback");
         }
-        if was_active || newly_aborted {
-            self.sync_fast_visibility_atomics(&state);
-            self.visibility_revision.fetch_add(1, Ordering::Release);
+        state.cache_coherent_updates.remove(&xid);
+        self.undoing.lock().remove(&xid);
+        if !was_read_only {
+            let newly_aborted = state.aborted.insert(xid);
+            if newly_aborted && !was_active {
+                state.untracked_visibility_revision = state
+                    .untracked_visibility_revision
+                    .checked_add(1)
+                    .expect("visibility invalidation counter must not overflow");
+            }
+            if was_active || newly_aborted {
+                self.sync_fast_visibility_atomics(&state);
+                self.visibility_revision.fetch_add(1, Ordering::Release);
+            }
         }
         state.serializable.remove(&xid);
         for ssi in state.serializable.values_mut() {
@@ -1131,7 +1231,7 @@ impl SnapshotManager {
         has_incoming && has_outgoing_to_committed
     }
     fn prune_serializable_state(state: &mut ManagerState) {
-        if state.active.is_empty() {
+        if state.active.is_empty() && state.transactions.is_empty() {
             state.serializable.clear();
         }
     }
@@ -1209,6 +1309,19 @@ impl SnapshotManager {
     pub fn is_idle_for_point_read(&self) -> bool {
         !self.replays_changes.load(Ordering::Acquire)
             && self.active_count.load(Ordering::Acquire) == 0
+    }
+    pub fn has_active_real_writers_of(&self, collection: &str) -> bool {
+        if self.replays_changes.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.active_real_writers.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let state = self.state.read();
+        state
+            .active
+            .iter()
+            .any(|xid| state.may_change(*xid, collection))
     }
     pub fn record_contested_predecessor(&self, row: EntityId, epoch: Option<u64>, writer: Xid) {
         let mut state = self.state.write();
@@ -2234,5 +2347,103 @@ mod tests {
             hlc_snapshot.sees(in_progress, XID_NONE, Some(HlcTimestamp::new(9_000, 0))),
             HlcVisibilityOutcome::Invisible
         );
+    }
+    #[test]
+    fn read_only_transaction_leaves_writer_atomics_idle_and_retains_snapshot_horizon() {
+        let mgr = SnapshotManager::new();
+        let committed = mgr.allocate_committed_xid();
+        let _cached = mgr.fresh_read_snapshot_arc();
+        let (ro_commit, ro_snap) = mgr.begin_read_only_transaction();
+        assert!(!mgr.is_active(ro_commit));
+        assert_eq!(mgr.oldest_active_xid(), None);
+        assert!(mgr.is_idle_for_point_read());
+        assert!(!mgr.has_active_real_writers_of("orders"));
+        assert_eq!(mgr.active_count.load(Ordering::Acquire), 0);
+        assert_eq!(mgr.min_active_xid.load(Ordering::Acquire), u64::MAX);
+        assert_eq!(mgr.active_real_writers.load(Ordering::Acquire), 0);
+        assert!(ro_snap.sees(committed, XID_NONE));
+        let later = mgr.allocate_committed_xid();
+        assert!(!ro_snap.sees(later, XID_NONE));
+        assert!(
+            mgr.oldest_required_xid()
+                .expect("invariant: read-only tx must retain horizon")
+                <= ro_commit
+        );
+        assert!(
+            mgr.oldest_live_required_xid()
+                .expect("invariant: read-only tx must retain live horizon")
+                <= ro_commit
+        );
+        mgr.commit(ro_commit);
+        assert_eq!(mgr.oldest_required_xid(), None);
+        assert_eq!(mgr.aborted_count.load(Ordering::Acquire), 0);
+
+        // Rolling back a read-only tx must NOT pollute aborted_count or untracked visibility rev.
+        let (_, _, untracked_before) = mgr.checkpoint_projection_state();
+        let (ro_abort, _) = mgr.begin_read_only_transaction();
+        assert!(mgr.oldest_required_xid().is_some());
+        mgr.rollback(ro_abort);
+        assert_eq!(mgr.oldest_required_xid(), None);
+        assert!(!mgr.is_aborted(ro_abort));
+        assert_eq!(mgr.aborted_count.load(Ordering::Acquire), 0);
+        let (_, _, untracked_after) = mgr.checkpoint_projection_state();
+        assert_eq!(untracked_after, untracked_before);
+    }
+    #[test]
+    fn has_active_real_writers_of_tracks_idle_scoped_unscoped_and_replay_writers() {
+        let mgr = SnapshotManager::new();
+        assert!(!mgr.has_active_real_writers_of("orders"));
+
+        let idle = mgr.begin_transaction();
+        assert!(!mgr.has_active_real_writers_of("orders"));
+        assert_eq!(mgr.active_real_writers.load(Ordering::Acquire), 0);
+
+        mgr.will_change(idle, "other");
+        assert_eq!(mgr.active_real_writers.load(Ordering::Acquire), 1);
+        assert!(mgr.has_active_real_writers_of("other"));
+        assert!(!mgr.has_active_real_writers_of("orders"));
+
+        mgr.will_change_listed(idle, "orders");
+        assert_eq!(mgr.active_real_writers.load(Ordering::Acquire), 1);
+        assert!(mgr.has_active_real_writers_of("orders"));
+        mgr.commit(idle);
+        assert_eq!(mgr.active_real_writers.load(Ordering::Acquire), 0);
+        assert!(!mgr.has_active_real_writers_of("orders"));
+
+        let scoped = mgr.begin_listed_in("other");
+        assert_eq!(mgr.active_real_writers.load(Ordering::Acquire), 1);
+        assert!(mgr.has_active_real_writers_of("other"));
+        assert!(!mgr.has_active_real_writers_of("orders"));
+        mgr.rollback(scoped);
+        assert_eq!(mgr.active_real_writers.load(Ordering::Acquire), 0);
+
+        let unscoped = mgr.begin();
+        assert_eq!(mgr.active_real_writers.load(Ordering::Acquire), 1);
+        assert!(mgr.has_active_real_writers_of("orders"));
+        mgr.commit(unscoped);
+        assert_eq!(mgr.active_real_writers.load(Ordering::Acquire), 0);
+
+        let _ = mgr.allocate_replayed_xid();
+        assert!(mgr.has_active_real_writers_of("orders"));
+    }
+    #[test]
+    fn serializable_read_only_transaction_retains_ssi_state_across_other_commits() {
+        let mgr = SnapshotManager::new();
+        let (ro, _) = mgr.begin_read_only_transaction();
+        mgr.begin_serializable(ro);
+        mgr.record_serializable_read(ro, "accounts", EntityId::new(1));
+
+        let writer = mgr.begin_transaction();
+        mgr.begin_serializable(writer);
+        let write_set = HashSet::from([("accounts".to_string(), EntityId::new(1))]);
+        assert!(!mgr.serializable_commit_would_be_dangerous(writer, &write_set));
+        mgr.commit(writer);
+
+        // Even though state.active is empty after writer committed, ro is still open
+        // in state.transactions, so SSI state must NOT have been pruned.
+        assert_eq!(mgr.oldest_active_xid(), None);
+        assert!(mgr.state.read().serializable.contains_key(&ro));
+        mgr.commit(ro);
+        assert!(mgr.state.read().serializable.is_empty());
     }
 }

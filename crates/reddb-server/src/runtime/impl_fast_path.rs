@@ -51,6 +51,70 @@ pub(super) type FastRangeLimitCacheEntry = FastPlanCacheEntry<FastRangeLimitPlan
 pub(super) type FastParamInsertCacheEntry = FastPlanCacheEntry<FastParamInsertPlan>;
 pub(crate) type FastParamUpdateCacheEntry = FastPlanCacheEntry<FastParamUpdatePlan>;
 
+enum FastReadTxnState {
+    Autocommit,
+    InTransaction {
+        snapshot: crate::storage::transaction::snapshot::Snapshot,
+        _retention: Option<crate::storage::transaction::snapshot::SnapshotRetentionGuard>,
+        own_xids: Option<std::collections::HashSet<crate::storage::transaction::snapshot::Xid>>,
+    },
+}
+
+impl FastReadTxnState {
+    #[inline]
+    fn entity_visible(
+        &self,
+        snap_mgr: &crate::storage::transaction::snapshot::SnapshotManager,
+        entity: &UnifiedEntity,
+    ) -> Option<bool> {
+        if entity.branch_version().is_some() {
+            return None;
+        }
+        match self {
+            Self::Autocommit => snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax),
+            Self::InTransaction { snapshot, .. } => {
+                let xmin = entity.xmin;
+                if xmin != 0 && snap_mgr.is_aborted(xmin) {
+                    return Some(false);
+                }
+                let xmax = entity.xmax;
+                let effective_xmax = if xmax != 0 && snap_mgr.is_aborted(xmax) {
+                    0
+                } else {
+                    xmax
+                };
+                Some(snapshot.sees(xmin, effective_xmax))
+            }
+        }
+    }
+    #[inline]
+    fn is_clean_after_read(
+        &self,
+        snap_mgr: &crate::storage::transaction::snapshot::SnapshotManager,
+        table: &str,
+    ) -> bool {
+        if snap_mgr.replays_changes() {
+            return false;
+        }
+        match self {
+            Self::Autocommit => !snap_mgr.has_active_real_writers_of(table),
+            Self::InTransaction {
+                snapshot,
+                own_xids: None,
+                ..
+            } => {
+                !snap_mgr.snapshot_hides_real_writers_of(snapshot, table)
+                    && !snap_mgr.real_writer_of_began_after(snapshot, table)
+            }
+            Self::InTransaction {
+                snapshot,
+                own_xids: Some(own),
+                ..
+            } => !snap_mgr.others_changed(snapshot, own, table),
+        }
+    }
+}
+
 enum FastInsertCell {
     Param(usize),
     Literal(Value),
@@ -2036,6 +2100,16 @@ impl RedDBRuntime {
         }
         Some(Ok(()))
     }
+    #[inline]
+    fn fast_indexed_read_preflight(&self) -> Option<RedDBResult<()>> {
+        if !self.fast_indexed_read_context_eligible() {
+            return None;
+        }
+        if let Some(err) = fast_cancelled_err() {
+            return Some(err);
+        }
+        Some(Ok(()))
+    }
     pub(crate) fn try_fast_point_select_inline(
         &self,
         query: &str,
@@ -2045,8 +2119,14 @@ impl RedDBRuntime {
             return None;
         }
         if params.is_empty() {
-            if let Some(result) = self.try_fast_entity_lookup(query) {
-                return Some(result);
+            if !self
+                .inner
+                .transaction_state
+                .in_transaction(current_connection_id())
+            {
+                if let Some(result) = self.try_fast_entity_lookup(query) {
+                    return Some(result);
+                }
             }
             if let Some(result) = self.try_fast_literal_indexed_lookup(query) {
                 return Some(result);
@@ -2063,7 +2143,7 @@ impl RedDBRuntime {
         if params.len() != 1 {
             return None;
         }
-        if let Err(err) = self.fast_read_preflight()? {
+        if let Err(err) = self.fast_indexed_read_preflight()? {
             return Some(Err(err));
         }
         let plan = self.resolve_fast_point_lookup_plan(query)?;
@@ -2073,7 +2153,7 @@ impl RedDBRuntime {
         &self,
         query: &str,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
-        if let Err(err) = self.fast_read_preflight()? {
+        if let Err(err) = self.fast_indexed_read_preflight()? {
             return Some(Err(err));
         }
         let (template, literal_val) = split_trailing_int_eq_literal(query)?;
@@ -2092,7 +2172,7 @@ impl RedDBRuntime {
         if trimmed.len() < 24 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT") {
             return None;
         }
-        if let Err(err) = self.fast_read_preflight()? {
+        if let Err(err) = self.fast_indexed_read_preflight()? {
             return Some(Err(err));
         }
         let plan = self.resolve_fast_range_limit_plan(query)?;
@@ -2102,7 +2182,7 @@ impl RedDBRuntime {
         &self,
         query: &str,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
-        if let Err(err) = self.fast_read_preflight()? {
+        if let Err(err) = self.fast_indexed_read_preflight()? {
             return Some(Err(err));
         }
         let (template, mut ints) = split_trailing_int_in_literals(query)?;
@@ -2185,6 +2265,80 @@ impl RedDBRuntime {
         let conn_id = current_connection_id();
         !self.inner.transaction_state.in_transaction(conn_id)
             && self.fast_path_base_context_eligible(conn_id)
+    }
+    #[inline]
+    fn fast_indexed_read_context_eligible(&self) -> bool {
+        let conn_id = current_connection_id();
+        if !self.fast_path_base_context_eligible(conn_id) {
+            return false;
+        }
+        #[cfg(test)]
+        if self.index_store_ref().mutation_hook.lock().is_some() {
+            return false;
+        }
+        match self.inner.transaction_state.characteristics(conn_id) {
+            None => true,
+            Some((
+                crate::storage::transaction::IsolationLevel::ReadCommitted
+                | crate::storage::transaction::IsolationLevel::SnapshotIsolation,
+                _,
+            )) => true,
+            Some((
+                crate::storage::transaction::IsolationLevel::Serializable
+                | crate::storage::transaction::IsolationLevel::ReadUncommitted,
+                _,
+            )) => false,
+        }
+    }
+    fn prepare_fast_indexed_read(
+        &self,
+        table: &str,
+        snap_mgr: &Arc<crate::storage::transaction::snapshot::SnapshotManager>,
+    ) -> Option<FastReadTxnState> {
+        let conn_id = current_connection_id();
+        if !self.inner.transaction_state.in_transaction(conn_id) {
+            return Some(FastReadTxnState::Autocommit);
+        }
+        if snap_mgr.replays_changes() {
+            return None;
+        }
+        let ctx = self.inner.transaction_state.context(conn_id)?;
+        if !matches!(
+            ctx.isolation,
+            crate::storage::transaction::IsolationLevel::ReadCommitted
+                | crate::storage::transaction::IsolationLevel::SnapshotIsolation
+        ) {
+            return None;
+        }
+        let own_xids = if ctx.read_only {
+            None
+        } else {
+            let mut xids = std::collections::HashSet::with_capacity(
+                1 + ctx.savepoints.len() + ctx.released_sub_xids.len(),
+            );
+            xids.insert(ctx.xid);
+            xids.extend(ctx.savepoints.iter().map(|(_, xid)| *xid));
+            xids.extend(ctx.released_sub_xids.iter().copied());
+            if xids
+                .iter()
+                .any(|&xid| snap_mgr.counts_as_writer_of(xid, table))
+            {
+                return None;
+            }
+            Some(xids)
+        };
+        let (snapshot, retention) =
+            if ctx.isolation == crate::storage::transaction::IsolationLevel::ReadCommitted {
+                let (snap, guard) = snap_mgr.fresh_retained_snapshot();
+                (snap, Some(guard))
+            } else {
+                (ctx.snapshot, None)
+            };
+        Some(FastReadTxnState::InTransaction {
+            snapshot,
+            _retention: retention,
+            own_xids,
+        })
     }
     #[inline]
     fn fast_param_insert_context_eligible(&self) -> bool {
@@ -2270,7 +2424,7 @@ impl RedDBRuntime {
         if params.len() != 1 {
             return None;
         }
-        if let Err(err) = self.fast_read_preflight()? {
+        if let Err(err) = self.fast_indexed_read_preflight()? {
             return Some(Err(err));
         }
         let plan = token.downcast_ref::<FastPointLookupPlan>()?;
@@ -2692,10 +2846,10 @@ impl RedDBRuntime {
             }
         }
         let snap_mgr = self.snapshot_manager();
+        let tx_state = self.prepare_fast_indexed_read(&plan.table, &snap_mgr)?;
         let row_limit = plan.limit.unwrap_or(usize::MAX);
         let mut project_entity = |entity: &UnifiedEntity| -> Result<Option<T>, ()> {
-            let Some(visible) = snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
-            else {
+            let Some(visible) = tx_state.entity_visible(&snap_mgr, entity) else {
                 return Err(());
             };
             if !visible {
@@ -3000,11 +3154,12 @@ impl RedDBRuntime {
             if fallback {
                 return None;
             }
-            if plan.is_unique_index && !records.is_empty() {
+            if plan.is_unique_index && !records.is_empty() && !snap_mgr.replays_changes() {
                 break;
             }
             let gen_after = cur_gen();
-            let clean_read = snap_mgr.is_idle_for_point_read()
+            let snapshot_clean = tx_state.is_clean_after_read(&snap_mgr, &plan.table);
+            let clean_read = snapshot_clean
                 && !plan.collection_mutation.has_pending_inserts()
                 && !plan.collection_mutation.is_active()
                 && !plan.unscoped_mutation.is_active()
@@ -3012,7 +3167,7 @@ impl RedDBRuntime {
             if clean_read {
                 break;
             }
-            if plan.is_unique_index && attempt + 1 < max_attempts {
+            if plan.is_unique_index && attempt + 1 < max_attempts && snapshot_clean {
                 std::thread::yield_now();
                 continue;
             }
@@ -3070,6 +3225,7 @@ impl RedDBRuntime {
             return None;
         }
         let snap_mgr = self.snapshot_manager();
+        let tx_state = self.prepare_fast_indexed_read(&plan.table, &snap_mgr)?;
         let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
         let encoded_keys: Vec<[u8; 8]> = sorted_ints.iter().map(|n| n.to_le_bytes()).collect();
         let mut candidates: Vec<EntityId> = Vec::with_capacity(sorted_ints.len());
@@ -3097,8 +3253,7 @@ impl RedDBRuntime {
                 return;
             }
             scanned += 1;
-            let Some(visible) = snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
-            else {
+            let Some(visible) = tx_state.entity_visible(&snap_mgr, entity) else {
                 fallback = true;
                 return;
             };
@@ -3153,13 +3308,15 @@ impl RedDBRuntime {
             return None;
         }
         if (!plan.is_unique_index || records.len() < sorted_ints.len())
-            && (!snap_mgr.is_idle_for_point_read()
+            && (!tx_state.is_clean_after_read(&snap_mgr, &plan.table)
                 || idx_store.indexed_mutation_active_for(&plan.table)
                 || idx_store.has_pending_insert_publications(&plan.table))
         {
             return None;
         }
-        if idx_store.indexed_mutation_generation_for(&plan.table) != gen_before {
+        if snap_mgr.replays_changes()
+            || idx_store.indexed_mutation_generation_for(&plan.table) != gen_before
+        {
             return None;
         }
         Some(Ok(fast_select_result(
@@ -3434,8 +3591,9 @@ impl RedDBRuntime {
             return None;
         }
         let snap_mgr = self.snapshot_manager();
+        let tx_state = self.prepare_fast_indexed_read(&plan.table, &snap_mgr)?;
         let is_quiet = || {
-            snap_mgr.is_idle_for_point_read()
+            tx_state.is_clean_after_read(&snap_mgr, &plan.table)
                 && !idx_store.indexed_mutation_active_for(&plan.table)
                 && !idx_store.has_pending_insert_publications(&plan.table)
         };
@@ -3460,8 +3618,7 @@ impl RedDBRuntime {
             Option<(Value, Option<Value>, EntityId, EntityId)>,
             (),
         > {
-            let Some(visible) = snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
-            else {
+            let Some(visible) = tx_state.entity_visible(&snap_mgr, entity) else {
                 return Err(());
             };
             if !visible
@@ -5619,6 +5776,15 @@ mod tests {
             }
         }
         rt.exec("BEGIN");
+        let tx_fast = rt
+            .try_fast_param_range_limit_lookup(sql, &params)
+            .expect("invariant: clean BEGIN must use fast range limit")
+            .expect("invariant: clean BEGIN fast range limit must succeed");
+        assert_eq!(tx_fast.result.records.len(), full.result.records.len());
+        rt.exec("UPDATE items SET score = 265.0 WHERE id = 11");
+        assert!(rt.try_fast_param_range_limit_lookup(sql, &params).is_none());
+        rt.exec("ROLLBACK");
+        rt.exec("BEGIN ISOLATION LEVEL SERIALIZABLE");
         assert!(rt.try_fast_param_range_limit_lookup(sql, &params).is_none());
         rt.exec("ROLLBACK");
     }
@@ -7820,5 +7986,385 @@ mod tests {
             .resolve_prepared_fast_update_token(sql)
             .expect("resolve under rls")
             .is_none());
+    }
+
+    #[test]
+    fn readonly_and_non_dirtying_tx_fast_point_lookup_mvcc_invariants() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        struct ResetConn;
+        impl Drop for ResetConn {
+            fn drop(&mut self) {
+                clear_current_connection_id();
+            }
+        }
+        let _reset = ResetConn;
+        let dir = tempfile::tempdir().expect("invariant: tempdir must succeed");
+        let mut rt = RedDBRuntime::with_options(RedDBOptions::persistent(
+            dir.path().join("fast_ro_mvcc.rdb"),
+        ))
+        .expect("invariant: persistent runtime must open");
+        rt.stop_background_tasks_for_test();
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec(
+            "CREATE TABLE target (id INTEGER PRIMARY KEY, grp INTEGER, score INTEGER, val TEXT)",
+        );
+        rt.exec("CREATE INDEX idx_target_grp ON target (grp) USING HASH");
+        rt.exec("CREATE INDEX idx_target_grp_score ON target (grp, score) USING BTREE");
+        rt.exec("CREATE TABLE other (id INTEGER PRIMARY KEY, val TEXT)");
+        for i in 1..=20_i64 {
+            rt.exec(&format!(
+                "INSERT INTO target (id, grp, score, val) VALUES ({i}, {}, {}, 'v{i}')",
+                i % 4,
+                i * 10
+            ));
+        }
+        rt.exec("INSERT INTO other (id, val) VALUES (1, 'o1')");
+        let pk_param_sql = "SELECT id, val FROM target WHERE id = $1";
+        let pk_lit_sql = "SELECT id, val FROM target WHERE id = 5";
+        let non_uniq_sql = "SELECT id, val FROM target WHERE grp = $1";
+        let in_sql = "SELECT id, val FROM target WHERE id IN (1, 5, 9)";
+        let range_sql =
+            "SELECT id, score FROM target WHERE grp = $1 AND score BETWEEN $2 AND $3 ORDER BY score LIMIT 3";
+        let (_, token) = rt
+            .resolve_prepared_fast_select_token(pk_param_sql)
+            .expect("invariant: token resolve must succeed")
+            .expect("invariant: plan must compile");
+        let hits = || FAST_POINT_LOOKUP_HITS.with(|c| c.get());
+
+        // 1a. Verify in-memory int-IN and range-limit fast paths under BEGIN READ ONLY,
+        //     unrelated writes, target writes (SI fallback), own writes, and SERIALIZABLE.
+        {
+            let mem = RedDBRuntime::mem();
+            mem.exec(
+                "CREATE TABLE target (id BIGINT PRIMARY KEY, grp BIGINT, score BIGINT, val TEXT)",
+            );
+            mem.exec("CREATE INDEX idx_target_grp ON target (grp) USING HASH");
+            mem.exec("CREATE INDEX idx_target_grp_score ON target (grp, score) USING BTREE");
+            mem.exec("CREATE TABLE other (id BIGINT PRIMARY KEY, val TEXT)");
+            for i in 1..=20_i64 {
+                mem.exec(&format!(
+                    "INSERT INTO target (id, grp, score, val) VALUES ({i}, {}, {}, 'v{i}')",
+                    i % 4,
+                    i * 10
+                ));
+            }
+            mem.exec("INSERT INTO other (id, val) VALUES (1, 'o1')");
+            set_current_connection_id(91_101);
+            mem.exec("BEGIN READ ONLY");
+            let r_in = mem
+                .try_fast_literal_in_lookup(in_sql)
+                .expect("invariant: int-IN fast path must hit in BEGIN READ ONLY")
+                .expect("invariant: int-IN execution must succeed");
+            assert_eq!(r_in.result.records.len(), 3);
+            let r_range = mem
+                .try_fast_param_range_limit_lookup(range_sql, &[vi(1), vi(10), vi(200)])
+                .expect("invariant: range-limit fast path must hit in BEGIN READ ONLY")
+                .expect("invariant: range-limit execution must succeed");
+            assert_eq!(r_range.result.records.len(), 3);
+
+            // Unrelated write on `other` must NOT disable int-IN or range-limit on `target`.
+            set_current_connection_id(91_102);
+            mem.exec("BEGIN");
+            mem.exec("UPDATE other SET val = 'dirty' WHERE id = 1");
+            set_current_connection_id(91_101);
+            assert!(mem.try_fast_literal_in_lookup(in_sql).is_some());
+            assert!(mem
+                .try_fast_param_range_limit_lookup(range_sql, &[vi(1), vi(10), vi(200)])
+                .is_some());
+            set_current_connection_id(91_102);
+            mem.exec("ROLLBACK");
+
+            // Concurrent delete on `target` after BEGIN READ ONLY forces SI fallback on miss/range.
+            set_current_connection_id(91_102);
+            mem.exec("DELETE FROM target WHERE id = 5");
+            mem.exec("INSERT INTO target (id, grp, score, val) VALUES (99, 1, 15, 'phantom')");
+            set_current_connection_id(91_101);
+            assert!(mem
+                .try_fast_param_range_limit_lookup(range_sql, &[vi(1), vi(10), vi(200)])
+                .is_none());
+            assert_eq!(mem.exec(in_sql).result.records.len(), 3);
+            mem.exec("COMMIT");
+
+            // SERIALIZABLE stays excluded from int-IN and range-limit fast paths.
+            set_current_connection_id(91_103);
+            mem.exec("BEGIN ISOLATION LEVEL SERIALIZABLE");
+            assert!(mem.try_fast_literal_in_lookup(in_sql).is_none());
+            assert!(mem
+                .try_fast_param_range_limit_lookup(range_sql, &[vi(1), vi(10), vi(200)])
+                .is_none());
+            mem.exec("COMMIT");
+        }
+
+        // 1b. BEGIN READ ONLY on conn A hits fast point lookup (param, literal, token),
+        //     keeps batch-insert preparsing disabled in tx,
+        //     and does NOT block autocommit fast point lookup on conn B.
+        set_current_connection_id(91_001);
+        rt.exec("BEGIN READ ONLY");
+        assert!(!rt.can_preparse_fast_literal_batch_insert());
+        assert!(rt.snapshot_manager().is_idle_for_point_read());
+        assert_eq!(rt.snapshot_manager().oldest_active_xid(), None);
+        let before = hits();
+        let r_param = rt.exec_params(pk_param_sql, &[vi(5)]);
+        assert_eq!(hits(), before + 1);
+        assert_eq!(r_param.result.records.len(), 1);
+        assert_eq!(r_param.result.records[0].get("val"), Some(&vt("v5")));
+
+        let before = hits();
+        let r_lit = rt.exec(pk_lit_sql);
+        assert_eq!(hits(), before + 1);
+        assert_eq!(r_lit.result.records[0].get("val"), Some(&vt("v5")));
+
+        let before = hits();
+        let (_, tok_rows, _) = rt
+            .try_execute_prepared_fast_select_token(token.as_ref(), &[vi(5)])
+            .expect("invariant: prepared token must hit in BEGIN READ ONLY")
+            .expect("invariant: prepared token execution must succeed");
+        assert_eq!(hits(), before + 1);
+        assert_eq!(tok_rows, vec![vec![vi(5), vt("v5")]]);
+
+        // Conn B autocommit still hits fast point lookup while conn A holds BEGIN READ ONLY.
+        set_current_connection_id(91_002);
+        let before = hits();
+        let r_b = rt.exec_params(pk_param_sql, &[vi(7)]);
+        assert_eq!(hits(), before + 1);
+        assert_eq!(r_b.result.records[0].get("val"), Some(&vt("v7")));
+
+        // 2. Active write tx on unrelated `other` does NOT disable fast point lookup on `target`
+        //    (for autocommit OR for conn A's BEGIN READ ONLY).
+        set_current_connection_id(91_003);
+        rt.exec("BEGIN");
+        rt.exec("UPDATE other SET val = 'dirty' WHERE id = 1");
+        assert!(!rt.snapshot_manager().has_active_real_writers_of("target"));
+        assert!(rt.snapshot_manager().has_active_real_writers_of("other"));
+
+        set_current_connection_id(91_002);
+        let before = hits();
+        let r_auto_miss = rt.exec_params(pk_param_sql, &[vi(999)]);
+        assert_eq!(hits(), before + 1);
+        assert!(r_auto_miss.result.records.is_empty());
+        let before = hits();
+        let r_auto_grp = rt.exec_params(non_uniq_sql, &[vi(1)]);
+        assert_eq!(hits(), before + 1);
+        assert_eq!(r_auto_grp.result.records.len(), 5);
+
+        set_current_connection_id(91_001);
+        let before = hits();
+        let r_ro_grp = rt.exec_params(non_uniq_sql, &[vi(1)]);
+        assert_eq!(hits(), before + 1);
+        assert_eq!(r_ro_grp.result.records.len(), 5);
+
+        set_current_connection_id(91_003);
+        rt.exec("ROLLBACK");
+
+        // 3. Concurrent write to `target` (UPDATE + DELETE + autocommit INSERT + checkpoint)
+        //    while conn A holds BEGIN READ ONLY preserves exact Snapshot Isolation.
+        set_current_connection_id(91_002);
+        rt.exec("UPDATE target SET val = 'updated-5' WHERE id = 5");
+        rt.exec("DELETE FROM target WHERE id = 9");
+        rt.exec("INSERT INTO target (id, grp, score, val) VALUES (201, 1, 15, 'phantom')");
+        rt.flush().expect("invariant: checkpoint must succeed");
+
+        set_current_connection_id(91_001);
+        let si_5 = rt.exec_params(pk_param_sql, &[vi(5)]);
+        assert_eq!(si_5.result.records.len(), 1);
+        assert_eq!(si_5.result.records[0].get("val"), Some(&vt("v5")));
+
+        let si_9 = rt.exec_params(pk_param_sql, &[vi(9)]);
+        assert_eq!(si_9.result.records.len(), 1);
+        assert_eq!(si_9.result.records[0].get("val"), Some(&vt("v9")));
+
+        let si_phantom = rt.exec_params(pk_param_sql, &[vi(201)]);
+        assert!(si_phantom.result.records.is_empty());
+
+        let si_grp = rt.exec_params(non_uniq_sql, &[vi(1)]);
+        let mut si_grp_ids: Vec<i64> = si_grp
+            .result
+            .records
+            .iter()
+            .filter_map(|r| match r.get("id") {
+                Some(Value::Integer(n)) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        si_grp_ids.sort_unstable();
+        assert_eq!(si_grp_ids, vec![1, 5, 9, 13, 17]);
+
+        let si_in = rt.exec(in_sql);
+        assert_eq!(si_in.result.records.len(), 3);
+        rt.exec("COMMIT");
+
+        // 4. Caller's own write to `target` (including rolled-back savepoint) falls back
+        //    and sees own writes / rollback cleanly.
+        set_current_connection_id(91_004);
+        rt.exec("BEGIN");
+        assert!(!rt.can_preparse_fast_literal_batch_insert());
+        let before = hits();
+        let pre_dirty = rt.exec_params(pk_param_sql, &[vi(5)]);
+        assert_eq!(hits(), before + 1);
+        assert_eq!(
+            pre_dirty.result.records[0].get("val"),
+            Some(&vt("updated-5"))
+        );
+
+        rt.exec("UPDATE target SET val = 'own-5' WHERE id = 5");
+        let before = hits();
+        let own_read = rt.exec_params(pk_param_sql, &[vi(5)]);
+        assert_eq!(hits(), before);
+        assert_eq!(own_read.result.records[0].get("val"), Some(&vt("own-5")));
+
+        rt.exec("SAVEPOINT sp1");
+        rt.exec("UPDATE target SET val = 'sp-5' WHERE id = 5");
+        let sp_read = rt.exec_params(pk_param_sql, &[vi(5)]);
+        assert_eq!(sp_read.result.records[0].get("val"), Some(&vt("sp-5")));
+        rt.exec("ROLLBACK TO SAVEPOINT sp1");
+        let after_sp = rt.exec_params(pk_param_sql, &[vi(5)]);
+        assert_eq!(after_sp.result.records[0].get("val"), Some(&vt("own-5")));
+        rt.exec("ROLLBACK");
+
+        // Savepoint-only write followed by rollback to savepoint under SI must also fall back.
+        set_current_connection_id(91_004);
+        rt.exec("BEGIN");
+        rt.exec("SAVEPOINT sp_only");
+        rt.exec("DELETE FROM target WHERE id = 1");
+        assert!(rt
+            .exec_params(pk_param_sql, &[vi(1)])
+            .result
+            .records
+            .is_empty());
+        rt.exec("ROLLBACK TO SAVEPOINT sp_only");
+        let restored = rt.exec_params(pk_param_sql, &[vi(1)]);
+        assert_eq!(restored.result.records.len(), 1);
+        assert_eq!(restored.result.records[0].get("val"), Some(&vt("v1")));
+        rt.exec("ROLLBACK");
+
+        // 5. READ COMMITTED sees newly committed writes and hides uncommitted ones.
+        set_current_connection_id(91_005);
+        rt.exec("BEGIN ISOLATION LEVEL READ COMMITTED");
+        let before = hits();
+        let rc_first = rt.exec_params(pk_param_sql, &[vi(5)]);
+        assert_eq!(hits(), before + 1);
+        assert_eq!(
+            rc_first.result.records[0].get("val"),
+            Some(&vt("updated-5"))
+        );
+        set_current_connection_id(91_006);
+        rt.exec("BEGIN");
+        rt.exec("UPDATE target SET val = 'rc-uncommitted' WHERE id = 5");
+        set_current_connection_id(91_005);
+        let rc_during = rt.exec_params(pk_param_sql, &[vi(5)]);
+        assert_eq!(
+            rc_during.result.records[0].get("val"),
+            Some(&vt("updated-5"))
+        );
+        set_current_connection_id(91_006);
+        rt.exec("COMMIT");
+        set_current_connection_id(91_005);
+        let rc_after = rt.exec_params(pk_param_sql, &[vi(5)]);
+        assert_eq!(
+            rc_after.result.records[0].get("val"),
+            Some(&vt("rc-uncommitted"))
+        );
+        rt.exec("COMMIT");
+
+        // 6. Local tenant override disables fast point lookup.
+        set_current_connection_id(91_007);
+        rt.exec("BEGIN READ ONLY");
+        rt.inner
+            .transaction_state
+            .set_local_tenant(91_007, Some("tenant-x".into()));
+        let before = hits();
+        let _ = rt.exec_params(pk_param_sql, &[vi(5)]);
+        assert_eq!(hits(), before);
+        rt.exec("ROLLBACK");
+
+        // 7. SERIALIZABLE stays excluded AND still detects classic write-skew.
+        rt.exec("CREATE TABLE ssi_accounts (id INTEGER PRIMARY KEY, bal INTEGER)");
+        rt.exec("INSERT INTO ssi_accounts (id, bal) VALUES (1, 100), (2, 100)");
+        let ssi_sql = "SELECT id, bal FROM ssi_accounts WHERE id = $1";
+        set_current_connection_id(91_010);
+        rt.exec("BEGIN ISOLATION LEVEL SERIALIZABLE");
+        let before = hits();
+        let _ = rt.exec_params(ssi_sql, &[vi(1)]);
+        assert_eq!(hits(), before);
+        set_current_connection_id(91_011);
+        rt.exec("BEGIN ISOLATION LEVEL SERIALIZABLE");
+        let before = hits();
+        let _ = rt.exec_params(ssi_sql, &[vi(2)]);
+        assert_eq!(hits(), before);
+        set_current_connection_id(91_010);
+        rt.exec("UPDATE ssi_accounts SET bal = 0 WHERE id = 2");
+        rt.exec("COMMIT");
+        set_current_connection_id(91_011);
+        rt.exec("UPDATE ssi_accounts SET bal = 0 WHERE id = 1");
+        let skew_err = rt.execute_query("COMMIT");
+        assert!(
+            skew_err.is_err(),
+            "invariant: serializable write-skew must be aborted"
+        );
+    }
+
+    #[test]
+    fn concurrent_writers_preserve_si_under_readonly_fast_point_lookup() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let dir = tempfile::tempdir().expect("invariant: tempdir must succeed");
+        let mut rt = RedDBRuntime::with_options(RedDBOptions::persistent(
+            dir.path().join("fast_ro_conc.rdb"),
+        ))
+        .expect("invariant: persistent runtime must open");
+        rt.stop_background_tasks_for_test();
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec("CREATE TABLE kv_si (id INTEGER PRIMARY KEY, ver INTEGER)");
+        for i in 1..=32_i64 {
+            rt.exec(&format!("INSERT INTO kv_si (id, ver) VALUES ({i}, 0)"));
+        }
+        rt.flush().expect("invariant: initial flush must succeed");
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_rt = rt.clone();
+        let writer_stop = Arc::clone(&stop);
+        let writer = spawn_big(move || {
+            set_current_connection_id(92_000);
+            let mut round = 1_i64;
+            while !writer_stop.load(Ordering::Relaxed) {
+                let id = (round % 32) + 1;
+                writer_rt.exec(&format!("UPDATE kv_si SET ver = {round} WHERE id = {id}"));
+                if round % 16 == 0 {
+                    let _ = writer_rt.flush();
+                }
+                round += 1;
+            }
+            clear_current_connection_id();
+        });
+        let reader_handles: Vec<_> = (0..2_u64)
+            .map(|idx| {
+                let r_rt = rt.clone();
+                spawn_big(move || {
+                    set_current_connection_id(92_100 + idx);
+                    let sql = "SELECT id, ver FROM kv_si WHERE id = $1";
+                    for iter in 0..80_i64 {
+                        let key = (iter % 32) + 1;
+                        r_rt.exec("BEGIN READ ONLY");
+                        let first = r_rt.exec_params(sql, &[vi(key)]);
+                        std::thread::yield_now();
+                        let second = r_rt.exec_params(sql, &[vi(key)]);
+                        r_rt.exec("COMMIT");
+                        assert_eq!(first.result.records.len(), 1);
+                        assert_eq!(second.result.records.len(), 1);
+                        assert_eq!(
+                            first.result.records[0].get("ver"),
+                            second.result.records[0].get("ver"),
+                            "snapshot isolation broken across two fast point reads in one BEGIN READ ONLY"
+                        );
+                    }
+                    clear_current_connection_id();
+                })
+            })
+            .collect();
+        for h in reader_handles {
+            h.join().expect("invariant: reader thread must not panic");
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer
+            .join()
+            .expect("invariant: writer thread must not panic");
     }
 }

@@ -79,6 +79,7 @@ fn cross_collection_snapshot() {
         own_xids: HashSet::new(),
         requires_index_fallback: true,
         hidden_writers_only: false,
+        is_as_of: false,
         serializable_reader: None,
     };
     let ids = |rows: Vec<(String, UnifiedEntity)>| {

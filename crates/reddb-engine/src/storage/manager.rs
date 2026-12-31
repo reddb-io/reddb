@@ -646,6 +646,7 @@ pub struct SegmentManager {
     opening: u64,
     backing: ShardedRwLock<Option<backing::BackingRead>>,
     backing_revision: AtomicU64,
+    max_observed_xid: AtomicU64,
     unconfirmed_removals: parking_lot::Mutex<Vec<EntityId>>,
     skip_key_lookup: AtomicBool,
 }
@@ -666,6 +667,7 @@ impl SegmentManager {
             opening: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
             backing: ShardedRwLock::new(None),
             backing_revision: AtomicU64::new(0),
+            max_observed_xid: AtomicU64::new(0),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
             skip_key_lookup: AtomicBool::new(false),
             collection: collection.into(),
@@ -764,6 +766,16 @@ impl SegmentManager {
         self.snapshot_rows_aligned.store(false, Ordering::Release);
         self.schema_epoch.fetch_add(1, Ordering::Release);
         arc
+    }
+    #[inline]
+    pub fn max_observed_xid(&self) -> u64 {
+        self.max_observed_xid.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub(super) fn note_observed_xid(&self, xid: u64) {
+        if xid != 0 && xid > self.max_observed_xid.load(Ordering::Relaxed) {
+            self.max_observed_xid.fetch_max(xid, Ordering::Release);
+        }
     }
     pub fn resident_max_xid(&self) -> u64 {
         let growing = self.growing.read();
@@ -1248,6 +1260,7 @@ impl SegmentManager {
         self.maybe_seal_growing()?;
         self.snapshot_rows_aligned.store(false, Ordering::Release);
         let entity_id = entity.id;
+        self.note_observed_xid(entity.xmin.max(entity.xmax));
         self.record_observed_row_fields(&entity);
         let version_hint = Self::live_row_version_key(&entity);
         let (segment_id, mapped) = loop {
@@ -1374,6 +1387,7 @@ impl SegmentManager {
         let mut prev_id = 0u64;
         let mut max_entity_id = 0u64;
         let mut max_row_id = 0u64;
+        let mut max_xid = 0u64;
         let mut all_aligned = prior_empty && !preserve_named && primary_schema.is_some();
         let mut seen_extra_schemas: Vec<*const Vec<String>> = Vec::new();
         let mut fallback_schemas_to_cache: Vec<Arc<Vec<String>>> = Vec::new();
@@ -1388,6 +1402,7 @@ impl SegmentManager {
             }
             prev_id = raw;
             max_entity_id = max_entity_id.max(raw);
+            max_xid = max_xid.max(entity.xmin).max(entity.xmax);
             if let EntityKind::TableRow { row_id, .. } = entity.kind {
                 max_row_id = max_row_id.max(row_id);
             }
@@ -1482,6 +1497,7 @@ impl SegmentManager {
                 }
             }
         }
+        self.note_observed_xid(max_xid);
         self.next_entity_id
             .fetch_max(max_entity_id.saturating_add(1), Ordering::SeqCst);
         if max_row_id > 0 {
@@ -1540,6 +1556,7 @@ impl SegmentManager {
             return Err(SegmentError::AlreadyExists(entity.id));
         }
         let entity_id = entity.id;
+        self.note_observed_xid(entity.xmin.max(entity.xmax));
         self.next_entity_id
             .fetch_max(entity_id.raw().saturating_add(1), Ordering::SeqCst);
         self.with_restoration_segment(entity_id, |segment| {
@@ -1623,11 +1640,13 @@ impl SegmentManager {
         }
         let mut max_entity_id: u64 = 0;
         let mut max_row_id: u64 = 0;
+        let mut max_xid: u64 = 0;
         for entity in &mut entities {
             if entity.id.raw() == 0 {
                 entity.id = self.next_entity_id();
             }
             max_entity_id = max_entity_id.max(entity.id.raw());
+            max_xid = max_xid.max(entity.xmin).max(entity.xmax);
             if let EntityKind::TableRow { ref mut row_id, .. } = entity.kind {
                 if *row_id == 0 {
                     *row_id = self.next_row_id();
@@ -1636,6 +1655,7 @@ impl SegmentManager {
                 }
             }
         }
+        self.note_observed_xid(max_xid);
         if max_entity_id > 0 {
             self.next_entity_id
                 .fetch_max(max_entity_id.saturating_add(1), Ordering::SeqCst);
@@ -1958,6 +1978,7 @@ impl SegmentManager {
         if ids.is_empty() {
             return results;
         }
+        self.note_observed_xid(stamp);
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.state().is_writable() {
@@ -1984,6 +2005,7 @@ impl SegmentManager {
         if ids.is_empty() {
             return Vec::new();
         }
+        self.note_observed_xid(stamp);
         let mut missed = Vec::new();
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
@@ -2041,6 +2063,7 @@ impl SegmentManager {
         modified_columns: Option<&[String]>,
         metadata: Option<&Metadata>,
     ) -> Result<(), SegmentError> {
+        self.note_observed_xid(entity.xmin.max(entity.xmax));
         self.record_observed_row_fields(&entity);
         self.materialize_backing_entity(entity.id)?;
         let id = entity.id;
@@ -2100,6 +2123,10 @@ impl SegmentManager {
         if items.is_empty() {
             return Ok(());
         }
+        let max_xid = items.iter().fold(0u64, |acc, (entity, _, _)| {
+            acc.max(entity.xmin).max(entity.xmax)
+        });
+        self.note_observed_xid(max_xid);
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let mut growing = growing_arc.write();
             if growing.state().is_writable() {
@@ -4211,6 +4238,7 @@ mod tests {
             own_xids: own.iter().copied().collect(),
             requires_index_fallback: false,
             hidden_writers_only: false,
+            is_as_of: false,
             serializable_reader: None,
         }
     }

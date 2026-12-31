@@ -330,6 +330,7 @@ mod tests {
             own_xids: HashSet::new(),
             requires_index_fallback: false,
             hidden_writers_only: false,
+            is_as_of: false,
             serializable_reader: None,
         };
         assert!(manager
@@ -369,6 +370,7 @@ mod tests {
             own_xids: HashSet::new(),
             requires_index_fallback: false,
             hidden_writers_only: false,
+            is_as_of: false,
             serializable_reader: None,
         };
         let decoy = SnapshotContext {
@@ -381,6 +383,7 @@ mod tests {
             own_xids: HashSet::new(),
             requires_index_fallback: false,
             hidden_writers_only: false,
+            is_as_of: false,
             serializable_reader: None,
         };
         let row_ids = |entities: Vec<UnifiedEntity>| -> HashSet<u64> {

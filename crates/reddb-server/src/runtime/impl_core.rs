@@ -495,16 +495,21 @@ impl RedDBRuntime {
         values: &[Value],
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
         if values.is_empty() {
-            let in_transaction = self
+            if self.inner.query_audit.has_rules() {
+                return None;
+            }
+            if let Some(result) = self.try_fast_literal_indexed_lookup(query) {
+                return Some(result);
+            }
+            if self
                 .inner
                 .transaction_state
-                .in_transaction(current_connection_id());
-            if in_transaction || self.inner.query_audit.has_rules() {
+                .in_transaction(current_connection_id())
+            {
                 return None;
             }
             return self
-                .try_fast_literal_indexed_lookup(query)
-                .or_else(|| self.try_fast_literal_batch_insert(query))
+                .try_fast_literal_batch_insert(query)
                 .or_else(|| self.try_fast_literal_point_update(query));
         }
         self.try_fast_param_indexed_lookup(query, values)
@@ -2300,15 +2305,21 @@ impl RedDBRuntime {
             && !trimmed.starts_with("WITHIN")
             && !trimmed.starts_with("within")
             && !has_audit
-            && !in_tx()
         {
-            if let Some(result) = self
-                .try_fast_kv_command(query)
-                .or_else(|| self.try_fast_entity_lookup(query))
-                .or_else(|| self.try_fast_literal_indexed_lookup(query))
+            if !in_tx() {
+                if let Some(result) = self
+                    .try_fast_kv_command(query)
+                    .or_else(|| self.try_fast_entity_lookup(query))
+                    .or_else(|| self.try_fast_literal_indexed_lookup(query))
+                    .or_else(|| self.try_fast_literal_in_lookup(query))
+                    .or_else(|| self.try_fast_literal_batch_insert(query))
+                    .or_else(|| self.try_fast_literal_point_update(query))
+                {
+                    return result;
+                }
+            } else if let Some(result) = self
+                .try_fast_literal_indexed_lookup(query)
                 .or_else(|| self.try_fast_literal_in_lookup(query))
-                .or_else(|| self.try_fast_literal_batch_insert(query))
-                .or_else(|| self.try_fast_literal_point_update(query))
             {
                 return result;
             }

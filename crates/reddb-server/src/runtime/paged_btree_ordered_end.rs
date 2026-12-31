@@ -1538,31 +1538,16 @@ impl IndexStore {
         let Some(snapshot) = crate::runtime::execution_context::capture_current_snapshot() else {
             return Ok(None);
         };
-        if snapshot.branch.is_some()
-            || snapshot.serializable_reader.is_some()
-            || snapshot.requires_index_fallback
-            || !snapshot.own_xids.is_empty()
-            || snapshot
-                .manager
-                .snapshot_hides_real_writers(&snapshot.snapshot)
-            || !snapshot.manager.is_idle_for_point_read()
-        {
-            return Ok(None);
-        }
-        let fresh = snapshot.manager.fresh_read_snapshot();
-        if snapshot.manager.snapshot_hides_real_writers(&fresh)
-            || snapshot.snapshot.xid != fresh.xid
-            || snapshot.snapshot.in_progress != fresh.in_progress
-        {
-            return Ok(None);
-        }
-        if self.indexed_mutation_active_for(req.table) {
-            return Ok(None);
-        }
         let store = db.store();
         let Some(manager) = store.get_collection(req.table) else {
             return Ok(None);
         };
+        if !table_index_matches_snapshot(&snapshot, req.table, &manager)
+            || self.indexed_mutation_active_for(req.table)
+            || !self.await_insert_publications(req.table, Some(&snapshot.snapshot))
+        {
+            return Ok(None);
+        }
         let Some(backing_source) = manager.backing_source() else {
             return Ok(None);
         };
@@ -1584,9 +1569,6 @@ impl IndexStore {
             inner,
             background_tasks: None,
         };
-        if runtime.inner.transaction_state.has_active_transactions() {
-            return Ok(None);
-        }
         let mut_gen0 = self.indexed_mutation_generation_for(req.table);
         let gen0 = provider.generation.load(Ordering::Acquire);
         let Some(published) = provider.postings(&store, &manager, false) else {
@@ -1799,9 +1781,9 @@ impl IndexStore {
         let linearizable = provider.generation.load(Ordering::Acquire) == gen0
             && provider.overlay.read().revision == rev0
             && !self.indexed_mutation_active_for(req.table)
+            && !self.has_pending_insert_publications(req.table)
             && self.indexed_mutation_generation_for(req.table) == mut_gen0
-            && !runtime.inner.transaction_state.has_active_transactions()
-            && snapshot.manager.is_idle_for_point_read();
+            && table_index_matches_snapshot(&snapshot, req.table, &manager);
         if !linearizable {
             return Ok(None);
         }

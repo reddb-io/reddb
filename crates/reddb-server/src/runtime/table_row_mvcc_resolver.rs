@@ -276,6 +276,7 @@ mod tests {
             own_xids: HashSet::new(),
             requires_index_fallback: false,
             hidden_writers_only: false,
+            is_as_of: false,
             serializable_reader: None,
         }
     }

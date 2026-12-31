@@ -1288,6 +1288,7 @@ impl RedDBRuntime {
                 own_xids: self.own_transaction_xids(),
                 requires_index_fallback: true,
                 hidden_writers_only: false,
+                is_as_of: false,
                 serializable_reader: None,
             },
         })

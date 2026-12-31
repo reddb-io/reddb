@@ -317,8 +317,7 @@ fn count_equality<'a>(
         return None;
     }
     let rt = db.runtime.get()?.upgrade()?;
-    if rt.current_xid().is_some()
-        || rt.tenant_column(&query.table).is_some()
+    if rt.tenant_column(&query.table).is_some()
         || !covering_btree_query_allowed(db, &rt, snapshot, query, index_store)
     {
         return None;
@@ -4430,6 +4429,9 @@ fn covering_btree_query_allowed(
     index_store: &IndexStore,
 ) -> bool {
     let table_name = query.table.as_str();
+    let Some(manager) = db.store().get_collection(table_name) else {
+        return false;
+    };
     !(query.as_of.is_some()
         || db.collection_has_timed_visibility(table_name)
         || rt.is_rls_enabled(table_name)
@@ -4441,18 +4443,9 @@ fn covering_btree_query_allowed(
         || !super::runtime_indexes_queryable(table_name, index_store)
         || index_store.indexed_mutation_active_for(table_name)
         || !index_store.await_insert_publications(table_name, snapshot.map(|ctx| &ctx.snapshot))
-        || snapshot.is_some_and(|ctx| {
-            ctx.branch.is_some()
-                || ctx.serializable_reader.is_some()
-                || !ctx.own_xids.is_empty()
-                || ctx
-                    .manager
-                    .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
-                || ctx.index_is_behind(table_name)
-                || ctx
-                    .manager
-                    .real_writer_of_began_after(&ctx.snapshot, table_name)
-        }))
+        || !crate::runtime::paged_btree_index::snapshot_matches_table_index(
+            rt, snapshot, table_name, &manager,
+        ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4848,9 +4841,13 @@ fn subtree_summary_allowed(
     }
     let rt = db.runtime.get()?.upgrade()?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    if rt.current_xid().is_some()
-        || rt.inner.transaction_state.has_active_transactions()
-        || index_store.indexed_mutation_active_for(table_name)
+    let manager = db.store().get_collection(table_name)?;
+    if !crate::runtime::paged_btree_index::snapshot_matches_table_index(
+        &rt,
+        snapshot.as_ref(),
+        table_name,
+        &manager,
+    ) || index_store.indexed_mutation_active_for(table_name)
     {
         record_subtree_fallback(SubtreeFallbackReason::ActiveTransaction);
         return None;
