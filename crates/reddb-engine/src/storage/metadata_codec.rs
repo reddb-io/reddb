@@ -69,6 +69,24 @@ pub fn serialize_entity_record(
     })
 }
 
+pub fn serialize_entity_record_uncompressed(
+    entity: &UnifiedEntity,
+    metadata: Option<&Metadata>,
+    version: u32,
+) -> Vec<u8> {
+    with_encode_scratch(|bytes| {
+        super::entity_codec::write_entity_binary_uncompressed(bytes, entity, version);
+        if metadata.is_some_and(|metadata| !metadata.fields.is_empty()) {
+            reddb_file::encode_native_entity_record_frame(
+                bytes,
+                Some(&serialize_metadata(metadata)),
+            )
+        } else {
+            reddb_file::encode_native_entity_record_frame(bytes, None)
+        }
+    })
+}
+
 pub fn serialize_paged_entity_record(
     entity: &UnifiedEntity,
     metadata: Option<&Metadata>,

@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 const OUTBOX_COLLECTION: &str = "red.storage.metadata";
 const OUTBOX_KEY: &str = "replication.transaction_outbox";
 const OUTBOX_BINARY_MAGIC: &[u8; 4] = b"RBO1";
+const OUTBOX_COMPRESSED_MAGIC: &[u8; 4] = b"RBO2";
+const OUTBOX_COMPRESS_MIN_RECORDS: usize = 4;
+const OUTBOX_COMPRESS_MIN_BYTES: usize = 1_024;
+const MAX_OUTBOX_DECOMPRESSED_BYTES: usize = MAX_PENDING_BYTES * 2;
 const WAL_BATCH_LIMIT: usize = PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT;
 pub(super) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PENDING_RECORDS: usize = 65_536;
@@ -127,46 +131,100 @@ fn is_catalog_create(record: &ChangeRecord) -> bool {
             .is_some_and(ChangeOperation::is_catalog_create)
 }
 
-fn encode_outbox_payload_binary(records: &[DurableLogicalRecord]) -> Vec<u8> {
+fn encode_outbox_payload_rbo1_into(out: &mut Vec<u8>, records: &[DurableLogicalRecord]) {
     let total_len = 8 + records
         .iter()
         .map(|record| 4 + record.bytes.len())
         .sum::<usize>();
-    let mut out = Vec::with_capacity(total_len);
+    out.clear();
+    out.reserve(total_len);
     out.extend_from_slice(OUTBOX_BINARY_MAGIC);
     out.extend_from_slice(&(records.len() as u32).to_le_bytes());
     for record in records {
         out.extend_from_slice(&(record.bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&record.bytes);
     }
+}
+
+fn encode_outbox_payload_binary(records: &[DurableLogicalRecord]) -> Vec<u8> {
+    let total_len = 8 + records
+        .iter()
+        .map(|record| 4 + record.bytes.len())
+        .sum::<usize>();
+    if records.len() >= OUTBOX_COMPRESS_MIN_RECORDS
+        && (OUTBOX_COMPRESS_MIN_BYTES..=MAX_OUTBOX_DECOMPRESSED_BYTES).contains(&total_len)
+    {
+        let mut raw = Vec::new();
+        encode_outbox_payload_rbo1_into(&mut raw, records);
+        if raw.len() <= MAX_OUTBOX_DECOMPRESSED_BYTES {
+            if let Ok(raw_len_u32) = u32::try_from(raw.len()) {
+                let compressed = lz4_flex::block::compress(&raw);
+                if 12usize.saturating_add(compressed.len())
+                    < raw.len().saturating_sub(raw.len() / 5)
+                {
+                    let crc = crc32fast::hash(&raw);
+                    let mut out = Vec::with_capacity(12 + compressed.len());
+                    out.extend_from_slice(OUTBOX_COMPRESSED_MAGIC);
+                    out.extend_from_slice(&raw_len_u32.to_le_bytes());
+                    out.extend_from_slice(&crc.to_le_bytes());
+                    out.extend_from_slice(&compressed);
+                    return out;
+                }
+            }
+        }
+        return raw;
+    }
+    let mut out = Vec::new();
+    encode_outbox_payload_rbo1_into(&mut out, records);
     out
+}
+
+fn decode_outbox_payload_rbo1(raw: &[u8]) -> Result<Vec<DurableLogicalRecord>, String> {
+    if raw.len() < 8 || &raw[..4] != OUTBOX_BINARY_MAGIC {
+        return Err("invalid binary replication outbox header".into());
+    }
+    let at = |i| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap()) as usize;
+    let (count, mut cur) = (at(4), 8usize);
+    let mut recs = Vec::with_capacity(count.min(raw.len().saturating_sub(8) / 4));
+    for _ in 0..count {
+        if raw.len() - cur < 4 {
+            return Err("truncated binary replication outbox length".into());
+        }
+        let len = at(cur);
+        cur += 4;
+        if len > raw.len() - cur {
+            return Err("truncated binary replication outbox record".into());
+        }
+        recs.push(DurableLogicalRecord::decode_bytes(
+            raw[cur..cur + len].to_vec(),
+        )?);
+        cur += len;
+    }
+    if cur != raw.len() {
+        return Err("trailing bytes in binary replication outbox".into());
+    }
+    Ok(recs)
 }
 
 fn decode_outbox_payload_value(value: Option<&Value>) -> Result<Vec<DurableLogicalRecord>, String> {
     match value {
-        Some(Value::Blob(raw)) => {
-            if raw.len() < 8 || &raw[..4] != OUTBOX_BINARY_MAGIC {
-                return Err("invalid binary replication outbox header".into());
+        Some(Value::Blob(raw)) if raw.len() >= 12 && &raw[..4] == OUTBOX_COMPRESSED_MAGIC => {
+            let raw_len = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+            let expected_crc = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            if !(8..=MAX_OUTBOX_DECOMPRESSED_BYTES).contains(&raw_len) {
+                return Err("compressed binary replication outbox length out of bounds".into());
             }
-            let at = |i| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap()) as usize;
-            let (count, mut cur) = (at(4), 8usize);
-            let mut recs = Vec::with_capacity(count);
-            for _ in 0..count {
-                if cur + 4 > raw.len() {
-                    return Err("truncated binary replication outbox length".into());
-                }
-                let len = at(cur);
-                cur += 4;
-                if cur + len > raw.len() {
-                    return Err("truncated binary replication outbox record".into());
-                }
-                recs.push(DurableLogicalRecord::decode_bytes(
-                    raw[cur..cur + len].to_vec(),
-                )?);
-                cur += len;
+            let decompressed = lz4_flex::block::decompress(&raw[12..], raw_len)
+                .map_err(|e| format!("invalid compressed binary replication outbox: {e}"))?;
+            if decompressed.len() != raw_len {
+                return Err("compressed binary replication outbox size mismatch".into());
             }
-            Ok(recs)
+            if crc32fast::hash(&decompressed) != expected_crc {
+                return Err("compressed binary replication outbox checksum mismatch".into());
+            }
+            decode_outbox_payload_rbo1(&decompressed)
         }
+        Some(Value::Blob(raw)) => decode_outbox_payload_rbo1(raw),
         Some(Value::Text(p)) => crate::serde_json::from_str::<Vec<String>>(p)
             .map_err(|e| e.to_string())?
             .into_iter()
@@ -341,13 +399,12 @@ impl LoggedOutbox {
             records,
         }
     }
-    fn row(&self, xid: u64, cdc_lsn: u64) -> UnifiedEntity {
+    fn row(&self, xid: u64, cdc_lsn: u64) -> (UnifiedEntity, bool) {
+        let payload = encode_outbox_payload_binary(&self.records);
+        let compressed = payload.starts_with(OUTBOX_COMPRESSED_MAGIC);
         let named = [
             ("key".into(), Value::text(OUTBOX_KEY)),
-            (
-                "value".into(),
-                Value::Blob(encode_outbox_payload_binary(&self.records)),
-            ),
+            ("value".into(), Value::Blob(payload)),
             ("cdc_lsn".into(), Value::UnsignedInteger(cdc_lsn)),
             ("last_lsn".into(), Value::UnsignedInteger(self.last_lsn)),
         ]
@@ -365,7 +422,7 @@ impl LoggedOutbox {
             }),
         );
         row.set_xmin(xid);
-        row
+        (row, compressed)
     }
     fn removal(&self) -> StoreWalAction {
         outbox_delete_action(self.id)
@@ -548,12 +605,17 @@ impl RedDBRuntime {
         let retired_deletes = self.take_retired_outboxes(store);
         store.get_or_create_collection(OUTBOX_COLLECTION);
         for outbox in outboxes {
-            let action = StoreWalAction::upsert_entity(
-                OUTBOX_COLLECTION,
-                &outbox.row(xid, cdc_lsn),
-                None,
-                store.format_version(),
-            );
+            let (row, compressed) = outbox.row(xid, cdc_lsn);
+            let action = if compressed {
+                StoreWalAction::upsert_entity_uncompressed(
+                    OUTBOX_COLLECTION,
+                    &row,
+                    None,
+                    store.format_version(),
+                )
+            } else {
+                StoreWalAction::upsert_entity(OUTBOX_COLLECTION, &row, None, store.format_version())
+            };
             if let Err(err) = store.apply_replayed_action(&action, true) {
                 self.inner.outbox_tracker.lock().invalidate();
                 return Err(RedDBError::Internal(err.to_string()));
@@ -1283,6 +1345,74 @@ impl RedDBRuntime {
             recs,
             staged_actions,
             pipeline_strict_insert,
+        )
+    }
+    pub(crate) fn enqueue_autocommit_primary_preencoded_batch_outbox_with_actions(
+        &self,
+        col: &str,
+        ids: &[EntityId],
+        pre_term: u64,
+        preencoded_rcb1: Vec<(Vec<u8>, usize)>,
+        row_action: Option<StoreWalAction>,
+    ) -> RedDBResult<StagedPrimaryOutbox> {
+        let count = ids.len();
+        crate::bail_if!(
+            count == 0 || count != preencoded_rcb1.len(),
+            RedDBError::internal("primary preencoded batch outbox entity count mismatch")
+        );
+        let limit_err = || {
+            RedDBError::internal(format!(
+                "transaction exceeds replication buffer limit ({MAX_PENDING_RECORDS} records, {MAX_PENDING_BYTES} bytes)"
+            ))
+        };
+        crate::bail_if!(count > MAX_PENDING_RECORDS, limit_err());
+        self.invalidate_result_cache_for_table(col);
+        let store = self.inner.db.snapshot().store();
+        let _storage = store.vault_publication_lock.lock();
+        #[cfg(not(target_family = "wasm"))]
+        if self
+            .db()
+            .collection_contract_arc(col)
+            .is_some_and(|c| !c.pg_publications.is_empty())
+        {
+            drop(_storage);
+            let bytes_batch = preencoded_rcb1
+                .into_iter()
+                .map(|(buf, entity_start)| buf[entity_start..].to_vec())
+                .collect();
+            return self.enqueue_autocommit_primary_batch_outbox_with_actions(
+                col,
+                ids,
+                "row",
+                bytes_batch,
+                row_action,
+            );
+        }
+        let _publication = self.inner.logical_publication.lock();
+        let live_term = self.current_replication_term();
+        let (first_lsn, _) = self.alloc_lsn_range(count as u64)?;
+        let (mut recs, mut total) = (Vec::with_capacity(count), 0usize);
+        for (i, (mut bytes, _)) in preencoded_rcb1.into_iter().enumerate() {
+            let lsn = first_lsn + i as u64;
+            if live_term != pre_term {
+                ChangeRecord::patch_binary_term_and_lsn(&mut bytes, live_term, lsn);
+            } else {
+                ChangeRecord::patch_binary_lsn(&mut bytes, lsn);
+            }
+            total = total.saturating_add(bytes.len());
+            crate::bail_if!(total > MAX_PENDING_BYTES, limit_err());
+            recs.push(DurableLogicalRecord {
+                lsn,
+                bytes,
+                catalog_transaction: None,
+            });
+        }
+        self.enqueue_staged_primary_outbox(
+            &store,
+            0,
+            recs,
+            row_action.into_iter().collect(),
+            self.can_pipeline_strict_insert(col),
         )
     }
     pub(crate) fn enqueue_autocommit_primary_batch_outbox_with_actions(
@@ -4063,5 +4193,117 @@ mod receipt_tests {
         assert!(reopened
             .rows("SELECT id FROM orders WHERE id = 105")
             .is_empty());
+    }
+    #[test]
+    fn compressed_outbox_rbo2_roundtrips_rejects_corrupt_and_recovers_primary_bulk() {
+        let recs: Vec<DurableLogicalRecord> = (1..=32u64)
+            .map(|lsn| {
+                let rec = ChangeRecord {
+                    term: 1,
+                    lsn,
+                    timestamp: 1_700_000_000_000,
+                    operation: ChangeOperation::Insert,
+                    collection: "orders".into(),
+                    entity_id: 100 + lsn,
+                    entity_kind: "row".into(),
+                    entity_bytes: Some(
+                        format!("orders-row-payload-repeating-schema-field-{lsn}").into_bytes(),
+                    ),
+                    ..Default::default()
+                };
+                DurableLogicalRecord::from_record(&rec)
+            })
+            .collect();
+        let encoded = encode_outbox_payload_binary(&recs);
+        assert_eq!(&encoded[..4], OUTBOX_COMPRESSED_MAGIC);
+        let decoded = decode_outbox_payload_value(Some(&Value::Blob(encoded.clone()))).unwrap();
+        assert_eq!(decoded.len(), recs.len());
+        for (got, exp) in decoded.iter().zip(&recs) {
+            assert_eq!(got.lsn, exp.lsn);
+            assert_eq!(got.bytes, exp.bytes);
+        }
+        // Corrupt/truncated/oversized RBO2 must fail closed.
+        let mut corrupt = encoded.clone();
+        *corrupt.last_mut().unwrap() ^= 0xff;
+        assert!(decode_outbox_payload_value(Some(&Value::Blob(corrupt))).is_err());
+        assert!(decode_outbox_payload_value(Some(&Value::Blob(encoded[..10].to_vec()))).is_err());
+        let mut huge = OUTBOX_COMPRESSED_MAGIC.to_vec();
+        huge.extend_from_slice(&((MAX_OUTBOX_DECOMPRESSED_BYTES as u32) + 1).to_le_bytes());
+        huge.extend_from_slice(&0u32.to_le_bytes());
+        huge.extend_from_slice(&[0u8; 8]);
+        assert!(decode_outbox_payload_value(Some(&Value::Blob(huge))).is_err());
+        // Single-record outbox stays uncompressed RBO1.
+        let small = encode_outbox_payload_binary(&recs[..1]);
+        assert_eq!(&small[..4], OUTBOX_BINARY_MAGIC);
+        assert_eq!(
+            decode_outbox_payload_value(Some(&Value::Blob(small)))
+                .unwrap()
+                .len(),
+            1
+        );
+        // RBO2 outbox row serialized via upsert_entity_uncompressed must embed literal
+        // RBO2 bytes (skipping double ZSTD compression even above the 2 KiB native
+        // blob threshold) and deserialize identically.
+        let large_recs: Vec<DurableLogicalRecord> = (1..=256u64)
+            .map(|lsn| {
+                let mut payload = Vec::with_capacity(64);
+                let mut state = lsn.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                for _ in 0..8 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    payload.extend_from_slice(&state.to_le_bytes());
+                }
+                let rec = ChangeRecord {
+                    term: 1,
+                    lsn,
+                    timestamp: 1_700_000_000_000,
+                    operation: ChangeOperation::Insert,
+                    collection: "orders".into(),
+                    entity_id: 100 + lsn,
+                    entity_kind: "row".into(),
+                    entity_bytes: Some(payload),
+                    ..Default::default()
+                };
+                DurableLogicalRecord::from_record(&rec)
+            })
+            .collect();
+        let outbox = LoggedOutbox::new(EntityId::new(77), large_recs);
+        let (row, compressed) = outbox.row(0, 42);
+        assert!(compressed);
+        let EntityData::Row(raw_row) = &row.data else {
+            panic!("expected row");
+        };
+        let Some(Value::Blob(raw_blob)) = raw_row.get_field("value") else {
+            panic!("expected blob");
+        };
+        assert!(
+            raw_blob.len() >= 2048,
+            "expected RBO2 payload above native ZSTD threshold, got {}",
+            raw_blob.len()
+        );
+        let action = StoreWalAction::upsert_entity_uncompressed(
+            OUTBOX_COLLECTION,
+            &row,
+            None,
+            reddb_file::STORE_VERSION_CURRENT,
+        );
+        let StoreWalAction::UpsertEntityRecord { record, .. } = action else {
+            panic!("expected UpsertEntityRecord");
+        };
+        assert!(
+            record
+                .windows(OUTBOX_COMPRESSED_MAGIC.len())
+                .any(|w| w == OUTBOX_COMPRESSED_MAGIC),
+            "RBO2 outbox record should not be double-compressed with ZSTD"
+        );
+        let (rt_entity, _) =
+            UnifiedStore::deserialize_entity_record(&record, reddb_file::STORE_VERSION_CURRENT)
+                .unwrap();
+        let EntityData::Row(rt_row) = &rt_entity.data else {
+            panic!("expected row");
+        };
+        let rt_decoded = decode_outbox_payload_value(rt_row.get_field("value")).unwrap();
+        assert_eq!(rt_decoded.len(), 256);
     }
 }

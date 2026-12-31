@@ -34,6 +34,21 @@ pub fn encode_logical_wal_v3(
     timestamp_ms: u64,
     data: &[u8],
 ) -> io::Result<Vec<u8>> {
+    let mut frame = Vec::with_capacity(
+        LOGICAL_WAL_V3_HEADER_LEN as usize + data.len() + LOGICAL_WAL_CRC_LEN as usize,
+    );
+    encode_logical_wal_v3_into(&mut frame, term, ownership_epoch, lsn, timestamp_ms, data)?;
+    Ok(frame)
+}
+
+pub fn encode_logical_wal_v3_into(
+    out: &mut Vec<u8>,
+    term: u64,
+    ownership_epoch: Option<u64>,
+    lsn: u64,
+    timestamp_ms: u64,
+    data: &[u8],
+) -> io::Result<usize> {
     if data.len() > u32::MAX as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -43,17 +58,15 @@ pub fn encode_logical_wal_v3(
             ),
         ));
     }
-    let mut frame = Vec::with_capacity(
-        LOGICAL_WAL_V3_HEADER_LEN as usize + data.len() + LOGICAL_WAL_CRC_LEN as usize,
-    );
-    frame.extend_from_slice(LOGICAL_WAL_SPOOL_MAGIC);
-    frame.push(LOGICAL_WAL_SPOOL_VERSION_CURRENT);
-    frame.extend_from_slice(&term.to_le_bytes());
-    frame.extend_from_slice(&ownership_epoch.unwrap_or(0).to_le_bytes());
-    frame.extend_from_slice(&lsn.to_le_bytes());
-    frame.extend_from_slice(&timestamp_ms.to_le_bytes());
-    frame.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    frame.extend_from_slice(data);
+    let start = out.len();
+    out.extend_from_slice(LOGICAL_WAL_SPOOL_MAGIC);
+    out.push(LOGICAL_WAL_SPOOL_VERSION_CURRENT);
+    out.extend_from_slice(&term.to_le_bytes());
+    out.extend_from_slice(&ownership_epoch.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&lsn.to_le_bytes());
+    out.extend_from_slice(&timestamp_ms.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
     let crc = compute_logical_v3_crc(
         LOGICAL_WAL_SPOOL_VERSION_CURRENT,
         term,
@@ -62,8 +75,8 @@ pub fn encode_logical_wal_v3(
         timestamp_ms,
         data,
     );
-    frame.extend_from_slice(&crc.to_le_bytes());
-    Ok(frame)
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(out.len() - start)
 }
 
 pub fn encode_logical_wal_v2_for_compat(

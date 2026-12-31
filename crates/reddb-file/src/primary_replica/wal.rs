@@ -276,10 +276,8 @@ impl PrimaryReplicaFilePlan {
                                 )));
                             }
                         }
-                        let rec = PrimaryReplicaWalRecord::new(seq, lsn, payload);
-                        let frame = encode_wal_record(&rec, prev_crc)?;
-                        prev_crc = crc32(&frame);
-                        encoded.extend_from_slice(&frame);
+                        prev_crc =
+                            encode_wal_record_into(&mut encoded, seq, lsn, payload, prev_crc)?;
                         seq = seq.saturating_add(1);
                         last_lsn = Some(lsn);
                     }
@@ -330,10 +328,7 @@ impl PrimaryReplicaFilePlan {
                             )));
                         }
                     }
-                    let rec = PrimaryReplicaWalRecord::new(seq, lsn, payload);
-                    let frame = encode_wal_record(&rec, prev_crc)?;
-                    prev_crc = crc32(&frame);
-                    out.extend_from_slice(&frame);
+                    prev_crc = encode_wal_record_into(&mut out, seq, lsn, payload, prev_crc)?;
                     seq = seq.saturating_add(1);
                     last_lsn = Some(lsn);
                     seen.push((lsn, payload));
@@ -881,26 +876,44 @@ fn validate_segment(segment: &PrimaryReplicaWalSegment) -> RdbFileResult<()> {
     Ok(())
 }
 
+fn encode_wal_record_into(
+    out: &mut Vec<u8>,
+    sequence: u64,
+    lsn: u64,
+    payload: &[u8],
+    previous_frame_crc: u32,
+) -> RdbFileResult<u32> {
+    let payload_len = u32::try_from(payload.len()).map_err(|_| {
+        RdbFileError::InvalidOperation("primary-replica wal payload too large".into())
+    })?;
+    let frame_start = out.len();
+    out.reserve(WAL_RECORD_HEADER_BYTES + payload.len());
+    out.extend_from_slice(WAL_RECORD_MAGIC);
+    put_u16(out, PRIMARY_REPLICA_ARTIFACT_VERSION);
+    put_u16(out, 0);
+    put_u64(out, sequence);
+    put_u64(out, lsn);
+    put_u32(out, payload_len);
+    put_u32(out, crc32(payload));
+    put_u32(out, previous_frame_crc);
+    let header_crc = crc32(&out[frame_start..]);
+    put_u32(out, header_crc);
+    out.extend_from_slice(payload);
+    Ok(crc32(&out[frame_start..]))
+}
+
 fn encode_wal_record(
     record: &PrimaryReplicaWalRecord,
     previous_frame_crc: u32,
 ) -> RdbFileResult<Vec<u8>> {
-    let payload_len = u32::try_from(record.payload.len()).map_err(|_| {
-        RdbFileError::InvalidOperation("primary-replica wal payload too large".into())
-    })?;
-    let mut header = Vec::with_capacity(WAL_RECORD_HEADER_BYTES);
-    header.extend_from_slice(WAL_RECORD_MAGIC);
-    put_u16(&mut header, PRIMARY_REPLICA_ARTIFACT_VERSION);
-    put_u16(&mut header, 0);
-    put_u64(&mut header, record.sequence);
-    put_u64(&mut header, record.lsn);
-    put_u32(&mut header, payload_len);
-    put_u32(&mut header, crc32(&record.payload));
-    put_u32(&mut header, previous_frame_crc);
-    let header_crc = crc32(&header);
-    put_u32(&mut header, header_crc);
-    let mut out = header;
-    out.extend_from_slice(&record.payload);
+    let mut out = Vec::with_capacity(WAL_RECORD_HEADER_BYTES + record.payload.len());
+    encode_wal_record_into(
+        &mut out,
+        record.sequence,
+        record.lsn,
+        &record.payload,
+        previous_frame_crc,
+    )?;
     Ok(out)
 }
 

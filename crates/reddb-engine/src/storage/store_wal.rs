@@ -60,6 +60,21 @@ impl StoreWalAction {
             ),
         }
     }
+    pub fn upsert_entity_uncompressed(
+        collection: &str,
+        entity: &UnifiedEntity,
+        metadata: Option<&Metadata>,
+        format_version: u32,
+    ) -> Self {
+        Self::UpsertEntityRecord {
+            collection: Self::canonical_name(collection),
+            record: super::metadata_codec::serialize_entity_record_uncompressed(
+                entity,
+                metadata,
+                format_version,
+            ),
+        }
+    }
     pub fn encode(&self) -> Vec<u8> {
         use super::system_collection_names::canonical_or_self as canonical;
         let frame = match self {

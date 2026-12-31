@@ -6,7 +6,7 @@ use reddb_file::native_store::{
 use reddb_file::{
     embedded::{RdbFileError, RdbFileResult},
     native_store::*,
-    native_value::{write_native_value, NativeReader},
+    native_value::{write_native_value, write_native_value_uncompressed, NativeReader},
 };
 use std::collections::HashMap;
 
@@ -105,6 +105,20 @@ fn names_fit_compact_vocab<'a>(
 
 pub fn write_entity_binary(buf: &mut Vec<u8>, entity: &UnifiedEntity, format_version: u32) {
     write_entity_impl(buf, entity, format_version, None, write_native_value)
+}
+
+pub fn write_entity_binary_uncompressed(
+    buf: &mut Vec<u8>,
+    entity: &UnifiedEntity,
+    format_version: u32,
+) {
+    write_entity_impl(
+        buf,
+        entity,
+        format_version,
+        None,
+        write_native_value_uncompressed,
+    )
 }
 
 pub(super) fn write_entity_paged(
@@ -547,19 +561,48 @@ pub fn table_row_batch_decoder(
     schema: std::sync::Arc<Vec<String>>,
     format_version: u32,
 ) -> impl FnMut(&[u8]) -> RdbFileResult<UnifiedEntity> {
+    let mut dec = table_row_batch_decoder_with_xmin_offset(table, schema, format_version);
+    move |bytes| dec(bytes).map(|(entity, _)| entity)
+}
+
+#[cfg(feature = "full")]
+pub fn table_row_batch_decoder_with_xmin_offset(
+    table: &str,
+    schema: std::sync::Arc<Vec<String>>,
+    format_version: u32,
+) -> impl FnMut(&[u8]) -> RdbFileResult<(UnifiedEntity, Option<usize>)> {
     let mut context = SnapshotRowDecodeContext::default();
     context.reset_collection(table, Some(std::sync::Arc::clone(&schema)));
     move |bytes| {
         let mut position = 0;
         let mut reader = NativeReader::new(bytes, &mut position);
         if schema.len() > 64 {
-            let mut entity = read_entity_from_reader(&mut reader, format_version)?;
+            let (mut entity, xmin_offset) =
+                read_entity_from_reader_inner(&mut reader, format_version, None)?;
             if let EntityData::Row(row) = &mut entity.data {
                 row.compact_with_schema(&schema);
             }
-            return Ok(entity);
+            let usable = xmin_offset.filter(|_| {
+                reader.remaining() == 0
+                    && entity.xmax == 0
+                    && entity.branch_version().is_none()
+                    && entity.commit_hlc().is_none()
+                    && entity.embeddings().is_empty()
+                    && entity.cross_refs().is_empty()
+            });
+            return Ok((entity, usable));
         }
-        read_entity_from_reader_with_context(&mut reader, format_version, &mut context)
+        let (entity, xmin_offset) =
+            read_entity_from_reader_inner(&mut reader, format_version, Some(&mut context))?;
+        let usable = xmin_offset.filter(|_| {
+            reader.remaining() == 0
+                && entity.xmax == 0
+                && entity.branch_version().is_none()
+                && entity.commit_hlc().is_none()
+                && entity.embeddings().is_empty()
+                && entity.cross_refs().is_empty()
+        });
+        Ok((entity, usable))
     }
 }
 
@@ -926,7 +969,7 @@ pub(super) fn read_entity_from_reader(
     reader: &mut NativeReader<'_, '_>,
     format_version: u32,
 ) -> RdbFileResult<UnifiedEntity> {
-    read_entity_from_reader_inner(reader, format_version, None)
+    read_entity_from_reader_inner(reader, format_version, None).map(|(entity, _)| entity)
 }
 
 #[cfg(feature = "full")]
@@ -935,14 +978,15 @@ pub(super) fn read_entity_from_reader_with_context(
     format_version: u32,
     ctx: &mut SnapshotRowDecodeContext,
 ) -> RdbFileResult<UnifiedEntity> {
-    read_entity_from_reader_inner(reader, format_version, Some(ctx))
+    read_entity_from_reader_inner(reader, format_version, Some(ctx)).map(|(entity, _)| entity)
 }
 
 fn read_entity_from_reader_inner(
     reader: &mut NativeReader<'_, '_>,
     format_version: u32,
     mut snapshot_ctx: Option<&mut SnapshotRowDecodeContext>,
-) -> RdbFileResult<UnifiedEntity> {
+) -> RdbFileResult<(UnifiedEntity, Option<usize>)> {
+    let total_len = reader.remaining();
     let id = EntityId::new(reader.variable_u64()?);
     let kind = match reader.byte()? {
         0 => {
@@ -1179,10 +1223,14 @@ fn read_entity_from_reader_inner(
     if format_version >= STORE_VERSION_V8 && reader.remaining() != 0 && reader.byte()? != 0 {
         entity.set_logical_id(EntityId::new(reader.variable_u64()?));
     }
-    if format_version >= STORE_VERSION_V9 && reader.remaining() != 0 {
+    let xmin_offset = if format_version >= STORE_VERSION_V9 && reader.remaining() != 0 {
+        let offset = total_len.saturating_sub(reader.remaining());
         entity.set_xmin(reader.variable_u64()?);
         entity.set_xmax(reader.variable_u64()?);
-    }
+        Some(offset)
+    } else {
+        None
+    };
     if format_version >= STORE_VERSION_V14 && reader.remaining() != 0 {
         read_v14_aux_tail(reader, &mut entity)?;
     }
@@ -1191,7 +1239,7 @@ fn read_entity_from_reader_inner(
         entity.embeddings_mut().extend(embeddings);
         entity.cross_refs_mut().extend(cross_refs);
     }
-    Ok(entity)
+    Ok((entity, xmin_offset))
 }
 
 fn read_v14_aux_tail(

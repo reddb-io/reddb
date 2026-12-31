@@ -24,14 +24,19 @@ use slots::{
 };
 
 fn term_from_payload(payload: &[u8]) -> u64 {
-    ChangeRecord::decode(payload)
-        .map(|record| record.term)
+    ChangeRecord::peek_binary_authority(payload)
+        .map(|(term, _)| term)
+        .or_else(|| ChangeRecord::decode(payload).ok().map(|record| record.term))
         .unwrap_or(crate::replication::DEFAULT_REPLICATION_TERM)
 }
 
 fn authority_from_payload(payload: &[u8]) -> (u64, Option<u64>) {
-    ChangeRecord::decode(payload)
-        .map(|record| (record.term, record.ownership_epoch))
+    ChangeRecord::peek_binary_authority(payload)
+        .or_else(|| {
+            ChangeRecord::decode(payload)
+                .ok()
+                .map(|record| (record.term, record.ownership_epoch))
+        })
         .unwrap_or((crate::replication::DEFAULT_REPLICATION_TERM, None))
 }
 
@@ -545,66 +550,68 @@ impl LogicalWalSpool {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let mut encoded = Vec::with_capacity(records.len());
-        let mut total_bytes = 0usize;
+        let frame_overhead =
+            (reddb_file::LOGICAL_WAL_V3_HEADER_LEN + reddb_file::LOGICAL_WAL_CRC_LEN) as usize;
+        let est_bytes: usize = records
+            .iter()
+            .map(|(_, data)| frame_overhead.saturating_add(data.len()))
+            .sum();
+        let mut encoded = Vec::with_capacity(est_bytes);
+        let mut ranges: Vec<(u64, usize, usize)> = Vec::with_capacity(records.len());
         for &(lsn, data) in records {
             let (term, ownership_epoch) = authority_from_payload(data);
-            let frame =
-                reddb_file::encode_logical_wal_v3(term, ownership_epoch, lsn, timestamp_ms, data)?;
-            total_bytes = total_bytes.saturating_add(frame.len());
-            encoded.push((lsn, frame));
+            let start = encoded.len();
+            let frame_len = reddb_file::encode_logical_wal_v3_into(
+                &mut encoded,
+                term,
+                ownership_epoch,
+                lsn,
+                timestamp_ms,
+                data,
+            )?;
+            ranges.push((lsn, start, frame_len));
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut pending: Vec<(u64, usize)> = Vec::with_capacity(encoded.len());
-        let mut joined = Vec::with_capacity(total_bytes);
-        let mut single_frame: Option<(u64, Vec<u8>)> = None;
-        for (lsn, frame) in encoded {
+        let mut pending: Vec<(u64, usize)> = Vec::with_capacity(ranges.len());
+        let mut contiguous_start: Option<usize> = None;
+        let mut contiguous_end = 0usize;
+        let mut contiguous = true;
+        for &(lsn, start, frame_len) in &ranges {
             if lsn <= state.current_lsn {
                 continue;
             }
-            if pending.is_empty() && single_frame.is_none() {
-                single_frame = Some((lsn, frame));
+            if contiguous_start.is_some() {
+                if start != contiguous_end {
+                    contiguous = false;
+                }
             } else {
-                if let Some((first_lsn, first_frame)) = single_frame.take() {
-                    pending.push((first_lsn, first_frame.len()));
-                    joined.extend_from_slice(&first_frame);
-                }
-                pending.push((lsn, frame.len()));
-                joined.extend_from_slice(&frame);
+                contiguous_start = Some(start);
             }
-        }
-        if let Some((lsn, frame)) = single_frame {
-            let write_result = {
-                let file = Self::ensure_writer(&self.path, &mut state)?;
-                if sync {
-                    file.write_all(&frame).and_then(|()| file.sync_data())
-                } else {
-                    file.write_all(&frame)
-                }
-            };
-            if let Err(err) = write_result {
-                state.writer = None;
-                state.cut_before_append = true;
-                return Err(err);
-            }
-            state.dirty = !sync;
-            state.current_lsn = state.current_lsn.max(lsn);
-            let record_start = state.write_offset;
-            let ordinal = state.record_count;
-            state.note_record(ordinal, lsn, record_start);
-            state.write_offset = record_start + frame.len() as u64;
-            state.record_count = ordinal + 1;
-            return Ok(());
+            contiguous_end = start + frame_len;
+            pending.push((lsn, frame_len));
         }
         if pending.is_empty() {
             return Ok(());
         }
+        let mut filtered = Vec::new();
+        let to_write: &[u8] = if contiguous {
+            let start = contiguous_start.expect("non-empty pending sets start");
+            &encoded[start..contiguous_end]
+        } else {
+            filtered.reserve(pending.iter().map(|(_, len)| *len).sum());
+            for &(lsn, start, frame_len) in &ranges {
+                if lsn > state.current_lsn {
+                    filtered.extend_from_slice(&encoded[start..start + frame_len]);
+                }
+            }
+            &filtered
+        };
         let write_result = {
             let file = Self::ensure_writer(&self.path, &mut state)?;
             if sync {
-                file.write_all(&joined).and_then(|()| file.sync_data())
+                file.write_all(to_write).and_then(|()| file.sync_data())
             } else {
-                file.write_all(&joined)
+                file.write_all(to_write)
             }
         };
         if let Err(err) = write_result {
