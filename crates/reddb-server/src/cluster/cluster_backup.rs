@@ -1810,11 +1810,11 @@ mod tests {
         let mut out = BTreeMap::new();
         for entity in page.items {
             if let EntityData::Row(row) = entity.data {
-                let id = match row.columns.first() {
+                let id = match row.get_field("id").or_else(|| row.columns.first()) {
                     Some(Value::Integer(v)) => *v,
                     other => panic!("expected integer id column, got {other:?}"),
                 };
-                let balance = match row.columns.get(1) {
+                let balance = match row.get_field("balance").or_else(|| row.columns.get(1)) {
                     Some(Value::Integer(v)) => *v,
                     other => panic!("expected integer balance column, got {other:?}"),
                 };
