@@ -1,0 +1,23 @@
+[package]
+name = "reddb-cluster-sim"
+version = "1.65.0"
+edition.workspace = true
+authors.workspace = true
+description = "Single-threaded deterministic simulation testing (DST) engine for RedDB distributed primitives."
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "reddb_cluster_sim"
+path = "src/lib.rs"
+
+[dependencies]
+reddb-engine = { workspace = true }
+reddb-rql = { workspace = true }
+reddb-server = { workspace = true }
+reddb-wire = { workspace = true }
+
+[lints]
+workspace = true
