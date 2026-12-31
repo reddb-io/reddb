@@ -85,12 +85,12 @@ def idle_resources(server, seconds):
 
 def request(port, path, body=None, token=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    headers = {"Content-Type": "application/json"}
+    headers = {} if body is None else {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
     try:
         if body is None:
-            connection.request("GET", path)
+            connection.request("GET", path, headers=headers)
         else:
             connection.request("POST", path, json.dumps(body), headers)
         response = connection.getresponse()
@@ -151,9 +151,35 @@ def query_sample(port, token, count):
     }
 
 
-def measure(args, folder, password, reopen):
+def topology_sample(port, token):
+    sample = {}
+    for phase in ("first", "repeat"):
+        start = time.perf_counter()
+        graph = request(port, "/v1/topology/graph", token=token)
+        elapsed = time.perf_counter() - start
+        nodes = graph.get("nodes") if isinstance(graph, dict) else None
+        metadata = graph.get("metadata") if isinstance(graph, dict) else None
+        if (not isinstance(nodes, list) or len(nodes) != 1 or not isinstance(nodes[0], dict)
+                or not isinstance(metadata, dict)):
+            raise RuntimeError(f"invalid {phase} topology graph")
+        node = nodes[0]
+        version = metadata.get("graph_version")
+        status = metadata.get("cache_status")
+        if (node.get("kind") != "primary" or node.get("healthy") is not True
+                or not isinstance(node.get("id"), str) or not node["id"].strip()
+                or type(metadata.get("node_count")) is not int or metadata["node_count"] != len(nodes)
+                or type(version) is not int or version < 1 or status not in ("cold", "hit")):
+            raise RuntimeError(f"unexpected {phase} topology node or metadata")
+        sample[f"topology_{phase}_ms"] = round(elapsed * 1000, 3)
+        sample[f"topology_{phase}_node_count"] = len(nodes)
+        sample[f"topology_{phase}_graph_version"] = version
+        sample[f"topology_{phase}_cache_status"] = status
+    return sample
+
+
+def measure(args, binary, folder, password, reopen):
     command = [
-        args.binary, "server", "--http-bind", "127.0.0.1:0", "--log-format", "json",
+        binary, "server", "--http-bind", "127.0.0.1:0", "--log-format", "json",
         "--no-log-file", "--path", folder / "data.rdb", "--require-auth", "--vault",
         "--bootstrap-preset", "production",
     ]
@@ -183,22 +209,29 @@ def measure(args, folder, password, reopen):
             request(port, "/health/ready")
             ready = time.perf_counter()
             login = request(port, "/auth/login", {"username": "benchmark", "password": password})
-            if not login.get("token"):
+            token = login.get("token")
+            if not token:
                 raise RuntimeError("login did not return a session token")
             if args.reopen and not reopen:
-                if not request(port, "/admin/shutdown", {}, login["token"]).get("ok"):
+                if not request(port, "/admin/shutdown", {}, token).get("ok"):
                     raise RuntimeError("failed to shut down the disposable database")
                 return
-            authenticated_query(port, login["token"])
+            logged_in = time.perf_counter()
+            authenticated_query(port, token)
             completed = time.perf_counter()
-            return {
+            sample = {
                 "scenario": "reopen" if reopen else "fresh",
                 "startup_policy": args.startup_policy or "default",
                 "ready_ms": round((ready - started) * 1000, 3),
+                "login_ms": round((logged_in - ready) * 1000, 3),
+                "first_query_ms": round((completed - logged_in) * 1000, 3),
                 "authenticated_select_ms": round((completed - started) * 1000, 3),
                 **idle_resources(server, args.idle_seconds),
-                **query_sample(port, login["token"], args.queries),
+                **query_sample(port, token, args.queries),
             }
+            if args.topology_graph:
+                sample.update(topology_sample(port, token))
+            return sample
         finally:
             server.terminate()
             try:
@@ -209,7 +242,18 @@ def measure(args, folder, password, reopen):
                 raise
 
 
-def main():
+def run_once(args, binary):
+    with tempfile.TemporaryDirectory(prefix="reddb-startup-") as directory:
+        folder = Path(directory).resolve()
+        password = secrets.token_urlsafe(32)
+        (folder / "password").write_text(password)
+        (folder / "password").chmod(0o600)
+        if args.reopen:
+            measure(args, binary, folder, password, False)
+        return measure(args, binary, folder, password, args.reopen)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Measure a disposable standalone HTTP server on Linux or Windows (psutil). "
                     "Each JSON line reports "
@@ -217,7 +261,13 @@ def main():
                     "SELECT, process RSS high-water mark, and idle resource usage."
     )
     parser.add_argument("--binary", required=True, type=Path)
-    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--label", type=str.strip, help="name for the first binary in JSON output")
+    parser.add_argument("--compare-binary", type=Path,
+                        help="alternate AB/BA pairs with this second binary (requires both labels)")
+    parser.add_argument("--compare-label", type=str.strip, help="name for the second binary")
+    parser.add_argument("--runs", type=int, default=3, help="measured runs per binary (default 3)")
+    parser.add_argument("--warmup", type=int,
+                        help="discard N runs per binary (default 1 for pairs, 0 otherwise)")
     parser.add_argument("--idle-seconds", type=float, default=1)
     parser.add_argument("--queries", type=int, default=0,
                         help="after idle sampling, time N sequential authenticated queries "
@@ -226,26 +276,41 @@ def main():
                         help="omit to benchmark the binary's default, including older builds")
     parser.add_argument("--reopen", action="store_true",
                         help="bootstrap and stop a disposable database before each timed launch")
-    args = parser.parse_args()
+    parser.add_argument("--topology-graph", action="store_true",
+                        help="time two authenticated topology graph reads after idle and queries")
+    args = parser.parse_args(argv)
     if args.runs < 1 or not math.isfinite(args.idle_seconds) or args.idle_seconds <= 0:
         parser.error("--runs and --idle-seconds must be positive")
     if args.queries < 0:
         parser.error("--queries must be nonnegative")
+    if args.warmup is None:
+        args.warmup = 1 if args.compare_binary else 0
+    if args.warmup < 0:
+        parser.error("--warmup must be nonnegative")
+    if args.compare_binary:
+        if not args.label or not args.compare_label or args.label == args.compare_label:
+            parser.error("--compare-binary requires distinct, nonempty --label and --compare-label")
+    elif args.compare_label is not None or args.label == "":
+        parser.error("use a nonempty --label and provide --compare-label only with --compare-binary")
     if os.name == "nt" and psutil is None:
         parser.error("on Windows install psutil in the Python environment running this script")
     if os.name != "nt" and not Path("/proc/self/stat").is_file():
         parser.error("requires Linux procfs or Windows with psutil")
-    args.binary = args.binary.resolve(strict=True)
-    for run in range(1, args.runs + 1):
-        with tempfile.TemporaryDirectory(prefix="reddb-startup-") as directory:
-            folder = Path(directory).resolve()
-            password = secrets.token_urlsafe(32)
-            (folder / "password").write_text(password)
-            (folder / "password").chmod(0o600)
-            if args.reopen:
-                measure(args, folder, password, False)
-            sample = measure(args, folder, password, args.reopen)
-            print(json.dumps({"run": run, **sample}), flush=True)
+    binaries = [(args.label, args.binary.resolve(strict=True))]
+    if args.compare_binary:
+        binaries.append((args.compare_label, args.compare_binary.resolve(strict=True)))
+    for run in range(1 - args.warmup, args.runs + 1):
+        order = binaries if run % 2 else binaries[::-1]
+        for position, (label, binary) in enumerate(order, 1):
+            sample = run_once(args, binary)
+            if run <= 0:
+                continue
+            row = {"run": run}
+            if label:
+                row["label"] = label
+            if args.compare_binary:
+                row["position"] = position
+            print(json.dumps({**row, **sample}), flush=True)
 
 
 if __name__ == "__main__":

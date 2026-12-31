@@ -348,11 +348,33 @@ precedence over the global policy. Restart to apply changes.
 }
 ```
 
-Here `analytics` controls the periodic materialized view scheduler. To measure
-startup through the first authenticated query on a disposable database, run
-`python scripts/bench/server-startup.py --binary target/release/red` on Linux
-or Windows (with `psutil`). Add `--reopen` to measure a restart or `--queries 500`
-to sample throughput and p99 for sequential HTTP requests after the idle period.
+Here `analytics` controls the periodic materialized view scheduler.
+
+### Measure server startup
+
+Run `python scripts/bench/server-startup.py --binary target/release/red` on
+Linux or Windows (with `psutil`) for three launches on disposable databases.
+To compare two release builds on the same host, give each a distinct label.
+
+```sh
+python scripts/bench/server-startup.py \
+  --binary ./baseline/target/release/red --label baseline \
+  --compare-binary ./candidate/target/release/red --compare-label candidate \
+  --warmup 1 --runs 6 --queries 500 --topology-graph
+```
+
+The benchmark discards one warmup per binary by default in paired mode and
+none in single mode. Measured pairs alternate AB, BA. Each JSON line identifies
+the pair by `run` and the binary by `label`, with `position` giving its launch
+order in the pair. Every sample uses a separate database. Add `--reopen` to
+bootstrap and stop each database before timing its restart.
+
+`ready_ms` and `authenticated_select_ms` measure elapsed time from launch.
+`login_ms` and `first_query_ms` isolate login and the first authenticated
+`SELECT`. After idle sampling, `--queries 500` measures sequential HTTP
+throughput and p99. Finally, `--topology-graph` times two authenticated
+`GET /v1/topology/graph` calls and reports the node count, graph version and
+observed cache status for each. Both calls can return `cold`.
 
 ## Build with RedDB
 
