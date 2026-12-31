@@ -3940,11 +3940,12 @@ mod tests {
     #[test]
     #[cfg(not(target_family = "wasm"))]
     fn document_scans_use_spare_workers_and_match_saturated_serial_scans() {
+        use crate::transport::execution_admission::ExecutionPermit;
         let f = DocFixture::resident_forced("scan_budget_docs");
         let _workers = WorkersOv::force(4);
         let gate = f.rt.execution_admission();
         gate.set_analytics_max_concurrency(2).unwrap();
-        let parent = gate.try_acquire_classified(false).unwrap();
+        let mut parent = gate.try_acquire_classified(false).unwrap();
         let query = "SELECT n FROM scan_budget_docs WHERE n >= 257 ORDER BY n";
         for segment in 0..3 {
             for i in 1..=1024 {
@@ -3952,12 +3953,15 @@ mod tests {
                 f.put(id, &[("n", vi(id as i64))]);
             }
             let busy = gate.try_acquire_classified(false).unwrap();
-            let expected = f.query(query);
+            let expected = ExecutionPermit::with_scan_caller(Some(&mut parent), || f.query(query));
             assert_eq!(last_metrics().unwrap().workers_used, 1);
             assert_eq!(expected.len(), (segment as usize + 1) * 1024 - 256);
             drop(busy);
             let before = gate.metrics_snapshot();
-            let actual = f.query(query);
+            let direct = f.query(query);
+            assert_eq!(last_metrics().unwrap().workers_used, 1);
+            assert_records_eq(&direct, &expected);
+            let actual = ExecutionPermit::with_scan_caller(Some(&mut parent), || f.query(query));
             let workers = last_metrics().unwrap().workers_used;
             if segment == 0 {
                 assert_eq!(workers, 2);

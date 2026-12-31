@@ -969,10 +969,10 @@ impl RedDBServer {
         }
         let mut prefix_hash_emit = PrefixHasher::new();
         if st.is_ok() {
-            let exec = self
-                .runtime
-                .execute_query_under_commit_policy(&query)
-                .and_then(|res| self.runtime.refuse_open_transaction().map(|()| res));
+            let exec = ExecutionPermit::with_scan_caller(execution_permit.as_mut(), || {
+                self.runtime.execute_query_under_commit_policy(&query)
+            })
+            .and_then(|res| self.runtime.refuse_open_transaction().map(|()| res));
             drop(execution_permit.take());
             match exec {
                 Ok(result) => {
@@ -1343,18 +1343,19 @@ impl RedDBServer {
             return write_response(resp, writer);
         }
         let result = or_write!(
-            self.runtime
-                .execute(ExecuteQueryInput { query })
-                .map_err(|err| match &err {
-                    RedDBError::Validation {
-                        message,
-                        validation,
-                    } => validation_error_response(message, validation),
-                    _ => {
-                        let (status, msg) = map_runtime_error(&err);
-                        json_error(status, msg)
-                    }
-                }),
+            ExecutionPermit::with_scan_caller(execution_permit.as_mut(), || {
+                self.runtime.execute(ExecuteQueryInput { query })
+            })
+            .map_err(|err| match &err {
+                RedDBError::Validation {
+                    message,
+                    validation,
+                } => validation_error_response(message, validation),
+                _ => {
+                    let (status, msg) = map_runtime_error(&err);
+                    json_error(status, msg)
+                }
+            }),
             writer
         );
         drop(execution_permit.take());

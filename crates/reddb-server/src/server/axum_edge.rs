@@ -538,7 +538,7 @@ impl RedDBServer {
         } else {
             (None, None)
         };
-        let execute = move |execution_permit: Option<ExecutionPermit>| {
+        let execute = move |mut execution_permit: Option<ExecutionPermit>| {
             let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
             if let Some(permit) = &execution_permit {
                 server
@@ -557,11 +557,10 @@ impl RedDBServer {
             let _principal_permit = principal_permit;
             let _txn_permit = txn_permit;
             let _pre_auth_permit = pre_auth_permit;
-            let _execution_permit = execution_permit;
             if !is_health_request || !server.test_slow_inject_is_blocking_gate() {
                 server.apply_test_slow_inject();
             }
-            match progress {
+            ExecutionPermit::with_scan_caller(execution_permit.as_mut(), || match progress {
                 Some(sender) => {
                     let (response, streamed) =
                         crate::runtime::ask_progress::with_events(sender, || {
@@ -585,7 +584,7 @@ impl RedDBServer {
                     response
                 }
                 None => server.route(request),
-            }
+            })
         };
         let (reply, join) = oneshot::channel();
         if let Some(pool) = pool {

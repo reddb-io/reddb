@@ -1153,10 +1153,13 @@ impl<'a> PgState<'a> {
                     });
                     read
                 } {
-                    let result = match self.ctx.run_plan(&mut portal.plan, &portal.params, true) {
-                        Ok(r) => r,
-                        Err((code, m)) => return fail(stream, code, &m).await,
-                    };
+                    let result =
+                        match ExecutionPermit::with_scan_caller(stream.permit.as_mut(), || {
+                            self.ctx.run_plan(&mut portal.plan, &portal.params, true)
+                        }) {
+                            Ok(r) => r,
+                            Err((code, m)) => return fail(stream, code, &m).await,
+                        };
                     emit_row_description_for_result(stream, self.ctx.cat(), &result).await?;
                     portal.row_description_sent = true;
                     if locking_select(&portal.plan.sql).is_none() {
@@ -1174,7 +1177,7 @@ impl<'a> PgState<'a> {
     }
     async fn handle_execute<S: AsyncWrite + Unpin>(
         &mut self,
-        stream: &mut S,
+        stream: &mut ExecutionResponseWriter<S>,
         msg: ExecuteMessage,
     ) -> Result<bool, PgWireError> {
         let Some(portal) = self.portals.get_mut(&msg.portal) else {
@@ -1210,7 +1213,9 @@ impl<'a> PgState<'a> {
                 if self.ctx.reg.ddl_epoch(prepared_id).is_none() {
                     return fail(stream, "26000", "prepared statement does not exist").await;
                 }
-                let ran = self.ctx.run_plan(&mut portal.plan, &portal.params, false);
+                let ran = ExecutionPermit::with_scan_caller(stream.permit.as_mut(), || {
+                    self.ctx.run_plan(&mut portal.plan, &portal.params, false)
+                });
                 let after = portal.plan.prepared_id;
                 let failed = match ran {
                     Ok(r) => {
@@ -1458,10 +1463,12 @@ impl<'a> PgState<'a> {
         });
         let query_result = match catalog_res {
             Ok(Some(result)) => own_catalog_result(rt, sql, result),
-            Ok(None) => run_pg_blocking(auth, || {
-                crate::runtime::query_request::check_session_read_only_sql(sql, None)?;
-                rt.execute_client_query_under_commit_policy(sql)
-                    .and_then(|r| rt.own_query_result(r))
+            Ok(None) => ExecutionPermit::with_scan_caller(stream.permit.as_mut(), || {
+                run_pg_blocking(auth, || {
+                    crate::runtime::query_request::check_session_read_only_sql(sql, None)?;
+                    rt.execute_client_query_under_commit_policy(sql)
+                        .and_then(|r| rt.own_query_result(r))
+                })
             }),
             Err(err) => Err(err),
         };
@@ -1581,7 +1588,9 @@ impl<'a> PgState<'a> {
                     let id = s.plan.prepared_id.ok_or_else(|| {
                         ("0A000", "EXECUTE requires a native SQL statement".into())
                     })?;
-                    let res = self.ctx.run_plan(&mut s.plan, &params, false);
+                    let res = ExecutionPermit::with_scan_caller(stream.permit.as_mut(), || {
+                        self.ctx.run_plan(&mut s.plan, &params, false)
+                    });
                     let after = s.plan.prepared_id;
                     self.release_if_changed(Some(id), after);
                     res.map(Some)
@@ -5389,6 +5398,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let mut server_io = ExecutionResponseWriter::new(server_io, None);
         for _ in 0..2 {
             st.handle_execute(
                 &mut server_io,
