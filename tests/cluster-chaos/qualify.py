@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unified ADR 0089 qualification runner for RedDB cluster chaos scenarios."""
 import argparse
+import importlib
 import json
 from pathlib import Path
 import sys
@@ -13,6 +14,47 @@ from harness.runner import (
     run_scenarios,
     select_scenarios,
 )
+REGISTERED_CHAOS_MODULES = (
+    "scenarios.step02_process_pause_fencing",
+    "scenarios.step03_linearizability_partition",
+)
+
+
+def load_scenarios(scenarios_dir=None):
+    """Discover qualification scenarios and ensure built-in chaos suites are registered."""
+    discovered = list(discover_scenarios(scenarios_dir))
+    if scenarios_dir is None:
+        seen = {item.name for item in discovered}
+        for module_name in REGISTERED_CHAOS_MODULES:
+            module = importlib.import_module(module_name)
+            for item in getattr(module, "SCENARIOS", ()):
+                if item.name not in seen:
+                    discovered.append(item)
+                    seen.add(item.name)
+    return discovered
+
+
+def _annotate_skipped_results(summary, output):
+    changed = False
+    for entry in summary.get("scenarios", ()):
+        evidence_path = entry.get("evidence")
+        if not evidence_path:
+            continue
+        path = Path(evidence_path)
+        if not path.is_file():
+            continue
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        metrics = payload.get("metrics") or {}
+        if metrics.get("skipped"):
+            entry["skipped"] = True
+            entry["skip_reason"] = metrics.get("skip_reason")
+            changed = True
+            print(f"skipped {entry['scenario']}: {entry['skip_reason']}", flush=True)
+    if changed:
+        summary_path = Path(output).resolve() / "summary.json"
+        if summary_path.is_file():
+            summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
 def build_parser():
     parser = argparse.ArgumentParser(
         description="Run or list ADR 0089 RedDB cluster qualification scenarios."
@@ -34,14 +76,17 @@ def build_parser():
     parser.add_argument(
         "--suite",
         action="append",
-        help="Qualification suite to run (e.g. step01). Repeatable or comma-separated.",
+        help="Qualification suite to run (e.g. step01, step02, step03). Repeatable or comma-separated.",
     )
     parser.add_argument(
         "--scenario",
         "--case",
         dest="scenarios",
         action="append",
-        help="Specific scenario name or case (e.g. step01.old or old). Repeatable.",
+        help=(
+            "Specific scenario name or case (e.g. step01.old, step02.pause_owner, "
+            "step03.linearizability_partition). Repeatable."
+        ),
     )
     parser.add_argument(
         "--ci",
@@ -97,7 +142,7 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    all_scenarios = discover_scenarios(args.scenarios_dir)
+    all_scenarios = load_scenarios(args.scenarios_dir)
     selected = select_scenarios(
         all_scenarios,
         suites=args.suite,
@@ -128,6 +173,7 @@ def main(argv=None):
         use_lock=not args.no_lock,
         lock_timeout=args.lock_timeout,
     )
+    summary = _annotate_skipped_results(summary, output)
     if args.json:
         print(json.dumps(summary, indent=2))
     return 0
