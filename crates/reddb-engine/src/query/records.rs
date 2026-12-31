@@ -262,8 +262,8 @@ fn whole_row_record(
     use std::borrow::Cow;
     let envelope = RowEnvelope {
         logical_id: entity.logical_id().raw(),
-        collection: Value::text(entity.kind.collection()),
-        kind: Value::text(public_row_kind(&row)),
+        collection: Value::text_str(entity.kind.collection()),
+        kind: Value::text_str(public_row_kind(&row)),
         tenant: runtime_row_tenant_value(&row),
         created_at: entity.created_at,
         updated_at: entity.updated_at,
@@ -337,8 +337,8 @@ pub fn projected_table_row(
     let created_at = entity.created_at;
     let updated_at = entity.updated_at;
     let first_alias = values.len() + 6;
-    let col_val = Value::text(entity.kind.collection());
-    let kind_val = Value::text(public_row_kind(row));
+    let col_val = Value::text_str(entity.kind.collection());
+    let kind_val = Value::text_str(public_row_kind(row));
     let tenant_val = runtime_row_tenant_value(row);
     values.push(Value::UnsignedInteger(entity.logical_id().raw()));
     values.push(col_val.clone());
@@ -391,14 +391,14 @@ fn apply_public_row_envelope_parts(
 
 fn set_public_row_envelope(record: &mut UnifiedRecord, entity: &UnifiedEntity, row: &RowData) {
     let collection = match &entity.kind {
-        EntityKind::TableRow { table, .. } => Value::text(table.clone()),
-        kind => Value::text(kind.collection()),
+        EntityKind::TableRow { table, .. } => Value::text_str(table),
+        kind => Value::text_str(kind.collection()),
     };
     apply_public_row_envelope_parts(
         record,
         entity.logical_id().raw(),
         collection,
-        Value::text(public_row_kind(row)),
+        Value::text_str(public_row_kind(row)),
         runtime_row_tenant_value(row),
         entity.created_at,
         entity.updated_at,
