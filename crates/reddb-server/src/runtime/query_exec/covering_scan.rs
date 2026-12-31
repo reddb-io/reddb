@@ -77,12 +77,7 @@ pub(super) fn try_read(
         .iter()
         .map(|clause| clause.column.to_string())
         .collect();
-    if !all_required_columns_lossless(
-        &contract,
-        &projected_columns,
-        &filter_columns,
-        &order_columns,
-    ) {
+    if !all_required_columns_lossless(&contract, &projected_columns, &[], &order_columns) {
         return Ok(None);
     }
     let offset = match query.offset {
@@ -115,9 +110,11 @@ pub(super) fn try_read(
         offset,
         limit,
     };
-    let Some(mut output) =
-        indexes.try_covering_btree_scan(db, &request, |index_schema, values| {
-            let Some(ref active_filter) = filter else {
+    let Some(mut output) = indexes.try_covering_btree_scan(
+        db,
+        &request,
+        |index_schema, values, residual_filter| {
+            let Some(active_filter) = residual_filter else {
                 return Ok(true);
             };
             let scratch = UnifiedRecord::with_schema(Arc::clone(index_schema), values.to_vec());
@@ -128,7 +125,8 @@ pub(super) fn try_read(
                 Some(table_name),
                 Some(table_alias),
             )
-        })?
+        },
+    )?
     else {
         return Ok(None);
     };
@@ -1034,5 +1032,181 @@ mod tests {
             let expected = query_full_scan_reference(&runtime, sql, &["id", "score"]);
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn partial_covering_index_serves_implied_query_with_zero_heap_fetches_and_guards_non_implied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("partial_threads_covering.rdb");
+        let runtime = open_persistent(path.clone());
+        run(
+            &runtime,
+            "CREATE TABLE threads (
+                id INTEGER,
+                deleted_at INTEGER,
+                archived_at INTEGER,
+                updated_at INTEGER,
+                title TEXT,
+                payload_json TEXT
+            )",
+        );
+        // Predicate columns (deleted_at, archived_at) are NOT stored in the index key!
+        run(
+            &runtime,
+            "CREATE INDEX idx_active_threads ON threads (updated_at, id, title)
+             WHERE deleted_at IS NULL AND archived_at IS NULL",
+        );
+        let payload = format!(r#"{{"blob":"{}"}}"#, "x".repeat(4 * 1024));
+        for id in 1..=200_i64 {
+            let deleted_at = if id % 4 == 0 {
+                Value::Integer(1_700_000_000 + id)
+            } else {
+                Value::Null
+            };
+            let archived_at = if id % 5 == 0 {
+                Value::Integer(1_700_010_000 + id)
+            } else {
+                Value::Null
+            };
+            let updated_at = 1_700_000_000 + (id * 7919) % 10_000;
+            let title = format!("thread-{id:04}");
+            runtime.exec_params(
+                "INSERT INTO threads (id, deleted_at, archived_at, updated_at, title, payload_json)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    Value::Integer(id),
+                    deleted_at,
+                    archived_at,
+                    Value::Integer(updated_at),
+                    Value::text(title),
+                    Value::text(payload.clone()),
+                ],
+            );
+        }
+        runtime.flush().expect("flush before reopen");
+        drop(runtime);
+
+        let reopened = open_persistent(path.clone());
+        install_zero_heap_guard(&reopened, "threads");
+
+        // Implied queries MUST use the partial covering index with ZERO heap fetches!
+        let implied_cases: &[(&str, &[&str])] = &[
+            (
+                "SELECT id, title FROM threads WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 50",
+                &["id", "title"],
+            ),
+            (
+                "SELECT id, title FROM threads WHERE archived_at IS NULL AND deleted_at IS NULL AND updated_at >= 1700003000 ORDER BY updated_at DESC LIMIT 25",
+                &["id", "title"],
+            ),
+            (
+                "SELECT id, title FROM threads WHERE deleted_at IS NULL AND archived_at IS NULL AND updated_at >= 1700001000 AND updated_at <= 1700006000",
+                &["id", "title"],
+            ),
+        ];
+        for &(sql, cols) in implied_cases {
+            HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
+            HEAP_POINT_FETCHES.with(|c| c.set(0));
+            let reads_before = COVERING_READS.with(Cell::get);
+            let actual = query_tuples(&reopened, sql, cols);
+            assert_eq!(
+                COVERING_READS.with(Cell::get) - reads_before,
+                1,
+                "expected partial covering scan hit for: {sql}"
+            );
+            assert_eq!(
+                HEAP_POINT_FETCHES.with(Cell::get),
+                0,
+                "expected zero heap point fetches for: {sql}"
+            );
+            let mut expected = query_full_scan_reference(&reopened, sql, cols);
+            let mut actual_cmp = actual;
+            if !sql.contains("ORDER BY") {
+                expected.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+                actual_cmp.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            }
+            assert_eq!(actual_cmp, expected, "parity mismatch for: {sql}");
+        }
+
+        // Non-implied queries MUST NOT use the partial index and MUST return ALL matching rows!
+        HEAP_SCANS_FORBIDDEN.with(|f| f.set(false));
+        let non_implied_cases: &[(&str, &[&str])] = &[
+            (
+                "SELECT id, title FROM threads ORDER BY updated_at DESC LIMIT 50",
+                &["id", "title"],
+            ),
+            (
+                "SELECT id, title FROM threads WHERE deleted_at IS NOT NULL ORDER BY updated_at DESC LIMIT 50",
+                &["id", "title"],
+            ),
+            (
+                "SELECT id, title FROM threads WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 50",
+                &["id", "title"],
+            ),
+            (
+                "SELECT id, title FROM threads WHERE archived_at IS NULL ORDER BY updated_at DESC LIMIT 50",
+                &["id", "title"],
+            ),
+        ];
+        for &(sql, cols) in non_implied_cases {
+            let reads_before = COVERING_READS.with(Cell::get);
+            let actual = query_tuples(&reopened, sql, cols);
+            assert_eq!(
+                COVERING_READS.with(Cell::get) - reads_before,
+                0,
+                "partial covering index MUST NOT be used for non-implied query: {sql}"
+            );
+            let expected = query_full_scan_reference(&reopened, sql, cols);
+            assert_eq!(actual, expected, "dropped rows detected for: {sql}");
+        }
+
+        // Live post-checkpoint DML transitions (T->F and F->T updating ONLY predicate columns!).
+        run(
+            &reopened,
+            "UPDATE threads SET deleted_at = 1799999999 WHERE id = 1",
+        );
+        run(
+            &reopened,
+            "UPDATE threads SET deleted_at = NULL WHERE id = 4",
+        );
+        run(
+            &reopened,
+            "INSERT INTO threads (id, deleted_at, archived_at, updated_at, title, payload_json)
+             VALUES (901, NULL, NULL, 1700099999, 'hot-active', '{}'),
+                    (902, 1700099999, NULL, 1700099998, 'hot-deleted', '{}')",
+        );
+        run(&reopened, "DELETE FROM threads WHERE id = 2");
+
+        let hero_sql = "SELECT id, title FROM threads WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 50";
+        let actual_after_dml = query_tuples(&reopened, hero_sql, &["id", "title"]);
+        let expected_after_dml = query_full_scan_reference(&reopened, hero_sql, &["id", "title"]);
+        assert_eq!(actual_after_dml, expected_after_dml);
+        assert_eq!(
+            actual_after_dml[0],
+            vec![Some(Value::Integer(901)), Some(Value::text("hot-active"))]
+        );
+        assert!(!actual_after_dml
+            .iter()
+            .any(|r| r[0] == Some(Value::Integer(902))));
+        assert!(!actual_after_dml
+            .iter()
+            .any(|r| r[0] == Some(Value::Integer(1))));
+        assert!(!actual_after_dml
+            .iter()
+            .any(|r| r[0] == Some(Value::Integer(2))));
+
+        // Flush + reopen again and confirm zero heap fetches after DML!
+        reopened.flush().expect("flush after dml");
+        drop(reopened);
+        let reopened2 = open_persistent(path);
+        install_zero_heap_guard(&reopened2, "threads");
+        HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
+        HEAP_POINT_FETCHES.with(|c| c.set(0));
+        let reads_before = COVERING_READS.with(Cell::get);
+        let actual_final = query_tuples(&reopened2, hero_sql, &["id", "title"]);
+        assert_eq!(COVERING_READS.with(Cell::get) - reads_before, 1);
+        assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0);
+        let expected_final = query_full_scan_reference(&reopened2, hero_sql, &["id", "title"]);
+        assert_eq!(actual_final, expected_final);
     }
 }

@@ -874,6 +874,8 @@ fn create_index(
                     method: reddb_rql::ast::IndexMethod::Hash,
                     unique: false,
                     if_not_exists: false,
+                    predicate: None,
+                    predicate_sql: None,
                 },
             )
             .map(|_| ())

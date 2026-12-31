@@ -1,7 +1,11 @@
 use super::error::ParseError;
 use super::Parser;
-use crate::ast::{CreateIndexQuery, DropIndexQuery, IndexMethod, QueryExpr, DEFAULT_H3_RESOLUTION};
+use crate::ast::{
+    expr_depth_exceeds, CreateIndexQuery, DropIndexQuery, IndexMethod, QueryExpr,
+    DEFAULT_H3_RESOLUTION,
+};
 use crate::lexer::Token;
+use crate::limits::PARTIAL_INDEX_PREDICATE_MAX_DEPTH;
 
 impl<'a> Parser<'a> {
     pub fn parse_create_index_query(&mut self) -> Result<QueryExpr, ParseError> {
@@ -70,6 +74,22 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
+        let (predicate, predicate_sql) = if self.consume(&Token::Where)? {
+            let start = self.position().offset as usize;
+            let expr = self.parse_expr()?;
+            if expr_depth_exceeds(&expr, PARTIAL_INDEX_PREDICATE_MAX_DEPTH) {
+                return Err(ParseError::depth_limit(
+                    "partial_index_predicate_max_depth",
+                    PARTIAL_INDEX_PREDICATE_MAX_DEPTH,
+                    self.position(),
+                ));
+            }
+            let end = self.position().offset as usize;
+            let sql = self.lexer.source()[start..end].trim().to_string();
+            (Some(Box::new(expr)), Some(sql))
+        } else {
+            (None, None)
+        };
         Ok(QueryExpr::CreateIndex(CreateIndexQuery {
             concurrently,
             name,
@@ -79,6 +99,8 @@ impl<'a> Parser<'a> {
             method,
             unique,
             if_not_exists,
+            predicate,
+            predicate_sql,
         }))
     }
     pub fn parse_drop_index_query(&mut self) -> Result<QueryExpr, ParseError> {
@@ -357,5 +379,51 @@ mod tests {
         assert_eq!(query.method, IndexMethod::Spatial);
         let query = parse_create_index("CREATE INDEX gix ON places (loc) USING spatial");
         assert_eq!(query.method, IndexMethod::Spatial);
+    }
+    #[test]
+    fn parse_create_index_with_where_predicate() {
+        let query = parse_create_index(
+            "CREATE INDEX idx_active ON threads (updated_at, id, title) WHERE deleted_at IS NULL AND archived_at IS NULL",
+        );
+        assert_eq!(query.name, "idx_active");
+        assert_eq!(query.table, "threads");
+        assert_eq!(query.columns, vec!["updated_at", "id", "title"]);
+        assert_eq!(query.method, IndexMethod::BTree);
+        assert!(!query.unique);
+        assert!(query.predicate.is_some());
+        assert_eq!(
+            query.predicate_sql.as_deref(),
+            Some("deleted_at IS NULL AND archived_at IS NULL")
+        );
+
+        let unique_hash = parse_create_index(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_email ON users (email) USING HASH WHERE status = 'active'",
+        );
+        assert!(unique_hash.unique);
+        assert!(unique_hash.if_not_exists);
+        assert_eq!(unique_hash.method, IndexMethod::Hash);
+        assert_eq!(
+            unique_hash.predicate_sql.as_deref(),
+            Some("status = 'active'")
+        );
+
+        let concurrent =
+            parse_create_index("CREATE INDEX CONCURRENTLY idx_conc ON users (age) WHERE age > 18");
+        assert!(concurrent.concurrently);
+        assert_eq!(concurrent.predicate_sql.as_deref(), Some("age > 18"));
+    }
+    #[test]
+    fn parse_create_index_where_predicate_rejects_excessive_depth() {
+        let deep = (0..=PARTIAL_INDEX_PREDICATE_MAX_DEPTH)
+            .map(|i| format!("c = {i}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!("CREATE INDEX idx_deep ON t (c) WHERE {deep}");
+        let mut p = parser(&sql);
+        p.expect(Token::Create).expect("invariant: CREATE prefix");
+        let err = p
+            .parse_create_index_query()
+            .expect_err("deep predicate must exceed depth cap");
+        assert!(err.to_string().contains("depth"), "unexpected error: {err}");
     }
 }

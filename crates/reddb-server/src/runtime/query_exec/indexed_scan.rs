@@ -11,6 +11,37 @@ pub(crate) fn try_sorted_index_lookup(
     idx_store: &IndexStore,
     limit: Option<usize>,
 ) -> CandidateResult {
+    try_sorted_index_lookup_with_context(filter, filter, table, idx_store, limit)
+}
+
+fn find_matching_partial_single_btree(
+    table: &str,
+    column: &str,
+    full_filter: &Filter,
+    idx_store: &IndexStore,
+) -> Option<String> {
+    use super::super::index_store::IndexMethodKind;
+    idx_store
+        .list_indices(table)
+        .into_iter()
+        .filter(|idx| {
+            idx.is_partial()
+                && idx.method == IndexMethodKind::BTree
+                && idx.columns.len() == 1
+                && idx.columns[0] == column
+                && idx.predicate_implied_by(Some(full_filter))
+        })
+        .min_by(|l, r| l.name.cmp(&r.name))
+        .map(|idx| idx.name)
+}
+
+fn try_sorted_index_lookup_with_context(
+    filter: &Filter,
+    full_filter: &Filter,
+    table: &str,
+    idx_store: &IndexStore,
+    limit: Option<usize>,
+) -> CandidateResult {
     match filter {
         Filter::Compare {
             op: CompareOp::Eq, ..
@@ -24,8 +55,9 @@ pub(crate) fn try_sorted_index_lookup(
             ..
         } => {
             const BREAK_EVEN_CAP: usize = 200_000;
-            let result = range_filter_candidates(
+            let result = range_filter_candidates_with_context(
                 filter,
+                full_filter,
                 table,
                 idx_store,
                 limit.unwrap_or(BREAK_EVEN_CAP + 1),
@@ -41,6 +73,19 @@ pub(crate) fn try_sorted_index_lookup(
             values,
         } => {
             if let Some(keys) = in_list_keys(values) {
+                if let Some(partial_name) =
+                    find_matching_partial_single_btree(table, column, full_filter, idx_store)
+                {
+                    if let Some(ids) = idx_store.partial_sorted_in_candidates(
+                        table,
+                        &partial_name,
+                        keys.clone(),
+                        limit.unwrap_or(usize::MAX),
+                        None,
+                    )? {
+                        return Ok(Some(ids));
+                    }
+                }
                 if let Some(ids) = idx_store.sorted_in_candidates(
                     table,
                     column,
@@ -58,9 +103,13 @@ pub(crate) fn try_sorted_index_lookup(
                 return Ok(None);
             };
             let composite_limit = if leaves.len() == 2 { limit } else { None };
-            if let Some(ids) =
-                try_composite_and_lookup_leaves(&leaves, table, idx_store, composite_limit)?
-            {
+            if let Some(ids) = try_composite_and_lookup_leaves(
+                &leaves,
+                full_filter,
+                table,
+                idx_store,
+                composite_limit,
+            )? {
                 return Ok(Some(ids));
             }
             if let Some(ids) =
@@ -68,7 +117,8 @@ pub(crate) fn try_sorted_index_lookup(
             {
                 return Ok(Some(ids));
             }
-            if let Some(ids) = try_sorted_and_leaves(&leaves, table, idx_store, limit)? {
+            if let Some(ids) = try_sorted_and_leaves(&leaves, full_filter, table, idx_store, limit)?
+            {
                 return Ok(Some(ids));
             }
             try_composite_skip_scan_lookup(filter, table, idx_store, limit, false)
@@ -97,6 +147,17 @@ fn range_filter_candidates(
     limit: usize,
     filter_set: Option<&std::collections::HashSet<u64>>,
 ) -> CandidateResult {
+    range_filter_candidates_with_context(filter, filter, table, idx_store, limit, filter_set)
+}
+
+fn range_filter_candidates_with_context(
+    filter: &Filter,
+    full_filter: &Filter,
+    table: &str,
+    idx_store: &IndexStore,
+    limit: usize,
+    filter_set: Option<&std::collections::HashSet<u64>>,
+) -> CandidateResult {
     use super::super::index_store::value_to_sorted_key;
     match filter {
         Filter::Between {
@@ -107,6 +168,20 @@ fn range_filter_candidates(
             if let (Some(low_key), Some(high_key)) =
                 (value_to_sorted_key(low), value_to_sorted_key(high))
             {
+                if let Some(partial_name) =
+                    find_matching_partial_single_btree(table, column, full_filter, idx_store)
+                {
+                    if let Some(ids) = idx_store.partial_sorted_range_candidates(
+                        table,
+                        &partial_name,
+                        (Included(low_key.clone()), Included(high_key.clone())),
+                        limit,
+                        false,
+                        filter_set,
+                    )? {
+                        return Ok(Some(ids));
+                    }
+                }
                 if let Some(ids) = idx_store.sorted_range_candidates(
                     table,
                     column,
@@ -136,6 +211,20 @@ fn range_filter_candidates(
                     CompareOp::Ge => (Included(key), Unbounded),
                     _ => return Ok(None),
                 };
+                if let Some(partial_name) =
+                    find_matching_partial_single_btree(table, column, full_filter, idx_store)
+                {
+                    if let Some(ids) = idx_store.partial_sorted_range_candidates(
+                        table,
+                        &partial_name,
+                        bounds.clone(),
+                        limit,
+                        false,
+                        filter_set,
+                    )? {
+                        return Ok(Some(ids));
+                    }
+                }
                 if let Some(ids) = idx_store
                     .sorted_range_candidates(table, column, bounds, limit, false, filter_set)?
                 {
@@ -153,15 +242,26 @@ fn range_filter_candidates(
 
 fn try_composite_and_lookup_leaves(
     leaves: &[&Filter],
+    full_filter: &Filter,
     table: &str,
     idx_store: &IndexStore,
     limit: Option<usize>,
 ) -> CandidateResult {
-    let Some((columns, prefix, low, high)) =
-        composite_lookup_parts_leaves(leaves, table, idx_store)
+    let Some((partial_name, columns, prefix, low, high)) =
+        composite_lookup_parts_leaves(leaves, full_filter, table, idx_store)
     else {
         return Ok(None);
     };
+    if let Some(name) = partial_name {
+        return idx_store.partial_composite_range_candidates(
+            table,
+            &name,
+            &[prefix],
+            low,
+            high,
+            limit.unwrap_or(usize::MAX),
+        );
+    }
     idx_store.composite_range_candidates(
         table,
         &columns,
@@ -174,9 +274,11 @@ fn try_composite_and_lookup_leaves(
 
 fn composite_lookup_parts_leaves(
     leaves: &[&Filter],
+    full_filter: &Filter,
     table: &str,
     idx_store: &IndexStore,
 ) -> Option<(
+    Option<String>,
     Vec<String>,
     reddb_types::CanonicalKey,
     reddb_types::CanonicalKey,
@@ -269,11 +371,37 @@ fn composite_lookup_parts_leaves(
     if ranges.is_empty() {
         return None;
     }
+    let partial_composites: Vec<(String, Vec<String>)> = idx_store
+        .list_indices(table)
+        .into_iter()
+        .filter(|idx| {
+            idx.is_partial()
+                && idx.method == super::super::index_store::IndexMethodKind::BTree
+                && idx.columns.len() == 2
+                && idx.predicate_implied_by(Some(full_filter))
+        })
+        .map(|idx| (idx.name, idx.columns))
+        .collect();
     for (eq_col, eq_key) in &eqs {
         for (rng_col, rng_low, rng_high) in &ranges {
             let cols = vec![eq_col.clone(), rng_col.clone()];
+            if let Some((name, _)) = partial_composites.iter().find(|(_, c)| *c == cols) {
+                return Some((
+                    Some(name.clone()),
+                    cols,
+                    eq_key.clone(),
+                    rng_low.clone(),
+                    rng_high.clone(),
+                ));
+            }
             if idx_store.sorted.has_composite_index(table, &cols) {
-                return Some((cols, eq_key.clone(), rng_low.clone(), rng_high.clone()));
+                return Some((
+                    None,
+                    cols,
+                    eq_key.clone(),
+                    rng_low.clone(),
+                    rng_high.clone(),
+                ));
             }
         }
     }
@@ -809,6 +937,7 @@ fn try_composite_skip_scan_lookup(
 
 fn resident_hash_leaf_hint(
     leaf: &Filter,
+    full_filter: &Filter,
     table: &str,
     idx_store: &IndexStore,
     indices: &[super::super::index_store::RegisteredIndex],
@@ -821,13 +950,21 @@ fn resident_hash_leaf_hint(
                 idx.columns.len() == 1
                     && idx.columns.first().is_some_and(|c| c == column)
                     && matches!(idx.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
+                    && idx.predicate_implied_by(Some(full_filter))
             })
             .min_by(|left, right| {
-                (!left.unique, !left.is_hash(), left.name.as_str()).cmp(&(
-                    !right.unique,
-                    !right.is_hash(),
-                    right.name.as_str(),
-                ))
+                (
+                    !left.unique,
+                    !left.is_partial(),
+                    !left.is_hash(),
+                    left.name.as_str(),
+                )
+                    .cmp(&(
+                        !right.unique,
+                        !right.is_partial(),
+                        !right.is_hash(),
+                        right.name.as_str(),
+                    ))
             })
     };
     match leaf {
@@ -880,6 +1017,7 @@ fn resident_hash_leaf_hint(
 
 fn try_sorted_and_leaves(
     leaves: &[&Filter],
+    full_filter: &Filter,
     table: &str,
     idx_store: &IndexStore,
     limit: Option<usize>,
@@ -900,7 +1038,7 @@ fn try_sorted_and_leaves(
         let mut collected: Vec<HashCandidates> = Vec::new();
         let mut unindexed = 0usize;
         for leaf in leaves {
-            match try_sorted_index_lookup_leaf(leaf, table, idx_store, None)? {
+            match try_sorted_index_lookup_leaf(leaf, full_filter, table, idx_store, None)? {
                 Some(ids) => {
                     if ids.is_empty() {
                         return Ok(Some(ids));
@@ -948,7 +1086,7 @@ fn try_sorted_and_leaves(
         .iter()
         .enumerate()
         .map(|(pos, leaf)| {
-            let hint = resident_hash_leaf_hint(leaf, table, idx_store, &indices);
+            let hint = resident_hash_leaf_hint(leaf, full_filter, table, idx_store, &indices);
             (pos, *leaf, hint)
         })
         .collect();
@@ -981,7 +1119,7 @@ fn try_sorted_and_leaves(
                 continue;
             }
         }
-        match try_sorted_index_lookup_leaf(leaf, table, idx_store, None)? {
+        match try_sorted_index_lookup_leaf(leaf, full_filter, table, idx_store, None)? {
             Some(ids) => {
                 if ids.is_empty() {
                     return Ok(Some(ids));
@@ -1009,6 +1147,7 @@ fn try_sorted_and_leaves(
 
 fn try_sorted_index_lookup_leaf(
     filter: &Filter,
+    full_filter: &Filter,
     table: &str,
     idx_store: &IndexStore,
     limit: Option<usize>,
@@ -1018,11 +1157,24 @@ fn try_sorted_index_lookup_leaf(
         Filter::Compare {
             op: CompareOp::Eq, ..
         }
-        | Filter::In { .. } => match try_sorted_index_lookup(filter, table, idx_store, limit)? {
-            Some(ids) => Ok(Some(ids)),
-            None => super::helpers::try_resident_hash_eq_lookup(filter, table, idx_store),
-        },
-        other => try_sorted_index_lookup(other, table, idx_store, limit),
+        | Filter::In { .. } => {
+            match try_sorted_index_lookup_with_context(
+                filter,
+                full_filter,
+                table,
+                idx_store,
+                limit,
+            )? {
+                Some(ids) => Ok(Some(ids)),
+                None => super::helpers::try_resident_hash_eq_lookup_with_context(
+                    filter,
+                    full_filter,
+                    table,
+                    idx_store,
+                ),
+            }
+        }
+        other => try_sorted_index_lookup_with_context(other, full_filter, table, idx_store, limit),
     }
 }
 
@@ -2055,6 +2207,7 @@ mod tests {
             columns: vec!["aggregate_kind".to_string()],
             method: IndexMethodKind::Hash,
             unique: false,
+            predicate: None,
         });
         idx_store
             .create_index(
@@ -2072,6 +2225,7 @@ mod tests {
             columns: vec!["stream_id".to_string()],
             method: IndexMethodKind::Hash,
             unique: false,
+            predicate: None,
         });
         idx_store
             .sorted

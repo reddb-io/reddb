@@ -395,19 +395,38 @@ pub(crate) fn write_read_columns(
         ),
         QueryExpr::Insert(insert) => match &insert.on_conflict {
             Some(OnConflictClause {
+                target_predicate,
                 action:
                     OnConflictAction::DoUpdate {
                         assignments,
                         predicate,
                     },
                 ..
-            }) => (
-                &insert.table,
-                None,
-                predicate.as_ref(),
-                assignments.as_slice(),
-                insert.returning.as_deref(),
-            ),
+            }) => {
+                if let Some(target_pred) = target_predicate.as_deref() {
+                    collect_expr_columns(target_pred, &insert.table, None, &mut columns);
+                }
+                (
+                    &insert.table,
+                    None,
+                    predicate.as_ref(),
+                    assignments.as_slice(),
+                    insert.returning.as_deref(),
+                )
+            }
+            Some(OnConflictClause {
+                target_predicate: Some(target_pred),
+                ..
+            }) => {
+                collect_expr_columns(target_pred, &insert.table, None, &mut columns);
+                (
+                    &insert.table,
+                    None,
+                    None,
+                    Default::default(),
+                    insert.returning.as_deref(),
+                )
+            }
             _ => return None,
         },
         _ => return None,

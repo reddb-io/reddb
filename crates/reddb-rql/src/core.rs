@@ -655,6 +655,8 @@ pub struct CreateIndexQuery {
     pub method: IndexMethod,
     pub unique: bool,
     pub if_not_exists: bool,
+    pub predicate: Option<Box<super::Expr>>,
+    pub predicate_sql: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1339,6 +1341,7 @@ pub enum ReturningItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OnConflictClause {
     pub target: Option<Vec<String>>,
+    pub target_predicate: Option<Box<super::Expr>>,
     pub action: OnConflictAction,
 }
 

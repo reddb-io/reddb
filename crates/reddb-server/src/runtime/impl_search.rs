@@ -737,16 +737,19 @@ impl RedDBRuntime {
             .index_store
             .list_indices(&table.table)
             .into_iter()
-            .filter(|index| match index.method {
-                IndexMethodKind::Hash => matches!(
-                    index.columns.as_slice(),
-                    [col] if filter_has_hash_predicate(filter, col, table)
-                ),
-                IndexMethodKind::BTree => match index.columns.as_slice() {
-                    [col] => filter_has_sorted_predicate(filter, col, table),
-                    cols => filter_has_composite_prefix_range(filter, cols, table),
-                },
-                _ => false,
+            .filter(|index| {
+                index.predicate_implied_by(Some(filter))
+                    && match index.method {
+                        IndexMethodKind::Hash => matches!(
+                            index.columns.as_slice(),
+                            [col] if filter_has_hash_predicate(filter, col, table)
+                        ),
+                        IndexMethodKind::BTree => match index.columns.as_slice() {
+                            [col] => filter_has_sorted_predicate(filter, col, table),
+                            cols => filter_has_composite_prefix_range(filter, cols, table),
+                        },
+                        _ => false,
+                    }
             })
             .collect();
         indices.sort_unstable_by(|l, r| {
@@ -783,7 +786,12 @@ impl RedDBRuntime {
             .index_store
             .list_indices(&table.table)
             .into_iter()
-            .filter(|i| i.method == IndexMethodKind::BTree && i.columns.len() >= 2)
+            .filter(|i| {
+                i.method == IndexMethodKind::BTree
+                    && i.columns.len() >= 2
+                    && !i.is_partial()
+                    && i.predicate_implied_by(Some(filter))
+            })
             .filter_map(|index| {
                 let plan = super::query_exec::indexed_scan::plan_composite_skip_scan(
                     filter,

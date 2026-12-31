@@ -269,10 +269,9 @@ impl RedDBRuntime {
             }
             self.inner.index_store.drop_index(&index_name, table);
         }
-        if registry
-            .iter()
-            .any(|idx| idx.columns.first() == Some(column) && idx.name != index_name)
-        {
+        if registry.iter().any(|idx| {
+            !idx.is_partial() && idx.columns.first() == Some(column) && idx.name != index_name
+        }) {
             return;
         }
         let store = self.inner.db.snapshot().store();
@@ -332,6 +331,7 @@ impl RedDBRuntime {
                 columns,
                 method: super::index_store::IndexMethodKind::Hash,
                 unique: false,
+                predicate: None,
             });
         self.invalidate_plan_cache();
     }
@@ -350,11 +350,13 @@ impl RedDBRuntime {
             return;
         }
         if registry.iter().any(|idx| {
-            matches!(
-                idx.method,
-                super::index_store::IndexMethodKind::Hash
-                    | super::index_store::IndexMethodKind::BTree
-            ) && idx.columns.len() == pk_columns.len()
+            !idx.is_partial()
+                && matches!(
+                    idx.method,
+                    super::index_store::IndexMethodKind::Hash
+                        | super::index_store::IndexMethodKind::BTree
+                )
+                && idx.columns.len() == pk_columns.len()
                 && idx
                     .columns
                     .iter()
@@ -408,6 +410,7 @@ impl RedDBRuntime {
             columns,
             method: super::index_store::IndexMethodKind::Hash,
             unique: true,
+            predicate: None,
         };
         self.inner.index_store.register(descriptor.clone());
         drop(topology_guard);

@@ -424,6 +424,7 @@ fn insert_on_conflict_do_nothing_is_preserved_in_the_ast() {
         insert.on_conflict,
         Some(crate::ast::OnConflictClause {
             target: None,
+            target_predicate: None,
             action: crate::ast::OnConflictAction::DoNothing
         })
     ));
@@ -437,7 +438,7 @@ fn insert_on_conflict_column_target_is_preserved_in_the_ast() {
     );
     assert!(matches!(
         insert.on_conflict,
-        Some(crate::ast::OnConflictClause { target: Some(columns), action: crate::ast::OnConflictAction::DoNothing })
+        Some(crate::ast::OnConflictClause { target: Some(columns), target_predicate: None, action: crate::ast::OnConflictAction::DoNothing })
             if columns == ["tenant_id", "email"]
     ));
 }
@@ -450,6 +451,7 @@ fn insert_on_conflict_do_update_preserves_excluded_assignments() {
     );
     let Some(crate::ast::OnConflictClause {
         target: Some(target),
+        target_predicate: None,
         action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
     }) = insert.on_conflict
     else {
@@ -471,6 +473,7 @@ fn insert_on_conflict_do_update_accepts_a_bound_parameter() {
     );
     let Some(crate::ast::OnConflictClause {
         target: Some(target),
+        target_predicate: None,
         action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
     }) = insert.on_conflict
     else {
@@ -479,6 +482,24 @@ fn insert_on_conflict_do_update_accepts_a_bound_parameter() {
     assert_eq!(target, ["id"]);
     assert_eq!(assignments.len(), 1);
     assert_eq!(assignments[0].0, "payload");
+}
+
+#[test]
+fn insert_on_conflict_target_where_predicate_is_preserved_in_the_ast() {
+    let insert = parse_as!(
+        "INSERT INTO users (email, deleted_at) VALUES ('a@example.com', NULL) ON CONFLICT (email) WHERE deleted_at IS NULL DO NOTHING",
+        Insert
+    );
+    let Some(crate::ast::OnConflictClause {
+        target: Some(target),
+        target_predicate: Some(pred),
+        action: crate::ast::OnConflictAction::DoNothing,
+    }) = insert.on_conflict
+    else {
+        panic!();
+    };
+    assert_eq!(target, ["email"]);
+    assert!(matches!(pred.as_ref(), Expr::IsNull { negated: false, .. }));
 }
 
 #[test]

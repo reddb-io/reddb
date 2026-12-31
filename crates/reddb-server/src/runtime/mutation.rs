@@ -1462,6 +1462,7 @@ impl<'rt> MutationEngine<'rt> {
             columns,
             method: super::index_store::IndexMethodKind::Hash,
             unique: false,
+            predicate: None,
         };
         if let Err(err) = self
             .runtime

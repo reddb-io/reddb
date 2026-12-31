@@ -169,7 +169,9 @@ impl StatsProvider for CatalogStatsProvider {
             let indices = idx_store.list_indices(table);
             let registered = indices
                 .iter()
-                .filter(|idx| idx.columns.first().is_some_and(|first| first == column))
+                .filter(|idx| {
+                    !idx.is_partial() && idx.columns.first().is_some_and(|first| first == column)
+                })
                 .min_by(|left, right| {
                     (!left.unique, left.columns.len(), left.name.as_str()).cmp(&(
                         !right.unique,

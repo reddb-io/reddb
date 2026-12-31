@@ -464,6 +464,7 @@ impl IndexStore {
             .values()
             .find(|index| {
                 index.collection == collection
+                    && index.projection.predicate.is_none()
                     && index.projection.columns == [column]
                     && !index.projection.is_document
             })
@@ -497,6 +498,8 @@ impl IndexStore {
             prefix_columns: usize,
             range: Option<Range>,
             order_filtered: bool,
+            residual_filter: Option<Filter>,
+            residual_filter_columns: BTreeSet<String>,
         }
         let chosen = self
             .paged_btrees
@@ -514,13 +517,36 @@ impl IndexStore {
                 {
                     return None;
                 }
+                let (residual_filter, residual_filter_columns) =
+                    if let Some(pred) = &index.projection.predicate {
+                        if !crate::runtime::partial_index::query_implies_index_predicate(
+                            filter,
+                            pred.filter.as_ref(),
+                        ) {
+                            return None;
+                        }
+                        let stripped = crate::runtime::partial_index::strip_implied_conjuncts(
+                            filter,
+                            pred.filter.as_ref(),
+                        );
+                        let mut cols = BTreeSet::new();
+                        if let Some(ref f) = stripped {
+                            crate::runtime::authz::policy_columns::collect_filter_columns(
+                                f, collection, None, &mut cols,
+                            );
+                        }
+                        (stripped, cols)
+                    } else {
+                        (filter.cloned(), filter_columns.clone())
+                    };
+                let eff_filter = residual_filter.as_ref();
                 let prefix_columns = index.projection.columns.len() - 1;
                 if prefix_columns == 0 {
-                    let range = filter
-                        .and_then(|filter| Range::for_index(&index.projection.columns, filter))
+                    let range = eff_filter
+                        .and_then(|f| Range::for_index(&index.projection.columns, f))
                         .filter(|range| range.range_column);
                     let order_filtered = range.is_some();
-                    if !order_filtered && filter_columns.contains(column) {
+                    if !order_filtered && residual_filter_columns.contains(column) {
                         return None;
                     }
                     return Some(Candidate {
@@ -529,19 +555,21 @@ impl IndexStore {
                         prefix_columns: 0,
                         range,
                         order_filtered,
+                        residual_filter,
+                        residual_filter_columns,
                     });
                 }
-                let filter = filter?;
-                let range = Range::for_index(&index.projection.columns, filter)?;
+                let eff_filter = eff_filter?;
+                let range = Range::for_index(&index.projection.columns, eff_filter)?;
                 if range.order_start != prefix_columns {
                     return None;
                 }
                 let order_filtered = range.range_column;
-                if !order_filtered && filter_columns.contains(column) {
+                if !order_filtered && residual_filter_columns.contains(column) {
                     return None;
                 }
                 let prefix =
-                    exact_prefix_bytes(&index.projection.columns[..prefix_columns], filter)?;
+                    exact_prefix_bytes(&index.projection.columns[..prefix_columns], eff_filter)?;
                 let prefix_may_lack: Vec<usize> = range
                     .may_lack
                     .iter()
@@ -557,6 +585,8 @@ impl IndexStore {
                     prefix_columns,
                     range: Some(range),
                     order_filtered,
+                    residual_filter,
+                    residual_filter_columns,
                 })
             })
             .min_by(|left, right| {
@@ -564,6 +594,14 @@ impl IndexStore {
                     .prefix_columns
                     .cmp(&left.prefix_columns)
                     .then_with(|| right.order_filtered.cmp(&left.order_filtered))
+                    .then_with(|| {
+                        right
+                            .index
+                            .projection
+                            .predicate
+                            .is_some()
+                            .cmp(&left.index.projection.predicate.is_some())
+                    })
                     .then_with(|| left.index.name.cmp(&right.index.name))
             })?;
         let Candidate {
@@ -572,6 +610,8 @@ impl IndexStore {
             prefix_columns,
             range,
             order_filtered,
+            residual_filter,
+            residual_filter_columns,
         } = chosen;
         if let Some(filter) = filter {
             let others: Vec<_> = self
@@ -581,8 +621,9 @@ impl IndexStore {
                 .filter(|other| {
                     other.collection == collection
                         && other.name != index.name
+                        && other.predicate_implied_by(Some(filter))
                         && other.columns.iter().any(|name| {
-                            filter_columns.contains(name)
+                            residual_filter_columns.contains(name)
                                 && !index
                                     .projection
                                     .columns
@@ -646,18 +687,18 @@ impl IndexStore {
         let revision = index.overlay.read().revision;
         let (residual, start_at_limit) = if prefix_columns == 0 {
             let start_at_limit = !ascending
-                && match filter {
+                && match residual_filter.as_ref() {
                     None => true,
                     Some(Filter::Compare {
                         op: CompareOp::Lt, ..
                     }) => filtered,
                     _ => false,
                 };
-            let residual =
-                filter.is_some() && !(filtered && filter_columns.iter().all(|name| name == column));
+            let residual = residual_filter.is_some()
+                && !(filtered && residual_filter_columns.iter().all(|name| name == column));
             (residual, start_at_limit)
         } else {
-            let all_covered = filter.is_some_and(|f| {
+            let all_covered = residual_filter.as_ref().is_none_or(|f| {
                 filter_leaves_all_covered(
                     f,
                     &index.projection.columns[..prefix_columns],
@@ -674,7 +715,7 @@ impl IndexStore {
         };
         let conditions = residual.then(|| {
             let mut hasher = DefaultHasher::new();
-            (filter_columns, ascending).hash(&mut hasher);
+            (&residual_filter_columns, ascending).hash(&mut hasher);
             hasher.finish()
         });
         Some(OrderedEnd {
@@ -953,48 +994,67 @@ fn select_covering_mode(
     columns: &[String],
     bounds: &CoveringBounds,
     req: &CoveringScanRequest<'_>,
+    is_partial: bool,
 ) -> Option<CoveringMode> {
     if req.order_by.is_empty() {
-        return (bounds.matched_cols > 0).then_some(CoveringMode::UnorderedRange);
+        return (bounds.matched_cols > 0 || is_partial).then_some(CoveringMode::UnorderedRange);
     }
     let first_order = &req.order_by[0];
     let aligns_leading_order = columns
         .get(bounds.order_start)
         .is_some_and(|col| col == first_order.column);
-    if aligns_leading_order && (req.limit.is_some() || bounds.matched_cols > 0) {
+    if aligns_leading_order && (req.limit.is_some() || bounds.matched_cols > 0 || is_partial) {
         return Some(CoveringMode::Ordered {
             ascending: first_order.ascending,
             nulls_first: first_order.nulls_first,
             order_col_start: bounds.order_start,
         });
     }
-    (bounds.matched_cols > 0).then_some(CoveringMode::UnalignedRange)
+    (bounds.matched_cols > 0 || is_partial).then_some(CoveringMode::UnalignedRange)
 }
 
 fn covering_candidate_rank(
     provider: &RuntimeBtreeIndex,
     bounds: &CoveringBounds,
     mode: CoveringMode,
-) -> (u8, std::cmp::Reverse<usize>, usize) {
+) -> (u8, std::cmp::Reverse<usize>, u8, usize) {
     let mode_priority = match mode {
         CoveringMode::Ordered { .. } => 0,
         CoveringMode::UnorderedRange => 1,
         CoveringMode::UnalignedRange => 2,
     };
+    let partial_priority = if provider.projection.predicate.is_some() {
+        0
+    } else {
+        1
+    };
     (
         mode_priority,
         std::cmp::Reverse(bounds.matched_cols),
+        partial_priority,
         provider.projection.columns.len(),
     )
 }
 
 fn select_covering_candidate(
+    db: &crate::storage::RedDB,
     indexes: &IndexStore,
     req: &CoveringScanRequest<'_>,
     total_rows: usize,
-) -> Option<(Arc<RuntimeBtreeIndex>, CoveringBounds, CoveringMode)> {
+) -> Option<(
+    Arc<RuntimeBtreeIndex>,
+    CoveringBounds,
+    CoveringMode,
+    Option<Filter>,
+)> {
+    let contract = db.collection_contract_arc(req.table)?;
     let guard = indexes.paged_btrees.read();
-    let mut best: Option<(Arc<RuntimeBtreeIndex>, CoveringBounds, CoveringMode)> = None;
+    let mut best: Option<(
+        Arc<RuntimeBtreeIndex>,
+        CoveringBounds,
+        CoveringMode,
+        Option<Filter>,
+    )> = None;
     for provider in guard.values() {
         if provider.collection != req.table
             || provider.projection.is_document
@@ -1002,12 +1062,61 @@ fn select_covering_candidate(
         {
             continue;
         }
+        let is_partial = provider.projection.predicate.is_some();
+        let (residual_filter, effective_filter_columns_owned): (
+            Option<Filter>,
+            Option<Vec<String>>,
+        ) = if let Some(pred) = &provider.projection.predicate {
+            if !crate::runtime::partial_index::query_implies_index_predicate(
+                req.filter,
+                pred.filter.as_ref(),
+            ) {
+                continue;
+            }
+            let stripped = crate::runtime::partial_index::strip_implied_conjuncts(
+                req.filter,
+                pred.filter.as_ref(),
+            );
+            let mut col_set = BTreeSet::new();
+            if let Some(ref f) = stripped {
+                crate::runtime::authz::policy_columns::collect_filter_columns(
+                    f,
+                    req.table,
+                    None,
+                    &mut col_set,
+                );
+            }
+            (stripped, Some(col_set.into_iter().collect()))
+        } else {
+            (req.filter.cloned(), None)
+        };
+        let effective_filter_columns: &[String] = effective_filter_columns_owned
+            .as_deref()
+            .unwrap_or(req.filter_columns);
+        if !effective_filter_columns.iter().all(|col| {
+            if crate::storage::query::planner::index_only::is_reserved_envelope_column(col) {
+                return false;
+            }
+            if contract.timestamps_enabled && matches!(col.as_str(), "created_at" | "updated_at") {
+                return false;
+            }
+            contract
+                .declared_columns
+                .iter()
+                .find(|declared| declared.name == *col)
+                .and_then(|declared| reddb_types::knowledge::resolve_type_name(&declared.data_type))
+                .is_some_and(
+                    crate::storage::query::planner::index_only::is_lossless_covering_data_type,
+                )
+        }) {
+            continue;
+        }
         let cols = &provider.projection.columns;
         let uuid_cols = &provider.projection.uuid_columns;
         let touches_uuid = req
             .projected_columns
             .iter()
-            .chain(req.filter_columns.iter())
+            .chain(effective_filter_columns.iter())
             .chain(req.order_columns.iter())
             .any(|col| uuid_cols.iter().any(|u| u == col));
         if touches_uuid {
@@ -1020,7 +1129,7 @@ fn select_covering_candidate(
         };
         let decision = evaluate_covering_eligibility(&CoveringEligibilityInput {
             projected_columns: req.projected_columns,
-            filter_columns: req.filter_columns,
+            filter_columns: effective_filter_columns,
             order_columns: req.order_columns,
             index: &covering_index,
             dirty_overlay_rows,
@@ -1032,15 +1141,15 @@ fn select_covering_candidate(
         if decision == IndexOnlyDecision::NotCovering {
             continue;
         }
-        let Some(bounds) = CoveringBounds::for_index(cols, req.filter) else {
+        let Some(bounds) = CoveringBounds::for_index(cols, residual_filter.as_ref()) else {
             continue;
         };
-        let Some(mode) = select_covering_mode(cols, &bounds, req) else {
+        let Some(mode) = select_covering_mode(cols, &bounds, req, is_partial) else {
             continue;
         };
         let replace = match &best {
             None => true,
-            Some((best_provider, best_bounds, best_mode)) => {
+            Some((best_provider, best_bounds, best_mode, _)) => {
                 let candidate_rank = covering_candidate_rank(provider, &bounds, mode);
                 let current_rank = covering_candidate_rank(best_provider, best_bounds, *best_mode);
                 candidate_rank < current_rank
@@ -1048,7 +1157,7 @@ fn select_covering_candidate(
             }
         };
         if replace {
-            best = Some((Arc::clone(provider), bounds, mode));
+            best = Some((Arc::clone(provider), bounds, mode, residual_filter));
         }
     }
     best
@@ -1099,6 +1208,17 @@ fn reconcile_covering_overlay(
             }
             None => {
                 if visible {
+                    if provider.projection.predicate.is_some() {
+                        if let Some(ref e) = entity {
+                            let projected = provider
+                                .projection
+                                .project(e, &mut scratch)
+                                .map_err(crate::RedDBError::from)?;
+                            if projected.is_none() {
+                                continue;
+                            }
+                        }
+                    }
                     return Ok(None);
                 }
             }
@@ -1406,7 +1526,11 @@ impl IndexStore {
         &self,
         db: &crate::storage::RedDB,
         req: &CoveringScanRequest<'_>,
-        mut residual_match: impl FnMut(&Arc<Vec<Arc<str>>>, &[Value]) -> crate::RedDBResult<bool>,
+        mut residual_match: impl FnMut(
+            &Arc<Vec<Arc<str>>>,
+            &[Value],
+            Option<&Filter>,
+        ) -> crate::RedDBResult<bool>,
     ) -> crate::RedDBResult<Option<CoveringScanOutput>> {
         if !self.has_paged_btrees.load(Ordering::Acquire) {
             return Ok(None);
@@ -1448,7 +1572,8 @@ impl IndexStore {
         {
             return Ok(None);
         }
-        let Some((provider, bounds, mode)) = select_covering_candidate(self, req, manager.count())
+        let Some((provider, bounds, mode, residual_filter)) =
+            select_covering_candidate(db, self, req, manager.count())
         else {
             return Ok(None);
         };
@@ -1590,7 +1715,7 @@ impl IndexStore {
                         }
                     }
                 }
-                if !residual_match(&index_schema, &decoded_buf)? {
+                if !residual_match(&index_schema, &decoded_buf, residual_filter.as_ref())? {
                     return Ok(VisitControl::Continue);
                 }
                 if accepted.len() >= rows_max {

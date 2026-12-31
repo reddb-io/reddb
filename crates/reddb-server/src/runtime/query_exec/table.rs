@@ -229,7 +229,7 @@ fn has_equality_index_for_filter(
             field: FieldRef::TableColumn { column, .. },
             ..
         } => idx_store
-            .find_hash_index_for_column(table, column)
+            .find_hash_index_for_column_matching(table, column, filter)
             .is_some(),
         _ => {
             equality_index
@@ -3258,7 +3258,9 @@ fn execute_runtime_canonical_table_query_inner(
         if let Some((eq_col, eq_bytes, range_filter)) =
             extract_cross_index_predicates(filter, &query.table, idx_store)
         {
-            if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, &eq_col) {
+            if let Some(idx) =
+                idx_store.find_hash_index_for_column_matching(&query.table, &eq_col, filter)
+            {
                 if let Some(hash_ids) = idx_store
                     .hash
                     .lookup_union_owned(
@@ -3352,6 +3354,7 @@ fn execute_runtime_canonical_table_query_inner(
                 db,
                 &query.table,
                 idx_store,
+                Some(filter),
                 raw_conjuncts,
                 keys_max_paged,
                 keys_max_resident,

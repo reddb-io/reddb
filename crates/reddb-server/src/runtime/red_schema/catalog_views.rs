@@ -198,7 +198,9 @@ pub(super) fn describe_snapshot(
             .map(|name| Arc::<str>::from(*name))
             .collect::<Vec<_>>(),
     );
-    let indexed_columns = runtime.index_store_ref().indexed_columns_set(&collection);
+    let indexed_columns = runtime
+        .index_store_ref()
+        .indexed_key_columns_set(&collection);
     Ok(contract
         .declared_columns
         .iter()

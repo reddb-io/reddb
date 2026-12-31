@@ -35,3 +35,7 @@ pub(crate) const MAX_VALUES_CELLS: usize = 65_536;
 pub(crate) const MAX_EXTRA_IN_TOKENS: usize = 32_768;
 
 pub const JSON_LITERAL_MAX_DEPTH: u32 = 128;
+
+pub const PARTIAL_INDEX_PREDICATE_MAX_DEPTH: usize = 64;
+
+pub const PARTIAL_INDEX_MAX_CONJUNCTS: usize = 64;

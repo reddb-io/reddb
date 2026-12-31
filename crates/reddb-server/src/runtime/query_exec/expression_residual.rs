@@ -213,7 +213,7 @@ pub(super) fn candidates(
     }
     if ids.is_none() {
         if let Some((column, key)) = super::helpers::extract_index_candidate(lookup) {
-            if let Some(index) = store.find_hash_index_for_column(table, &column) {
+            if let Some(index) = store.find_hash_index_for_column_matching(table, &column, lookup) {
                 let found = store
                     .hash_lookup(table, index.hash_lookup_name().as_ref(), &key)
                     .map_err(|error| crate::err!(Internal, "hash index lookup failed: {error}"))?;

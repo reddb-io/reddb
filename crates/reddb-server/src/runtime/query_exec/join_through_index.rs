@@ -328,7 +328,8 @@ fn all_of(filters: impl IntoIterator<Item = Filter>) -> Option<Filter> {
 
 fn index_of(indexes: &IndexStore, table: &str, column: &str) -> Option<RegisteredIndex> {
     indexes.list_indices(table).into_iter().find(|index| {
-        index.columns.first().is_some_and(|first| first == column)
+        !index.is_partial()
+            && index.columns.first().is_some_and(|first| first == column)
             && (index.method == IndexMethodKind::BTree
                 || (index.method == IndexMethodKind::Hash && index.columns.len() == 1))
     })

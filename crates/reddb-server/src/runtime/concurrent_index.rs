@@ -75,6 +75,48 @@ impl RedDBRuntime {
         {
             crate::bail!(Query, "column '{missing}' does not exist");
         }
+        let compiled_predicate = match (&query.predicate, &query.predicate_sql) {
+            (Some(expr), raw_opt) => {
+                let raw_sql = match raw_opt {
+                    Some(raw) => raw.clone(),
+                    None => super::partial_index::render_predicate_expr_sql(expr.as_ref())?,
+                };
+                let pred = super::partial_index::CompiledIndexPredicate::compile_from_expr(
+                    expr.as_ref(),
+                    &raw_sql,
+                    table,
+                    contract.as_deref(),
+                )?;
+                if let Some(contract) = contract.as_deref() {
+                    for col in pred.columns.iter() {
+                        crate::bail_if!(col.contains('.'), unsupported());
+                        crate::bail_if!(
+                            contract.declared_columns.iter().any(|d| {
+                                d.name.eq_ignore_ascii_case(col)
+                                    && d.generated.as_ref().is_some_and(|e| e.is_virtual())
+                            }),
+                            Query,
+                            "virtual generated column '{col}' cannot be referenced in a partial index predicate; use STORED instead"
+                        );
+                        crate::bail_if!(
+                            !definition.columns.iter().any(|d| d.name == *col),
+                            Query,
+                            "column '{col}' does not exist"
+                        );
+                    }
+                }
+                Some(std::sync::Arc::new(pred))
+            }
+            (None, _) => None,
+        };
+        let mut projection_columns = query.columns.clone();
+        if let Some(pred) = &compiled_predicate {
+            for col in pred.columns.iter() {
+                if !projection_columns.iter().any(|c| c == col) {
+                    projection_columns.push(col.clone());
+                }
+            }
+        }
         let revisions = manager.checkpoint_revisions();
         let base = manager.backing_source();
         let removed: HashSet<_> = manager.backing_removed_rows().into_iter().collect();
@@ -89,15 +131,17 @@ impl RedDBRuntime {
             columns: query.columns.clone(),
             method: IndexMethodKind::BTree,
             unique: false,
+            predicate: compiled_predicate.clone(),
         };
         prepared.bind_uuid_columns(table, &self.db());
         prepared
-            .create_index(
+            .create_index_with_predicate(
                 &query.name,
                 table,
                 &query.columns,
                 descriptor.method,
                 false,
+                compiled_predicate.as_deref(),
                 &[],
             )
             .map_err(RedDBError::Internal)?;
@@ -118,7 +162,7 @@ impl RedDBRuntime {
                 return Ok(());
             }
             if let Some(row) = manager.try_get(id, read_limit)? {
-                let fields = projected_fields(&row, &query.columns);
+                let fields = projected_fields(&row, &projection_columns);
                 let bytes = super::memory_admission::estimate_index_growth(
                     std::slice::from_ref(&fields),
                     &query.columns,
@@ -199,7 +243,7 @@ impl RedDBRuntime {
                     .map_err(RedDBError::Internal)?;
             }
             if let Some(row) = manager.try_get(id, read_limit)? {
-                let fields = projected_fields(&row, &query.columns);
+                let fields = projected_fields(&row, &projection_columns);
                 let bytes = super::memory_admission::estimate_index_growth(
                     std::slice::from_ref(&fields),
                     &query.columns,

@@ -283,6 +283,8 @@ pub(crate) struct ReplicatedIndexSpec {
     pub unique: bool,
     #[serde(default)]
     pub drop: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate_sql: Option<String>,
 }
 
 fn bad_catalog(rec: &ChangeRecord, what: &str) -> RedDBError {
@@ -303,6 +305,17 @@ fn decode_replicated_index(db: &RedDB, rec: &ChangeRecord) -> RedDBResult<Replic
         || (!spec.drop && spec.columns.is_empty())
     {
         return Err(invalid());
+    }
+    if let Some(ref pred_sql) = spec.predicate_sql {
+        if crate::runtime::partial_index::CompiledIndexPredicate::compile_from_sql(
+            pred_sql,
+            &spec.table,
+            None,
+        )
+        .is_err()
+        {
+            return Err(invalid());
+        }
     }
     Ok(spec)
 }

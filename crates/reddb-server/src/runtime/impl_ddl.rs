@@ -1103,6 +1103,22 @@ impl RedDBRuntime {
                 }
             }
         }
+        let partial_indexes = self.index_store_ref().list_indices(name);
+        for op in ops {
+            if let Op::DropColumn(col) | Op::RenameColumn { from: col, .. } = op {
+                if let Some(idx) = partial_indexes.iter().find(|idx| {
+                    idx.predicate_columns()
+                        .iter()
+                        .any(|pcol| pcol.eq_ignore_ascii_case(col))
+                }) {
+                    crate::bail!(
+                        Query,
+                        "cannot drop or rename column '{col}': referenced by partial index '{}' predicate; drop the index first",
+                        idx.name
+                    );
+                }
+            }
+        }
         let db = self.db();
         let existing_contract = db.collection_contract(name);
         let has_col = |col: &str| {
@@ -1815,7 +1831,30 @@ impl RedDBRuntime {
         let manager = store
             .get_collection(&query.table)
             .ok_or_else(|| crate::err!(NotFound, "table '{}' not found", query.table))?;
-        if let Some(contract) = db.collection_contract_arc(&query.table) {
+        let contract = db.collection_contract_arc(&query.table);
+        let compiled_predicate = match (&query.predicate, &query.predicate_sql) {
+            (Some(expr), raw_opt) => {
+                crate::bail_if!(
+                    !matches!(query.method, IndexMethod::BTree | IndexMethod::Hash),
+                    Query,
+                    "partial index WHERE predicate is only supported for BTREE and HASH indexes"
+                );
+                let raw_sql = match raw_opt {
+                    Some(raw) => raw.clone(),
+                    None => super::partial_index::render_predicate_expr_sql(expr.as_ref())?,
+                };
+                Some(std::sync::Arc::new(
+                    super::partial_index::CompiledIndexPredicate::compile_from_expr(
+                        expr.as_ref(),
+                        &raw_sql,
+                        &query.table,
+                        contract.as_deref(),
+                    )?,
+                ))
+            }
+            (None, _) => None,
+        };
+        if let Some(contract) = contract.as_ref() {
             let strict_table = contract.declared_model.is_table()
                 && contract.schema_mode == SchemaMode::Strict
                 && !contract.declared_columns.is_empty();
@@ -1839,6 +1878,30 @@ impl RedDBRuntime {
                         "collection '{}' is strict and cannot index undeclared column '{col}'",
                         query.table
                     );
+                }
+            }
+            if let Some(pred) = &compiled_predicate {
+                for col in pred.columns.iter() {
+                    crate::bail_if!(
+                        contract.declared_columns.iter().any(|d| {
+                            d.name.eq_ignore_ascii_case(col)
+                                && d.generated.as_ref().is_some_and(|e| e.is_virtual())
+                        }),
+                        Query,
+                        "virtual generated column '{col}' cannot be referenced in a partial index predicate; use STORED instead"
+                    );
+                    if strict_table {
+                        let root_col = col.split('.').next().unwrap_or(col);
+                        crate::bail_if!(
+                            !contract
+                                .declared_columns
+                                .iter()
+                                .any(|d| d.name.eq_ignore_ascii_case(root_col)),
+                            Query,
+                            "collection '{}' is strict and cannot reference undeclared column '{col}' in a partial index predicate",
+                            query.table
+                        );
+                    }
                 }
             }
         }
@@ -1874,6 +1937,7 @@ impl RedDBRuntime {
                     raw_query,
                     query,
                     IndexMethodKind::Cron,
+                    None,
                     count,
                     count,
                 );
@@ -1890,9 +1954,16 @@ impl RedDBRuntime {
             .collection_contract(&query.table)
             .is_some_and(|c| c.declared_model == CollectionModel::Document);
         idx.bind_uuid_columns(&query.table, &cur_db);
+        let mut projection_columns = query.columns.clone();
+        if let Some(pred) = &compiled_predicate {
+            for col in pred.columns.iter() {
+                if !projection_columns.iter().any(|c| c == col) {
+                    projection_columns.push(col.clone());
+                }
+            }
+        }
         let project_index_fields = |e: &UnifiedEntity| -> Vec<(String, Value)> {
-            query
-                .columns
+            projection_columns
                 .iter()
                 .filter_map(|col| {
                     resolve_entity_index_col(e, col, &uuid_columns, is_document)
@@ -1905,6 +1976,7 @@ impl RedDBRuntime {
         let uses_paged_provider = index_uses_paged_provider(&store, method_kind, &query.columns);
         let backfill_from_backing = manager.has_backing() && !uses_paged_provider;
         let can_stream = !query.unique
+            && compiled_predicate.is_none()
             && !backfill_from_backing
             && !query.columns.is_empty()
             && query.columns.len() <= 2
@@ -1942,7 +2014,13 @@ impl RedDBRuntime {
                 if !filter_unique_live
                     || snapshots.row_reserves_unique_key(e.xmin, e.xmax, &own_xids)
                 {
-                    entity_fields.push((e.id, project_index_fields(e)));
+                    let fields = project_index_fields(e);
+                    if compiled_predicate
+                        .as_deref()
+                        .is_none_or(|pred| pred.matches_fields(&fields, is_document, e.id))
+                    {
+                        entity_fields.push((e.id, fields));
+                    }
                 }
             })?;
             if filter_unique_live {
@@ -1953,10 +2031,15 @@ impl RedDBRuntime {
                             if !snapshots.row_reserves_unique_key(e.xmin, e.xmax, &own_xids) {
                                 return true;
                             }
-                            let Some(key) = index_store::unique_index_key(
-                                &query.columns,
-                                &project_index_fields(e),
-                            ) else {
+                            let fields = project_index_fields(e);
+                            if !compiled_predicate
+                                .as_deref()
+                                .is_none_or(|pred| pred.matches_fields(&fields, is_document, e.id))
+                            {
+                                return true;
+                            }
+                            let Some(key) = index_store::unique_index_key(&query.columns, &fields)
+                            else {
                                 return true;
                             };
                             match seen.insert(*blake3::hash(&key).as_bytes(), e.id) {
@@ -2034,15 +2117,21 @@ impl RedDBRuntime {
                 let count = if uses_paged_provider {
                     fields
                         .iter()
-                        .filter(|(_, f)| f.len() == query.columns.len())
+                        .filter(|(_, f)| {
+                            query
+                                .columns
+                                .iter()
+                                .all(|col| f.iter().any(|(name, _)| name == col))
+                        })
                         .count()
                 } else {
-                    idx.create_index(
+                    idx.create_index_with_predicate(
                         &query.name,
                         &query.table,
                         &query.columns,
                         method_kind,
                         query.unique,
+                        compiled_predicate.as_deref(),
                         &fields,
                     )
                     .map_err(RedDBError::Internal)?
@@ -2052,7 +2141,14 @@ impl RedDBRuntime {
             }
         };
         persist_stats_after_index(&store, &query.table);
-        self.finish_create_index(raw_query, query, method_kind, indexed_count, total_count)
+        self.finish_create_index(
+            raw_query,
+            query,
+            method_kind,
+            compiled_predicate,
+            indexed_count,
+            total_count,
+        )
     }
     fn drop_replaced_index(
         &self,
@@ -2062,7 +2158,10 @@ impl RedDBRuntime {
         let idx = &self.inner.index_store;
         if idx.list_indices(&query.table).iter().any(|i| {
             i.name == query.name
-                && (i.columns != query.columns || i.method != method || i.unique != query.unique)
+                && (i.columns != query.columns
+                    || i.method != method
+                    || i.unique != query.unique
+                    || i.predicate_sql() != query.predicate_sql.as_deref())
         }) {
             idx.drop_index(&query.name, &query.table);
             self.unregister_index_storage(&query.table, &query.name);
@@ -2086,16 +2185,19 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateIndexQuery,
         method_kind: IndexMethodKind,
+        compiled_predicate: Option<std::sync::Arc<super::partial_index::CompiledIndexPredicate>>,
         indexed_count: usize,
         total_count: usize,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.invalidate_plan_cache();
+        let predicate_sql = compiled_predicate.as_deref().map(|p| p.sql.to_string());
         let descriptor = RegisteredIndex {
             name: query.name.clone(),
             collection: query.table.clone(),
             columns: query.columns.clone(),
             method: method_kind,
             unique: query.unique,
+            predicate: compiled_predicate,
         };
         self.inner
             .index_store
@@ -2121,6 +2223,7 @@ impl RedDBRuntime {
                     method: method.to_string(),
                     unique: query.unique,
                     drop: false,
+                    predicate_sql,
                 })?;
             }
         }
@@ -2171,6 +2274,7 @@ impl RedDBRuntime {
             if existing.columns == spec.columns
                 && existing.method == method_kind
                 && existing.unique == spec.unique
+                && existing.predicate_sql() == spec.predicate_sql.as_deref()
             {
                 return Ok(());
             }
@@ -2181,6 +2285,17 @@ impl RedDBRuntime {
         let store = db.store();
         let Some(manager) = store.get_collection(&spec.table) else {
             return Ok(());
+        };
+        let contract = db.collection_contract_arc(&spec.table);
+        let compiled_predicate = match spec.predicate_sql.as_deref() {
+            Some(sql) => Some(std::sync::Arc::new(
+                super::partial_index::CompiledIndexPredicate::compile_from_sql(
+                    sql,
+                    &spec.table,
+                    contract.as_deref(),
+                )?,
+            )),
+            None => None,
         };
         let uses_paged = index_uses_paged_provider(&store, method_kind, &spec.columns);
         let mut entity_fields = Vec::new();
@@ -2199,12 +2314,13 @@ impl RedDBRuntime {
         idx.bind_uuid_columns(&spec.table, &db);
         self.snapshot_manager().index_built(&spec.table);
         if !uses_paged {
-            idx.create_index(
+            idx.create_index_with_predicate(
                 &spec.name,
                 &spec.table,
                 &spec.columns,
                 method_kind,
                 spec.unique,
+                compiled_predicate.as_deref(),
                 &entity_fields,
             )
             .map_err(RedDBError::Query)?;
@@ -2215,6 +2331,7 @@ impl RedDBRuntime {
             columns: spec.columns.clone(),
             method: method_kind,
             unique: spec.unique,
+            predicate: compiled_predicate,
         })?;
         self.invalidate_plan_cache();
         self.invalidate_result_cache_process_only();
