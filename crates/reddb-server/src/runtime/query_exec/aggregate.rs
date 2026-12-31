@@ -3875,12 +3875,13 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                         ddl_epoch: rt.ddl_epoch(),
                     };
                     let mut elastic_table = FastSingleGroupTable::new(
-                        manager.count().min(max_groups).min(1024),
+                        0,
                         numeric_slots,
                         slot_is_float,
                         max_groups,
                         hasher,
                     );
+                    let mut text_slots = [u16::MAX; INDEXED_TEXT_GROUPS];
                     let mut elastic_bail = false;
                     let mut elastic_scanned = 0u32;
                     let lease = if budget_active {
@@ -3916,11 +3917,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                                     return Ok(false);
                                 }
                             }
-                            if !elastic_table.update_borrowed_group(
-                                row.group_value,
-                                &row.agg_f64,
-                                numeric_slots,
-                            )? {
+                            if !elastic_table.update_elastic_group(&mut text_slots, row)? {
                                 elastic_bail = true;
                                 return Ok(false);
                             }
@@ -6031,7 +6028,11 @@ fn single_group_key_rank(key: &SingleGroupKey) -> u8 {
     }
 }
 
+const INDEXED_TEXT_GROUPS: usize = 256;
+const _: () = assert!(INDEXED_TEXT_GROUPS <= u16::MAX as usize);
+
 struct FastSingleGroupTable {
+    indexed_text: Vec<(SingleGroupKey, FastNumericGroupState)>,
     text_groups: FastHashMap<Arc<str>, FastNumericGroupState>,
     int_groups: FastHashMap<i64, FastNumericGroupState>,
     other_groups: FastHashMap<SingleGroupKey, FastNumericGroupState>,
@@ -6049,6 +6050,7 @@ impl FastSingleGroupTable {
         hasher: SeededFastBuildHasher,
     ) -> Self {
         Self {
+            indexed_text: Vec::new(),
             text_groups: FastHashMap::with_capacity_and_hasher(capacity_hint.min(256), hasher),
             int_groups: FastHashMap::with_hasher(hasher),
             other_groups: FastHashMap::with_hasher(hasher),
@@ -6059,7 +6061,10 @@ impl FastSingleGroupTable {
     }
     #[inline]
     fn len(&self) -> usize {
-        self.text_groups.len() + self.int_groups.len() + self.other_groups.len()
+        self.indexed_text.len()
+            + self.text_groups.len()
+            + self.int_groups.len()
+            + self.other_groups.len()
     }
     #[inline]
     fn accumulate_projected_f64(
@@ -6162,6 +6167,32 @@ impl FastSingleGroupTable {
         }
     }
     #[inline]
+    fn update_elastic_group(
+        &mut self,
+        text_slots: &mut [u16; INDEXED_TEXT_GROUPS],
+        row: crate::storage::elastic_projection::ElasticProjectedRow<'_>,
+    ) -> Result<bool, RedDBError> {
+        if let reddb_file::native_value::BorrowedGroupValue::Text(text) = row.group_value {
+            if let Some(slot) = text_slots.get_mut(row.raw.group_raw as usize) {
+                if *slot == u16::MAX {
+                    materialization_limit::check("aggregation", self.len() + 1, self.max_groups)?;
+                    *slot = self.indexed_text.len() as u16;
+                    self.indexed_text.push((
+                        SingleGroupKey::Text(Arc::from(text)),
+                        FastNumericGroupState::new(self.numeric_slots),
+                    ));
+                }
+                return Ok(Self::accumulate_projected_f64(
+                    &mut self.indexed_text[usize::from(*slot)].1,
+                    &row.agg_f64,
+                    &self.slot_is_float,
+                    self.numeric_slots,
+                ));
+            }
+        }
+        self.update_borrowed_group(row.group_value, &row.agg_f64, self.numeric_slots)
+    }
+    #[inline]
     fn update_borrowed_group(
         &mut self,
         group: reddb_file::native_value::BorrowedGroupValue<'_>,
@@ -6225,7 +6256,8 @@ impl FastSingleGroupTable {
         values
     }
     fn drain_groups(self) -> Vec<(SingleGroupKey, FastNumericGroupState)> {
-        let mut groups = Vec::with_capacity(self.len());
+        let mut groups = self.indexed_text;
+        groups.reserve(self.text_groups.len() + self.int_groups.len() + self.other_groups.len());
         groups.extend(
             self.text_groups
                 .into_iter()
@@ -6374,6 +6406,87 @@ mod agg_test_helpers {
         let batches = agg.spilled_batch_count();
         let mut drained = agg.drain().unwrap();
         (batches, drained.remove(&key).unwrap().state)
+    }
+}
+
+#[cfg(test)]
+mod elastic_text_group_tests {
+    use super::*;
+    use crate::storage::elastic_projection::{CompactProjRow, ElasticProjectedRow};
+    use reddb_file::native_value::BorrowedGroupValue;
+
+    fn row(
+        id: i64,
+        group_value: BorrowedGroupValue<'_>,
+        amount: Option<f64>,
+    ) -> ElasticProjectedRow<'_> {
+        let mut agg_f64 = [None; MAX_PROJECTED_AGG_SLOTS];
+        agg_f64[0] = amount;
+        ElasticProjectedRow {
+            entity_id: EntityId::new(1),
+            group_value,
+            agg_f64,
+            raw: CompactProjRow {
+                group_raw: id,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn elastic_text_groups_share_limits_and_keep_sparse_ids_distinct() {
+        let mut table = FastSingleGroupTable::new(
+            0,
+            1,
+            [false; INLINE_NUMERIC_SLOTS],
+            3,
+            SeededFastBuildHasher::new(),
+        );
+        let mut slots = [u16::MAX; INDEXED_TEXT_GROUPS];
+        let last = INDEXED_TEXT_GROUPS as i64 - 1;
+        let indexed = BorrowedGroupValue::Text("east");
+        let hashed = BorrowedGroupValue::Text("west");
+        for (id, key, value) in [
+            (last, indexed, Some(9.0)),
+            (last + 1, hashed, Some(4.0)),
+            (last, BorrowedGroupValue::Null, None),
+            (last, indexed, Some(-2.0)),
+            (last, indexed, None),
+            (last + 1, hashed, Some(3.0)),
+        ] {
+            assert!(table
+                .update_elastic_group(&mut slots, row(id, key, value))
+                .unwrap());
+        }
+        assert_eq!(table.indexed_text.len(), 1);
+        let (_, state) = &table.indexed_text[0];
+        assert_eq!((state.rows, state.counts[0], state.sum_ints[0]), (3, 2, 7));
+        assert_eq!(table.text_groups["west"].rows, 2);
+        for id in [0, last + 2] {
+            let extra = row(id, BorrowedGroupValue::Text("north"), Some(1.0));
+            assert!(table.update_elastic_group(&mut slots, extra).is_err());
+        }
+        assert_eq!(slots[0], u16::MAX);
+        assert_eq!(table.drain_groups().len(), 3);
+    }
+
+    #[test]
+    fn elastic_text_groups_preserve_integer_precision_fallback() {
+        let mut table = FastSingleGroupTable::new(
+            0,
+            1,
+            [false; INLINE_NUMERIC_SLOTS],
+            1,
+            SeededFastBuildHasher::new(),
+        );
+        let mut slots = [u16::MAX; INDEXED_TEXT_GROUPS];
+        let key = BorrowedGroupValue::Text("east");
+        for value in [1.5, 4_503_599_627_370_496.0] {
+            assert!(!table
+                .update_elastic_group(&mut slots, row(0, key, Some(value)))
+                .unwrap());
+        }
+        assert_eq!(table.indexed_text[0].1.rows, 0);
     }
 }
 

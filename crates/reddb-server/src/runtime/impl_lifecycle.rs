@@ -292,6 +292,7 @@ impl RedDBRuntime {
         let embedded_local_open = embedded_single_file
             && options.replication.role == ReplicationRole::Standalone
             && options.scratch_dir.is_none();
+        let embedded_driver = embedded_local_open && options.embedded_driver;
         let force_fsync_probe = std::env::var("REDDB_ENABLE_EMBEDDED_FSYNC_PROBE")
             .ok()
             .is_some_and(|raw| crate::utils::hardware_envelope::parse_env_truthy(&raw));
@@ -1211,7 +1212,7 @@ impl RedDBRuntime {
             .overrides
             .graph
             .unwrap_or(startup.policy)
-            .prepare(|| options.prepare_topology)
+            .prepare(|| options.prepare_topology && !embedded_driver)
         {
             let _ = crate::application::topology_collections::ensure(&runtime);
         }
@@ -1364,7 +1365,7 @@ impl RedDBRuntime {
                     },
                 );
         }
-        {
+        if !embedded_driver {
             let weak = Arc::downgrade(&runtime.inner);
             runtime
                 .background_tasks
@@ -1384,18 +1385,11 @@ impl RedDBRuntime {
                             let Some(inner) = weak.upgrade() else {
                                 break;
                             };
-                            let _ = BlobCacheSweeper::sweep_expired(
-                                &inner.result_blob_cache,
-                                SweepLimit::Either {
-                                    entries: 512,
-                                    millis: 5,
-                                },
-                            );
                             let rt = RedDBRuntime {
                                 background_tasks: None,
                                 inner,
                             };
-                            rt.promote_volatile_result_cache_entry();
+                            rt.sweep_result_cache_tick();
                         }
                     },
                 );
@@ -1464,6 +1458,13 @@ impl RedDBRuntime {
         {
             let weak_inner = Arc::downgrade(&runtime.inner);
             let mut unlisted = runtime.tables_with_unlisted_chunks();
+            let retention_interval = std::time::Duration::from_millis(500);
+            let interval = if embedded_driver {
+                std::time::Duration::from_millis(250)
+            } else {
+                retention_interval
+            };
+            let mut last_retention = std::time::Instant::now();
             runtime
                 .background_tasks
                 .as_ref()
@@ -1473,7 +1474,7 @@ impl RedDBRuntime {
                         .name("reddb-retention-sweeper".into())
                         .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES),
                     move |stopped| loop {
-                        std::thread::park_timeout(std::time::Duration::from_millis(500));
+                        std::thread::park_timeout(interval);
                         if stopped.load(AtomicOrdering::Acquire) {
                             break;
                         }
@@ -1484,6 +1485,13 @@ impl RedDBRuntime {
                             background_tasks: None,
                             inner,
                         };
+                        if embedded_driver {
+                            rt.sweep_result_cache_tick();
+                            if last_retention.elapsed() < retention_interval {
+                                continue;
+                            }
+                            last_retention = std::time::Instant::now();
+                        }
                         if let Some(table) = unlisted.pop() {
                             let stop = || stopped.load(AtomicOrdering::Acquire);
                             if let Err(error) = rt.list_all_chunks(&table, stop) {
@@ -1508,6 +1516,16 @@ impl RedDBRuntime {
         }
         runtime.inner.db.snapshot().store().reserve_user_id_floor();
         Ok(runtime)
+    }
+    fn sweep_result_cache_tick(&self) {
+        let _ = BlobCacheSweeper::sweep_expired(
+            &self.inner.result_blob_cache,
+            SweepLimit::Either {
+                entries: 512,
+                millis: 5,
+            },
+        );
+        self.promote_volatile_result_cache_entry();
     }
     pub(super) fn rehydrate_snapshot_xid_floor(&self) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();

@@ -513,7 +513,11 @@ export class NativeRpcClient {
       this.closing = true
     }
 
-    const run = this.#enqueueBarrier(() => this.engine.call(request))
+    const run = this.#enqueueBarrier(() =>
+      method === 'version' && typeof this.engine.callSync === 'function'
+        ? this.engine.callSync(request)
+        : this.engine.call(request),
+    )
     return run.then(
       (line) => {
         const envelope = JSON.parse(line)
@@ -547,12 +551,12 @@ export class NativeRpcClient {
     this.closePromise = (async () => {
       try {
         await this.call('close', {})
-      } catch {
+      } finally {
+        this.#shutdown('close requested')
+        this.preparedMeta.clear()
+        this.sqlClassifyCache.clear()
+        this.engine.close()
       }
-      this.#shutdown('close requested')
-      this.preparedMeta.clear()
-      this.sqlClassifyCache.clear()
-      this.engine.close()
     })()
     return this.closePromise
   }

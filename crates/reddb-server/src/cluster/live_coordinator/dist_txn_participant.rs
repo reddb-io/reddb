@@ -33,8 +33,12 @@ pub const ERR_CODE_CLOCK_ERROR: &str = "CLOCK_ERROR";
 pub const ERR_CODE_INTENT_LIMIT_EXCEEDED: &str = "INTENT_LIMIT_EXCEEDED";
 
 pub const STATUS_PENDING: &str = "PENDING";
+pub const STATUS_STAGING: &str = "STAGING";
 pub const STATUS_COMMITTED: &str = "COMMITTED";
 pub const STATUS_ABORTED: &str = "ABORTED";
+pub const STATUS_PREPARED: &str = "PREPARED";
+
+pub const PARTICIPANT_INTENT_PROBE_MAGIC: [u8; 4] = *b"INT?";
 
 pub const MAX_INTENTS_PER_PREPARE: usize = 4_096;
 pub const MAX_FINALIZED_DECISIONS_PER_RANGE: usize = 8_192;
@@ -43,6 +47,7 @@ pub const MAX_ANCHOR_RECORDS_PER_RANGE: usize = 16_384;
 const _: () = assert!(MAX_INTENTS_PER_PREPARE > 0);
 const _: () = assert!(MAX_FINALIZED_DECISIONS_PER_RANGE > 0);
 const _: () = assert!(MAX_ANCHOR_RECORDS_PER_RANGE > 0);
+const _: () = assert!(PARTICIPANT_INTENT_PROBE_MAGIC.len() == 4);
 
 type RangeKey = (String, u64);
 
@@ -267,6 +272,22 @@ pub fn parse_txn_id_bytes(bytes: &[u8]) -> Result<DistTxnId, String> {
         )
     })?;
     Ok(DistTxnId::from_bytes(arr))
+}
+
+pub fn encode_participant_intent_probe_txn_id(txn_id: DistTxnId) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PARTICIPANT_INTENT_PROBE_MAGIC.len() + DistTxnId::BYTE_LEN);
+    out.extend_from_slice(&PARTICIPANT_INTENT_PROBE_MAGIC);
+    out.extend_from_slice(txn_id.as_bytes());
+    out
+}
+
+fn decode_participant_intent_probe_txn_id(bytes: &[u8]) -> Option<DistTxnId> {
+    let expected_len = PARTICIPANT_INTENT_PROBE_MAGIC.len() + DistTxnId::BYTE_LEN;
+    if bytes.len() != expected_len || bytes[..4] != PARTICIPANT_INTENT_PROBE_MAGIC {
+        return None;
+    }
+    let arr: [u8; DistTxnId::BYTE_LEN] = bytes[4..].try_into().ok()?;
+    Some(DistTxnId::from_bytes(arr))
 }
 
 pub fn write_intent_to_proto(intent: &WriteIntent) -> WriteIntentProto {
@@ -865,7 +886,7 @@ impl DistTxnParticipantEngine {
             let was_terminal = existing.status.is_terminal();
             let mut merged = existing.clone();
             merged.transition_to(record.status.clone(), record.updated_at_ms)?;
-            if merged.status.is_pending() {
+            if merged.status.is_pending() || merged.status.is_staging() {
                 merged.heartbeat_expires_at_ms = merged
                     .heartbeat_expires_at_ms
                     .max(record.heartbeat_expires_at_ms);
@@ -895,6 +916,48 @@ impl DistTxnParticipantEngine {
         now_ms: u64,
         stamp: RangeReplicationStamp,
     ) -> Result<(DistTxnRecord, ChangeRecord), AnchorRecordError> {
+        self.transition_anchor_record_inner(
+            anchor_collection,
+            anchor_range_id,
+            txn_id,
+            next_status,
+            now_ms,
+            stamp,
+            false,
+        )
+    }
+
+    pub fn transition_anchor_record_if_pending(
+        &self,
+        anchor_collection: &str,
+        anchor_range_id: u64,
+        txn_id: DistTxnId,
+        next_status: DistTxnStatus,
+        now_ms: u64,
+        stamp: RangeReplicationStamp,
+    ) -> Result<(DistTxnRecord, ChangeRecord), AnchorRecordError> {
+        self.transition_anchor_record_inner(
+            anchor_collection,
+            anchor_range_id,
+            txn_id,
+            next_status,
+            now_ms,
+            stamp,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transition_anchor_record_inner(
+        &self,
+        anchor_collection: &str,
+        anchor_range_id: u64,
+        txn_id: DistTxnId,
+        next_status: DistTxnStatus,
+        now_ms: u64,
+        stamp: RangeReplicationStamp,
+        require_pending: bool,
+    ) -> Result<(DistTxnRecord, ChangeRecord), AnchorRecordError> {
         let anchor_key = (anchor_collection.to_string(), anchor_range_id);
         let mut anchors = self.anchors.write();
         let table = anchors
@@ -912,6 +975,14 @@ impl DistTxnParticipantEngine {
                 anchor_range_id,
                 txn_id,
             })?;
+        if require_pending && !current.status.is_pending() {
+            return Err(AnchorRecordError::Txn(
+                DistTxnError::ConflictingTransition {
+                    current: current.status.clone(),
+                    attempted: next_status,
+                },
+            ));
+        }
         let was_terminal = current.status.is_terminal();
         let mut updated = current.clone();
         updated.transition_to(next_status, now_ms)?;
@@ -945,63 +1016,39 @@ impl DistTxnParticipantEngine {
     ) -> QueryTxnStatusReply {
         let responder_hlc = match observe_remote_hlc(hlc, req.sender_hlc.as_ref()) {
             Ok(ts) => ts,
-            Err(_) => {
-                return QueryTxnStatusReply {
-                    found: false,
-                    status: ERR_CODE_CLOCK_ERROR.to_string(),
-                    commit_hlc: None,
-                    abort_reason: String::new(),
-                    heartbeat_expires_at_ms: 0,
-                    responder_hlc: Some(hlc_to_proto(hlc.current())),
-                };
-            }
+            Err(_) => return query_status_not_found(ERR_CODE_CLOCK_ERROR, hlc.current()),
         };
         if !authority.lease_valid {
-            return QueryTxnStatusReply {
-                found: false,
-                status: ERR_CODE_LEASE_INVALID.to_string(),
-                commit_hlc: None,
-                abort_reason: String::new(),
-                heartbeat_expires_at_ms: 0,
-                responder_hlc: Some(hlc_to_proto(responder_hlc)),
-            };
+            return query_status_not_found(ERR_CODE_LEASE_INVALID, responder_hlc);
         }
         if !authority.is_owner {
-            return QueryTxnStatusReply {
-                found: false,
-                status: ERR_CODE_NOT_OWNER.to_string(),
-                commit_hlc: None,
-                abort_reason: String::new(),
-                heartbeat_expires_at_ms: 0,
-                responder_hlc: Some(hlc_to_proto(responder_hlc)),
-            };
+            return query_status_not_found(ERR_CODE_NOT_OWNER, responder_hlc);
+        }
+        if let Some(probe_txn_id) = decode_participant_intent_probe_txn_id(&req.txn_id) {
+            return self.query_participant_intent_status(
+                &req.anchor_collection,
+                req.anchor_range_id,
+                probe_txn_id,
+                responder_hlc,
+            );
         }
         let Ok(txn_id) = parse_txn_id_bytes(&req.txn_id) else {
-            return QueryTxnStatusReply {
-                found: false,
-                status: ERR_CODE_INVALID_REQUEST.to_string(),
-                commit_hlc: None,
-                abort_reason: String::new(),
-                heartbeat_expires_at_ms: 0,
-                responder_hlc: Some(hlc_to_proto(responder_hlc)),
-            };
+            return query_status_not_found(ERR_CODE_INVALID_REQUEST, responder_hlc);
         };
         let anchors = self.anchors.read();
         let Some(rec) = anchors
             .get(&(req.anchor_collection, req.anchor_range_id))
             .and_then(|table| table.get(txn_id))
         else {
-            return QueryTxnStatusReply {
-                found: false,
-                status: String::new(),
-                commit_hlc: None,
-                abort_reason: String::new(),
-                heartbeat_expires_at_ms: 0,
-                responder_hlc: Some(hlc_to_proto(responder_hlc)),
-            };
+            return query_status_not_found("", responder_hlc);
         };
         let (status, commit_hlc, abort_reason) = match &rec.status {
             DistTxnStatus::Pending => (STATUS_PENDING.to_string(), None, String::new()),
+            DistTxnStatus::Staging { commit_hlc } => (
+                STATUS_STAGING.to_string(),
+                Some(hlc_to_proto(*commit_hlc)),
+                String::new(),
+            ),
             DistTxnStatus::Committed { commit_hlc } => (
                 STATUS_COMMITTED.to_string(),
                 Some(hlc_to_proto(*commit_hlc)),
@@ -1017,6 +1064,61 @@ impl DistTxnParticipantEngine {
             heartbeat_expires_at_ms: rec.heartbeat_expires_at_ms,
             responder_hlc: Some(hlc_to_proto(responder_hlc)),
         }
+    }
+
+    fn query_participant_intent_status(
+        &self,
+        collection: &str,
+        range_id: u64,
+        txn_id: DistTxnId,
+        responder_hlc: HlcTimestamp,
+    ) -> QueryTxnStatusReply {
+        let ranges = self.ranges.read();
+        let Some(table) = ranges.get(&(collection.to_string(), range_id)) else {
+            return query_status_not_found("", responder_hlc);
+        };
+        if let Some(decision) = table.finalized.get(&txn_id) {
+            return match decision {
+                FinalizedRangeDecision::Committed { commit_hlc, .. } => QueryTxnStatusReply {
+                    found: true,
+                    status: STATUS_COMMITTED.to_string(),
+                    commit_hlc: Some(hlc_to_proto(*commit_hlc)),
+                    abort_reason: String::new(),
+                    heartbeat_expires_at_ms: 0,
+                    responder_hlc: Some(hlc_to_proto(responder_hlc)),
+                },
+                FinalizedRangeDecision::Aborted { reason } => QueryTxnStatusReply {
+                    found: true,
+                    status: STATUS_ABORTED.to_string(),
+                    commit_hlc: None,
+                    abort_reason: reason.clone(),
+                    heartbeat_expires_at_ms: 0,
+                    responder_hlc: Some(hlc_to_proto(responder_hlc)),
+                },
+            };
+        }
+        let has_intents = table
+            .keys_by_txn
+            .get(&txn_id)
+            .is_some_and(|keys| !keys.is_empty());
+        if has_intents {
+            let prepare_hlc = table.prepare_hlc_for_txn(txn_id).or_else(|| {
+                table
+                    .active_intents_for_txn(txn_id)
+                    .iter()
+                    .map(|intent| intent.prepare_hlc)
+                    .max()
+            });
+            return QueryTxnStatusReply {
+                found: true,
+                status: STATUS_PREPARED.to_string(),
+                commit_hlc: prepare_hlc.map(hlc_to_proto),
+                abort_reason: String::new(),
+                heartbeat_expires_at_ms: 0,
+                responder_hlc: Some(hlc_to_proto(responder_hlc)),
+            };
+        }
+        query_status_not_found("", responder_hlc)
     }
 
     pub fn heartbeat_txn(
@@ -1071,13 +1173,18 @@ impl DistTxnParticipantEngine {
             };
         };
         match &rec.status {
-            DistTxnStatus::Pending => {
+            DistTxnStatus::Pending | DistTxnStatus::Staging { .. } => {
+                let status = if rec.status.is_staging() {
+                    STATUS_STAGING
+                } else {
+                    STATUS_PENDING
+                };
                 rec.heartbeat_expires_at_ms =
                     rec.heartbeat_expires_at_ms.max(req.new_expires_at_ms);
                 rec.updated_at_ms = rec.updated_at_ms.max(now_ms);
                 HeartbeatTxnReply {
                     extended: true,
-                    status: STATUS_PENDING.to_string(),
+                    status: status.to_string(),
                     responder_hlc: Some(hlc_to_proto(responder_hlc)),
                     error_message: String::new(),
                 }
@@ -1141,11 +1248,10 @@ impl DistTxnParticipantEngine {
         );
         let mut anchors = self.anchors.write();
         let table = anchors.entry(anchor_key).or_default();
-        if let Some(existing) = table
-            .records
-            .get(&txn_record.txn_id)
-            .filter(|rec| rec.status.is_terminal() && txn_record.status.is_pending())
-        {
+        if let Some(existing) = table.records.get(&txn_record.txn_id).filter(|rec| {
+            (rec.status.is_terminal() && !txn_record.status.is_terminal())
+                || (rec.status.is_staging() && txn_record.status.is_pending())
+        }) {
             return Ok(existing.clone());
         }
         let was_terminal = table
@@ -1192,6 +1298,33 @@ impl DistTxnParticipantEngine {
             .get(&(collection.to_string(), range_id))
             .and_then(|table| table.finalized_decision(txn_id))
             .cloned()
+    }
+
+    pub fn range_prepare_hlc(
+        &self,
+        collection: &str,
+        range_id: u64,
+        txn_id: DistTxnId,
+    ) -> Option<HlcTimestamp> {
+        self.ranges
+            .read()
+            .get(&(collection.to_string(), range_id))
+            .and_then(|table| {
+                let has_intents = table
+                    .keys_by_txn
+                    .get(&txn_id)
+                    .is_some_and(|keys| !keys.is_empty());
+                if !has_intents {
+                    return None;
+                }
+                table.prepare_hlc_for_txn(txn_id).or_else(|| {
+                    table
+                        .active_intents_for_txn(txn_id)
+                        .iter()
+                        .map(|intent| intent.prepare_hlc)
+                        .max()
+                })
+            })
     }
 
     pub fn rehydrate_range_intents(&self, records: &[ChangeRecord]) -> RehydratedRangeSummary {
@@ -1277,6 +1410,26 @@ impl DistTxnParticipantEngine {
                 .then_with(|| left.txn_id.cmp(&right.txn_id))
         });
         expired
+    }
+
+    pub fn list_staging_anchors(&self) -> Vec<DistTxnRecord> {
+        let anchors = self.anchors.read();
+        let mut staging = Vec::new();
+        for table in anchors.values() {
+            for record in table.records.values() {
+                if record.status.is_staging() {
+                    staging.push(record.clone());
+                }
+            }
+        }
+        staging.sort_by(|left, right| {
+            left.updated_at_ms
+                .cmp(&right.updated_at_ms)
+                .then_with(|| left.anchor_collection.cmp(&right.anchor_collection))
+                .then_with(|| left.anchor_range_id.cmp(&right.anchor_range_id))
+                .then_with(|| left.txn_id.cmp(&right.txn_id))
+        });
+        staging
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1370,12 +1523,14 @@ impl DistTxnParticipantEngine {
                     }
                 }
             }
-            Some(DistTxnStatus::Pending) | None => BlockingIntentOutcome::StillActive {
-                txn_id,
-                anchor_collection: intent.anchor_collection,
-                anchor_range_id: intent.anchor_range_id,
-                expires_at_ms: intent.expires_at_ms,
-            },
+            Some(DistTxnStatus::Pending | DistTxnStatus::Staging { .. }) | None => {
+                BlockingIntentOutcome::StillActive {
+                    txn_id,
+                    anchor_collection: intent.anchor_collection,
+                    anchor_range_id: intent.anchor_range_id,
+                    expires_at_ms: intent.expires_at_ms,
+                }
+            }
         }
     }
 }
@@ -1650,6 +1805,17 @@ fn abort_error_reply(responder_hlc: HlcTimestamp, error_message: String) -> Abor
         aborted: false,
         responder_hlc: Some(hlc_to_proto(responder_hlc)),
         error_message,
+    }
+}
+
+fn query_status_not_found(status: &str, responder_hlc: HlcTimestamp) -> QueryTxnStatusReply {
+    QueryTxnStatusReply {
+        found: false,
+        status: status.to_string(),
+        commit_hlc: None,
+        abort_reason: String::new(),
+        heartbeat_expires_at_ms: 0,
+        responder_hlc: Some(hlc_to_proto(responder_hlc)),
     }
 }
 
@@ -2325,5 +2491,156 @@ mod tests {
             BlockingIntentOutcome::ResolvedAborted { txn_id, .. } if txn_id == txn_b
         ));
         assert!(recovered.list_in_doubt_txns().is_empty());
+    }
+
+    #[test]
+    fn staging_status_query_heartbeat_and_rehydration_semantics() {
+        let (hlc, _wall) = controllable_hlc(60_000);
+        let engine = DistTxnParticipantEngine::new();
+        let authority = RangeAuthorityContext::owned(2, 10, true);
+        let txn_id = DistTxnId::from_u128(0xFF01);
+        let start_hlc = HlcTimestamp::new(60_000, 1);
+        let staging_hlc = HlcTimestamp::new(60_025, 0);
+        let stamp = RangeReplicationStamp {
+            term: 1,
+            lsn: 11,
+            epoch: 2,
+        };
+
+        let mut rec = sample_anchor_record(txn_id, start_hlc);
+        rec.status = DistTxnStatus::Staging {
+            commit_hlc: staging_hlc,
+        };
+        let staging_change = engine
+            .upsert_anchor_record(rec, stamp)
+            .expect("upsert staging anchor");
+
+        let status = engine.query_txn_status(
+            QueryTxnStatusRequest {
+                txn_id: txn_id.as_bytes().to_vec(),
+                anchor_collection: "accounts".to_string(),
+                anchor_range_id: 1,
+                sender_hlc: Some(hlc_to_proto(HlcTimestamp::new(60_005, 0))),
+            },
+            authority,
+            &hlc,
+        );
+        assert!(status.found);
+        assert_eq!(status.status, STATUS_STAGING);
+        assert_eq!(hlc_from_proto(status.commit_hlc.as_ref()), staging_hlc);
+
+        // Pending-only transition refuses to mutate a Staging anchor.
+        let pending_only_err = engine.transition_anchor_record_if_pending(
+            "accounts",
+            1,
+            txn_id,
+            DistTxnStatus::Aborted {
+                reason: "expired".to_string(),
+            },
+            70_000,
+            stamp,
+        );
+        assert!(matches!(
+            pending_only_err,
+            Err(AnchorRecordError::Txn(
+                DistTxnError::ConflictingTransition {
+                    current: DistTxnStatus::Staging { .. },
+                    ..
+                }
+            ))
+        ));
+
+        let hb = engine.heartbeat_txn(
+            HeartbeatTxnRequest {
+                txn_id: txn_id.as_bytes().to_vec(),
+                anchor_collection: "accounts".to_string(),
+                anchor_range_id: 1,
+                new_expires_at_ms: 80_000,
+                sender_hlc: Some(hlc_to_proto(HlcTimestamp::new(60_006, 0))),
+            },
+            authority,
+            &hlc,
+            60_006,
+        );
+        assert!(hb.extended);
+        assert_eq!(hb.status, STATUS_STAGING);
+        assert_eq!(engine.list_staging_anchors().len(), 1);
+
+        // Rehydrating older Pending record must not regress Staging.
+        let pending_change =
+            encode_dist_txn_record_change_record(&sample_anchor_record(txn_id, start_hlc), stamp)
+                .expect("encode pending");
+        let kept = engine
+            .rehydrate_dist_txn_change_record(&pending_change)
+            .expect("rehydrate older pending");
+        assert!(kept.status.is_staging());
+        let decoded_staging =
+            decode_dist_txn_record_change_record(&staging_change).expect("decode staging change");
+        assert!(decoded_staging.status.is_staging());
+    }
+
+    #[test]
+    fn participant_intent_probe_reports_missing_prepared_and_committed() {
+        let (hlc, _wall) = controllable_hlc(60_000);
+        let engine = DistTxnParticipantEngine::new();
+        let authority = RangeAuthorityContext::owned(2, 10, true);
+        let txn_id = DistTxnId::from_u128(0xFF02);
+        let start_hlc = HlcTimestamp::new(60_000, 1);
+
+        let probe_req = QueryTxnStatusRequest {
+            txn_id: encode_participant_intent_probe_txn_id(txn_id),
+            anchor_collection: "ledger".to_string(),
+            anchor_range_id: 7,
+            sender_hlc: Some(hlc_to_proto(HlcTimestamp::new(60_007, 0))),
+        };
+        let missing = engine.query_txn_status(probe_req.clone(), authority, &hlc);
+        assert!(!missing.found);
+        assert!(missing.status.is_empty());
+
+        let (prep_reply, _) = engine.prepare_range(
+            prepare_req(
+                txn_id,
+                "ledger",
+                7,
+                2,
+                start_hlc,
+                10,
+                vec![intent_proto(
+                    txn_id, "ledger", 7, b"k_stage", b"v", start_hlc, 10, 2,
+                )],
+            ),
+            authority,
+            &hlc,
+            1,
+        );
+        assert!(prep_reply.prepared);
+        let prep_hlc = hlc_from_proto(prep_reply.prepare_hlc.as_ref());
+        assert_eq!(
+            engine.range_prepare_hlc("ledger", 7, txn_id),
+            Some(prep_hlc)
+        );
+
+        let prepared = engine.query_txn_status(probe_req.clone(), authority, &hlc);
+        assert!(prepared.found);
+        assert_eq!(prepared.status, STATUS_PREPARED);
+        assert_eq!(hlc_from_proto(prepared.commit_hlc.as_ref()), prep_hlc);
+
+        let commit_hlc = HlcTimestamp::new(60_050, 0);
+        let commit_out = engine.commit_range(
+            CommitRangeRequest {
+                txn_id: txn_id.as_bytes().to_vec(),
+                collection: "ledger".to_string(),
+                range_id: 7,
+                commit_hlc: Some(hlc_to_proto(commit_hlc)),
+                sender_hlc: Some(hlc_to_proto(commit_hlc)),
+            },
+            authority,
+            &hlc,
+        );
+        assert!(commit_out.reply.committed);
+        let committed = engine.query_txn_status(probe_req, authority, &hlc);
+        assert!(committed.found);
+        assert_eq!(committed.status, STATUS_COMMITTED);
+        assert_eq!(hlc_from_proto(committed.commit_hlc.as_ref()), commit_hlc);
     }
 }

@@ -474,6 +474,11 @@ impl RedDBRuntime {
                 return None;
             }
         }
+        if self.inner.db.snapshot().path().is_none()
+            && store.try_start_volatile_result_cache().ok()?
+        {
+            return store.result_cache_read_epoch();
+        }
         store.ensure_result_cache_epoch().ok()?;
         if self.inner.db.snapshot().path().is_some() {
             if let Some(pager) = store.pager() {
@@ -1021,61 +1026,60 @@ impl RedDBRuntime {
         let cache_now_empty = {
             let mut blob_entries = self.inner.result_blob_entries.write();
             let previous_epoch = blob_entries.6;
+            let epoch = store.result_cache_epoch();
+            let adjacent = epoch.filter(|current| previous_epoch.checked_add(1) == Some(*current));
+            if let Some(epoch) = epoch {
+                if adjacent.is_none() && previous_epoch != epoch && !blob_entries.0.is_empty() {
+                    blob_entries.5 =
+                        Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
+                }
+                blob_entries.6 = epoch;
+            }
             let mut retained_ranges = std::collections::HashSet::new();
-            if let Some(epoch) = store.result_cache_epoch() {
-                if native_row_update {
-                    for (key, entry) in blob_entries.0.iter_mut() {
-                        if entry.range.as_ref().is_some_and(|range| {
+            let mut has_match = false;
+            let mut invalidate_namespace = blob_entries.2;
+            let (ref mut entries, _, _, _, ref volatile_keys, ..) = *blob_entries;
+            entries.retain(|key, entry| {
+                if let Some(epoch) = epoch {
+                    if native_row_update
+                        && entry.range.as_ref().is_some_and(|range| {
                             range.table == table
                                 && store.result_cache_range_unchanged_since(
                                     entry.data_epoch,
                                     &entry.scopes,
                                     Some(range),
                                 )
-                        }) {
-                            entry.data_epoch = epoch;
-                            retained_ranges.insert(key.clone());
-                        }
+                        })
+                    {
+                        entry.data_epoch = epoch;
+                        retained_ranges.insert(key.clone());
+                        return true;
                     }
                 }
-                if previous_epoch.checked_add(1) == Some(epoch) {
-                    for entry in blob_entries.0.values_mut() {
-                        if entry.data_epoch == previous_epoch
-                            && !entry.scopes.contains(table)
-                            && !entry.scopes.contains(ANY_COLLECTION)
-                        {
-                            entry.data_epoch = epoch;
-                        }
-                    }
-                } else if previous_epoch != epoch && !blob_entries.0.is_empty() {
-                    blob_entries.5 =
-                        Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
+                if entry.scopes.contains(table) {
+                    has_match = true;
+                    invalidate_namespace |= !volatile_keys.contains(key);
+                    return false;
                 }
-                blob_entries.6 = epoch;
-            }
+                if let Some(epoch) = adjacent {
+                    if entry.data_epoch == previous_epoch
+                        && !entry.scopes.contains(ANY_COLLECTION)
+                        && store.result_cache_unchanged_since(entry.data_epoch, &entry.scopes)
+                    {
+                        entry.data_epoch = epoch;
+                    }
+                }
+                true
+            });
             blob_entries.3 = blob_entries.3.wrapping_add(1);
             self.inner
                 .result_cache_revision
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let invalidated = |key: &String, entry: &RuntimeResultCacheEntry| {
-                entry.scopes.contains(table) && !retained_ranges.contains(key)
-            };
-            let has_match = blob_entries
-                .0
-                .iter()
-                .any(|(key, entry)| invalidated(key, entry));
-            let has_durable_match = blob_entries
-                .0
-                .iter()
-                .any(|(key, entry)| !blob_entries.4.contains(key) && invalidated(key, entry));
-            let invalidate_namespace = blob_entries.2 || has_durable_match;
             if invalidate_namespace {
                 blob_entries
                     .0
                     .retain(|key, _| retained_ranges.contains(key));
                 blob_entries.2 = self.invalidate_blob_result_namespace();
-            } else if has_match {
-                blob_entries.0.retain(|key, entry| !invalidated(key, entry));
             }
             let (ref map, ref mut order, _, ref mut revision, ref mut volatile_keys, ..) =
                 *blob_entries;
@@ -1350,6 +1354,108 @@ mod crash_tests {
         )
         .expect("");
         assert!(!runtime.db().store().result_cache_format_fenced());
+    }
+    #[test]
+    fn out_of_order_invalidation_cannot_advance_a_changed_result() {
+        use crate::storage::{EntityId, UnifiedEntity};
+        let mut runtime = RedDBRuntime::memory_only().unwrap();
+        runtime.stop_background_tasks_for_test();
+        runtime.exec("CREATE TABLE changed_items (id INT)");
+        runtime.exec("CREATE TABLE other_items (id INT)");
+        runtime.exec("INSERT INTO changed_items (id) VALUES (1)");
+        let sql = "SELECT id FROM changed_items ORDER BY id";
+        assert_eq!(runtime.rows(sql).len(), 1);
+        let store = runtime.db().store();
+        let epoch = store.result_cache_epoch().unwrap();
+        let key = runtime
+            .inner
+            .result_blob_entries
+            .read()
+            .4
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        assert!(runtime.get_blob_result_cache_entry(&key, epoch).is_some());
+        store
+            .insert_auto(
+                "changed_items",
+                UnifiedEntity::table_row(
+                    EntityId::new(0),
+                    "changed_items",
+                    0,
+                    vec![reddb_types::Value::Integer(2)],
+                ),
+            )
+            .unwrap();
+        assert_eq!(store.result_cache_epoch(), Some(epoch + 1));
+        runtime.invalidate_result_cache_for_table("other_items");
+        assert!(runtime
+            .get_blob_result_cache_entry(&key, epoch + 1)
+            .is_none());
+    }
+    #[test]
+    fn table_write_keeps_unrelated_volatile_results_hot() {
+        let mut runtime = RedDBRuntime::memory_only().unwrap();
+        runtime.stop_background_tasks_for_test();
+        for sql in [
+            "CREATE TABLE left_items (id INT)",
+            "CREATE TABLE right_items (id INT)",
+            "INSERT INTO left_items (id) VALUES (1)",
+            "INSERT INTO right_items (id) VALUES (1)",
+        ] {
+            runtime.exec(sql);
+        }
+        let left = "SELECT id FROM left_items ORDER BY id";
+        let right = "SELECT id FROM right_items ORDER BY id";
+        assert_eq!(runtime.rows(left).len(), 1);
+        assert_eq!(runtime.rows(right).len(), 1);
+        runtime.exec("INSERT INTO right_items (id) VALUES (2)");
+        let before = runtime.result_cache_metrics();
+        assert_eq!(runtime.rows(left).len(), 1);
+        assert_eq!(runtime.result_cache_metrics().0, before.0 + 1);
+        assert_eq!(runtime.rows(right).len(), 2);
+    }
+    #[test]
+    fn memory_result_cache_tracks_commits_and_rollbacks_without_a_durable_epoch() {
+        let mut runtime = RedDBRuntime::memory_only().expect("runtime");
+        runtime.stop_background_tasks_for_test();
+        assert!(runtime.db().path().is_none());
+        runtime.exec("CREATE TABLE cached_items (id INT)");
+        runtime.exec("INSERT INTO cached_items (id) VALUES (1)");
+        let sql = "SELECT id FROM cached_items ORDER BY id";
+        assert_eq!(runtime.rows(sql).len(), 1);
+        assert_eq!(runtime.rows(sql).len(), 1);
+        assert!(runtime.result_cache_metrics().0 > 0);
+        runtime.exec("BEGIN");
+        runtime.exec("INSERT INTO cached_items (id) VALUES (2)");
+        runtime.exec("INSERT INTO cached_items (id) VALUES (3)");
+        runtime.exec("COMMIT");
+        assert_eq!(runtime.rows(sql).len(), 3);
+        runtime.exec("BEGIN");
+        runtime.exec("INSERT INTO cached_items (id) VALUES (4)");
+        runtime.exec("ROLLBACK");
+        assert_eq!(runtime.rows(sql).len(), 3);
+        let store = runtime.db().store();
+        assert!(store.result_cache_format_fenced());
+        assert!(store.result_cache_epoch().is_some());
+        let bytes = store.to_binary_dump_bytes().unwrap();
+        let restored = crate::storage::UnifiedStore::load_from_bytes(&bytes).unwrap();
+        assert!(restored.result_cache_snapshot_format_current());
+        assert!(!restored.result_cache_format_fenced());
+        assert_eq!(restored.result_cache_epoch(), None);
+    }
+    #[test]
+    fn temporary_database_snapshot_preserves_the_durable_cache_epoch() {
+        let mut runtime = RedDBRuntime::with_options(RedDBOptions::temporary()).unwrap();
+        runtime.stop_background_tasks_for_test();
+        assert!(runtime.db().path().is_some());
+        let epoch = runtime.result_cache_snapshot().0.unwrap();
+        let bytes = runtime.db().store().to_binary_dump_bytes().unwrap();
+        let restored = crate::storage::UnifiedStore::load_from_bytes(&bytes).unwrap();
+        assert!(restored.result_cache_snapshot_format_current());
+        assert!(restored.result_cache_format_fenced());
+        assert_eq!(restored.result_cache_epoch(), Some(epoch));
     }
     #[test]
     fn a_statement_leaves_the_durable_tier_to_the_sweeper() {

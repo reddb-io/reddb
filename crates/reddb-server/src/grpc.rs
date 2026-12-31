@@ -76,9 +76,11 @@ mod entity_ops;
 mod input_support;
 pub(crate) mod scan_json;
 pub mod supervisor_service;
+pub mod topology_service;
 
 pub use dist_txn_service::GrpcDistTxnService;
 pub use supervisor_service::{GrpcSupervisorService, WitnessGrpcServer};
+pub use topology_service::GrpcTopologyService;
 
 use self::catalog_dispatch::*;
 use self::control_support::*;
@@ -156,6 +158,7 @@ pub struct RedDBGrpcServer {
     prepared_registry: Arc<PreparedRegistry>,
     oauth_validator: Option<Arc<crate::auth::OAuthValidator>>,
     supervisor: Option<Arc<crate::replication::supervisor::SupervisorNode>>,
+    topology_broadcaster: Option<Arc<crate::cluster::TopologyBroadcaster>>,
 }
 
 impl RedDBGrpcServer {
@@ -197,6 +200,7 @@ impl RedDBGrpcServer {
             prepared_registry: Arc::new(PreparedRegistry::new()),
             oauth_validator: None,
             supervisor: None,
+            topology_broadcaster: None,
         }
     }
     pub fn with_supervisor(
@@ -208,6 +212,16 @@ impl RedDBGrpcServer {
     }
     pub fn supervisor(&self) -> Option<&Arc<crate::replication::supervisor::SupervisorNode>> {
         self.supervisor.as_ref()
+    }
+    pub fn with_topology_broadcaster(
+        mut self,
+        broadcaster: Arc<crate::cluster::TopologyBroadcaster>,
+    ) -> Self {
+        self.topology_broadcaster = Some(broadcaster);
+        self
+    }
+    pub fn topology_broadcaster(&self) -> Option<&Arc<crate::cluster::TopologyBroadcaster>> {
+        self.topology_broadcaster.as_ref()
     }
     pub fn with_oauth_validator(mut self, validator: Arc<crate::auth::OAuthValidator>) -> Self {
         self.oauth_validator = Some(validator);
@@ -294,20 +308,24 @@ impl RedDBGrpcServer {
                 }
             })
         });
+        let mut router = builder.add_service(Self::configured_service(self.grpc_runtime()));
         if let Some(supervisor) = &self.supervisor {
             supervisor.start_background_loop(&tokio::runtime::Handle::current());
-            builder
-                .add_service(Self::configured_service(self.grpc_runtime()))
+            router = router
                 .add_service(GrpcSupervisorService::new(Arc::clone(supervisor)).into_server())
-                .add_service(GrpcDistTxnService::new(Arc::clone(supervisor)).into_server())
-                .serve_with_incoming(incoming)
-                .await?;
-        } else {
-            builder
-                .add_service(Self::configured_service(self.grpc_runtime()))
-                .serve_with_incoming(incoming)
-                .await?;
+                .add_service(GrpcDistTxnService::new(Arc::clone(supervisor)).into_server());
         }
+        if let Some(broadcaster) = &self.topology_broadcaster {
+            let topology_service = match &self.supervisor {
+                Some(supervisor) => GrpcTopologyService::with_supervisor(
+                    Arc::clone(broadcaster),
+                    Arc::clone(supervisor),
+                ),
+                None => GrpcTopologyService::new(Arc::clone(broadcaster)),
+            };
+            router = router.add_service(topology_service.into_server());
+        }
+        router.serve_with_incoming(incoming).await?;
         Ok(())
     }
     fn configured_service(runtime: GrpcRuntime) -> GrpcCatalogService {

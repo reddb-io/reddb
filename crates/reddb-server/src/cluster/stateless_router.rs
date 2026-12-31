@@ -14,6 +14,10 @@ use reddb_grpc_proto::supervisor::{
     ClusterForwardReply, ClusterForwardRequest, ClusterPeerEndpoint, ClusterTopologyMirror,
     ClusterTopologyRange, ClusterTopologyReply, ClusterTopologyRequest, SupervisorStatusRequest,
 };
+use reddb_grpc_proto::topology::{
+    TopologyDeltaEvent, TopologyListPartitionMap, TopologyPeerEntry, TopologyRangeEntry,
+    WatchTopologyRequest,
+};
 use reddb_rql::ast::{BinOp, CompareOp, Expr, FieldRef, Filter, KvCommand, QueryExpr};
 use reddb_types::Value;
 use reddb_wire::query_with_params::{
@@ -35,6 +39,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::Request;
 
 use crate::cluster::live_coordinator::{parse_cluster_peers, ClusterPeerInfo};
+use crate::cluster::topology_stream::{ListPartitionRoutingTable, MAX_LIST_VALUES_PER_COLLECTION};
 use crate::replication::supervisor::{answer_too_large, is_message_too_large, supervisor_client};
 use crate::server::tls_reload::{
     register_tls_reload_hook, ReloadableGrpcClientTls, TlsReloadGuard,
@@ -165,6 +170,12 @@ impl std::fmt::Display for StatelessRouterError {
 
 impl std::error::Error for StatelessRouterError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchTopologyOutcome {
+    FallbackPolled,
+    StreamEnded { deltas_applied: u64 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutedPeerTarget {
     pub node_id: String,
@@ -251,6 +262,73 @@ impl CachedRouterRange {
             ownership_epoch: range.ownership_epoch,
             catalog_version: range.catalog_version,
             shard_column: range.shard_column.clone(),
+        }
+    }
+    pub fn from_topology_entry(entry: &TopologyRangeEntry) -> Self {
+        let shard_key_mode = if entry.shard_key_mode.trim().is_empty() {
+            DEFAULT_SHARD_KEY_MODE.to_string()
+        } else {
+            entry.shard_key_mode.trim().to_string()
+        };
+        let lower_bound = (entry.has_lower_bound || !entry.lower_bound.is_empty())
+            .then(|| entry.lower_bound.clone());
+        let upper_bound = (entry.has_upper_bound || !entry.upper_bound.is_empty())
+            .then(|| entry.upper_bound.clone());
+        let logical_partition_id = (!entry.logical_partition_id.trim().is_empty())
+            .then(|| entry.logical_partition_id.clone());
+        Self {
+            collection: entry.collection.clone(),
+            range_id: entry.range_id,
+            shard_key_mode,
+            slot_start: entry.slot_start,
+            slot_end: entry.slot_end,
+            lower_bound,
+            upper_bound,
+            logical_partition_id,
+            owner_id: entry.owner_id.clone(),
+            owner_grpc_addr: entry.owner_grpc_addr.clone(),
+            hot_mirror_replicas: entry.hot_mirror_replicas.clone(),
+            hot_mirror_states: Vec::new(),
+            owner_applied_lsn: 0,
+            ownership_epoch: entry.ownership_epoch,
+            catalog_version: entry.catalog_version,
+            shard_column: entry.shard_column.clone(),
+        }
+    }
+    fn to_cluster_topology_range(&self) -> ClusterTopologyRange {
+        ClusterTopologyRange {
+            collection: self.collection.clone(),
+            range_id: self.range_id,
+            shard_key_mode: self.shard_key_mode.clone(),
+            slot_start: self.slot_start,
+            slot_end: self.slot_end,
+            owner_id: self.owner_id.clone(),
+            owner_grpc_addr: self.owner_grpc_addr.clone(),
+            owner_http_addr: String::new(),
+            owner_redwire_addr: String::new(),
+            hot_mirror_replicas: self.hot_mirror_replicas.clone(),
+            ownership_epoch: self.ownership_epoch,
+            catalog_version: self.catalog_version,
+            shard_column: self.shard_column.clone(),
+            hot_mirror_states: self
+                .hot_mirror_states
+                .iter()
+                .map(|m| ClusterTopologyMirror {
+                    node_id: m.node_id.clone(),
+                    grpc_addr: m.grpc_addr.clone(),
+                    http_addr: String::new(),
+                    redwire_addr: String::new(),
+                    applied_lsn: m.applied_lsn,
+                    lag_ms: m.lag_ms,
+                    healthy: m.healthy,
+                })
+                .collect(),
+            owner_applied_lsn: self.owner_applied_lsn,
+            lower_bound: self.lower_bound.clone().unwrap_or_default(),
+            upper_bound: self.upper_bound.clone().unwrap_or_default(),
+            logical_partition_id: self.logical_partition_id.clone().unwrap_or_default(),
+            has_lower_bound: self.lower_bound.is_some(),
+            has_upper_bound: self.upper_bound.is_some(),
         }
     }
     pub fn from_topology_json(raw: &JsonValue) -> Result<Self, String> {
@@ -567,10 +645,37 @@ fn sort_cached_router_ranges(routes: &mut [CachedRouterRange]) {
     }
 }
 
+fn find_list_partition_route<'a>(
+    routes: &'a [CachedRouterRange],
+    logical_partition: &str,
+) -> Option<&'a CachedRouterRange> {
+    if let Some(unique) = find_unique_logical_partition(routes, logical_partition.as_bytes()) {
+        return Some(unique);
+    }
+    let has_bounds = routes
+        .iter()
+        .any(|r| r.lower_bound.is_some() || r.upper_bound.is_some());
+    if has_bounds {
+        let tagged = tagged_list_group_probe(logical_partition);
+        if let Some(found) = find_ordered_route(routes, &tagged)
+            .filter(|r| r.lower_bound.is_some() || r.upper_bound.is_some())
+        {
+            return Some(found);
+        }
+        if let Some(found) = find_ordered_route(routes, logical_partition.as_bytes())
+            .filter(|r| r.lower_bound.is_some() || r.upper_bound.is_some())
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 struct CachedTopology {
     reply: ClusterTopologyReply,
     ranges_by_collection: HashMap<String, Vec<CachedRouterRange>>,
+    list_partitions: ListPartitionRoutingTable,
 }
 
 impl CachedTopology {
@@ -599,14 +704,28 @@ impl CachedTopology {
         for routes in ranges_by_collection.values_mut() {
             sort_cached_router_ranges(routes);
         }
+        let list_partitions = previous
+            .map(|prev| prev.list_partitions.clone())
+            .unwrap_or_default();
         Self {
             reply,
             ranges_by_collection,
+            list_partitions,
         }
     }
     fn find_range_for_key(&self, collection: &str, key: &[u8]) -> Option<&CachedRouterRange> {
         let routes = self.ranges_by_collection.get(collection)?;
         let first = routes.first()?;
+        if let Ok(raw_value) = std::str::from_utf8(key) {
+            if let Some(logical_partition) = self
+                .list_partitions
+                .resolve_partition_for_value(collection, raw_value)
+            {
+                if let Some(found) = find_list_partition_route(routes, logical_partition) {
+                    return Some(found);
+                }
+            }
+        }
         if first.is_list() {
             if let Some(unique) = find_unique_logical_partition(routes, key) {
                 return Some(unique);
@@ -736,6 +855,8 @@ struct RouterMetrics {
     inventory_mismatch_total: AtomicU64,
     topology_refresh_ok_total: AtomicU64,
     topology_refresh_err_total: AtomicU64,
+    moved_retries_total: AtomicU64,
+    topology_watch_deltas_total: AtomicU64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -982,7 +1103,12 @@ impl StatelessRouterNode {
             .metrics
             .topology_refresh_err_total
             .load(Ordering::Relaxed);
-        let mut out = String::with_capacity(1024);
+        let moved_retries = self.metrics.moved_retries_total.load(Ordering::Relaxed);
+        let watch_deltas = self
+            .metrics
+            .topology_watch_deltas_total
+            .load(Ordering::Relaxed);
+        let mut out = String::with_capacity(1280);
         let _ = writeln!(
             out,
             "# HELP reddb_router_up Whether the RedDB stateless router process is up (always 1)."
@@ -1074,6 +1200,24 @@ impl StatelessRouterNode {
             out,
             "reddb_router_topology_refresh_total{{outcome=\"error\"}} {refresh_err}"
         );
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_moved_retries_total Total forwarded queries retried after a 421 MOVED redirect."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_moved_retries_total counter");
+        let _ = writeln!(out, "reddb_router_moved_retries_total {moved_retries}");
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_topology_watch_deltas_total Total topology delta events applied from WatchTopology streams."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE reddb_router_topology_watch_deltas_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "reddb_router_topology_watch_deltas_total {watch_deltas}"
+        );
         if let Some(tls) = &self.client_tls {
             let tls_generation = tls.generation();
             let tls_failures = tls.reload_failures_total();
@@ -1160,12 +1304,67 @@ impl StatelessRouterNode {
                 *guard = Some(CachedTopology {
                     reply: ClusterTopologyReply::default(),
                     ranges_by_collection,
+                    list_partitions: ListPartitionRoutingTable::new(),
                 });
             }
         }
         drop(guard);
         self.ready.store(true, Ordering::Release);
         Ok(())
+    }
+    pub fn install_list_partition_map(&self, map: TopologyListPartitionMap) -> Result<(), String> {
+        let mut guard = self.topology.write();
+        match guard.as_mut() {
+            Some(cached) => cached.list_partitions.upsert_from_proto(&map)?,
+            None => {
+                let mut list_partitions = ListPartitionRoutingTable::new();
+                list_partitions.upsert_from_proto(&map)?;
+                *guard = Some(CachedTopology {
+                    reply: ClusterTopologyReply::default(),
+                    ranges_by_collection: HashMap::new(),
+                    list_partitions,
+                });
+            }
+        }
+        Ok(())
+    }
+    pub fn resolve_list_partition(&self, collection: &str, raw_value: &str) -> Option<String> {
+        self.topology
+            .read()
+            .as_ref()
+            .and_then(|cached| {
+                cached
+                    .list_partitions
+                    .resolve_partition_for_value(collection, raw_value)
+            })
+            .map(str::to_string)
+    }
+    pub fn apply_topology_delta(&self, delta: &TopologyDeltaEvent) -> Result<bool, String> {
+        validate_topology_delta(delta)?;
+        let mut guard = self.topology.write();
+        if let Some(existing) = guard.as_ref() {
+            let current_version = existing.reply.catalog_version;
+            if delta.catalog_version > 0 {
+                if delta.is_full_snapshot && delta.catalog_version < current_version {
+                    return Ok(false);
+                }
+                if !delta.is_full_snapshot && delta.catalog_version <= current_version {
+                    return Ok(false);
+                }
+            }
+        }
+        if delta.is_full_snapshot || guard.is_none() {
+            let next = build_cached_topology_from_snapshot(delta, guard.as_ref())?;
+            *guard = Some(next);
+        } else if let Some(cached) = guard.as_mut() {
+            apply_incremental_topology_delta(cached, delta)?;
+        }
+        drop(guard);
+        self.ready.store(true, Ordering::Release);
+        self.metrics
+            .topology_watch_deltas_total
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(true)
     }
     fn cached_topology_json(&self) -> Option<JsonValue> {
         self.topology
@@ -1440,7 +1639,7 @@ impl StatelessRouterNode {
             }
         }
     }
-    async fn refresh_topology_inner(&self) -> Result<ClusterTopologyReply, String> {
+    fn topology_candidate_addrs(&self) -> Vec<String> {
         let mut candidates: Vec<String> = Vec::new();
         if let Some(current) = self.topology.read().as_ref() {
             for peer in &current.reply.peers {
@@ -1460,6 +1659,129 @@ impl StatelessRouterNode {
                 }
             }
         }
+        candidates
+    }
+    async fn peer_stream_channel(&self, raw_addr: &str) -> Result<Channel, String> {
+        let addr = self.normalize_peer_addr(raw_addr);
+        let mut endpoint = Endpoint::from_shared(addr.clone())
+            .map_err(|err| format!("invalid peer gRPC address '{addr}': {err}"))?
+            .connect_timeout(self.config.rpc_timeout);
+        if let Some(tls) = self
+            .client_tls
+            .as_ref()
+            .filter(|_| is_https_grpc_addr(&addr))
+        {
+            endpoint = endpoint
+                .tls_config(tls.current_config())
+                .map_err(|err| format!("configure peer gRPC TLS '{addr}': {err}"))?;
+        }
+        endpoint
+            .connect()
+            .await
+            .map_err(|err| format!("connect peer gRPC '{addr}': {err}"))
+    }
+    async fn open_watch_topology_stream(
+        &self,
+        seed_addr: &str,
+        since_catalog_version: u64,
+    ) -> Result<Option<tonic::Streaming<TopologyDeltaEvent>>, String> {
+        let channel = self.peer_stream_channel(seed_addr).await?;
+        let mut client = crate::grpc::topology_service::topology_client(channel.clone());
+        let build_req = || {
+            self.decorate_outbound(WatchTopologyRequest {
+                since_catalog_version,
+                subscriber_id: self.config.node_id.clone(),
+                filter_collection: String::new(),
+            })
+        };
+        match tokio::time::timeout(self.config.rpc_timeout, client.watch_topology(build_req()))
+            .await
+        {
+            Ok(Ok(resp)) => Ok(Some(resp.into_inner())),
+            Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => Ok(None),
+            Ok(Err(status)) if is_inventory_mismatch_status(&status) => {
+                self.record_inventory_mismatch(seed_addr, status.message());
+                if self.config.inventory_id.is_some() {
+                    return Err(format!("{seed_addr}: watch_topology failed: {status}"));
+                }
+                *self.discovered_inventory_id.write() = None;
+                let discovered = self.discover_inventory_id(seed_addr, channel).await?;
+                if discovered.is_none() {
+                    return Err(format!("{seed_addr}: watch_topology failed: {status}"));
+                }
+                match tokio::time::timeout(
+                    self.config.rpc_timeout,
+                    client.watch_topology(build_req()),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) => Ok(Some(resp.into_inner())),
+                    Ok(Err(retry_status)) if retry_status.code() == tonic::Code::Unimplemented => {
+                        Ok(None)
+                    }
+                    Ok(Err(retry_status)) => {
+                        if is_inventory_mismatch_status(&retry_status) {
+                            self.record_inventory_mismatch(seed_addr, retry_status.message());
+                        }
+                        Err(format!(
+                            "{seed_addr}: watch_topology retry failed: {retry_status}"
+                        ))
+                    }
+                    Err(_) => Err(format!("{seed_addr}: watch_topology timed out")),
+                }
+            }
+            Ok(Err(status)) => Err(format!("{seed_addr}: watch_topology failed: {status}")),
+            Err(_) => Err(format!("{seed_addr}: watch_topology timed out")),
+        }
+    }
+    pub async fn run_watch_topology_once(
+        &self,
+        seed_addr: &str,
+    ) -> Result<WatchTopologyOutcome, String> {
+        let since_catalog_version = self
+            .topology
+            .read()
+            .as_ref()
+            .filter(|_| self.is_ready())
+            .map_or(0, |cached| cached.reply.catalog_version);
+        let Some(mut stream) = self
+            .open_watch_topology_stream(seed_addr, since_catalog_version)
+            .await?
+        else {
+            tracing::info!(
+                target: "reddb::cluster::stateless_router",
+                node_id = %self.config.node_id,
+                seed = %seed_addr,
+                "peer does not implement WatchTopology; falling back to GetClusterTopology polling"
+            );
+            self.refresh_topology().await?;
+            return Ok(WatchTopologyOutcome::FallbackPolled);
+        };
+        let mut deltas_applied: u64 = 0;
+        loop {
+            match stream.message().await {
+                Ok(Some(delta)) => {
+                    if self.apply_topology_delta(&delta)? {
+                        deltas_applied = deltas_applied.saturating_add(1);
+                    }
+                }
+                Ok(None) => {
+                    return Ok(WatchTopologyOutcome::StreamEnded { deltas_applied });
+                }
+                Err(status) if status.code() == tonic::Code::Unimplemented => {
+                    self.refresh_topology().await?;
+                    return Ok(WatchTopologyOutcome::FallbackPolled);
+                }
+                Err(status) => {
+                    return Err(format!(
+                        "{seed_addr}: watch_topology stream error: {status}"
+                    ));
+                }
+            }
+        }
+    }
+    async fn refresh_topology_inner(&self) -> Result<ClusterTopologyReply, String> {
+        let candidates = self.topology_candidate_addrs();
         let mut last_err = "no data seed peers configured".to_string();
         for addr in candidates {
             let channel = match self.peer_channel(&addr).await {
@@ -1543,7 +1865,45 @@ impl StatelessRouterNode {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(router.config.topology_poll_interval);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut watch_stream_supported = true;
             loop {
+                if watch_stream_supported {
+                    let candidates = router.topology_candidate_addrs();
+                    let mut all_unimplemented = !candidates.is_empty();
+                    let mut connected = false;
+                    for addr in candidates {
+                        match router.run_watch_topology_once(&addr).await {
+                            Ok(WatchTopologyOutcome::FallbackPolled) => {
+                                connected = true;
+                                break;
+                            }
+                            Ok(WatchTopologyOutcome::StreamEnded { .. }) => {
+                                all_unimplemented = false;
+                                connected = true;
+                                break;
+                            }
+                            Err(err) => {
+                                all_unimplemented = false;
+                                tracing::warn!(
+                                    target: "reddb::cluster::stateless_router",
+                                    node_id = %router.config.node_id,
+                                    seed = %addr,
+                                    error = %err,
+                                    "stateless router WatchTopology stream failed; trying next seed"
+                                );
+                            }
+                        }
+                    }
+                    if all_unimplemented {
+                        watch_stream_supported = false;
+                        interval.tick().await;
+                        continue;
+                    }
+                    if connected {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                }
                 interval.tick().await;
                 if let Err(err) = router.refresh_topology().await {
                     tracing::warn!(
@@ -1554,6 +1914,102 @@ impl StatelessRouterNode {
                     );
                 }
             }
+        })
+    }
+    fn resolve_peer_from_hint(
+        &self,
+        raw_hint: &str,
+        peers: &[ClusterPeerEndpoint],
+    ) -> Option<(String, String)> {
+        let trimmed = raw_hint.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let normalized_hint = self.normalize_peer_addr(trimmed);
+        for peer in peers {
+            if peer.is_witness || peer.grpc_addr.trim().is_empty() {
+                continue;
+            }
+            let peer_grpc = self.normalize_peer_addr(&peer.grpc_addr);
+            if peer.node_id == trimmed
+                || peer.grpc_addr == trimmed
+                || peer_grpc == normalized_hint
+                || (!peer.redwire_addr.is_empty() && peer.redwire_addr == trimmed)
+                || (!peer.http_addr.is_empty() && peer.http_addr == trimmed)
+            {
+                return Some((peer.node_id.clone(), peer_grpc));
+            }
+        }
+        for seed in &self.config.seed_peers {
+            if seed.is_witness || seed.grpc_addr.trim().is_empty() {
+                continue;
+            }
+            let seed_grpc = self.normalize_peer_addr(&seed.grpc_addr);
+            if seed.node_id == trimmed
+                || seed.grpc_addr == trimmed
+                || seed_grpc == normalized_hint
+                || (!seed.redwire_addr.is_empty() && seed.redwire_addr == trimmed)
+                || (!seed.http_addr.is_empty() && seed.http_addr == trimmed)
+            {
+                return Some((seed.node_id.clone(), seed_grpc));
+            }
+        }
+        if trimmed.contains(':') && Endpoint::from_shared(normalized_hint.clone()).is_ok() {
+            return Some((trimmed.to_string(), normalized_hint));
+        }
+        None
+    }
+    fn resolve_and_apply_moved_hint(
+        &self,
+        moved: &MovedRedirect,
+        current_target: &RoutedPeerTarget,
+    ) -> Option<RoutedPeerTarget> {
+        let mut guard = self.topology.write();
+        let peers = guard
+            .as_ref()
+            .map(|cached| cached.reply.peers.as_slice())
+            .unwrap_or(&[]);
+        let (owner_id, owner_grpc_addr) = self.resolve_peer_from_hint(&moved.owner_addr, peers)?;
+        if owner_grpc_addr == current_target.grpc_addr
+            && moved.range_id == current_target.expected_range_id
+            && moved.ownership_epoch <= current_target.expected_epoch
+        {
+            return None;
+        }
+        if let Some(cached) = guard.as_mut() {
+            if let Some(routes) = cached.ranges_by_collection.get_mut(&moved.collection) {
+                if let Some(range) = routes.iter_mut().find(|r| r.range_id == moved.range_id) {
+                    if moved.ownership_epoch >= range.ownership_epoch {
+                        range.owner_id = owner_id.clone();
+                        range.owner_grpc_addr = owner_grpc_addr.clone();
+                        range.ownership_epoch = moved.ownership_epoch;
+                        range.catalog_version = range.catalog_version.max(moved.catalog_version);
+                    }
+                }
+            }
+            if let Some(proto_range) = cached
+                .reply
+                .ranges
+                .iter_mut()
+                .find(|r| r.collection == moved.collection && r.range_id == moved.range_id)
+            {
+                if moved.ownership_epoch >= proto_range.ownership_epoch {
+                    proto_range.owner_id = owner_id.clone();
+                    proto_range.owner_grpc_addr = owner_grpc_addr.clone();
+                    proto_range.ownership_epoch = moved.ownership_epoch;
+                    proto_range.catalog_version =
+                        proto_range.catalog_version.max(moved.catalog_version);
+                }
+            }
+        }
+        Some(RoutedPeerTarget {
+            node_id: owner_id,
+            grpc_addr: owner_grpc_addr,
+            is_mirror: false,
+            collection: moved.collection.clone(),
+            expected_range_id: moved.range_id,
+            expected_epoch: moved.ownership_epoch,
+            read_preference: "owner_strong".to_string(),
         })
     }
     fn pick_best_mirror(
@@ -1965,7 +2421,7 @@ impl StatelessRouterNode {
         let resolve = || {
             let inferred = statement.as_ref().and_then(|expr| {
                 let guard = self.topology.read();
-                routing_key(expr, &guard.as_ref()?.reply)
+                routing_key_for_cached(expr, guard.as_ref()?)
             });
             let (collection, shard_key) = match &inferred {
                 Some((name, key)) => (Some(name.as_str()), Some(key.as_slice())),
@@ -2081,20 +2537,33 @@ impl StatelessRouterNode {
             }
             if !reply.moved_json.is_empty() {
                 if let Ok(moved) = decode_moved_redirect(&reply.moved_json) {
+                    let terminal =
+                        moved.reason.trim().eq_ignore_ascii_case("transaction") || attempt >= 1;
                     crate::bail_if!(
-                        moved.reason.trim().eq_ignore_ascii_case("transaction")
-                            || attempt >= 1
-                            || !is_read_only_allowed_sql(sql),
+                        terminal,
                         StatelessRouterError::Moved(MovedRedirect {
                             owner_addr: String::new(),
                             ..moved
                         })
                     );
-                    self.refresh_topology()
-                        .await
-                        .map_err(StatelessRouterError::Unavailable)?;
-                    let (next_target, _) = resolve()?;
-                    target = next_target;
+                    let hinted = if !(target.is_mirror && !options.allow_primary_fallback) {
+                        self.resolve_and_apply_moved_hint(&moved, &target)
+                    } else {
+                        None
+                    };
+                    target = match hinted {
+                        Some(next_target) => next_target,
+                        None => {
+                            self.refresh_topology()
+                                .await
+                                .map_err(StatelessRouterError::Unavailable)?;
+                            let (next_target, _) = resolve()?;
+                            next_target
+                        }
+                    };
+                    self.metrics
+                        .moved_retries_total
+                        .fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
             }
@@ -2230,15 +2699,307 @@ fn is_supported_routing_shard_mode(mode: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("list")
 }
 
+fn topology_peer_to_endpoint(peer: &TopologyPeerEntry) -> ClusterPeerEndpoint {
+    ClusterPeerEndpoint {
+        node_id: peer.node_id.clone(),
+        grpc_addr: peer.grpc_addr.clone(),
+        http_addr: peer.http_addr.clone(),
+        redwire_addr: peer.redwire_addr.clone(),
+        is_witness: peer.is_witness,
+        region_id: peer.region.clone(),
+    }
+}
+
+fn validate_topology_delta(delta: &TopologyDeltaEvent) -> Result<(), String> {
+    for range in &delta.upserted_ranges {
+        crate::bail_if!(
+            range.collection.trim().is_empty(),
+            "topology delta range has empty collection".to_string()
+        );
+        let lower = (range.has_lower_bound || !range.lower_bound.is_empty())
+            .then_some(range.lower_bound.as_slice());
+        let upper = (range.has_upper_bound || !range.upper_bound.is_empty())
+            .then_some(range.upper_bound.as_slice());
+        if let (Some(lo), Some(hi)) = (lower, upper) {
+            crate::bail_if!(
+                lo >= hi,
+                format!(
+                    "topology delta range {} has inverted bounds (lower_bound >= upper_bound)",
+                    range.range_id
+                )
+            );
+        }
+    }
+    for map in &delta.list_partitions {
+        crate::bail_if!(
+            map.collection.trim().is_empty(),
+            "topology delta list_partition has empty collection".to_string()
+        );
+        crate::bail_if!(
+            map.value_to_partition.len() > MAX_LIST_VALUES_PER_COLLECTION,
+            format!(
+                "topology delta list_partition for '{}' exceeds max values ({MAX_LIST_VALUES_PER_COLLECTION})",
+                map.collection
+            )
+        );
+    }
+    Ok(())
+}
+
+fn preserve_mirror_telemetry(
+    next_range: &mut CachedRouterRange,
+    previous: Option<&CachedRouterRange>,
+) {
+    let Some(prev) = previous else {
+        return;
+    };
+    if prev.owner_id == next_range.owner_id {
+        next_range.owner_applied_lsn = prev.owner_applied_lsn;
+    }
+    next_range.hot_mirror_states = prev
+        .hot_mirror_states
+        .iter()
+        .filter(|mirror| {
+            next_range
+                .hot_mirror_replicas
+                .iter()
+                .any(|id| id == &mirror.node_id)
+        })
+        .cloned()
+        .collect();
+}
+
+fn build_cached_topology_from_snapshot(
+    delta: &TopologyDeltaEvent,
+    previous: Option<&CachedTopology>,
+) -> Result<CachedTopology, String> {
+    let peers: Vec<ClusterPeerEndpoint> = delta
+        .upserted_peers
+        .iter()
+        .map(topology_peer_to_endpoint)
+        .collect();
+    let supervisor_leader_addr = peers
+        .iter()
+        .find(|peer| peer.node_id == delta.supervisor_leader_id)
+        .map(|peer| peer.grpc_addr.clone())
+        .unwrap_or_default();
+    let mut list_partitions = ListPartitionRoutingTable::new();
+    list_partitions.replace_all(&delta.list_partitions)?;
+    let mut ranges_by_collection: HashMap<String, Vec<CachedRouterRange>> = HashMap::new();
+    let mut proto_ranges = Vec::with_capacity(delta.upserted_ranges.len());
+    for entry in &delta.upserted_ranges {
+        let mut cached = CachedRouterRange::from_topology_entry(entry);
+        if cached.shard_column.is_empty() {
+            if let Some(col) = list_partitions.column_for_collection(&cached.collection) {
+                cached.shard_column = col.to_string();
+            }
+        }
+        let prev_range = previous
+            .and_then(|prev| prev.ranges_by_collection.get(&cached.collection))
+            .and_then(|routes| routes.iter().find(|r| r.range_id == cached.range_id));
+        preserve_mirror_telemetry(&mut cached, prev_range);
+        proto_ranges.push(cached.to_cluster_topology_range());
+        ranges_by_collection
+            .entry(cached.collection.clone())
+            .or_default()
+            .push(cached);
+    }
+    for routes in ranges_by_collection.values_mut() {
+        sort_cached_router_ranges(routes);
+    }
+    Ok(CachedTopology {
+        reply: ClusterTopologyReply {
+            cluster_id: delta.cluster_id.clone(),
+            supervisor_term: delta.supervisor_term,
+            catalog_version: delta.catalog_version,
+            supervisor_leader_id: delta.supervisor_leader_id.clone(),
+            supervisor_leader_addr,
+            peers,
+            ranges: proto_ranges,
+        },
+        ranges_by_collection,
+        list_partitions,
+    })
+}
+
+fn apply_delta_peers(cached: &mut CachedTopology, delta: &TopologyDeltaEvent) {
+    if !delta.removed_peer_ids.is_empty() {
+        cached.reply.peers.retain(|peer| {
+            !delta
+                .removed_peer_ids
+                .iter()
+                .any(|removed| removed == &peer.node_id)
+        });
+    }
+    for peer in &delta.upserted_peers {
+        let endpoint = topology_peer_to_endpoint(peer);
+        if let Some(existing) = cached
+            .reply
+            .peers
+            .iter_mut()
+            .find(|p| p.node_id == endpoint.node_id)
+        {
+            *existing = endpoint;
+        } else {
+            cached.reply.peers.push(endpoint);
+        }
+    }
+    if let Some(leader) = cached
+        .reply
+        .peers
+        .iter()
+        .find(|peer| peer.node_id == cached.reply.supervisor_leader_id)
+    {
+        cached.reply.supervisor_leader_addr = leader.grpc_addr.clone();
+    }
+}
+
+fn apply_delta_ranges(cached: &mut CachedTopology, delta: &TopologyDeltaEvent) {
+    for key in &delta.removed_ranges {
+        if let Some(routes) = cached.ranges_by_collection.get_mut(&key.collection) {
+            routes.retain(|route| route.range_id != key.range_id);
+            if routes.is_empty() {
+                cached.ranges_by_collection.remove(&key.collection);
+            }
+        }
+        cached
+            .reply
+            .ranges
+            .retain(|r| !(r.collection == key.collection && r.range_id == key.range_id));
+    }
+    let mut touched_collections: Vec<String> = Vec::new();
+    for entry in &delta.upserted_ranges {
+        let mut next_range = CachedRouterRange::from_topology_entry(entry);
+        if next_range.shard_column.is_empty() {
+            if let Some(col) = cached
+                .list_partitions
+                .column_for_collection(&next_range.collection)
+            {
+                next_range.shard_column = col.to_string();
+            }
+        }
+        let routes = cached
+            .ranges_by_collection
+            .entry(next_range.collection.clone())
+            .or_default();
+        let prev_range = routes.iter().find(|r| r.range_id == next_range.range_id);
+        preserve_mirror_telemetry(&mut next_range, prev_range);
+        let proto_range = next_range.to_cluster_topology_range();
+        if let Some(slot) = routes
+            .iter_mut()
+            .find(|r| r.range_id == next_range.range_id)
+        {
+            *slot = next_range;
+        } else {
+            routes.push(next_range);
+        }
+        if let Some(proto_slot) =
+            cached.reply.ranges.iter_mut().find(|r| {
+                r.collection == proto_range.collection && r.range_id == proto_range.range_id
+            })
+        {
+            *proto_slot = proto_range;
+        } else {
+            cached.reply.ranges.push(proto_range);
+        }
+        if !touched_collections
+            .iter()
+            .any(|coll| coll == &entry.collection)
+        {
+            touched_collections.push(entry.collection.clone());
+        }
+    }
+    for coll in touched_collections {
+        if let Some(routes) = cached.ranges_by_collection.get_mut(&coll) {
+            sort_cached_router_ranges(routes);
+        }
+    }
+}
+
+fn apply_incremental_topology_delta(
+    cached: &mut CachedTopology,
+    delta: &TopologyDeltaEvent,
+) -> Result<(), String> {
+    if delta.catalog_version > 0 {
+        cached.reply.catalog_version = delta.catalog_version;
+    }
+    if !delta.cluster_id.is_empty() {
+        cached.reply.cluster_id = delta.cluster_id.clone();
+    }
+    if delta.supervisor_term > 0 {
+        cached.reply.supervisor_term = delta.supervisor_term;
+    }
+    if !delta.supervisor_leader_id.is_empty() {
+        cached.reply.supervisor_leader_id = delta.supervisor_leader_id.clone();
+    }
+    apply_delta_peers(cached, delta);
+    for map in &delta.list_partitions {
+        if map.value_to_partition.is_empty() && map.default_partition.trim().is_empty() {
+            cached.list_partitions.remove_collection(&map.collection);
+        } else {
+            cached.list_partitions.upsert_from_proto(map)?;
+        }
+    }
+    apply_delta_ranges(cached, delta);
+    Ok(())
+}
+
 fn routing_key(
     statement: &QueryExpr,
     topology: &ClusterTopologyReply,
 ) -> Option<(String, Vec<u8>)> {
+    routing_key_with_column(statement, |name: &str| {
+        topology
+            .ranges
+            .iter()
+            .find(|r| {
+                r.collection == name
+                    && is_supported_routing_shard_mode(&r.shard_key_mode)
+                    && !r.shard_column.is_empty()
+            })
+            .map(|r| r.shard_column.as_str())
+    })
+}
+
+fn routing_key_for_cached(
+    statement: &QueryExpr,
+    cached: &CachedTopology,
+) -> Option<(String, Vec<u8>)> {
+    routing_key_with_column(statement, |name: &str| {
+        cached
+            .ranges_by_collection
+            .get(name)
+            .and_then(|routes| {
+                routes.iter().find(|r| {
+                    is_supported_routing_shard_mode(&r.shard_key_mode) && !r.shard_column.is_empty()
+                })
+            })
+            .map(|r| r.shard_column.as_str())
+            .or_else(|| cached.list_partitions.column_for_collection(name))
+            .or_else(|| {
+                cached
+                    .reply
+                    .ranges
+                    .iter()
+                    .find(|r| {
+                        r.collection == name
+                            && is_supported_routing_shard_mode(&r.shard_key_mode)
+                            && !r.shard_column.is_empty()
+                    })
+                    .map(|r| r.shard_column.as_str())
+            })
+    })
+}
+
+fn routing_key_with_column<'a, F>(statement: &QueryExpr, column: F) -> Option<(String, Vec<u8>)>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
     use crate::cluster::live_coordinator::value_to_shard_key_bytes;
     fn matches_column(field: &FieldRef, name: &str) -> bool {
         matches!(field, FieldRef::TableColumn { column, .. } if column.eq_ignore_ascii_case(name))
     }
-    fn equality<'a>(expr: &'a Expr, column: &str) -> Option<&'a Value> {
+    fn equality<'e>(expr: &'e Expr, column: &str) -> Option<&'e Value> {
         match expr {
             Expr::BinaryOp {
                 op: BinOp::Eq,
@@ -2263,7 +3024,7 @@ fn routing_key(
             _ => None,
         }
     }
-    fn filter_key<'a>(filter: &'a Filter, column: &str) -> Option<&'a Value> {
+    fn filter_key<'f>(filter: &'f Filter, column: &str) -> Option<&'f Value> {
         match filter {
             Filter::Compare {
                 field,
@@ -2274,19 +3035,9 @@ fn routing_key(
             _ => None,
         }
     }
-    let column = |name: &str| {
-        topology
-            .ranges
-            .iter()
-            .find(|r| {
-                r.collection == name
-                    && is_supported_routing_shard_mode(&r.shard_key_mode)
-                    && !r.shard_column.is_empty()
-            })
-            .map(|r| r.shard_column.as_str())
-    };
+    let column_ref = &column;
     let point = |name: &str, expr: Option<&Expr>, filter: Option<&Filter>| {
-        let col = column(name)?;
+        let col = column_ref(name)?;
         let value = match expr {
             Some(expr) => equality(expr, col)?,
             None => filter_key(filter?, col)?,
@@ -2300,7 +3051,7 @@ fn routing_key(
         }
         QueryExpr::Delete(q) => point(&q.table, q.where_expr.as_ref(), q.filter.as_ref()),
         QueryExpr::Insert(q) if q.source.is_none() => {
-            let col = column(&q.table)?;
+            let col = column_ref(&q.table)?;
             let idx = if q.columns.is_empty() {
                 0
             } else {
@@ -3345,6 +4096,7 @@ mod tests {
         observed_client_certs: Arc<Mutex<Vec<Vec<u8>>>>,
         discover_calls: Arc<AtomicUsize>,
         moved_reason: Option<String>,
+        moved_override: Option<MovedRedirect>,
         killed: Arc<AtomicBool>,
     }
     #[tonic::async_trait]
@@ -3426,6 +4178,14 @@ mod tests {
             );
             let body = req.into_inner();
             self.recorded_forwards.lock().push(body.clone());
+            if let Some(moved) = &self.moved_override {
+                return Ok(TonicResponse::new(ClusterForwardReply {
+                    ok: false,
+                    moved_json: reddb_wire::encode_moved_redirect(moved),
+                    error: format!("MOVED {}", moved.owner_addr),
+                    ..Default::default()
+                }));
+            }
             if let Some(reason) = &self.moved_reason {
                 let moved = MovedRedirect {
                     slot: Some(5554),
@@ -3642,6 +4402,7 @@ mod tests {
             observed_client_certs: Arc::new(Mutex::new(Vec::new())),
             discover_calls: Arc::new(AtomicUsize::new(0)),
             moved_reason,
+            moved_override: None,
             killed: Arc::clone(&killed),
         };
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
@@ -4650,6 +5411,7 @@ mod tests {
             observed_client_certs: Arc::new(Mutex::new(Vec::new())),
             discover_calls: Arc::clone(&discover_calls),
             moved_reason: None,
+            moved_override: None,
             killed: Arc::new(AtomicBool::new(false)),
         };
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
@@ -5892,6 +6654,7 @@ mod tests {
             observed_client_certs: Arc::new(Mutex::new(Vec::new())),
             discover_calls: Arc::new(AtomicUsize::new(0)),
             moved_reason: None,
+            moved_override: None,
             killed: Arc::clone(&killed),
         };
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
@@ -6265,6 +7028,7 @@ mod tests {
             observed_client_certs: Arc::clone(&observed_certs),
             discover_calls: Arc::new(AtomicUsize::new(0)),
             moved_reason: None,
+            moved_override: None,
             killed: Arc::new(AtomicBool::new(false)),
         };
         let tls_cfg = tonic::transport::ServerTlsConfig::new()
@@ -6604,5 +7368,713 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    async fn spawn_moved_override_mock_data_node(
+        node_id: &str,
+        secret: &str,
+        topology: Arc<RwLock<ClusterTopologyReply>>,
+        moved_override: Option<MovedRedirect>,
+    ) -> (String, Arc<Mutex<Vec<ClusterForwardRequest>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind moved mock node");
+        let addr = format!("http://{}", listener.local_addr().expect("mock local addr"));
+        let forwards = Arc::new(Mutex::new(Vec::new()));
+        let svc = MockDataNode {
+            node_id: node_id.to_string(),
+            expected_secret: secret.to_string(),
+            expected_inventory: None,
+            topology,
+            recorded_forwards: Arc::clone(&forwards),
+            recorded_forward_inventories: Arc::new(Mutex::new(Vec::new())),
+            observed_client_certs: Arc::new(Mutex::new(Vec::new())),
+            discover_calls: Arc::new(AtomicUsize::new(0)),
+            moved_reason: None,
+            moved_override,
+            killed: Arc::new(AtomicBool::new(false)),
+        };
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(RedDbSupervisorServer::new(svc))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (addr, forwards)
+    }
+
+    fn build_test_router(
+        node_id: &str,
+        seed_id: &str,
+        seed_addr: &str,
+        secret: &str,
+    ) -> Arc<StatelessRouterNode> {
+        StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: node_id.into(),
+            seed_peers: vec![ClusterPeerInfo::data(seed_id, seed_addr, "", "")],
+            shared_secret: Some(secret.to_string()),
+            inventory_id: None,
+            region: None,
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct test stateless router")
+    }
+
+    fn geo_list_partition_map(
+        collection: &str,
+        default_partition: &str,
+    ) -> TopologyListPartitionMap {
+        let mut value_to_partition = HashMap::new();
+        value_to_partition.insert("eu-west".to_string(), "eu".to_string());
+        value_to_partition.insert("eu-central".to_string(), "eu".to_string());
+        value_to_partition.insert("us-east".to_string(), "us".to_string());
+        TopologyListPartitionMap {
+            collection: collection.into(),
+            column: "region".into(),
+            value_to_partition,
+            default_partition: default_partition.into(),
+        }
+    }
+
+    fn peer_endpoint(node_id: &str, grpc_addr: &str, region: &str) -> ClusterPeerEndpoint {
+        ClusterPeerEndpoint {
+            node_id: node_id.into(),
+            grpc_addr: grpc_addr.into(),
+            region_id: region.into(),
+            ..Default::default()
+        }
+    }
+
+    fn list_topology_range(
+        collection: &str,
+        range_id: u64,
+        partition: &str,
+        owner_id: &str,
+        owner_grpc_addr: &str,
+    ) -> ClusterTopologyRange {
+        ClusterTopologyRange {
+            collection: collection.into(),
+            range_id,
+            shard_key_mode: "list".into(),
+            shard_column: "region".into(),
+            logical_partition_id: partition.into(),
+            owner_id: owner_id.into(),
+            owner_grpc_addr: owner_grpc_addr.into(),
+            ownership_epoch: 1,
+            catalog_version: 3,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn list_partition_1hop_routing_maps_raw_value_and_default_partition() {
+        let secret = "list-1hop-secret";
+        let shared_topo = Arc::new(RwLock::new(ClusterTopologyReply::default()));
+        let (node1_addr, node1_forwards) =
+            spawn_mock_data_node("node-1", secret, Arc::clone(&shared_topo), None).await;
+        let (node2_addr, node2_forwards) =
+            spawn_mock_data_node("node-2", secret, Arc::clone(&shared_topo), None).await;
+        let (node3_addr, node3_forwards) =
+            spawn_mock_data_node("node-3", secret, Arc::clone(&shared_topo), None).await;
+
+        *shared_topo.write() = ClusterTopologyReply {
+            cluster_id: "list-cluster".into(),
+            supervisor_term: 1,
+            catalog_version: 3,
+            supervisor_leader_id: "node-1".into(),
+            supervisor_leader_addr: node1_addr.clone(),
+            peers: vec![
+                peer_endpoint("node-1", &node1_addr, "us"),
+                peer_endpoint("node-2", &node2_addr, "eu"),
+                peer_endpoint("node-3", &node3_addr, "ap"),
+            ],
+            ranges: vec![
+                list_topology_range("geo_users", 1, "us", "node-1", &node1_addr),
+                list_topology_range("geo_users", 2, "eu", "node-2", &node2_addr),
+                list_topology_range("geo_users", 3, "other", "node-3", &node3_addr),
+            ],
+        };
+
+        let router = build_test_router("router-list", "node-1", &node1_addr, secret);
+        router
+            .refresh_topology()
+            .await
+            .expect("refresh list topology");
+        router
+            .install_list_partition_map(geo_list_partition_map("geo_users", "other"))
+            .expect("install list partition map");
+
+        assert_eq!(
+            router.resolve_list_partition("geo_users", "eu-west"),
+            Some("eu".to_string())
+        );
+        let eu_route = router
+            .route_range_for_key("geo_users", b"eu-west")
+            .expect("eu-west must resolve directly to eu range");
+        assert_eq!(
+            (eu_route.range_id, eu_route.owner_id.as_str()),
+            (2, "node-2")
+        );
+
+        let insert_reply = router
+            .forward_sql(
+                &Caller::default(),
+                "INSERT INTO geo_users (id, region) VALUES (1, 'eu-west')",
+                Vec::new(),
+                None,
+                None,
+                None,
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect("1-hop LIST insert must succeed directly on node-2");
+        assert_eq!(insert_reply["rows"][0]["served_by"], "node-2");
+        assert_eq!(node1_forwards.lock().len(), 0);
+        assert_eq!(node2_forwards.lock().len(), 1);
+        assert_eq!(node2_forwards.lock()[0].expected_range_id, 2);
+        assert_eq!(node3_forwards.lock().len(), 0);
+
+        let default_reply = router
+            .forward_sql(
+                &Caller::default(),
+                "SELECT * FROM geo_users WHERE region = 'ap-south'",
+                Vec::new(),
+                None,
+                None,
+                None,
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect("unmapped LIST value must route to default partition on node-3");
+        assert_eq!(default_reply["rows"][0]["served_by"], "node-3");
+        assert_eq!(node3_forwards.lock().len(), 1);
+        assert_eq!(node3_forwards.lock()[0].expected_range_id, 3);
+    }
+
+    #[test]
+    fn list_partition_1hop_routing_matches_tagged_ordered_bounds() {
+        use crate::cluster::partitioning::encode_partition_key_prefix;
+
+        let router =
+            build_test_router("router-list-ord", "node-2", "http://127.0.0.1:59002", "sec");
+        let mut eu_lo = vec![0x01];
+        eu_lo.extend_from_slice(&encode_partition_key_prefix(Some("eu"), None, Some(0)));
+        let mut eu_hi = vec![0x01];
+        eu_hi.extend_from_slice(&encode_partition_key_prefix(
+            Some("eu"),
+            None,
+            Some(HASH_SLOT_COUNT),
+        ));
+        router
+            .install_collection_routes(
+                "geo_ordered",
+                vec![CachedRouterRange {
+                    collection: "geo_ordered".into(),
+                    range_id: 22,
+                    shard_key_mode: "ordered".into(),
+                    slot_start: 0,
+                    slot_end: u32::from(HASH_SLOT_COUNT),
+                    lower_bound: Some(eu_lo),
+                    upper_bound: Some(eu_hi),
+                    logical_partition_id: None,
+                    owner_id: "node-2".into(),
+                    owner_grpc_addr: "http://127.0.0.1:59002".into(),
+                    hot_mirror_replicas: Vec::new(),
+                    hot_mirror_states: Vec::new(),
+                    owner_applied_lsn: 0,
+                    ownership_epoch: 1,
+                    catalog_version: 3,
+                    shard_column: "region".into(),
+                }],
+            )
+            .expect("install tagged ordered list route");
+        router
+            .install_list_partition_map(geo_list_partition_map("geo_ordered", ""))
+            .expect("install ordered list map");
+        let route = router
+            .route_range_for_key("geo_ordered", b"eu-central")
+            .expect("eu-central must match tagged_list_group_probe(eu) range");
+        assert_eq!((route.range_id, route.owner_id.as_str()), (22, "node-2"));
+    }
+
+    fn hash_topology_range(
+        collection: &str,
+        range_id: u64,
+        slot_start: u32,
+        slot_end: u32,
+        owner_id: &str,
+        owner_grpc_addr: &str,
+    ) -> ClusterTopologyRange {
+        ClusterTopologyRange {
+            collection: collection.into(),
+            range_id,
+            shard_key_mode: "hash".into(),
+            slot_start,
+            slot_end,
+            owner_id: owner_id.into(),
+            owner_grpc_addr: owner_grpc_addr.into(),
+            ownership_epoch: 1,
+            catalog_version: 1,
+            shard_column: "id".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn moved_redirect_follows_owner_addr_and_id_hints() {
+        let secret = "moved-retry-secret";
+        let shared_topo = Arc::new(RwLock::new(ClusterTopologyReply::default()));
+        let (new_owner_addr, new_owner_forwards) =
+            spawn_mock_data_node("node-new", secret, Arc::clone(&shared_topo), None).await;
+        let (stale_addr_node, stale_addr_forwards) = spawn_moved_override_mock_data_node(
+            "node-stale-addr",
+            secret,
+            Arc::clone(&shared_topo),
+            Some(MovedRedirect {
+                slot: Some(5554),
+                collection: "orders".into(),
+                range_id: 1,
+                owner_addr: new_owner_addr.clone(),
+                ownership_epoch: 2,
+                catalog_version: 4,
+                reason: "not_owner".into(),
+            }),
+        )
+        .await;
+        let (stale_id_node, stale_id_forwards) = spawn_moved_override_mock_data_node(
+            "node-stale-id",
+            secret,
+            Arc::clone(&shared_topo),
+            Some(MovedRedirect {
+                slot: Some(14328),
+                collection: "orders".into(),
+                range_id: 2,
+                owner_addr: "node-new".into(),
+                ownership_epoch: 3,
+                catalog_version: 5,
+                reason: "not_owner".into(),
+            }),
+        )
+        .await;
+        *shared_topo.write() = ClusterTopologyReply {
+            cluster_id: "moved-cluster".into(),
+            supervisor_term: 2,
+            catalog_version: 1,
+            supervisor_leader_id: "node-stale-addr".into(),
+            supervisor_leader_addr: stale_addr_node.clone(),
+            peers: vec![
+                peer_endpoint("node-stale-addr", &stale_addr_node, ""),
+                peer_endpoint("node-stale-id", &stale_id_node, ""),
+                peer_endpoint("node-new", &new_owner_addr, ""),
+            ],
+            ranges: vec![
+                hash_topology_range("orders", 1, 0, 8_192, "node-stale-addr", &stale_addr_node),
+                hash_topology_range(
+                    "orders",
+                    2,
+                    8_192,
+                    u32::from(HASH_SLOT_COUNT),
+                    "node-stale-id",
+                    &stale_id_node,
+                ),
+            ],
+        };
+
+        let router = build_test_router("router-moved", "node-stale-addr", &stale_addr_node, secret);
+        router
+            .refresh_topology()
+            .await
+            .expect("refresh stale topology");
+
+        // Key "orders:1001" hashes to slot 5554 (< 8192 -> range 1 on node-stale-addr).
+        let write_ok = router
+            .forward_sql(
+                &Caller::default(),
+                "INSERT INTO orders (id) VALUES ('orders:1001')",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"orders:1001"),
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect("direct MOVED owner_grpc_addr hint retry must succeed");
+        assert_eq!(write_ok["rows"][0]["served_by"], "node-new");
+        assert_eq!(stale_addr_forwards.lock().len(), 1);
+        assert_eq!(new_owner_forwards.lock().len(), 1);
+        assert_eq!(new_owner_forwards.lock()[0].expected_epoch, 2);
+        let updated_r1 = router
+            .route_range_for_key("orders", b"orders:1001")
+            .expect("r1");
+        assert_eq!(
+            (updated_r1.owner_id.as_str(), updated_r1.ownership_epoch),
+            ("node-new", 2)
+        );
+
+        // Key "tenant-1" hashes to slot 14328 (>= 8192 -> range 2 on node-stale-id).
+        let id_hint_ok = router
+            .forward_sql(
+                &Caller::default(),
+                "SELECT * FROM orders WHERE id = 'tenant-1'",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"tenant-1"),
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect("MOVED owner_id hint resolved via cached peers must succeed");
+        assert_eq!(id_hint_ok["rows"][0]["served_by"], "node-new");
+        assert_eq!(stale_id_forwards.lock().len(), 1);
+        assert_eq!(new_owner_forwards.lock().len(), 2);
+        assert_eq!(new_owner_forwards.lock()[1].expected_epoch, 3);
+        assert!(router
+            .render_prometheus_metrics()
+            .contains("reddb_router_moved_retries_total 2\n"));
+    }
+
+    #[tokio::test]
+    async fn moved_redirect_bounds_retry_on_kill_loop() {
+        let secret = "moved-loop-secret";
+        let shared_topo = Arc::new(RwLock::new(ClusterTopologyReply::default()));
+        let (loop_a_addr, loop_a_forwards) = spawn_moved_override_mock_data_node(
+            "node-loop-a",
+            secret,
+            Arc::clone(&shared_topo),
+            Some(MovedRedirect {
+                slot: Some(1),
+                collection: "churn".into(),
+                range_id: 9,
+                owner_addr: "node-loop-b".into(),
+                ownership_epoch: 2,
+                catalog_version: 6,
+                reason: "not_owner".into(),
+            }),
+        )
+        .await;
+        let (loop_b_addr, loop_b_forwards) = spawn_moved_override_mock_data_node(
+            "node-loop-b",
+            secret,
+            Arc::clone(&shared_topo),
+            Some(MovedRedirect {
+                slot: Some(1),
+                collection: "churn".into(),
+                range_id: 9,
+                owner_addr: "node-loop-a".into(),
+                ownership_epoch: 3,
+                catalog_version: 7,
+                reason: "not_owner".into(),
+            }),
+        )
+        .await;
+        *shared_topo.write() = ClusterTopologyReply {
+            cluster_id: "loop-cluster".into(),
+            supervisor_term: 1,
+            catalog_version: 1,
+            supervisor_leader_id: "node-loop-a".into(),
+            supervisor_leader_addr: loop_a_addr.clone(),
+            peers: vec![
+                peer_endpoint("node-loop-a", &loop_a_addr, ""),
+                peer_endpoint("node-loop-b", &loop_b_addr, ""),
+            ],
+            ranges: vec![hash_topology_range(
+                "churn",
+                9,
+                0,
+                u32::from(HASH_SLOT_COUNT),
+                "node-loop-a",
+                &loop_a_addr,
+            )],
+        };
+        let router = build_test_router("router-loop", "node-loop-a", &loop_a_addr, secret);
+        router
+            .refresh_topology()
+            .await
+            .expect("refresh loop topology");
+
+        let loop_err = router
+            .forward_sql(
+                &Caller::default(),
+                "SELECT * FROM churn WHERE id = 1",
+                Vec::new(),
+                None,
+                Some("churn"),
+                Some(b"1"),
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect_err("double MOVED must terminate after bounded 1 retry");
+        assert!(matches!(loop_err, StatelessRouterError::Moved(_)));
+        assert_eq!(loop_a_forwards.lock().len(), 1);
+        assert_eq!(loop_b_forwards.lock().len(), 1);
+        assert!(router
+            .render_prometheus_metrics()
+            .contains("reddb_router_moved_retries_total 1\n"));
+    }
+
+    fn delta_peer(node_id: &str, grpc_addr: &str, region: &str) -> TopologyPeerEntry {
+        TopologyPeerEntry {
+            node_id: node_id.into(),
+            grpc_addr: grpc_addr.into(),
+            http_addr: String::new(),
+            redwire_addr: String::new(),
+            is_witness: false,
+            region: region.into(),
+            draining: false,
+        }
+    }
+
+    fn delta_list_range(
+        collection: &str,
+        range_id: u64,
+        partition: &str,
+        owner_id: &str,
+        owner_grpc_addr: &str,
+        version: u64,
+    ) -> TopologyRangeEntry {
+        TopologyRangeEntry {
+            collection: collection.into(),
+            range_id,
+            shard_key_mode: "list".into(),
+            shard_column: "region".into(),
+            slot_start: 0,
+            slot_end: u32::from(HASH_SLOT_COUNT),
+            has_lower_bound: false,
+            lower_bound: Vec::new(),
+            has_upper_bound: false,
+            upper_bound: Vec::new(),
+            logical_partition_id: partition.into(),
+            owner_id: owner_id.into(),
+            owner_grpc_addr: owner_grpc_addr.into(),
+            hot_mirror_replicas: Vec::new(),
+            ownership_epoch: version,
+            catalog_version: version,
+        }
+    }
+
+    #[test]
+    fn apply_topology_delta_updates_peers_ranges_and_list_partitions() {
+        use reddb_grpc_proto::topology::TopologyRangeKey;
+
+        let router = build_test_router("router-delta", "node-1", "http://127.0.0.1:59101", "sec");
+        let snap_v1 = TopologyDeltaEvent {
+            catalog_version: 1,
+            cluster_id: "delta-cluster".into(),
+            inventory_id: String::new(),
+            supervisor_term: 1,
+            supervisor_leader_id: "node-1".into(),
+            is_full_snapshot: true,
+            upserted_peers: vec![
+                delta_peer("node-1", "http://127.0.0.1:59101", "eu"),
+                delta_peer("node-2", "http://127.0.0.1:59102", "eu"),
+            ],
+            removed_peer_ids: Vec::new(),
+            upserted_ranges: vec![
+                delta_list_range("geo_users", 1, "eu", "node-1", "http://127.0.0.1:59101", 1),
+                delta_list_range(
+                    "temp_table",
+                    99,
+                    "tmp",
+                    "node-1",
+                    "http://127.0.0.1:59101",
+                    1,
+                ),
+            ],
+            removed_ranges: Vec::new(),
+            list_partitions: vec![geo_list_partition_map("geo_users", "")],
+        };
+        assert_eq!(router.apply_topology_delta(&snap_v1), Ok(true));
+        assert!(router.is_ready());
+        assert_eq!(
+            router
+                .route_range_for_key("geo_users", b"eu-west")
+                .expect("eu")
+                .owner_id,
+            "node-1"
+        );
+        let stale = TopologyDeltaEvent {
+            is_full_snapshot: false,
+            catalog_version: 1,
+            ..Default::default()
+        };
+        assert_eq!(router.apply_topology_delta(&stale), Ok(false));
+
+        let delta_v2 = TopologyDeltaEvent {
+            catalog_version: 2,
+            cluster_id: "delta-cluster".into(),
+            inventory_id: String::new(),
+            supervisor_term: 2,
+            supervisor_leader_id: "node-2".into(),
+            is_full_snapshot: false,
+            upserted_peers: vec![delta_peer("node-3", "http://127.0.0.1:59103", "ap")],
+            removed_peer_ids: vec!["node-1".into()],
+            upserted_ranges: vec![delta_list_range(
+                "geo_users",
+                1,
+                "eu",
+                "node-2",
+                "http://127.0.0.1:59102",
+                2,
+            )],
+            removed_ranges: vec![TopologyRangeKey {
+                collection: "temp_table".into(),
+                range_id: 99,
+            }],
+            list_partitions: vec![geo_list_partition_map("geo_users", "eu")],
+        };
+        assert_eq!(router.apply_topology_delta(&delta_v2), Ok(true));
+        assert_eq!(
+            router
+                .route_range_for_key("geo_users", b"eu-west")
+                .expect("eu")
+                .owner_id,
+            "node-2"
+        );
+        assert_eq!(
+            router
+                .route_range_for_key("geo_users", b"ap-south")
+                .expect("def")
+                .owner_id,
+            "node-2"
+        );
+        assert!(router.cached_ranges_for_collection("temp_table").is_empty());
+        let snap = router.topology_snapshot().expect("snapshot present");
+        assert!(!snap.peers.iter().any(|p| p.node_id == "node-1"));
+        assert!(snap.peers.iter().any(|p| p.node_id == "node-3"));
+        assert!(router
+            .render_prometheus_metrics()
+            .contains("reddb_router_topology_watch_deltas_total 2\n"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_topology_streams_live_deltas_and_falls_back_on_unimplemented() {
+        use crate::cluster::topology_stream::{TopologyBroadcaster, TopologySnapshotState};
+        use crate::grpc::GrpcTopologyService;
+
+        let secret = "watch-delta-secret";
+        let broadcaster = Arc::new(TopologyBroadcaster::new());
+        let mut live_v1 = TopologySnapshotState {
+            catalog_version: 1,
+            cluster_id: "watch-live".into(),
+            supervisor_term: 1,
+            supervisor_leader_id: "node-1".into(),
+            ..Default::default()
+        };
+        live_v1.peers.insert(
+            "node-1".into(),
+            delta_peer("node-1", "http://127.0.0.1:59101", "eu"),
+        );
+        live_v1.peers.insert(
+            "node-2".into(),
+            delta_peer("node-2", "http://127.0.0.1:59102", "eu"),
+        );
+        live_v1.ranges.insert(
+            ("geo_users".into(), 1),
+            delta_list_range("geo_users", 1, "eu", "node-1", "http://127.0.0.1:59101", 1),
+        );
+        live_v1
+            .list_partitions
+            .insert("geo_users".into(), geo_list_partition_map("geo_users", ""));
+        broadcaster.publish_snapshot(live_v1.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind watch server");
+        let topo_addr = format!("http://{}", listener.local_addr().expect("topo addr"));
+        let svc = GrpcTopologyService::with_shared_secret(Arc::clone(&broadcaster), secret, None);
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(svc.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let live_router = build_test_router("router-live-watch", "node-1", &topo_addr, secret);
+        let watch_router = Arc::clone(&live_router);
+        let watch_addr = topo_addr.clone();
+        let watch_task = tokio::spawn(async move {
+            let _ = watch_router.run_watch_topology_once(&watch_addr).await;
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while live_router
+                .route_range_for_key("geo_users", b"eu-west")
+                .map(|r| r.owner_id)
+                .as_deref()
+                != Some("node-1")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("live watch router must receive initial snapshot");
+
+        let mut live_v2 = live_v1;
+        live_v2.catalog_version = 2;
+        live_v2.ranges.insert(
+            ("geo_users".into(), 1),
+            delta_list_range("geo_users", 1, "eu", "node-2", "http://127.0.0.1:59102", 2),
+        );
+        broadcaster.publish_snapshot(live_v2);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while live_router
+                .route_range_for_key("geo_users", b"eu-west")
+                .map(|r| r.owner_id)
+                .as_deref()
+                != Some("node-2")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("live watch router must apply streamed delta");
+        assert!(live_router
+            .render_prometheus_metrics()
+            .contains("reddb_router_topology_watch_deltas_total 2\n"));
+        watch_task.abort();
+        server_task.abort();
+
+        let legacy_topo = Arc::new(RwLock::new(ClusterTopologyReply {
+            cluster_id: "legacy-poll-cluster".into(),
+            supervisor_term: 1,
+            catalog_version: 5,
+            supervisor_leader_id: "node-legacy".into(),
+            peers: vec![peer_endpoint("node-legacy", "", "")],
+            ranges: Vec::new(),
+            ..Default::default()
+        }));
+        let (legacy_addr, _) =
+            spawn_mock_data_node("node-legacy", secret, Arc::clone(&legacy_topo), None).await;
+        legacy_topo.write().peers[0].grpc_addr = legacy_addr.clone();
+        legacy_topo.write().supervisor_leader_addr = legacy_addr.clone();
+
+        let fallback_router =
+            build_test_router("router-fallback", "node-legacy", &legacy_addr, secret);
+        let outcome = fallback_router
+            .run_watch_topology_once(&legacy_addr)
+            .await
+            .expect("Unimplemented WatchTopology must fall back to GetClusterTopology");
+        assert_eq!(outcome, WatchTopologyOutcome::FallbackPolled);
+        assert!(fallback_router.is_ready());
+        assert_eq!(
+            fallback_router
+                .topology_snapshot()
+                .expect("snap")
+                .cluster_id,
+            "legacy-poll-cluster"
+        );
     }
 }

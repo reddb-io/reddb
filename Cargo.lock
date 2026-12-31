@@ -2845,6 +2845,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "reddb-cluster-sim"
+version = "1.65.0"
+dependencies = [
+ "reddb-io-engine",
+ "reddb-io-rql",
+ "reddb-io-server",
+ "reddb-io-wire",
+]
+
+[[package]]
 name = "reddb-io"
 version = "1.65.0"
 dependencies = [

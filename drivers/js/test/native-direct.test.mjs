@@ -679,6 +679,87 @@ test('db.transactionSync validates callbacks, commits, rolls back on error, and 
   )
 })
 
+test('native version handshake avoids the worker pool and preserves RPC errors', async () => {
+  const client = new NativeRpcClient({
+    callSync(line) {
+      const { method, id } = JSON.parse(line)
+      assert.equal(method, 'version')
+      return JSON.stringify(id === 1
+        ? { id, result: '1.0' }
+        : { id, error: { code: 'VERSION_ERROR', message: 'unavailable' } })
+    },
+    call() { throw new Error('unexpected async dispatch') },
+  })
+  assert.equal(await client.call('version'), '1.0')
+  await assert.rejects(client.call('version'), { code: 'VERSION_ERROR' })
+})
+
+test('native prepared bindings preserve long keys, UTF-8 boundaries and embedded NULs', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    const key = 'long_column_'.repeat(6)
+    db.querySync(`CREATE TABLE strings (id INTEGER PRIMARY KEY, ${key} TEXT, a TEXT, b TEXT, c TEXT)`)
+    const put = db.prepare(`INSERT INTO strings (id, ${key}, a, b, c) VALUES ($1, $2, $3, $4, $5)`)
+    const read = db.prepare(`SELECT ${key}, a, b, c FROM strings WHERE id = $1`)
+    for (const n of [0, 58, 59, 60, 61, 62, 63, 64, 256]) {
+      const value = 'x'.repeat(n) + '🦀fim'
+      const args = [n, value, 'a\0b', 'é', '']
+      if (n % 2 === 0) put.runSync(...args)
+      else await put.run(...args)
+      assert.deepEqual(read.getSync(n), { [key]: value, a: 'a\0b', b: 'é', c: '' })
+    }
+    put.close()
+    read.close()
+  } finally {
+    await db.close()
+  }
+})
+
+test('native prepared point reads follow SQL savepoints, writes, rollback and DDL', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    const create = 'CREATE TABLE point_tx (id INTEGER PRIMARY KEY, val TEXT NOT NULL)'
+    db.querySync(create)
+    db.querySync("INSERT INTO point_tx (id, val) VALUES (1, 'original')")
+    const sql = 'SELECT id, val FROM point_tx WHERE id = $1'
+    const read = db.prepare(sql)
+    const raw = db.prepare(sql).raw()
+    const check = (id, val) => {
+      assert.deepEqual(read.getSync(id), val === undefined ? undefined : { id, val })
+      assert.deepEqual(raw.getSync(id), val === undefined ? undefined : [id, val])
+    }
+    assert.throws(() => db.transactionSync(() => {
+      check(1, 'original')
+      check(2)
+      const before = read.executeSync(1)
+      db.querySync("UPDATE point_tx SET val = 'changed' WHERE id = 1")
+      check(1, 'changed')
+      const after = read.executeSync(1)
+      assert.deepEqual(after.columns, before.columns)
+      assert.deepEqual(Object.keys(after.rows[0]), Object.keys(before.rows[0]))
+      db.querySync('SAVEPOINT before_insert')
+      db.querySync("INSERT INTO point_tx (id, val) VALUES (2, 'new')")
+      check(2, 'new')
+      db.querySync('ROLLBACK TO before_insert')
+      check(2)
+      check(1, 'changed')
+      db.querySync('DELETE FROM point_tx WHERE id = 1')
+      check(1)
+      throw new Error('cancel point tx')
+    }), /cancel point tx/)
+    check(1, 'original')
+    check(2)
+    db.querySync('DROP TABLE point_tx')
+    db.querySync(create)
+    db.querySync("INSERT INTO point_tx (id, val) VALUES (1, 'recreated')")
+    db.transactionSync(() => check(1, 'recreated'))
+    raw.close()
+    read.close()
+  } finally {
+    await db.close()
+  }
+})
+
 test('PreparedStatement all/get/run/raw APIs work end-to-end on native addon without leaking system columns', nativeOpts, async () => {
   const db = await connect('memory://')
   try {

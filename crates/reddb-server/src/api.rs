@@ -199,6 +199,7 @@ pub struct RedDBOptions {
     pub background_work: bool,
     pub startup_policy: crate::startup::StartupPolicy,
     pub(crate) prepare_topology: bool,
+    pub(crate) embedded_driver: bool,
     pub auth: AuthConfig,
     pub control_events: crate::runtime::control_events::ControlEventConfig,
     pub query_audit: crate::runtime::query_audit::QueryAuditConfig,
@@ -298,6 +299,7 @@ impl Default for RedDBOptions {
             background_work: true,
             startup_policy: Default::default(),
             prepare_topology: true,
+            embedded_driver: false,
             auth: AuthConfig::default(),
             control_events: crate::runtime::control_events::ControlEventConfig::default(),
             query_audit: crate::runtime::query_audit::QueryAuditConfig::default(),
@@ -516,6 +518,10 @@ impl RedDBOptions {
     }
     pub fn with_background_work(mut self, enabled: bool) -> Self {
         self.background_work = enabled;
+        self
+    }
+    pub fn for_embedded_driver(mut self) -> Self {
+        self.embedded_driver = true;
         self
     }
     pub fn with_auth(mut self, config: AuthConfig) -> Self {
