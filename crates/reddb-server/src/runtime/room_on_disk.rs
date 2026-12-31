@@ -61,6 +61,9 @@ impl RedDBRuntime {
             && !self.inner.room_on_disk.save_failed.load(Ordering::Acquire);
         (!a_save_helps).then_some(no_room)
     }
+    pub(crate) fn is_disk_full(&self) -> bool {
+        self.db().store().write_failure().is_some() || self.no_room_on_disk().is_some()
+    }
     fn save_for_room(&self, store: &Arc<UnifiedStore>, room_use: RoomUse) {
         if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready || !store.is_paged() {
             return;
@@ -547,5 +550,22 @@ mod tests {
         }
         run("COMMIT");
         assert_eq!(rows(&runtime).len(), 24);
+    }
+
+    #[test]
+    fn is_disk_full_tracks_disk_room_and_write_failures() {
+        let folder = tempfile::tempdir().expect("folder");
+        let runtime = open(&folder.path().join("disk_full_flag.rdb"));
+        let store = runtime.db().store();
+        assert!(!runtime.is_disk_full());
+
+        store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 8 * 5 - 1));
+        assert!(runtime.is_disk_full());
+
+        store.set_free_disk_for_test(Some(1024 * MB));
+        assert!(!runtime.is_disk_full());
+
+        store.fail_writes_for_test("simulated disk write failure");
+        assert!(runtime.is_disk_full());
     }
 }

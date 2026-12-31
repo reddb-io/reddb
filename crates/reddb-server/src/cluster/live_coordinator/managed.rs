@@ -3,6 +3,7 @@ use crate::replication::supervisor::SupervisorConfig;
 
 type Object = crate::json::Map<String, crate::json::Value>;
 
+mod disk_pressure;
 mod observations;
 
 impl ClusterConfig {
@@ -142,6 +143,7 @@ impl ClusterConfig {
 pub(super) struct Reconciliation {
     observations: Mutex<observations::Samples>,
     next_probe: AtomicU64,
+    next_shed: AtomicU64,
     cursor: AtomicU64,
     stable_since: AtomicU64,
     next_balance: AtomicU64,
@@ -276,6 +278,7 @@ impl LiveClusterCoordinator {
         if !self.supervisor.has_valid_cluster_lease() || self.supervisor.is_stopped() {
             return;
         }
+        self.refresh_peer_observations_if_due(Duration::from_secs(2));
         let now = self.booted_at.elapsed().as_millis() as u64;
         let state = &self.managed;
         if now >= state.next_probe.load(Ordering::Relaxed) {
@@ -301,6 +304,10 @@ impl LiveClusterCoordinator {
                     return;
                 }
             }
+        }
+        if self.shed_disk_pressured_owners(live).await > 0 {
+            state.reset_stability();
+            return;
         }
         let admitted_data_peers = self.peers.read().values().filter(|p| !p.is_witness).count();
         if live.len() != admitted_data_peers {
@@ -348,9 +355,10 @@ impl LiveClusterCoordinator {
             return;
         };
         let draining = self.draining_peers.read().clone();
+        let disk_pressured = self.disk_pressured_peers();
         let active_peers: Vec<String> = peers
             .iter()
-            .filter(|id| !draining.contains(*id))
+            .filter(|id| !draining.contains(*id) && !disk_pressured.contains(*id))
             .cloned()
             .collect();
         if active_peers.is_empty() {
