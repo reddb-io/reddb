@@ -173,7 +173,7 @@ fn try_scan_for_each_zoned_with_stats_dyn(
 }
 
 #[inline(always)]
-pub(super) fn try_scan_for_each_in_time_range(
+pub(in crate::runtime) fn try_scan_for_each_in_time_range(
     manager: &SegmentManager,
     snapshot: Option<&SnapshotContext>,
     limit_bytes: usize,
@@ -285,6 +285,13 @@ fn collect_query_clause_columns(
             return false;
         }
     }
+    if let Some(policy) = crate::runtime::masking::active_row_policy_for_table(table_name) {
+        if super::runtime_filter_uses_document_path(&policy, query)
+            || !collect_safe_filter(&policy, table_name, table_alias, columns)
+        {
+            return false;
+        }
+    }
     if let Some(ref where_expr) = query.where_expr {
         if !collect_safe_expr(where_expr, table_name, table_alias, columns) {
             return false;
@@ -332,22 +339,36 @@ fn add_contract_and_envelope_columns(db: &RedDB, table_name: &str, columns: &mut
                 columns.insert(col);
             }
         }
-        let mut extra_deps = Vec::new();
-        for declared in &contract.declared_columns {
-            if let Some(ref generated) = declared.generated {
-                if columns
-                    .iter()
-                    .any(|col| col.eq_ignore_ascii_case(&declared.name))
-                {
-                    extra_deps.extend(generated.dependencies().iter().cloned());
+        loop {
+            let before = columns.len();
+            let mut extra_deps = Vec::new();
+            for declared in &contract.declared_columns {
+                if let Some(ref generated) = declared.generated {
+                    if columns
+                        .iter()
+                        .any(|col| col.eq_ignore_ascii_case(&declared.name))
+                    {
+                        extra_deps.extend(generated.dependencies().iter().cloned());
+                    }
                 }
             }
+            columns.extend(extra_deps);
+            if columns.len() == before {
+                break;
+            }
         }
-        columns.extend(extra_deps);
     }
     let fallback_columns: Vec<_> = columns
         .iter()
-        .filter_map(|name| legacy_runtime_system_alias(name))
+        .filter_map(|name| {
+            legacy_runtime_system_alias(name).or(match name.as_str() {
+                "rcreated_at" => Some("created_at"),
+                "rupdated_at" => Some("updated_at"),
+                "rcollection" => Some("collection"),
+                "rkind" => Some("kind"),
+                _ => None,
+            })
+        })
         .collect();
     columns.extend(fallback_columns.into_iter().map(str::to_owned));
     columns.insert("tenant_id".to_string());
@@ -1032,5 +1053,181 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn unfiltered_scan_and_top_k_use_projected_decode_and_skip_unselected_payloads() {
+        let dir = tempfile::tempdir().expect("invariant: tempdir");
+        let path = dir.path().join("projected_unfiltered_topk.rdb");
+        let runtime = seed_paged_wide_messages(&path);
+
+        let queries = [
+            "SELECT message_id FROM orchestration_v2_projection_messages LIMIT 50 OFFSET 10",
+            "SELECT message_id FROM orchestration_v2_projection_messages ORDER BY seq DESC LIMIT 20",
+            "SELECT message_id, status FROM orchestration_v2_projection_messages ORDER BY seq ASC LIMIT 15 OFFSET 5",
+            "SELECT message_id AS mid FROM orchestration_v2_projection_messages ORDER BY seq DESC LIMIT 10",
+        ];
+        for sql in queries {
+            let projected = runtime
+                .execute_query(sql)
+                .unwrap_or_else(|e| panic!("{sql} {e}"));
+            let full = without_projected_decode(|| {
+                runtime
+                    .execute_query(sql)
+                    .unwrap_or_else(|e| panic!("{sql} {e}"))
+            });
+            let col = if sql.contains("AS mid") {
+                "mid"
+            } else {
+                "message_id"
+            };
+            assert_eq!(extract_column(&projected, col), extract_column(&full, col));
+            assert!(!projected.result.records.is_empty());
+        }
+
+        let narrow_topk_sql =
+            "SELECT message_id FROM orchestration_v2_projection_messages ORDER BY seq DESC LIMIT 20";
+        let wide_topk_sql = "SELECT message_id, payload_json FROM orchestration_v2_projection_messages ORDER BY seq DESC LIMIT 20";
+        let (narrow_topk, narrow_topk_alloc) =
+            crate::storage::no_malloc_hot_paths::measure_allocations(|| {
+                runtime.execute_query(narrow_topk_sql)
+            });
+        let narrow_topk = narrow_topk.expect("invariant: narrow top-k succeeds");
+        let (wide_topk, wide_topk_alloc) =
+            crate::storage::no_malloc_hot_paths::measure_allocations(|| {
+                runtime.execute_query(wide_topk_sql)
+            });
+        let wide_topk = wide_topk.expect("invariant: wide top-k succeeds");
+        assert_eq!(narrow_topk.result.records.len(), 20);
+        assert_eq!(
+            extract_column(&narrow_topk, "message_id"),
+            extract_column(&wide_topk, "message_id")
+        );
+        assert!(
+            narrow_topk_alloc.allocated_bytes * 2 < wide_topk_alloc.allocated_bytes,
+            "narrow top-k ({}) should allocate much less than wide top-k ({})",
+            narrow_topk_alloc.allocated_bytes,
+            wide_topk_alloc.allocated_bytes
+        );
+
+        let narrow_scan_sql =
+            "SELECT message_id FROM orchestration_v2_projection_messages LIMIT 250";
+        let wide_scan_sql =
+            "SELECT message_id, payload_json FROM orchestration_v2_projection_messages LIMIT 250";
+        let (narrow_scan, narrow_scan_alloc) =
+            crate::storage::no_malloc_hot_paths::measure_allocations(|| {
+                runtime.execute_query(narrow_scan_sql)
+            });
+        let narrow_scan = narrow_scan.expect("invariant: narrow unfiltered scan succeeds");
+        let (wide_scan, wide_scan_alloc) =
+            crate::storage::no_malloc_hot_paths::measure_allocations(|| {
+                runtime.execute_query(wide_scan_sql)
+            });
+        let wide_scan = wide_scan.expect("invariant: wide unfiltered scan succeeds");
+        assert_eq!(narrow_scan.result.records.len(), 250);
+        assert_eq!(
+            extract_column(&narrow_scan, "message_id"),
+            extract_column(&wide_scan, "message_id")
+        );
+        assert!(
+            narrow_scan_alloc.allocated_bytes * 2 < wide_scan_alloc.allocated_bytes,
+            "narrow unfiltered scan ({}) should allocate much less than wide scan ({})",
+            narrow_scan_alloc.allocated_bytes,
+            wide_scan_alloc.allocated_bytes
+        );
+    }
+    #[test]
+    fn unfiltered_projected_decode_preserves_rls_and_masking() {
+        let dir = tempfile::tempdir().expect("invariant: tempdir");
+        let path = dir.path().join("projected_unfiltered_rls_masking.rdb");
+        let auth = Arc::new(AuthStore::new(AuthConfig::default()));
+        auth.bootstrap("admin", "admin-pw")
+            .expect("invariant: bootstrap admin");
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);
+        auth.create_user("analyst", "analyst-pw", Role::Read)
+            .expect("invariant: create analyst");
+        let as_role = |username: &str, role: Role, f: &dyn Fn()| {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    clear_current_auth_identity();
+                    set_anonymous_request(false);
+                }
+            }
+            let _guard = Guard;
+            set_anonymous_request(false);
+            set_current_auth_principal(UserId::platform(username), role);
+            f();
+        };
+        let open_with_auth = || {
+            let rt = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .expect("invariant: open runtime");
+            rt.set_auth_store(Arc::clone(&auth));
+            rt
+        };
+        let wide_payload = "{\"secret\":\"unselected_blob\"}".repeat(300);
+        {
+            let seed = open_with_auth();
+            as_role("admin", Role::Admin, &|| {
+                exec(
+                    &seed,
+                    "CREATE TABLE sec_unfiltered (\
+                        id INT PRIMARY KEY, \
+                        owner TEXT, \
+                        email TEXT MASKED WITH EMAIL, \
+                        payload_json TEXT\
+                    )",
+                );
+                exec(
+                    &seed,
+                    &format!(
+                        "INSERT INTO sec_unfiltered (id, owner, email, payload_json) VALUES \
+                         (1, 'analyst', 'alice@example.com', '{wide_payload}'), \
+                         (2, 'boss', 'boss@example.com', '{wide_payload}'), \
+                         (3, 'analyst', 'carol@example.com', '{wide_payload}'), \
+                         (4, 'analyst', 'boss@example.com', '{wide_payload}')"
+                    ),
+                );
+                exec(
+                    &seed,
+                    "ALTER TABLE sec_unfiltered ENABLE ROW LEVEL SECURITY",
+                );
+                exec(
+                    &seed,
+                    "CREATE POLICY own_rows ON sec_unfiltered USING (owner = 'analyst' AND email <> 'boss@example.com')",
+                );
+            });
+            seed.checkpoint().expect("invariant: checkpoint");
+        }
+        let runtime = open_with_auth();
+        as_role("admin", Role::Admin, &|| {
+            exec(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        });
+        as_role("analyst", Role::Read, &|| {
+            for sql in [
+                "SELECT id, email FROM sec_unfiltered ORDER BY id ASC",
+                "SELECT id, email FROM sec_unfiltered ORDER BY id DESC LIMIT 1",
+                "SELECT id, email FROM sec_unfiltered LIMIT 10",
+            ] {
+                let projected = runtime.exec(sql);
+                let full = without_projected_decode(|| runtime.exec(sql));
+                assert_eq!(
+                    extract_column(&projected, "id"),
+                    extract_column(&full, "id"),
+                    "id mismatch for {sql}"
+                );
+                assert_eq!(
+                    extract_column(&projected, "email"),
+                    extract_column(&full, "email"),
+                    "email mismatch for {sql}"
+                );
+                assert!(!projected.result.records.is_empty());
+                for rec in &projected.result.records {
+                    assert_ne!(rec.get("email"), Some(&Value::text("alice@example.com")));
+                    assert_ne!(rec.get("email"), Some(&Value::text("carol@example.com")));
+                }
+            }
+        });
     }
 }

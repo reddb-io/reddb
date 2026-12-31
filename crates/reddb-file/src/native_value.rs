@@ -85,6 +85,128 @@ fn write_compressed_native_bytes(buf: &mut Vec<u8>, compressed_tag: u8, src: &[u
     write_compressed_native_bytes_oneshot(buf, compressed_tag, src)
 }
 
+#[cfg(not(target_family = "wasm"))]
+struct TlsZstdDecompressorState {
+    decompressor: zstd::bulk::Decompressor<'static>,
+    scratch: Vec<u8>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+thread_local! {
+    static TLS_ZSTD_DECOMPRESS: std::cell::RefCell<Option<TlsZstdDecompressorState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+fn tls_zstd_decompress_scratch_capacity() -> usize {
+    TLS_ZSTD_DECOMPRESS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map_or(0, |state| state.scratch.capacity())
+    })
+}
+
+fn decompress_native_bytes_oneshot(compressed: &[u8], original: usize) -> RdbFileResult<Vec<u8>> {
+    let decoded = zstd::bulk::decompress(compressed, original).map_err(invalid)?;
+    if decoded.len() != original {
+        return Err(invalid("native compressed value length mismatch"));
+    }
+    Ok(decoded)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn decompress_native_bytes_with<R>(
+    compressed: &[u8],
+    original: usize,
+    consume: impl FnOnce(&[u8]) -> RdbFileResult<R>,
+) -> RdbFileResult<R> {
+    TLS_ZSTD_DECOMPRESS.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            let decoded = decompress_native_bytes_oneshot(compressed, original)?;
+            return consume(&decoded);
+        };
+        let state = match slot.as_mut() {
+            Some(state) => state,
+            None => {
+                let decompressor = zstd::bulk::Decompressor::new().map_err(invalid)?;
+                slot.insert(TlsZstdDecompressorState {
+                    decompressor,
+                    scratch: Vec::new(),
+                })
+            }
+        };
+        if original > MAX_TLS_ZSTD_SCRATCH_CAP {
+            let decoded = state
+                .decompressor
+                .decompress(compressed, original)
+                .map_err(invalid)?;
+            if decoded.len() != original {
+                return Err(invalid("native compressed value length mismatch"));
+            }
+            return consume(&decoded);
+        }
+        if state.scratch.len() < original {
+            state.scratch.resize(original, 0);
+        }
+        let decompress_result = state
+            .decompressor
+            .decompress_to_buffer(compressed, &mut state.scratch[..original]);
+        let result = match decompress_result {
+            Ok(written) if written == original => consume(&state.scratch[..written]),
+            Ok(_) => Err(invalid("native compressed value length mismatch")),
+            Err(err) => Err(invalid(err)),
+        };
+        if state.scratch.capacity() > MAX_TLS_ZSTD_SCRATCH_CAP {
+            state.scratch = Vec::new();
+        }
+        result
+    })
+}
+
+#[cfg(target_family = "wasm")]
+#[inline]
+fn decompress_native_bytes_with<R>(
+    compressed: &[u8],
+    original: usize,
+    consume: impl FnOnce(&[u8]) -> RdbFileResult<R>,
+) -> RdbFileResult<R> {
+    let decoded = decompress_native_bytes_oneshot(compressed, original)?;
+    consume(&decoded)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn decompress_native_bytes_owned(compressed: &[u8], original: usize) -> RdbFileResult<Vec<u8>> {
+    TLS_ZSTD_DECOMPRESS.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return decompress_native_bytes_oneshot(compressed, original);
+        };
+        let state = match slot.as_mut() {
+            Some(state) => state,
+            None => {
+                let decompressor = zstd::bulk::Decompressor::new().map_err(invalid)?;
+                slot.insert(TlsZstdDecompressorState {
+                    decompressor,
+                    scratch: Vec::new(),
+                })
+            }
+        };
+        let decoded = state
+            .decompressor
+            .decompress(compressed, original)
+            .map_err(invalid)?;
+        if decoded.len() != original {
+            return Err(invalid("native compressed value length mismatch"));
+        }
+        Ok(decoded)
+    })
+}
+
+#[cfg(target_family = "wasm")]
+#[inline]
+fn decompress_native_bytes_owned(compressed: &[u8], original: usize) -> RdbFileResult<Vec<u8>> {
+    decompress_native_bytes_oneshot(compressed, original)
+}
+
 fn invalid(error: impl std::fmt::Display) -> RdbFileError {
     RdbFileError::InvalidOperation(error.to_string())
 }
@@ -224,13 +346,19 @@ impl<'a, 'p> NativeReader<'a, 'p> {
         Ok(bytes.to_vec())
     }
     fn text(&mut self, compressed: bool) -> RdbFileResult<Value> {
-        let bytes = if compressed {
-            self.compressed()?
-        } else {
-            self.owned_bytes()?
-        };
+        if compressed {
+            let (original, compressed_bytes) = self.read_compressed_frame()?;
+            self.reserve_bytes(original)?;
+            self.reserve_bytes(original.saturating_add(2 * std::mem::size_of::<usize>()))?;
+            return decompress_native_bytes_with(compressed_bytes, original, |decoded| {
+                let text = std::str::from_utf8(decoded).map_err(invalid)?;
+                Ok(Value::text_str(text))
+            });
+        }
+        let bytes = self.bytes()?;
         self.reserve_bytes(bytes.len().saturating_add(2 * std::mem::size_of::<usize>()))?;
-        Ok(Value::text(String::from_utf8(bytes).map_err(invalid)?))
+        let text = std::str::from_utf8(bytes).map_err(invalid)?;
+        Ok(Value::text_str(text))
     }
     pub fn remaining(&self) -> usize {
         self.data.len().saturating_sub(*self.position)
@@ -569,22 +697,23 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     pub fn value(&mut self) -> RdbFileResult<Value> {
         read_native_value_from_reader(self)
     }
-    fn compressed(&mut self) -> RdbFileResult<Vec<u8>> {
+    fn read_compressed_frame(&mut self) -> RdbFileResult<(usize, &'a [u8])> {
         let original = self.length()?;
         let compressed = self.bytes()?;
         let content_size = zstd::zstd_safe::get_frame_content_size(compressed)
             .map_err(|_| invalid("invalid native compressed value frame"))?;
         if let Some(size) = content_size {
-            if size != original as u64 {
+            let expected = u64::try_from(original).map_err(invalid)?;
+            if size != expected {
                 return Err(invalid("native compressed value length mismatch"));
             }
         }
+        Ok((original, compressed))
+    }
+    fn compressed(&mut self) -> RdbFileResult<Vec<u8>> {
+        let (original, compressed_bytes) = self.read_compressed_frame()?;
         self.reserve_bytes(original)?;
-        let decoded = zstd::bulk::decompress(compressed, original).map_err(invalid)?;
-        if decoded.len() != original {
-            return Err(invalid("native compressed value length mismatch"));
-        }
-        Ok(decoded)
+        decompress_native_bytes_owned(compressed_bytes, original)
     }
 }
 
@@ -1561,5 +1690,116 @@ mod skip_and_project_tests {
         trunc_zstd.extend_from_slice(&[1, 2, 3]);
         assert!(NativeReader::new(&trunc_zstd, &mut 0).skip_value().is_err());
         assert!(NativeReader::new(&[0xfe], &mut 0).skip_value().is_err());
+    }
+    #[test]
+    fn native_reader_text_uncompressed_and_zstd_tls_roundtrip_budget_and_utf8() {
+        let short = Value::text("ready");
+        let medium = Value::text("medium-text-value-for-zero-copy-decode-check");
+        let compressed_medium =
+            Value::text("{\"kind\":\"msg\",\"body\":\"0123456789abcdef\"}".repeat(96));
+        let compressed_oversized =
+            Value::text("oversized-zstd-payload-chunk-café-東京-".repeat(9_000));
+        assert!(matches!(&compressed_oversized, Value::Text(s) if s.len() > 256 * 1024));
+
+        for sample in [&short, &medium, &compressed_medium, &compressed_oversized] {
+            let mut buf = Vec::new();
+            write_native_value(&mut buf, sample);
+            if matches!(sample, Value::Text(s) if s.len() >= NATIVE_COMPRESS_THRESHOLD) {
+                assert_eq!(buf.first().copied(), Some(0x85));
+            } else {
+                assert_eq!(buf.first().copied(), Some(5));
+            }
+            let mut pos = 0usize;
+            let decoded = NativeReader::new(&buf, &mut pos)
+                .value()
+                .expect("invariant: valid encoded text must decode");
+            assert_eq!(pos, buf.len());
+            assert_eq!(&decoded, sample);
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        assert!(
+            tls_zstd_decompress_scratch_capacity() <= MAX_TLS_ZSTD_SCRATCH_CAP,
+            "TLS decompress scratch must stay capped after >256 KiB payload"
+        );
+
+        let mut empty_compressed = vec![0x85];
+        let empty_zstd = zstd::bulk::compress(&[], NATIVE_ZSTD_LEVEL)
+            .expect("invariant: empty zstd compression succeeds");
+        write_varu32(&mut empty_compressed, 0);
+        write_varu32(
+            &mut empty_compressed,
+            u32::try_from(empty_zstd.len()).expect("invariant: frame len fits in u32"),
+        );
+        empty_compressed.extend_from_slice(&empty_zstd);
+        let mut pos = 0usize;
+        assert_eq!(
+            NativeReader::new(&empty_compressed, &mut pos)
+                .value()
+                .expect("invariant: empty compressed text decodes"),
+            Value::text("")
+        );
+        assert_eq!(pos, empty_compressed.len());
+
+        let mut bad_utf8_inline = vec![5];
+        write_varu32(&mut bad_utf8_inline, 3);
+        bad_utf8_inline.extend_from_slice(&[0xff, 0xfe, 0xfd]);
+        assert!(NativeReader::new(&bad_utf8_inline, &mut 0).value().is_err());
+
+        let bad_utf8_payload = vec![0xff_u8; 4096];
+        let bad_utf8_zstd = zstd::bulk::compress(&bad_utf8_payload, NATIVE_ZSTD_LEVEL)
+            .expect("invariant: raw byte compression succeeds");
+        let mut bad_utf8_compressed = vec![0x85];
+        write_varu32(
+            &mut bad_utf8_compressed,
+            u32::try_from(bad_utf8_payload.len()).expect("invariant: len fits in u32"),
+        );
+        write_varu32(
+            &mut bad_utf8_compressed,
+            u32::try_from(bad_utf8_zstd.len()).expect("invariant: len fits in u32"),
+        );
+        bad_utf8_compressed.extend_from_slice(&bad_utf8_zstd);
+        assert!(NativeReader::new(&bad_utf8_compressed, &mut 0)
+            .value()
+            .is_err());
+
+        let mut mismatch_compressed = vec![0x85];
+        let valid_zstd = zstd::bulk::compress(b"hello world", NATIVE_ZSTD_LEVEL)
+            .expect("invariant: small zstd compression succeeds");
+        write_varu32(&mut mismatch_compressed, 12);
+        write_varu32(
+            &mut mismatch_compressed,
+            u32::try_from(valid_zstd.len()).expect("invariant: len fits in u32"),
+        );
+        mismatch_compressed.extend_from_slice(&valid_zstd);
+        assert!(NativeReader::new(&mismatch_compressed, &mut 0)
+            .value()
+            .is_err());
+
+        for (sample, compressed) in [(&medium, false), (&compressed_medium, true)] {
+            let Value::Text(text) = sample else {
+                unreachable!("invariant: sample is Value::Text");
+            };
+            let mut buf = Vec::new();
+            write_native_value(&mut buf, sample);
+            let expansion = if compressed { text.len() } else { 0 };
+            let required = std::mem::size_of::<Value>()
+                + expansion
+                + text.len()
+                + 2 * std::mem::size_of::<usize>();
+            let mut pos = 0usize;
+            assert!(matches!(
+                read_native_value_with_budget(&buf, &mut pos, required - 1),
+                Err(RdbFileError::ReadLimitExceeded {
+                    required_bytes,
+                    limit_bytes,
+                }) if required_bytes == required && limit_bytes == required - 1
+            ));
+            assert_eq!(pos, 0);
+            let decoded = read_native_value_with_budget(&buf, &mut pos, required)
+                .expect("invariant: exact budget succeeds");
+            assert_eq!(&decoded, sample);
+            assert_eq!(pos, buf.len());
+        }
     }
 }

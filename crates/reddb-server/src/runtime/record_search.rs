@@ -269,7 +269,15 @@ pub(super) fn scan_runtime_table_source_records_matching(
     let mut remaining_offset = offset;
     let mut materialized = 0;
     crate::runtime::function_budget::try_scan_result(
-        |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+        |visit| {
+            super::query_exec::table::try_scan_for_each_in_time_range(
+                &manager,
+                snapshot.as_ref(),
+                usize::MAX,
+                None,
+                visit,
+            )
+        },
         |entity| {
             if !db.entity_visible_at_read(table, entity) {
                 return Ok(true);

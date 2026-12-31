@@ -15,7 +15,7 @@ use crate::runtime::authz::policy_columns::{
     collect_expr_columns, collect_field_ref_column, collect_filter_columns,
 };
 use crate::runtime::join_filter::{
-    evaluate_runtime_filter_result_with_db, project_runtime_record_with_db,
+    evaluate_runtime_filter_result_with_db, project_runtime_records_with_db_config,
     try_sort_or_top_k_records_with_db,
 };
 use crate::runtime::record_search::{
@@ -717,28 +717,18 @@ fn project_rid_records(
         sys_key_created_at(),
         sys_key_updated_at(),
     ];
-    records
-        .iter()
-        .map(|record| {
-            let mut projected = project_runtime_record_with_db(
-                Some(db),
-                record,
-                effective_projections,
-                Some(table_name),
-                Some(table_alias),
-                uses_document_projection,
-                false,
-            )?;
-            for key in &env_keys {
-                if projected.get(key.as_ref()).is_none() {
-                    if let Some(value) = record.get(key.as_ref()) {
-                        projected.set_arc(Arc::clone(key), value.clone());
-                    }
-                }
-            }
-            Ok(projected)
-        })
-        .collect()
+    project_runtime_records_with_db_config(
+        Some(db),
+        &records,
+        effective_projections,
+        reddb_engine::query::runtime::projection::ProjectionBatchConfig {
+            table_name: Some(table_name),
+            table_alias: Some(table_alias),
+            document_projection: uses_document_projection,
+            entity_projection: false,
+            preserve_keys: &env_keys,
+        },
+    )
 }
 
 #[cfg(test)]

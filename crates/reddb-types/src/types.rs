@@ -867,12 +867,11 @@ fn intern_short_text(text: impl AsRef<str> + Into<std::sync::Arc<str>>) -> std::
 
 impl Value {
     #[inline]
-    pub fn text(s: impl Into<std::sync::Arc<str>>) -> Self {
-        let arc: std::sync::Arc<str> = s.into();
-        if arc.len() <= SHORT_TEXT_INTERN_MAX_LEN {
-            Value::Text(intern_short_text(arc))
+    pub fn text(s: impl AsRef<str> + Into<std::sync::Arc<str>>) -> Self {
+        if s.as_ref().len() <= SHORT_TEXT_INTERN_MAX_LEN {
+            Value::Text(intern_short_text(s))
         } else {
-            Value::Text(arc)
+            Value::Text(s.into())
         }
     }
     #[inline]

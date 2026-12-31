@@ -1073,7 +1073,8 @@ fn try_scan_unfiltered_top_k_records(
         let mut saw_secret = false;
         function_budget::try_scan_result(
             |visit| {
-                manager.try_scan_for_each_in_time_range(
+                projected_decode::try_scan_for_each_in_time_range(
+                    manager,
                     snapshot.as_ref(),
                     usize::MAX,
                     time_filter,
@@ -1298,6 +1299,7 @@ fn needs_every_row(query: &TableQuery) -> bool {
 #[path = "projected_decode.rs"]
 mod projected_decode;
 pub(crate) use projected_decode::active_columns_for_collection as active_projected_columns_for_collection;
+pub(in crate::runtime) use projected_decode::try_scan_for_each_in_time_range;
 
 fn visit_index_candidates(
     manager: &crate::storage::unified::SegmentManager,
@@ -1783,20 +1785,15 @@ fn project_added_order_by_columns(
         let contract = db.collection_contract(table_name);
         crate::runtime::retention_filter::apply(&mut records, contract.as_ref());
     }
-    records
-        .iter()
-        .map(|record| {
-            project_runtime_record_with_db(
-                Some(db),
-                record,
-                effective_projections,
-                Some(table_name),
-                Some(table_alias),
-                false,
-                false,
-            )
-        })
-        .collect()
+    project_runtime_records_with_db(
+        Some(db),
+        &records,
+        effective_projections,
+        Some(table_name),
+        Some(table_alias),
+        false,
+        false,
+    )
 }
 
 fn order_by_shadowed_alias_columns<'a>(
@@ -2198,20 +2195,15 @@ fn execute_candidate_scan(
         };
         return execute_runtime_canonical_table_node(db, &plan.root, &context);
     }
-    let mut records = records
-        .iter()
-        .map(|record| {
-            project_runtime_record_with_db(
-                Some(db),
-                record,
-                effective_projections,
-                Some(table_name),
-                Some(table_alias),
-                false,
-                false,
-            )
-        })
-        .collect::<RedDBResult<Vec<_>>>()?;
+    let mut records = project_runtime_records_with_db(
+        Some(db),
+        &records,
+        effective_projections,
+        Some(table_name),
+        Some(table_alias),
+        false,
+        false,
+    )?;
     apply_offset_limit(&mut records, query.offset, query.limit);
     cluster_scatter_read_mark_enforced(table_name);
     Ok(records)
@@ -2821,22 +2813,21 @@ fn finish_derived_rows(
             alias,
         )?;
     }
-    records
-        .iter()
-        .skip(query.offset.unwrap_or(0) as usize)
-        .take(query.limit.map_or(usize::MAX, |limit| limit as usize))
-        .map(|record| {
-            project_runtime_record_with_db(
-                Some(db),
-                record,
-                projections,
-                alias,
-                alias,
-                false,
-                false,
-            )
-        })
-        .collect()
+    let offset = usize::try_from(query.offset.unwrap_or(0)).unwrap_or(usize::MAX);
+    let limit = query.limit.map_or(usize::MAX, |limit| {
+        usize::try_from(limit).unwrap_or(usize::MAX)
+    });
+    let start = offset.min(records.len());
+    let end = start.saturating_add(limit).min(records.len());
+    project_runtime_records_with_db(
+        Some(db),
+        &records[start..end],
+        projections,
+        alias,
+        alias,
+        false,
+        false,
+    )
 }
 fn execute_runtime_canonical_table_query_inner(
     db: &RedDB,
@@ -3638,20 +3629,15 @@ fn execute_runtime_canonical_table_query_inner(
             }
             apply_offset_limit(&mut records, query.offset, query.limit);
             if !matches!(effective_projections.as_slice(), [Projection::All]) {
-                records = records
-                    .iter()
-                    .map(|record| {
-                        project_runtime_record_with_db(
-                            Some(db),
-                            record,
-                            &effective_projections,
-                            Some(table_name),
-                            Some(table_alias),
-                            false,
-                            false,
-                        )
-                    })
-                    .collect::<crate::RedDBResult<Vec<_>>>()?;
+                records = project_runtime_records_with_db(
+                    Some(db),
+                    &records,
+                    &effective_projections,
+                    Some(table_name),
+                    Some(table_alias),
+                    false,
+                    false,
+                )?;
             }
             return Ok(records);
         }
@@ -4267,134 +4253,19 @@ fn execute_runtime_canonical_table_query_inner(
         {
             let contract = db.collection_contract(query.table.as_str());
             crate::runtime::retention_filter::apply(&mut records, contract.as_ref());
-            let has_secret_col = contract.as_ref().is_some_and(|c| {
-                c.declared_columns
-                    .iter()
-                    .any(|col| col.data_type.eq_ignore_ascii_case("secret"))
-            });
-            if !has_secret_col && !records.is_empty() {
-                let first_cols = records[0].columns();
-                if !first_cols.is_empty()
-                    && records[0].overflow().is_none()
-                    && records.iter().all(|r| {
-                        r.overflow().is_none()
-                            && std::ptr::eq(r.columns().as_ptr(), first_cols.as_ptr())
-                            && r.columns().len() == first_cols.len()
-                            && r.nodes.is_empty()
-                            && r.edges.is_empty()
-                            && r.paths.is_empty()
-                            && r.vector_results.is_empty()
-                    })
-                {
-                    let mut out_names: Vec<Arc<str>> =
-                        Vec::with_capacity(effective_projections.len() + 11);
-                    let mut src_slots: Vec<Option<usize>> =
-                        Vec::with_capacity(effective_projections.len() + 11);
-                    let mut simple_ok = true;
-                    for proj in &effective_projections {
-                        let (src_col, label): (&str, String) = match proj {
-                            Projection::Column(col)
-                                if !col.contains('.') && !col.starts_with("LIT:") =>
-                            {
-                                (col.as_str(), col.clone())
-                            }
-                            Projection::Alias(col, alias)
-                                if !col.contains('.') && !col.starts_with("LIT:") =>
-                            {
-                                (col.as_str(), alias.clone())
-                            }
-                            Projection::Field(FieldRef::TableColumn { table, column }, alias)
-                                if !column.contains('.')
-                                    && (table.is_empty()
-                                        || table == table_name
-                                        || table == table_alias) =>
-                            {
-                                (
-                                    column.as_str(),
-                                    alias.clone().unwrap_or_else(|| column.clone()),
-                                )
-                            }
-                            _ => {
-                                simple_ok = false;
-                                break;
-                            }
-                        };
-                        let Some(pos) = first_cols.iter().position(|c| c.as_ref() == src_col)
-                        else {
-                            simple_ok = false;
-                            break;
-                        };
-                        if let Some(existing) =
-                            out_names.iter().position(|n| n.as_ref() == label.as_str())
-                        {
-                            src_slots[existing] = Some(pos);
-                        } else {
-                            out_names.push(Arc::from(label.as_str()));
-                            src_slots.push(Some(pos));
-                        }
-                    }
-                    if simple_ok {
-                        for key in envelope_sys_keys() {
-                            if !out_names.iter().any(|n| n.as_ref() == key.as_ref()) {
-                                if let Some(pos) =
-                                    first_cols.iter().position(|c| c.as_ref() == key.as_ref())
-                                {
-                                    out_names.push(key);
-                                    src_slots.push(Some(pos));
-                                }
-                            }
-                        }
-                        let out_schema = Arc::new(out_names);
-                        let mut projected_rows = Vec::with_capacity(records.len());
-                        let mut saw_secret = false;
-                        for record in &records {
-                            let src_vals = record.schema_values();
-                            let mut vals = Vec::with_capacity(src_slots.len());
-                            for slot in &src_slots {
-                                let v = slot
-                                    .and_then(|idx| src_vals.get(idx))
-                                    .cloned()
-                                    .unwrap_or(Value::Null);
-                                if matches!(v, Value::Secret(_)) {
-                                    saw_secret = true;
-                                    break;
-                                }
-                                vals.push(v);
-                            }
-                            if saw_secret {
-                                break;
-                            }
-                            projected_rows
-                                .push(UnifiedRecord::with_schema(Arc::clone(&out_schema), vals));
-                        }
-                        if !saw_secret {
-                            return Ok(projected_rows);
-                        }
-                    }
-                }
-            }
-            return records
-                .iter()
-                .map(|record| {
-                    let mut projected = project_runtime_record_with_db(
-                        Some(db),
-                        record,
-                        &effective_projections,
-                        Some(table_name),
-                        Some(table_alias),
-                        false,
-                        false,
-                    )?;
-                    for key in envelope_sys_keys() {
-                        if projected.get(key.as_ref()).is_none() {
-                            if let Some(value) = record.get(key.as_ref()) {
-                                projected.set_arc(key, value.clone());
-                            }
-                        }
-                    }
-                    Ok(projected)
-                })
-                .collect();
+            let env_keys = envelope_sys_keys();
+            return project_runtime_records_with_db_config(
+                Some(db),
+                &records,
+                &effective_projections,
+                reddb_engine::query::runtime::projection::ProjectionBatchConfig {
+                    table_name: Some(table_name),
+                    table_alias: Some(table_alias),
+                    document_projection: false,
+                    entity_projection: false,
+                    preserve_keys: &env_keys,
+                },
+            );
         }
         return Ok(records);
     }
@@ -5121,20 +4992,15 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 Some(context.table_alias),
             )?;
         }
-        records
-            .iter()
-            .map(|record| {
-                project_runtime_record_with_db(
-                    Some(db),
-                    record,
-                    &effective_projections,
-                    Some(context.table_name),
-                    Some(context.table_alias),
-                    document_projection,
-                    entity_projection,
-                )
-            })
-            .collect()
+        project_runtime_records_with_db(
+            Some(db),
+            &records,
+            &effective_projections,
+            Some(context.table_name),
+            Some(context.table_alias),
+            document_projection,
+            entity_projection,
+        )
     }
     fn query_error(&self, message: String) -> RedDBError {
         RedDBError::Query(message)

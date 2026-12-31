@@ -5056,7 +5056,7 @@ mod tests {
     fn vb(n: i64) -> Value {
         Value::BigInt(n)
     }
-    fn vt(s: impl Into<Arc<str>>) -> Value {
+    fn vt(s: impl AsRef<str> + Into<Arc<str>>) -> Value {
         Value::text(s)
     }
     fn spawn_big<T: Send + 'static>(
