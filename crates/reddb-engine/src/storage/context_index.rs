@@ -14,8 +14,8 @@ use reddb_types::Value;
 
 const MAX_FIELD_INDEX_PAIRS: usize = 1024;
 const PARALLEL_PREPARE_THRESHOLD: usize = 64;
-const BM25_K1: f32 = 1.2;
-const BM25_B: f32 = 0.75;
+pub const BM25_K1: f32 = 1.2;
+pub const BM25_B: f32 = 0.75;
 
 type CollectionId = u32;
 
@@ -72,12 +72,23 @@ impl EntityKeys {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CollectionOverlaySnapshot {
+    pub ram_doc_count: usize,
+    pub ram_total_doc_tokens: u64,
+    pub retired_count: usize,
+    pub shadowed_ids: HashSet<u64>,
+    pub postings_by_token: Vec<Vec<(EntityId, u32, u32)>>,
+}
+
 #[derive(Debug, Default)]
 struct ReverseIndex {
     entries: HashMap<u64, EntityKeys>,
     total_doc_tokens: u64,
+    collection_doc_stats: HashMap<CollectionId, (usize, u64)>,
     collection_seen_counts: HashMap<CollectionId, usize>,
     unindexed_field_counts: HashMap<CollectionId, usize>,
+    overlay_retired: HashSet<u64>,
 }
 
 impl ReverseIndex {
@@ -90,9 +101,11 @@ impl ReverseIndex {
         let added_tokens = keys.doc_len_u64();
         let collection_id = keys.collection_id;
         let fields_indexed = keys.fields_indexed;
+        self.overlay_retired.remove(&entity_id);
         let previous = self.entries.insert(entity_id, keys);
         if let Some(prev) = &previous {
             self.subtract_tokens(prev.doc_len_u64());
+            self.decrement_collection_doc_stats(prev.collection_id, prev.doc_len_u64());
             if !prev.fields_indexed {
                 self.decrement_unindexed_fields(prev.collection_id);
             }
@@ -102,6 +115,18 @@ impl ReverseIndex {
                 .entry(collection_id)
                 .or_insert(0) += 1;
         }
+        let stats = self
+            .collection_doc_stats
+            .entry(collection_id)
+            .or_insert((0, 0));
+        stats.0 = stats
+            .0
+            .checked_add(1)
+            .expect("invariant: collection doc_count overflow");
+        stats.1 = stats
+            .1
+            .checked_add(added_tokens)
+            .expect("invariant: collection total_doc_tokens overflow");
         if !fields_indexed {
             *self
                 .unindexed_field_counts
@@ -117,10 +142,32 @@ impl ReverseIndex {
     fn remove(&mut self, entity_id: u64) -> Option<EntityKeys> {
         let removed = self.entries.remove(&entity_id)?;
         self.subtract_tokens(removed.doc_len_u64());
+        self.decrement_collection_doc_stats(removed.collection_id, removed.doc_len_u64());
         if !removed.fields_indexed {
             self.decrement_unindexed_fields(removed.collection_id);
         }
         Some(removed)
+    }
+    fn decrement_collection_doc_stats(&mut self, collection_id: CollectionId, doc_len: u64) {
+        let stats = self
+            .collection_doc_stats
+            .get_mut(&collection_id)
+            .expect("invariant: collection_doc_stats entry missing");
+        assert!(
+            stats.0 > 0 && stats.1 >= doc_len,
+            "invariant: collection_doc_stats underflow (count={}, tokens={} < {doc_len})",
+            stats.0,
+            stats.1
+        );
+        stats.0 -= 1;
+        stats.1 -= doc_len;
+        if stats.0 == 0 {
+            assert_eq!(
+                stats.1, 0,
+                "invariant: empty collection must have zero total_doc_tokens"
+            );
+            self.collection_doc_stats.remove(&collection_id);
+        }
     }
     fn attach_field_values(
         &mut self,
@@ -171,8 +218,10 @@ impl ReverseIndex {
     fn clear(&mut self) {
         self.entries.clear();
         self.total_doc_tokens = 0;
+        self.collection_doc_stats.clear();
         self.collection_seen_counts.clear();
         self.unindexed_field_counts.clear();
+        self.overlay_retired.clear();
     }
 }
 
@@ -182,6 +231,7 @@ struct CollectionRegistry {
     hydrated: HashSet<String>,
     fields_hydrated: HashSet<String>,
     fields_active: HashSet<CollectionId>,
+    disk_backed: HashSet<String>,
     fields: HashMap<String, Arc<[String]>>,
     name_to_id: HashMap<String, CollectionId>,
     id_to_name: Vec<String>,
@@ -317,6 +367,7 @@ pub struct ContextIndex {
     hydration_lock: Mutex<()>,
     has_enabled: AtomicBool,
     has_indexed: AtomicBool,
+    has_disk_backed: AtomicBool,
     lazy_field_index: AtomicBool,
 }
 
@@ -337,6 +388,7 @@ impl ContextIndex {
             hydration_lock: Mutex::new(()),
             has_enabled: AtomicBool::new(false),
             has_indexed: AtomicBool::new(false),
+            has_disk_backed: AtomicBool::new(false),
             lazy_field_index: AtomicBool::new(lazy_field_index),
         }
     }
@@ -374,6 +426,7 @@ impl ContextIndex {
                     registry.hydrated.remove(collection);
                     registry.fields_hydrated.remove(collection);
                     registry.fields_active.remove(&collection_id);
+                    registry.disk_backed.remove(collection);
                     CollectionConfigAction::PurgeCollection(collection_id)
                 } else {
                     CollectionConfigAction::None
@@ -382,6 +435,7 @@ impl ContextIndex {
                 registry.enabled.remove(collection);
                 registry.hydrated.remove(collection);
                 registry.fields_hydrated.remove(collection);
+                registry.disk_backed.remove(collection);
                 registry.fields.remove(collection);
                 let reset_id = registry.id_of(collection);
                 if let Some(collection_id) = reset_id {
@@ -391,6 +445,8 @@ impl ContextIndex {
             };
             self.has_enabled
                 .store(!registry.enabled.is_empty(), Ordering::Release);
+            self.has_disk_backed
+                .store(!registry.disk_backed.is_empty(), Ordering::Release);
             action
         };
         match action {
@@ -439,6 +495,29 @@ impl ContextIndex {
     }
     pub fn collection_fields(&self, collection: &str) -> Option<Arc<[String]>> {
         self.collections.read().fields.get(collection).cloned()
+    }
+    pub fn enabled_collections(&self) -> Vec<String> {
+        if !self.has_enabled.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.collections.read().enabled.iter().cloned().collect()
+    }
+    pub fn set_collection_disk_backed(&self, collection: &str, disk_backed: bool) {
+        let mut registry = self.collections.write();
+        if disk_backed && registry.enabled.contains(collection) {
+            registry.disk_backed.insert(collection.to_string());
+        } else {
+            registry.disk_backed.remove(collection);
+        }
+        self.has_disk_backed
+            .store(!registry.disk_backed.is_empty(), Ordering::Release);
+    }
+    #[inline]
+    pub fn is_collection_disk_backed(&self, collection: &str) -> bool {
+        if !self.has_disk_backed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.collections.read().disk_backed.contains(collection)
     }
     #[inline]
     pub fn is_collection_enabled(&self, collection: &str) -> bool {
@@ -552,7 +631,9 @@ impl ContextIndex {
         collections.hydrated.clear();
         collections.fields_hydrated.clear();
         collections.fields_active.clear();
+        collections.disk_backed.clear();
         self.has_indexed.store(false, Ordering::Release);
+        self.has_disk_backed.store(false, Ordering::Release);
     }
     fn collection_index_params(
         &self,
@@ -868,13 +949,21 @@ impl ContextIndex {
         }
     }
     pub fn remove_entity(&self, entity_id: EntityId) {
-        if !self.has_indexed.load(Ordering::Acquire) {
+        let has_disk_backed = self.has_disk_backed.load(Ordering::Acquire);
+        if !has_disk_backed && !self.has_indexed.load(Ordering::Acquire) {
             return;
         }
-        if !self.reverse.read().entries.contains_key(&entity_id.raw()) {
+        if !has_disk_backed && !self.reverse.read().entries.contains_key(&entity_id.raw()) {
             return;
         }
+        self.remove_entity_inner(entity_id, false);
+    }
+    pub fn retire_entity_for_overlay(&self, entity_id: EntityId) {
+        self.remove_entity_inner(entity_id, true);
+    }
+    fn remove_entity_inner(&self, entity_id: EntityId, force_record_retired: bool) {
         let _write_guard = self.write_lock.lock();
+        let record_retired = force_record_retired || self.has_disk_backed.load(Ordering::Acquire);
         let needs_field_lock = self
             .reverse
             .read()
@@ -884,7 +973,11 @@ impl ContextIndex {
         let mut token_index = self.tokens.write();
         let mut field_index = needs_field_lock.then(|| self.field_values.write());
         let mut reverse = self.reverse.write();
-        let Some(keys) = reverse.remove(entity_id.raw()) else {
+        let removed = reverse.remove(entity_id.raw());
+        if record_retired {
+            reverse.overlay_retired.insert(entity_id.raw());
+        }
+        let Some(keys) = removed else {
             return;
         };
         if reverse.entries.is_empty() {
@@ -902,6 +995,137 @@ impl ContextIndex {
                 keys.field_value_keys.is_empty(),
                 "invariant: field_values write lock required when removing entity field postings"
             );
+        }
+    }
+    pub fn snapshot_collection_overlay(
+        &self,
+        collection: &str,
+        query_tokens: &[String],
+    ) -> CollectionOverlaySnapshot {
+        // Lock order matches `clear`: tokens -> reverse -> collections.
+        let token_index = self.tokens.read();
+        let reverse = self.reverse.read();
+        let registry = self.collections.read();
+        let Some(collection_id) = registry.id_of(collection) else {
+            return CollectionOverlaySnapshot {
+                postings_by_token: vec![Vec::new(); query_tokens.len()],
+                ..CollectionOverlaySnapshot::default()
+            };
+        };
+        let (ram_doc_count, ram_total_doc_tokens) = reverse
+            .collection_doc_stats
+            .get(&collection_id)
+            .copied()
+            .unwrap_or((0, 0));
+        let retired_count = reverse.overlay_retired.len();
+        let mut shadowed_ids = if ram_doc_count == 0 && retired_count == 0 {
+            HashSet::new()
+        } else {
+            let mut set = HashSet::with_capacity(ram_doc_count.saturating_add(retired_count));
+            set.extend(reverse.overlay_retired.iter().copied());
+            if ram_doc_count > 0 {
+                for (&entity_id, keys) in &reverse.entries {
+                    if keys.collection_id == collection_id {
+                        set.insert(entity_id);
+                    }
+                }
+            }
+            set
+        };
+        let mut postings_by_token = Vec::with_capacity(query_tokens.len());
+        for token in query_tokens {
+            let mut postings = Vec::new();
+            if ram_doc_count > 0 {
+                if let Some(buckets) = token_index.get(token) {
+                    if let Some((_, list)) = buckets.iter().find(|(cid, _)| *cid == collection_id) {
+                        postings.reserve(list.len());
+                        for posting in list {
+                            postings.push((posting.entity_id, posting.doc_len, posting.tf));
+                        }
+                    }
+                }
+            }
+            postings_by_token.push(postings);
+        }
+        shadowed_ids.shrink_to_fit();
+        CollectionOverlaySnapshot {
+            ram_doc_count,
+            ram_total_doc_tokens,
+            retired_count,
+            shadowed_ids,
+            postings_by_token,
+        }
+    }
+    pub fn retire_collection_overlay(
+        &self,
+        collection: &str,
+        keep_ids: Option<&HashSet<EntityId>>,
+    ) {
+        let _write_guard = self.write_lock.lock();
+        let mut token_index = self.tokens.write();
+        let mut field_index = self.field_values.write();
+        let mut reverse = self.reverse.write();
+        let mut registry = self.collections.write();
+        if registry.enabled.contains(collection) {
+            registry.disk_backed.insert(collection.to_string());
+        }
+        self.has_disk_backed
+            .store(!registry.disk_backed.is_empty(), Ordering::Release);
+        registry.hydrated.remove(collection);
+        registry.fields_hydrated.remove(collection);
+        let Some(collection_id) = registry.id_of(collection) else {
+            return;
+        };
+        registry.fields_active.remove(&collection_id);
+        let to_remove: Vec<u64> = reverse
+            .entries
+            .iter()
+            .filter_map(|(&entity_id, keys)| {
+                if keys.collection_id != collection_id {
+                    return None;
+                }
+                if keep_ids.is_some_and(|keep| keep.contains(&EntityId::new(entity_id))) {
+                    return None;
+                }
+                Some(entity_id)
+            })
+            .collect();
+        for entity_id_raw in to_remove {
+            if let Some(keys) = reverse.remove(entity_id_raw) {
+                let entity_id = EntityId::new(entity_id_raw);
+                for key in &keys.token_keys {
+                    remove_token_posting(&mut token_index, key, collection_id, entity_id);
+                }
+                for key in &keys.field_value_keys {
+                    remove_field_posting(&mut field_index, key, collection_id, entity_id);
+                }
+            }
+        }
+        let remaining = reverse
+            .collection_doc_stats
+            .get(&collection_id)
+            .map_or(0, |(count, _)| *count);
+        if remaining == 0 {
+            reverse.collection_seen_counts.remove(&collection_id);
+            reverse.unindexed_field_counts.remove(&collection_id);
+        } else {
+            reverse
+                .collection_seen_counts
+                .insert(collection_id, remaining);
+        }
+        self.has_indexed
+            .store(!reverse.entries.is_empty(), Ordering::Release);
+    }
+    pub fn prune_overlay_retired(&self, keep_ids: Option<&HashSet<EntityId>>) {
+        let _write_guard = self.write_lock.lock();
+        let mut reverse = self.reverse.write();
+        match keep_ids {
+            None => reverse.overlay_retired.clear(),
+            Some(keep) => {
+                reverse
+                    .overlay_retired
+                    .retain(|id| keep.contains(&EntityId::new(*id)));
+            }
         }
     }
     pub fn search(
@@ -1199,18 +1423,21 @@ fn matching_posting_count(buckets: &TokenPostingBuckets, allowed: &AllowedCollec
 }
 
 #[inline]
-fn bm25_idf(doc_count: f32, df: f32) -> f32 {
+pub fn bm25_idf(doc_count: f32, df: f32) -> f32 {
     let effective_doc_count = doc_count.max(df);
     ((effective_doc_count - df + 0.5) / (df + 0.5) + 1.0).ln()
 }
 
 #[inline]
+pub fn bm25_tf_component(tf: u32, doc_len: u32, avg_doc_len: f32) -> f32 {
+    let tf = tf as f32;
+    let doc_len = doc_len as f32;
+    (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * doc_len / avg_doc_len))
+}
+
+#[inline]
 fn bm25_term_score(idf: f32, posting: &CompactTokenPosting, avg_doc_len: f32) -> f32 {
-    let tf = posting.tf as f32;
-    let doc_len = posting.doc_len as f32;
-    let tf_component =
-        (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * doc_len / avg_doc_len));
-    idf * tf_component
+    idf * bm25_tf_component(posting.tf, posting.doc_len, avg_doc_len)
 }
 
 fn bm25_single_token_candidates(
@@ -1601,6 +1828,14 @@ impl TokenSink for EntityTokenCollector {
     }
 }
 
+fn sorted_map_entries<'a>(map: &'a HashMap<String, Value>) -> Vec<(&'a str, &'a Value)> {
+    let mut entries: Vec<(&'a str, &'a Value)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    if entries.len() > 1 {
+        entries.sort_unstable_by_key(|(key, _)| *key);
+    }
+    entries
+}
+
 fn lookup_named_field_entry<'a>(
     map: &'a HashMap<String, Value>,
     field: &str,
@@ -1638,9 +1873,17 @@ fn extract_entity_tokens_for_fields(
     entity: &UnifiedEntity,
     fields_filter: Option<&[String]>,
 ) -> Vec<String> {
+    extract_entity_tokens_for_fields_with_schema(entity, fields_filter, None)
+}
+
+pub fn extract_entity_tokens_for_fields_with_schema(
+    entity: &UnifiedEntity,
+    fields_filter: Option<&[String]>,
+    fallback_schema: Option<&[String]>,
+) -> Vec<String> {
     let mut collector = EntityTokenCollector::new();
     if let Some(selected_fields) = fields_filter {
-        extract_selected_field_tokens(&mut collector, entity, selected_fields);
+        extract_selected_field_tokens(&mut collector, entity, selected_fields, fallback_schema);
         return collector.finish();
     }
     push_u64_id_tokens_into(&mut collector, entity.id.raw());
@@ -1672,7 +1915,30 @@ fn extract_entity_tokens_for_fields(
     match &entity.data {
         EntityData::Row(row) => {
             if let Some(named) = row.named.as_ref() {
-                for (key, value) in named.iter() {
+                for (key, value) in sorted_map_entries(named) {
+                    if collector.is_full() {
+                        break;
+                    }
+                    push_text_tokens_into(&mut collector, key, false);
+                    push_value_tokens_into(&mut collector, value);
+                    collector.flush();
+                }
+            } else if let Some(schema) = row
+                .schema
+                .as_deref()
+                .map(Vec::as_slice)
+                .or(fallback_schema)
+                .filter(|schema| schema.len() == row.columns.len())
+            {
+                let mut entries: Vec<(&str, &Value)> = schema
+                    .iter()
+                    .map(String::as_str)
+                    .zip(&row.columns)
+                    .collect();
+                if entries.len() > 1 {
+                    entries.sort_unstable_by_key(|(key, _)| *key);
+                }
+                for (key, value) in entries {
                     if collector.is_full() {
                         break;
                     }
@@ -1691,7 +1957,7 @@ fn extract_entity_tokens_for_fields(
             }
         }
         EntityData::Node(node) => {
-            for (key, value) in &node.properties {
+            for (key, value) in sorted_map_entries(&node.properties) {
                 if collector.is_full() {
                     break;
                 }
@@ -1703,7 +1969,7 @@ fn extract_entity_tokens_for_fields(
         EntityData::Edge(edge) => {
             push_text_tokens_into(&mut collector, &edge.weight.to_string(), false);
             collector.flush();
-            for (key, value) in &edge.properties {
+            for (key, value) in sorted_map_entries(&edge.properties) {
                 if collector.is_full() {
                     break;
                 }
@@ -1736,6 +2002,7 @@ fn extract_selected_field_tokens(
     collector: &mut EntityTokenCollector,
     entity: &UnifiedEntity,
     selected_fields: &[String],
+    fallback_schema: Option<&[String]>,
 ) {
     match &entity.data {
         EntityData::Row(row) => {
@@ -1749,7 +2016,9 @@ fn extract_selected_field_tokens(
                         collector.flush();
                     }
                 }
-            } else if let Some(schema) = row.schema.as_ref() {
+            } else if let Some(schema) =
+                row.schema.as_deref().map(Vec::as_slice).or(fallback_schema)
+            {
                 for field in selected_fields {
                     if collector.is_full() {
                         break;
@@ -2371,5 +2640,89 @@ mod tests {
         let truncated = make_row_entity(8, "docs", vec![("list", Value::Array(many))]);
         let tokens = entity_tokens_for_search(&truncated);
         assert_eq!(tokens.len(), MAX_INDEX_TOKENS);
+    }
+    #[test]
+    fn test_disk_backed_overlay_retirement_and_schema_fallback() {
+        let index = ContextIndex::with_lazy_field_index();
+        index.configure_collection("docs", true, &["body".to_string()]);
+        index.set_collection_disk_backed("docs", true);
+        assert!(index.is_collection_disk_backed("docs"));
+
+        // Removing an entity that only exists on disk must record it in overlay_retired.
+        index.remove_entity(EntityId::new(10));
+        index.retire_entity_for_overlay(EntityId::new(20));
+
+        let live_1 = make_row_entity(101, "docs", vec![("body", Value::text("phoenix nebula"))]);
+        let live_2 = make_row_entity(102, "docs", vec![("body", Value::text("aurora pulse"))]);
+        index.index_entities("docs", [&live_1, &live_2]);
+
+        // Re-indexing a retired ID un-retires it (e.g., rollback of delete).
+        let revived = make_row_entity(10, "docs", vec![("body", Value::text("revived star"))]);
+        index.index_entity("docs", &revived);
+
+        let snap = index.snapshot_collection_overlay(
+            "docs",
+            &[
+                "phoenix".to_string(),
+                "revived".to_string(),
+                "missing".to_string(),
+            ],
+        );
+        assert_eq!(snap.ram_doc_count, 3);
+        assert!(snap.ram_total_doc_tokens >= 3);
+        assert_eq!(snap.retired_count, 1); // only 20 remains retired; 10 was revived
+        assert!(snap.shadowed_ids.contains(&20));
+        assert!(snap.shadowed_ids.contains(&10));
+        assert!(snap.shadowed_ids.contains(&101));
+        assert!(snap.shadowed_ids.contains(&102));
+        assert_eq!(snap.postings_by_token[0].len(), 1);
+        assert_eq!(snap.postings_by_token[0][0].0, EntityId::new(101));
+        assert_eq!(snap.postings_by_token[1].len(), 1);
+        assert_eq!(snap.postings_by_token[1][0].0, EntityId::new(10));
+        assert!(snap.postings_by_token[2].is_empty());
+
+        // Retire overlay while keeping deferred entity 102.
+        let keep = HashSet::from([EntityId::new(102)]);
+        index.retire_collection_overlay("docs", Some(&keep));
+        index.prune_overlay_retired(Some(&keep));
+        let after_partial = index.snapshot_collection_overlay("docs", &["aurora".to_string()]);
+        assert_eq!(after_partial.ram_doc_count, 1);
+        assert_eq!(after_partial.retired_count, 0);
+        assert_eq!(after_partial.postings_by_token[0].len(), 1);
+        assert_eq!(after_partial.postings_by_token[0][0].0, EntityId::new(102));
+
+        // Full retirement clears remaining entries.
+        index.retire_collection_overlay("docs", None);
+        index.prune_overlay_retired(None);
+        let after_full = index.snapshot_collection_overlay("docs", &["aurora".to_string()]);
+        assert_eq!(after_full.ram_doc_count, 0);
+        assert!(after_full.shadowed_ids.is_empty());
+        assert!(after_full.postings_by_token[0].is_empty());
+
+        // Fallback schema resolves positional columnar rows without embedded schema.
+        let positional = UnifiedEntity::new(
+            EntityId::new(500),
+            EntityKind::TableRow {
+                table: Arc::from("docs"),
+                row_id: 500,
+            },
+            EntityData::Row(RowData {
+                columns: vec![
+                    Value::Integer(500),
+                    Value::text("selected_token"),
+                    Value::text("ignored_token"),
+                ],
+                named: None,
+                schema: None,
+            }),
+        );
+        let schema = vec!["id".to_string(), "body".to_string(), "notes".to_string()];
+        let extracted = extract_entity_tokens_for_fields_with_schema(
+            &positional,
+            Some(&["body".to_string()]),
+            Some(&schema),
+        );
+        assert!(extracted.contains(&"selected_token".to_string()));
+        assert!(!extracted.contains(&"ignored_token".to_string()));
     }
 }

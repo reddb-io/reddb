@@ -888,6 +888,7 @@ impl RedDBRuntime {
             .bootstrap_system_keyed_collections()
             .map_err(|err| crate::err!(Internal, "bootstrap system collections: {err}"))?;
         runtime.rehydrate_declared_column_schemas();
+        runtime.rehydrate_fts_indexes()?;
         super::control_event_index::prepare(&runtime)?;
         super::queue_storage_index::prepare(&runtime)?;
         super::stream_storage_index::prepare(&runtime)?;

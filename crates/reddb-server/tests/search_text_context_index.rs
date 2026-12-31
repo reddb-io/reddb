@@ -637,14 +637,17 @@ fn search_text_skips_field_values_and_search_field_lazily_hydrates_with_dml_pari
     let reopened = open_paged(&db_path);
     run(&reopened, "SET CONFIG runtime.result_cache.enabled = false");
 
-    // 1. SEARCH TEXT cold hydration builds tokens only and skips field_values.
+    // 1. SEARCH TEXT executes directly against persisted FTS B-tree without full-table scan
+    //    or hydrating RAM tokens / field_values.
     let text_res = reopened
         .execute_query("SEARCH TEXT 'Alice' COLLECTION customers LIMIT 10")
         .expect("cold search text");
     assert_eq!(entity_ids_from_result(&text_res).len(), 1);
     let store = reopened.db().store();
     let index = store.context_index();
-    assert!(index.is_collection_hydrated("customers"));
+    assert!(store.has_published_fts_index("customers"));
+    assert!(!index.is_collection_hydrated("customers"));
+    assert_eq!(index.stats().indexed_entities, 0);
     assert!(!index.is_collection_fields_hydrated("customers"));
     assert_eq!(index.stats().field_value_count, 0);
 
@@ -741,4 +744,841 @@ fn search_text_skips_field_values_and_search_field_lazily_hydrates_with_dml_pari
         })
         .expect("surviving cpf");
     assert_eq!(surviving_cpf.tables.len(), 1);
+}
+
+#[test]
+fn persisted_fts_cold_reopen_avoids_full_table_scan_for_all_and_selected_fields() {
+    const TOTAL_ROWS: usize = 6_000;
+    const LIMIT: usize = 25;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db_path = directory.path().join("cold_reopen_no_scan.rdb");
+
+    let expected_all_ids: Vec<u64>;
+    let expected_selected_ids: Vec<u64>;
+    {
+        let runtime = open_paged(&db_path);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        run(
+            &runtime,
+            "CREATE TABLE docs_all (id INT PRIMARY KEY, title TEXT, body TEXT) \
+             WITH (context_index = true)",
+        );
+        run(
+            &runtime,
+            "CREATE TABLE docs_body (id INT PRIMARY KEY, title TEXT, body TEXT) \
+             WITH CONTEXT INDEX ON (body)",
+        );
+        run(
+            &runtime,
+            "CREATE TABLE docs_plain (id INT PRIMARY KEY, title TEXT, body TEXT)",
+        );
+
+        const BATCH: usize = 500;
+        for start in (0..TOTAL_ROWS).step_by(BATCH) {
+            let mut vals = Vec::with_capacity(BATCH);
+            for offset in 0..BATCH {
+                let id = start + offset + 1;
+                let (title, body) = if id % 100 == 0 {
+                    (
+                        format!("title_only_secret_{id}"),
+                        format!("quasar hypernova signal {id}"),
+                    )
+                } else {
+                    (
+                        format!("ordinary title {id}"),
+                        format!("background noise telemetry payload record {id}"),
+                    )
+                };
+                vals.push(format!("({id}, '{title}', '{body}')"));
+            }
+            let joined = vals.join(",");
+            for table in ["docs_all", "docs_body", "docs_plain"] {
+                run(
+                    &runtime,
+                    &format!("INSERT INTO {table} (id, title, body) VALUES {joined}"),
+                );
+            }
+        }
+
+        let res_all = runtime
+            .execute_query("SEARCH TEXT 'quasar hypernova' COLLECTION docs_all LIMIT 25")
+            .expect("pre-reopen docs_all");
+        let res_body = runtime
+            .execute_query("SEARCH TEXT 'quasar hypernova' COLLECTION docs_body LIMIT 25")
+            .expect("pre-reopen docs_body");
+        expected_all_ids = entity_ids_from_result(&res_all);
+        expected_selected_ids = entity_ids_from_result(&res_body);
+        assert_eq!(expected_all_ids.len(), LIMIT);
+        assert_eq!(expected_selected_ids.len(), LIMIT);
+
+        runtime.checkpoint().expect("checkpoint");
+        let store = runtime.db().store();
+        assert!(store.has_published_fts_index("docs_all"));
+        assert!(store.has_published_fts_index("docs_body"));
+        assert_eq!(
+            store
+                .verify_persisted_fts_index("docs_all")
+                .expect("verify docs_all"),
+            None
+        );
+        assert_eq!(
+            store
+                .verify_persisted_fts_index("docs_body")
+                .expect("verify docs_body"),
+            None
+        );
+    }
+
+    let reopened = open_paged(&db_path);
+    run(&reopened, "SET CONFIG runtime.result_cache.enabled = false");
+    let store = reopened.db().store();
+    assert!(store.has_published_fts_index("docs_all"));
+    assert!(store.has_published_fts_index("docs_body"));
+
+    // Cold SEARCH TEXT on persisted FTS tables must NOT full-scan the table.
+    let (all_result, all_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+        reopened
+            .search_text(
+                "quasar hypernova".to_string(),
+                Some(vec!["docs_all".to_string()]),
+                None,
+                None,
+                None,
+                Some(LIMIT),
+                false,
+            )
+            .expect("cold docs_all search")
+    });
+    let (body_result, body_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+        reopened
+            .search_text(
+                "quasar hypernova".to_string(),
+                Some(vec!["docs_body".to_string()]),
+                None,
+                None,
+                None,
+                Some(LIMIT),
+                false,
+            )
+            .expect("cold docs_body search")
+    });
+    let (plain_result, plain_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+        reopened
+            .search_text(
+                "quasar hypernova".to_string(),
+                Some(vec!["docs_plain".to_string()]),
+                None,
+                None,
+                None,
+                Some(LIMIT),
+                false,
+            )
+            .expect("cold docs_plain scan")
+    });
+
+    assert_eq!(all_result.matches.len(), LIMIT);
+    assert_eq!(body_result.matches.len(), LIMIT);
+    assert_eq!(plain_result.matches.len(), LIMIT);
+    assert_eq!(
+        all_result
+            .matches
+            .iter()
+            .map(|m| m.entity.id.raw())
+            .collect::<Vec<_>>(),
+        expected_all_ids
+    );
+    assert_eq!(
+        body_result
+            .matches
+            .iter()
+            .map(|m| m.entity.id.raw())
+            .collect::<Vec<_>>(),
+        expected_selected_ids
+    );
+    assert!(all_result.scanned <= LIMIT * 4);
+    assert!(body_result.scanned <= LIMIT * 4);
+    assert_eq!(plain_result.scanned, TOTAL_ROWS);
+    assert!(
+        all_metrics.logical_page_reads < plain_metrics.logical_page_reads,
+        "persisted FTS must read fewer pages ({}) than full table scan ({})",
+        all_metrics.logical_page_reads,
+        plain_metrics.logical_page_reads
+    );
+    assert!(
+        body_metrics.logical_page_reads < plain_metrics.logical_page_reads,
+        "persisted selected-field FTS must read fewer pages ({}) than full table scan ({})",
+        body_metrics.logical_page_reads,
+        plain_metrics.logical_page_reads
+    );
+    assert!(!store.context_index().is_collection_hydrated("docs_all"));
+    assert!(!store.context_index().is_collection_hydrated("docs_body"));
+    assert_eq!(store.context_index().stats().indexed_entities, 0);
+
+    // Selected-field persisted FTS must NOT index excluded column (`title`).
+    let title_miss = reopened
+        .execute_query("SEARCH TEXT 'title_only_secret_100' COLLECTION docs_body LIMIT 10")
+        .expect("title miss on docs_body");
+    assert!(title_miss.result.records.is_empty());
+    let title_hit = reopened
+        .execute_query("SEARCH TEXT 'title_only_secret_100' COLLECTION docs_all LIMIT 10")
+        .expect("title hit on docs_all");
+    assert_eq!(title_hit.result.records.len(), 1);
+}
+
+#[test]
+fn persisted_fts_overlay_merge_incremental_checkpoint_and_second_reopen() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db_path = directory.path().join("fts_overlay_and_incr.rdb");
+    {
+        let runtime = open_paged(&db_path);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        run(
+            &runtime,
+            "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT) WITH (context_index = true)",
+        );
+        run(
+            &runtime,
+            "INSERT INTO notes (id, body) VALUES \
+             (1, 'alpha shared_word keep_one'), \
+             (2, 'beta shared_word will_update'), \
+             (3, 'gamma shared_word will_delete'), \
+             (4, 'delta shared_word keep_four')",
+        );
+        runtime.checkpoint().expect("checkpoint 1");
+        assert_eq!(
+            runtime
+                .db()
+                .store()
+                .verify_persisted_fts_index("notes")
+                .expect("verify 1"),
+            None
+        );
+    }
+
+    // Reopen cold, apply live INSERT, UPDATE, DELETE, and rolled-back transaction.
+    {
+        let reopened = open_paged(&db_path);
+        run(&reopened, "SET CONFIG runtime.result_cache.enabled = false");
+        let store = reopened.db().store();
+        assert!(store.has_published_fts_index("notes"));
+
+        // Live INSERT
+        run(
+            &reopened,
+            "INSERT INTO notes (id, body) VALUES (5, 'epsilon shared_word live_insert')",
+        );
+        // Live UPDATE (removes old term `will_update`/`beta`, adds `fresh_updated`/`zeta`)
+        run(
+            &reopened,
+            "UPDATE notes SET body = 'zeta shared_word fresh_updated' WHERE id = 2",
+        );
+        // Live DELETE (removes `will_delete`/`gamma`)
+        run(&reopened, "DELETE FROM notes WHERE id = 3");
+
+        // Rolled-back INSERT, UPDATE, and DELETE must NOT leak or hide surviving rows.
+        {
+            let _conn = ConnectionGuard::enter(77);
+            run(&reopened, "BEGIN");
+            run(
+                &reopened,
+                "INSERT INTO notes (id, body) VALUES (99, 'ghost_rollback_token')",
+            );
+            run(
+                &reopened,
+                "UPDATE notes SET body = 'rolled_back_overwrite' WHERE id = 1",
+            );
+            run(&reopened, "DELETE FROM notes WHERE id = 4");
+            run(&reopened, "ROLLBACK");
+        }
+
+        // Verify immediate overlay merge correctness (single-term and multi-term BM25).
+        assert_eq!(
+            reopened
+                .execute_query("SEARCH TEXT 'live_insert' COLLECTION notes LIMIT 10")
+                .expect("live_insert")
+                .result
+                .records
+                .len(),
+            1
+        );
+        assert_eq!(
+            reopened
+                .execute_query("SEARCH TEXT 'fresh_updated' COLLECTION notes LIMIT 10")
+                .expect("fresh_updated")
+                .result
+                .records
+                .len(),
+            1
+        );
+        assert!(reopened
+            .execute_query("SEARCH TEXT 'will_update' COLLECTION notes LIMIT 10")
+            .expect("stale will_update")
+            .result
+            .records
+            .is_empty());
+        assert!(reopened
+            .execute_query("SEARCH TEXT 'will_delete' COLLECTION notes LIMIT 10")
+            .expect("deleted will_delete")
+            .result
+            .records
+            .is_empty());
+        assert!(reopened
+            .execute_query("SEARCH TEXT 'ghost_rollback_token' COLLECTION notes LIMIT 10")
+            .expect("rollback insert")
+            .result
+            .records
+            .is_empty());
+        assert!(reopened
+            .execute_query("SEARCH TEXT 'rolled_back_overwrite' COLLECTION notes LIMIT 10")
+            .expect("rollback update")
+            .result
+            .records
+            .is_empty());
+        assert_eq!(
+            reopened
+                .execute_query("SEARCH TEXT 'keep_one' COLLECTION notes LIMIT 10")
+                .expect("revived keep_one")
+                .result
+                .records
+                .len(),
+            1
+        );
+        assert_eq!(
+            reopened
+                .execute_query("SEARCH TEXT 'keep_four' COLLECTION notes LIMIT 10")
+                .expect("revived keep_four")
+                .result
+                .records
+                .len(),
+            1
+        );
+        assert_eq!(
+            reopened
+                .execute_query("SEARCH TEXT 'shared_word' COLLECTION notes LIMIT 10")
+                .expect("shared_word")
+                .result
+                .records
+                .len(),
+            4
+        );
+        assert_eq!(
+            reopened
+                .execute_query("SEARCH TEXT 'shared_word fresh_updated' COLLECTION notes LIMIT 10")
+                .expect("multi-term")
+                .result
+                .records
+                .len(),
+            4
+        );
+
+        // Second (incremental) checkpoint must keep persisted FTS tree 100% consistent
+        // and retire the RAM overlay.
+        reopened.checkpoint().expect("checkpoint 2");
+        assert_eq!(
+            store.verify_persisted_fts_index("notes").expect("verify 2"),
+            None
+        );
+        assert_eq!(store.context_index().stats().indexed_entities, 0);
+    }
+
+    // Second cold reopen verifies incremental checkpoint durability.
+    {
+        let reopened2 = open_paged(&db_path);
+        run(
+            &reopened2,
+            "SET CONFIG runtime.result_cache.enabled = false",
+        );
+        let store = reopened2.db().store();
+        assert!(store.has_published_fts_index("notes"));
+        assert_eq!(
+            store.verify_persisted_fts_index("notes").expect("verify 3"),
+            None
+        );
+        assert_eq!(
+            reopened2
+                .execute_query("SEARCH TEXT 'shared_word' COLLECTION notes LIMIT 10")
+                .expect("reopen2 shared_word")
+                .result
+                .records
+                .len(),
+            4
+        );
+        assert_eq!(
+            reopened2
+                .execute_query("SEARCH TEXT 'fresh_updated' COLLECTION notes LIMIT 10")
+                .expect("reopen2 fresh_updated")
+                .result
+                .records
+                .len(),
+            1
+        );
+        assert_eq!(
+            reopened2
+                .execute_query("SEARCH TEXT 'live_insert' COLLECTION notes LIMIT 10")
+                .expect("reopen2 live_insert")
+                .result
+                .records
+                .len(),
+            1
+        );
+        assert!(reopened2
+            .execute_query("SEARCH TEXT 'will_delete' COLLECTION notes LIMIT 10")
+            .expect("reopen2 deleted")
+            .result
+            .records
+            .is_empty());
+        assert!(reopened2
+            .execute_query("SEARCH TEXT 'will_update' COLLECTION notes LIMIT 10")
+            .expect("reopen2 stale")
+            .result
+            .records
+            .is_empty());
+        assert_eq!(store.context_index().stats().indexed_entities, 0);
+
+        // Delete all rows, checkpoint, verify empty persisted FTS tree survives reopen.
+        run(&reopened2, "DELETE FROM notes");
+        reopened2.checkpoint().expect("checkpoint empty");
+        assert_eq!(
+            store
+                .verify_persisted_fts_index("notes")
+                .expect("verify empty"),
+            None
+        );
+    }
+
+    let reopened3 = open_paged(&db_path);
+    run(
+        &reopened3,
+        "SET CONFIG runtime.result_cache.enabled = false",
+    );
+    assert_eq!(
+        reopened3
+            .db()
+            .store()
+            .verify_persisted_fts_index("notes")
+            .expect("verify empty reopen"),
+        None
+    );
+    assert!(reopened3
+        .execute_query("SEARCH TEXT 'shared_word' COLLECTION notes LIMIT 10")
+        .expect("empty search")
+        .result
+        .records
+        .is_empty());
+}
+
+#[test]
+fn persisted_fts_wal_replay_after_crash_populates_overlay() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db_path = directory.path().join("fts_wal_crash.rdb");
+    let open_no_auto_cp = |path: &std::path::Path| {
+        let options = RedDBOptions::persistent(path)
+            .with_storage_profile(StorageDeployPreset::Embedded.selection())
+            .expect("profile")
+            .with_bounded_disk_residency(true)
+            .with_memory_budget(1 << 30)
+            .with_auto_checkpoint(0);
+        RedDBRuntime::with_options(options).expect("open")
+    };
+    {
+        let runtime = open_no_auto_cp(&db_path);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        run(
+            &runtime,
+            "CREATE TABLE wal_docs (id INT PRIMARY KEY, body TEXT) WITH (context_index = true)",
+        );
+        run(
+            &runtime,
+            "INSERT INTO wal_docs (id, body) VALUES \
+             (1, 'checkpointed_alpha common_tag'), \
+             (2, 'checkpointed_beta common_tag'), \
+             (3, 'checkpointed_gamma common_tag')",
+        );
+        runtime.checkpoint().expect("checkpoint base");
+
+        // Perform uncheckpointed mutations (durable in WAL only) and drop without checkpointing.
+        run(
+            &runtime,
+            "INSERT INTO wal_docs (id, body) VALUES (4, 'wal_replayed_delta common_tag')",
+        );
+        run(
+            &runtime,
+            "UPDATE wal_docs SET body = 'wal_updated_beta common_tag' WHERE id = 2",
+        );
+        run(&runtime, "DELETE FROM wal_docs WHERE id = 3");
+    }
+
+    let reopened = open_paged(&db_path);
+    run(&reopened, "SET CONFIG runtime.result_cache.enabled = false");
+    let store = reopened.db().store();
+    assert!(store.has_published_fts_index("wal_docs"));
+    assert!(!store.context_index().is_collection_hydrated("wal_docs"));
+
+    assert_eq!(
+        reopened
+            .execute_query("SEARCH TEXT 'checkpointed_alpha' COLLECTION wal_docs LIMIT 10")
+            .expect("disk hit")
+            .result
+            .records
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .execute_query("SEARCH TEXT 'wal_replayed_delta' COLLECTION wal_docs LIMIT 10")
+            .expect("wal insert hit")
+            .result
+            .records
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .execute_query("SEARCH TEXT 'wal_updated_beta' COLLECTION wal_docs LIMIT 10")
+            .expect("wal update hit")
+            .result
+            .records
+            .len(),
+        1
+    );
+    assert!(reopened
+        .execute_query("SEARCH TEXT 'checkpointed_beta' COLLECTION wal_docs LIMIT 10")
+        .expect("wal stale beta")
+        .result
+        .records
+        .is_empty());
+    assert!(reopened
+        .execute_query("SEARCH TEXT 'checkpointed_gamma' COLLECTION wal_docs LIMIT 10")
+        .expect("wal deleted gamma")
+        .result
+        .records
+        .is_empty());
+    assert_eq!(
+        reopened
+            .execute_query("SEARCH TEXT 'common_tag' COLLECTION wal_docs LIMIT 10")
+            .expect("common_tag")
+            .result
+            .records
+            .len(),
+        3
+    );
+
+    reopened.checkpoint().expect("post-replay checkpoint");
+    assert_eq!(
+        store
+            .verify_persisted_fts_index("wal_docs")
+            .expect("verify post-replay"),
+        None
+    );
+}
+
+#[test]
+fn persisted_fts_changing_context_index_fields_invalidates_and_rebuilds() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db_path = directory.path().join("fts_field_invalidation.rdb");
+    {
+        let runtime = open_paged(&db_path);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        run(
+            &runtime,
+            "CREATE TABLE items (id INT PRIMARY KEY, col_a TEXT, col_b TEXT) \
+             WITH CONTEXT INDEX ON (col_a)",
+        );
+        run(
+            &runtime,
+            "INSERT INTO items (id, col_a, col_b) VALUES \
+             (1, 'token_in_a', 'token_in_b')",
+        );
+        runtime.checkpoint().expect("checkpoint col_a");
+        let store = runtime.db().store();
+        assert!(store.has_published_fts_index("items"));
+        assert_eq!(
+            store.verify_persisted_fts_index("items").expect("verify a"),
+            None
+        );
+    }
+
+    {
+        let reopened = open_paged(&db_path);
+        run(&reopened, "SET CONFIG runtime.result_cache.enabled = false");
+        let store = reopened.db().store();
+        assert!(store.has_published_fts_index("items"));
+        assert_eq!(
+            reopened
+                .execute_query("SEARCH TEXT 'token_in_a' COLLECTION items LIMIT 10")
+                .expect("hit col_a")
+                .result
+                .records
+                .len(),
+            1
+        );
+        assert!(reopened
+            .execute_query("SEARCH TEXT 'token_in_b' COLLECTION items LIMIT 10")
+            .expect("miss col_b")
+            .result
+            .records
+            .is_empty());
+
+        // Change context_index_fields from [col_a] -> [col_b] in contract & ContextIndex.
+        let mut contract = reopened
+            .db()
+            .collection_contract("items")
+            .expect("items contract");
+        contract.context_index_fields = vec!["col_b".to_string()];
+        reopened
+            .db()
+            .save_collection_contract(contract)
+            .expect("save updated contract");
+
+        // Old persisted FTS tree for col_a must be immediately invalidated (definition hash mismatch).
+        assert!(!store.has_published_fts_index("items"));
+        assert_eq!(
+            reopened
+                .execute_query("SEARCH TEXT 'token_in_b' COLLECTION items LIMIT 10")
+                .expect("fallback hit col_b")
+                .result
+                .records
+                .len(),
+            1
+        );
+        assert!(reopened
+            .execute_query("SEARCH TEXT 'token_in_a' COLLECTION items LIMIT 10")
+            .expect("fallback miss col_a")
+            .result
+            .records
+            .is_empty());
+
+        // Next checkpoint rebuilds persisted FTS tree for [col_b].
+        reopened.checkpoint().expect("rebuild col_b");
+        assert!(store.has_published_fts_index("items"));
+        assert_eq!(
+            store.verify_persisted_fts_index("items").expect("verify b"),
+            None
+        );
+    }
+
+    let reopened2 = open_paged(&db_path);
+    run(
+        &reopened2,
+        "SET CONFIG runtime.result_cache.enabled = false",
+    );
+    assert!(reopened2.db().store().has_published_fts_index("items"));
+    assert_eq!(
+        reopened2
+            .execute_query("SEARCH TEXT 'token_in_b' COLLECTION items LIMIT 10")
+            .expect("reopen2 hit col_b")
+            .result
+            .records
+            .len(),
+        1
+    );
+    assert!(reopened2
+        .execute_query("SEARCH TEXT 'token_in_a' COLLECTION items LIMIT 10")
+        .expect("reopen2 miss col_a")
+        .result
+        .records
+        .is_empty());
+}
+
+#[test]
+fn persisted_fts_cold_reopen_enforces_mvcc_rls_and_column_masking() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db_path = directory.path().join("fts_security.rdb");
+    {
+        let runtime = open_paged(&db_path);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        run(
+            &runtime,
+            "CREATE TABLE rls_docs (\
+                id INT PRIMARY KEY, \
+                owner TEXT, \
+                public_body TEXT\
+             ) WITH (context_index = true)",
+        );
+        run(
+            &runtime,
+            "INSERT INTO rls_docs (id, owner, public_body) VALUES \
+             (1, 'alice', 'visible_comet'), \
+             (2, 'bob', 'visible_comet')",
+        );
+        run(
+            &runtime,
+            "CREATE POLICY admin_rls ON rls_docs TO admin USING (true)",
+        );
+        run(
+            &runtime,
+            "CREATE POLICY own_rls ON rls_docs FOR SELECT TO read USING (owner = CURRENT_USER())",
+        );
+        run(&runtime, "ALTER TABLE rls_docs ENABLE ROW LEVEL SECURITY");
+
+        run(
+            &runtime,
+            "CREATE TABLE masked_docs (\
+                id INT PRIMARY KEY, \
+                owner TEXT, \
+                public_body TEXT, \
+                secret_note TEXT MASKED WITH NULL\
+             ) WITH (context_index = true)",
+        );
+        run(
+            &runtime,
+            "INSERT INTO masked_docs (id, owner, public_body, secret_note) VALUES \
+             (1, 'alice', 'masked_table_public', 'classified_omega'), \
+             (2, 'bob', 'masked_table_public', 'classified_sigma')",
+        );
+        runtime.checkpoint().expect("checkpoint security");
+    }
+
+    let reopened = open_paged(&db_path);
+    run(&reopened, "SET CONFIG runtime.result_cache.enabled = false");
+    let store = reopened.db().store();
+    assert!(store.has_published_fts_index("rls_docs"));
+    assert!(store.has_published_fts_index("masked_docs"));
+
+    let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
+    auth.create_user("admin", "admin-pw", Role::Admin)
+        .expect("create admin");
+    auth.create_user("alice", "alice-pw", Role::Read)
+        .expect("create alice");
+    auth.create_user("denied_user", "denied-pw", Role::Read)
+        .expect("create denied_user");
+    auth.put_policy(
+        Policy::from_json_str(
+            r#"{"id":"p_admin","version":1,"statements":[
+                {"effect":"allow","actions":["*"],"resources":["*"]}
+            ]}"#,
+        )
+        .expect("admin policy"),
+    )
+    .expect("put p_admin");
+    auth.put_policy(
+        Policy::from_json_str(
+            r#"{"id":"p_alice","version":1,"statements":[
+                {"effect":"allow","actions":["select"],"resources":["database:*","table:*","collection:*"]}
+            ]}"#,
+        )
+        .expect("alice policy"),
+    )
+    .expect("put p_alice");
+    auth.put_policy(
+        Policy::from_json_str(
+            r#"{"id":"p_denied","version":1,"statements":[
+                {"effect":"allow","actions":["select"],"resources":["database:*","table:*","collection:*"]},
+                {"effect":"deny","actions":["select"],"resources":["collection:rls_docs"]}
+            ]}"#,
+        )
+        .expect("denied policy"),
+    )
+    .expect("put p_denied");
+    auth.attach_policy(PrincipalRef::User(UserId::platform("admin")), "p_admin")
+        .expect("attach admin");
+    auth.attach_policy(PrincipalRef::User(UserId::platform("alice")), "p_alice")
+        .expect("attach alice");
+    auth.attach_policy(
+        PrincipalRef::User(UserId::platform("denied_user")),
+        "p_denied",
+    )
+    .expect("attach denied");
+    auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+    reopened.set_auth_store(auth);
+
+    // 1. MVCC repeatable-read snapshot isolation across a concurrent writer on cold persisted FTS.
+    {
+        let _admin = AuthGuard::enter("admin", Role::Admin);
+        {
+            let _reader = ConnectionGuard::enter(31);
+            run(&reopened, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+            let _ = reopened
+                .execute_query("SELECT id FROM rls_docs WHERE id = 1")
+                .expect("pin snapshot");
+        }
+        {
+            let _writer = ConnectionGuard::enter(32);
+            run(
+                &reopened,
+                "UPDATE rls_docs SET public_body = 'updated_supernova' WHERE id = 1",
+            );
+            let check = reopened
+                .execute_query("SELECT public_body FROM rls_docs WHERE id = 1")
+                .expect("writer sees own update");
+            assert_eq!(
+                check.result.records[0].get("public_body"),
+                Some(&Value::text("updated_supernova"))
+            );
+        }
+        {
+            let _reader = ConnectionGuard::enter(31);
+            let snap_old = reopened
+                .execute_query("SEARCH TEXT 'visible_comet' COLLECTION rls_docs LIMIT 10")
+                .expect("repeatable read sees old comet");
+            assert_eq!(entity_ids_from_result(&snap_old).len(), 2);
+            let snap_new = reopened
+                .execute_query("SEARCH TEXT 'updated_supernova' COLLECTION rls_docs LIMIT 10")
+                .expect("repeatable read hides concurrent update");
+            assert!(snap_new.result.records.is_empty());
+            run(&reopened, "COMMIT");
+        }
+        // Post-commit reader sees updated row and restores original value for RLS check.
+        let post_commit = reopened
+            .execute_query("SEARCH TEXT 'updated_supernova' COLLECTION rls_docs LIMIT 10")
+            .expect("post commit sees update");
+        assert_eq!(entity_ids_from_result(&post_commit).len(), 1);
+        run(
+            &reopened,
+            "UPDATE rls_docs SET public_body = 'visible_comet' WHERE id = 1",
+        );
+        reopened.checkpoint().expect("re-checkpoint");
+        assert!(!store.context_index().is_collection_hydrated("rls_docs"));
+        assert_eq!(store.context_index().stats().indexed_entities, 0);
+    }
+
+    // 2. RLS + collection permission enforcement on cold-reopened persisted FTS table.
+    {
+        let _alice = AuthGuard::enter("alice", Role::Read);
+        let dsl_res = reopened
+            .search_text(
+                "visible_comet".to_string(),
+                Some(vec!["rls_docs".to_string()]),
+                None,
+                None,
+                None,
+                Some(10),
+                false,
+            )
+            .expect("alice rls search");
+        assert_eq!(dsl_res.matches.len(), 1);
+        let EntityData::Row(row) = &dsl_res.matches[0].entity.data else {
+            panic!("expected table row");
+        };
+        assert_eq!(row.get_field("owner"), Some(&Value::text("alice")));
+        assert!(!store.context_index().is_collection_hydrated("rls_docs"));
+    }
+    {
+        let _denied = AuthGuard::enter("denied_user", Role::Read);
+        let denied_res = reopened
+            .search_text(
+                "visible_comet".to_string(),
+                Some(vec!["rls_docs".to_string()]),
+                None,
+                None,
+                None,
+                Some(10),
+                false,
+            )
+            .expect("denied search");
+        assert!(denied_res.matches.is_empty());
+    }
+
+    // 3. Column Masking enforcement: authenticated clients cannot probe masked column values
+    // via persisted FTS on cold reopen.
+    {
+        let _alice = AuthGuard::enter("alice", Role::Read);
+        let secret_probe = reopened
+            .execute_query("SEARCH TEXT 'classified_omega' COLLECTION masked_docs LIMIT 10")
+            .expect("alice masked probe");
+        assert!(
+            secret_probe.result.records.is_empty(),
+            "masked column value must NOT be discoverable via persisted FTS index"
+        );
+    }
 }

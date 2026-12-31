@@ -868,6 +868,9 @@ impl PreparedCollection {
                 return true;
             };
             for (name, spec) in specs {
+                if spec.projector.is_multi_entry() {
+                    return false;
+                }
                 let Some(idx) = pki.secondary.get(name) else {
                     return false;
                 };
@@ -1290,6 +1293,9 @@ impl PreparedCollection {
                     return true;
                 };
                 for (name, spec) in specs {
+                    if spec.projector.is_multi_entry() {
+                        return false;
+                    }
                     let Some(idx) = pki.secondary.get(name) else {
                         return false;
                     };
@@ -1714,6 +1720,12 @@ impl UnifiedStore {
                     manager.backing_removed_rows().into_iter().collect();
                 let base = manager.backing_source();
                 let mut secondary_specs = all_specs.get(&name).cloned().unwrap_or_default();
+                if secondary_specs
+                    .values()
+                    .any(|spec| spec.projector.is_multi_entry())
+                {
+                    continue;
+                }
                 if !secondary_specs.contains_key(super::super::count_index::NAME) {
                     let schema = manager.column_schema();
                     let count_identity =
