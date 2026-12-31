@@ -97,6 +97,14 @@ mod confirmed_writes;
 #[cfg(test)]
 pub(crate) mod deterministic_sim;
 pub mod dist_telemetry_agg;
+pub mod dist_txn_client;
+pub use dist_txn_client::{DistTxnClientError, DistTxnRpcClient};
+pub mod dist_txn_participant;
+pub use dist_txn_participant::{
+    AnchorRecordError, AnchorTxnRecordTable, CommitRangeOutcome, DistTxnParticipantEngine,
+    FinalizedRangeDecision, PrepareRollbackToken, PreparedIntentBatch, RangeAuthorityContext,
+    RangeIntentTable, RangeReplicationStamp,
+};
 mod drain_member;
 pub use drain_member::LiveDrainReport;
 pub(crate) use drain_member::{drain_status_json, force_remove_audit_json};
@@ -3503,6 +3511,9 @@ pub struct LiveClusterCoordinator {
     read_coalescer: read_coalescer::SingleFlightReadCoalescer,
     placement_telemetry: Arc<placement_advice_live::LivePlacementTelemetryHub>,
     last_synced_peer_rtt: Mutex<HashMap<String, (Instant, u64)>>,
+    hlc: Arc<reddb_engine::hlc::HybridLogicalClock>,
+    dist_txn_participant: Arc<dist_txn_participant::DistTxnParticipantEngine>,
+    dist_txn_client: Arc<dist_txn_client::DistTxnRpcClient>,
     booted_at: Instant,
     #[cfg(test)]
     sim_hook: Mutex<Option<Arc<deterministic_sim::CoordinatorSimHook>>>,
@@ -3562,6 +3573,12 @@ impl LiveClusterCoordinator {
         let snapshot_apply_limit = snapshot_throttle_cfg.clamped_max_concurrent_applies();
         let snapshot_send_limiter = Arc::new(SnapshotBandwidthLimiter::new(snapshot_throttle_cfg));
         let snapshot_recv_limiter = Arc::new(SnapshotBandwidthLimiter::new(snapshot_throttle_cfg));
+        let hlc = Arc::new(reddb_engine::hlc::HybridLogicalClock::new());
+        let dist_txn_participant = Arc::new(dist_txn_participant::DistTxnParticipantEngine::new());
+        let dist_txn_client = Arc::new(dist_txn_client::DistTxnRpcClient::from_supervisor(
+            &supervisor,
+            Arc::clone(&hlc),
+        ));
         let coord = Arc::new(Self {
             config,
             cluster_id,
@@ -3662,6 +3679,9 @@ impl LiveClusterCoordinator {
                 now_epoch_ms(),
             )),
             last_synced_peer_rtt: Mutex::new(HashMap::new()),
+            hlc,
+            dist_txn_participant,
+            dist_txn_client,
             booted_at: Instant::now(),
             #[cfg(test)]
             sim_hook: Mutex::new(None),
@@ -3876,6 +3896,221 @@ impl LiveClusterCoordinator {
         &self,
     ) -> &crate::cluster::live_coordinator::single_range_txn::SingleRangeTxnRegistry {
         &self.single_range_txns
+    }
+    pub fn hlc(&self) -> &Arc<reddb_engine::hlc::HybridLogicalClock> {
+        &self.hlc
+    }
+    pub fn dist_txn_participant(&self) -> &Arc<dist_txn_participant::DistTxnParticipantEngine> {
+        &self.dist_txn_participant
+    }
+    pub fn dist_txn_client(&self) -> &Arc<dist_txn_client::DistTxnRpcClient> {
+        &self.dist_txn_client
+    }
+    pub fn observe_inbound_hlc(
+        &self,
+        sender_hlc: Option<&reddb_grpc_proto::dist_txn::HlcTimestampProto>,
+    ) -> Result<reddb_engine::hlc::HlcTimestamp, reddb_engine::hlc::HlcError> {
+        dist_txn_participant::observe_remote_hlc(&self.hlc, sender_hlc)
+    }
+    fn dist_txn_range_authority(
+        &self,
+        collection: &str,
+        range_id: u64,
+    ) -> dist_txn_participant::RangeAuthorityContext {
+        let lease_valid = self.supervisor.has_valid_cluster_lease();
+        let current_lsn = self.local_range_applied_lsn(collection, range_id);
+        let (is_owner, current_epoch) = CollectionId::new(collection)
+            .ok()
+            .and_then(|coll_id| {
+                let catalog = self.catalog.read();
+                catalog
+                    .range(&coll_id, RangeId::new(range_id))
+                    .map(|range| {
+                        (
+                            range.role_of(&self.local_identity) == RangeRole::Owner,
+                            range.epoch().value(),
+                        )
+                    })
+            })
+            .unwrap_or((false, 0));
+        dist_txn_participant::RangeAuthorityContext {
+            is_owner,
+            current_epoch,
+            current_lsn,
+            lease_valid,
+        }
+    }
+    pub fn dist_txn_prepare_range(
+        &self,
+        req: reddb_grpc_proto::dist_txn::PrepareRangeRequest,
+    ) -> reddb_grpc_proto::dist_txn::PrepareRangeReply {
+        let authority = self.dist_txn_range_authority(&req.collection, req.range_id);
+        let term = self.supervisor.current_term().max(1);
+        let (reply, _staged) = self
+            .dist_txn_participant
+            .prepare_range(req, authority, &self.hlc, term);
+        reply
+    }
+    pub fn dist_txn_commit_range(
+        &self,
+        req: reddb_grpc_proto::dist_txn::CommitRangeRequest,
+    ) -> reddb_grpc_proto::dist_txn::CommitRangeReply {
+        let authority = self.dist_txn_range_authority(&req.collection, req.range_id);
+        self.dist_txn_participant
+            .commit_range(req, authority, &self.hlc)
+            .reply
+    }
+    pub fn dist_txn_abort_range(
+        &self,
+        req: reddb_grpc_proto::dist_txn::AbortRangeRequest,
+    ) -> reddb_grpc_proto::dist_txn::AbortRangeReply {
+        let authority = self.dist_txn_range_authority(&req.collection, req.range_id);
+        self.dist_txn_participant
+            .abort_range(req, authority, &self.hlc)
+    }
+    pub fn dist_txn_query_txn_status(
+        &self,
+        req: reddb_grpc_proto::dist_txn::QueryTxnStatusRequest,
+    ) -> reddb_grpc_proto::dist_txn::QueryTxnStatusReply {
+        let authority = self.dist_txn_range_authority(&req.anchor_collection, req.anchor_range_id);
+        self.dist_txn_participant
+            .query_txn_status(req, authority, &self.hlc)
+    }
+    pub fn dist_txn_heartbeat_txn(
+        &self,
+        req: reddb_grpc_proto::dist_txn::HeartbeatTxnRequest,
+    ) -> reddb_grpc_proto::dist_txn::HeartbeatTxnReply {
+        let authority = self.dist_txn_range_authority(&req.anchor_collection, req.anchor_range_id);
+        self.dist_txn_participant
+            .heartbeat_txn(req, authority, &self.hlc, now_epoch_ms())
+    }
+    pub async fn replicate_prepared_intent_batch(
+        &self,
+        batch: &dist_txn_participant::PreparedIntentBatch,
+    ) -> RedDBResult<u64> {
+        self.replicate_dist_txn_change_records(
+            &batch.collection,
+            batch.range_id,
+            batch.expected_epoch,
+            batch.change_records.clone(),
+        )
+        .await
+    }
+    pub async fn replicate_dist_txn_change_records(
+        &self,
+        collection: &str,
+        range_id: u64,
+        expected_epoch: u64,
+        mut records: Vec<ChangeRecord>,
+    ) -> RedDBResult<u64> {
+        if records.is_empty() {
+            return Ok(self.local_range_applied_lsn(collection, range_id));
+        }
+        if !self.supervisor.has_valid_cluster_lease() {
+            return Err(RedDBError::read_only(format!(
+                "cluster owner lease expired for {collection}/{range_id}"
+            )));
+        }
+        let coll_id =
+            CollectionId::new(collection).map_err(|err| RedDBError::invalid_op(err.to_string()))?;
+        let term = self.supervisor.current_term().max(1);
+        let write_lock = self.range_write_lock(collection, range_id);
+        let (waiters, needed_remote_acks, highest_lsn, pending_ack) = {
+            let mut write_state = write_lock.lock();
+            let (replica_addrs, needed_remote_acks) = {
+                let catalog = self.catalog.read();
+                let Some(range) = catalog.range(&coll_id, RangeId::new(range_id)) else {
+                    return Err(RedDBError::invalid_op(format!(
+                        "range {collection}/{range_id} not found in ownership catalog"
+                    )));
+                };
+                if range.role_of(&self.local_identity) != RangeRole::Owner {
+                    return Err(RedDBError::read_only(format!(
+                        "local node is not owner of {collection}/{range_id}"
+                    )));
+                }
+                if range.epoch().value() != expected_epoch {
+                    return Err(RedDBError::read_only(format!(
+                        "ownership epoch mismatch for {collection}/{range_id}: expected \
+                         {expected_epoch}, actual {}",
+                        range.epoch().value()
+                    )));
+                }
+                write_state.targets(self, range, self.config.default_commit_policy)?
+            };
+            let timestamp = now_epoch_ms();
+            let mut highest_lsn = 0u64;
+            for record in &mut records {
+                let lsn = self.next_range_lsn(collection, range_id);
+                highest_lsn = highest_lsn.max(lsn);
+                record.lsn = lsn;
+                record.term = term;
+                record.timestamp = timestamp;
+                record.range_id = Some(range_id);
+                record.ownership_epoch = Some(expected_epoch);
+            }
+            let batch_new_records = records.len();
+            self.record_owner_commit(
+                collection,
+                range_id,
+                term,
+                highest_lsn,
+                expected_epoch,
+                &mut records,
+            );
+            let encoded_fragments = self.encode_for_mirrors(&records, batch_new_records);
+            let mut waiters = Vec::with_capacity(replica_addrs.len());
+            let need_wait = needed_remote_acks > 0;
+            if !replica_addrs.is_empty() {
+                let record_count = u32::try_from(records.len()).map_err(|_| {
+                    RedDBError::Internal("dist txn mirror batch record count overflow".into())
+                })?;
+                let expected_peers =
+                    u8::try_from(replica_addrs.len().min(usize::from(u8::MAX))).unwrap_or(u8::MAX);
+                for addr in &replica_addrs {
+                    if let Some(rx) = self.enqueue_mirror_batch_with_receipt(
+                        collection,
+                        range_id,
+                        addr,
+                        term,
+                        expected_epoch,
+                        record_count,
+                        Arc::clone(&encoded_fragments),
+                        expected_peers,
+                        need_wait,
+                    ) {
+                        waiters.push(rx);
+                    }
+                }
+            }
+            let pending_ack = need_wait.then(|| write_state.await_ack());
+            (waiters, needed_remote_acks, highest_lsn, pending_ack)
+        };
+        let _pending_ack = pending_ack;
+        if needed_remote_acks > 0 {
+            let mut failures = Vec::new();
+            let (acks, fenced_err, _) = self
+                .wait_for_mirror_acks_detailed(
+                    waiters,
+                    needed_remote_acks,
+                    MIRROR_DELIVERY_TIMEOUT,
+                    None,
+                    |err| failures.push(err),
+                )
+                .await;
+            if let Some(fenced) = fenced_err {
+                return Err(RedDBError::read_only(fenced));
+            }
+            if acks < needed_remote_acks {
+                return Err(RedDBError::Internal(format!(
+                    "dist txn mirror quorum failed for {collection}/{range_id}: \
+                     {acks}/{needed_remote_acks} acks ({})",
+                    failures.join("; ")
+                )));
+            }
+        }
+        self.record_local_range_committed_lsn(collection, range_id, highest_lsn);
+        Ok(highest_lsn)
     }
     pub fn configure_strict_range(
         &self,

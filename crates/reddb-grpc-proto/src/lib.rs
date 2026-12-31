@@ -7,6 +7,10 @@ pub mod supervisor {
     tonic::include_proto!("reddb.supervisor.v1");
 }
 
+pub mod dist_txn {
+    tonic::include_proto!("reddb.dist_txn.v1");
+}
+
 pub use tonic;
 
 #[cfg(test)]
