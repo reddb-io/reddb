@@ -257,13 +257,15 @@ fn store_enabled(store: &UnifiedStore) -> bool {
 }
 
 pub(crate) fn prepare(runtime: &RedDBRuntime) -> RedDBResult<()> {
-    let store = runtime.db().store();
+    let db = runtime.db();
+    let store = db.store();
     if store_enabled(store.as_ref()) && store.get_collection(STREAM_META_COLLECTION).is_some() {
         prepare_meta_store(store.as_ref())?;
     }
-    for collection in runtime.db().catalog_model_snapshot().collections {
-        if collection.model == CollectionModel::Stream {
-            prepare_stream_store(store.as_ref(), &collection.name)?;
+    let contracts = db.contract_cache_map();
+    for contract in contracts.values() {
+        if contract.declared_model == CollectionModel::Stream {
+            prepare_stream_store(store.as_ref(), &contract.name)?;
         }
     }
     Ok(())

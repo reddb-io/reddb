@@ -754,6 +754,21 @@ pub(crate) fn observed_model(manager: &SegmentManager) -> CollectionModel {
     collection_observations(manager).0
 }
 
+pub(crate) fn try_observed_model(
+    manager: &SegmentManager,
+) -> Result<CollectionModel, crate::storage::StoreError> {
+    let mut summary = manager.resident_summary();
+    #[cfg(test)]
+    note_observed_entities_for_test(summary.visited);
+    if summary.kinds.is_empty() && manager.count() > 0 {
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            summary.kinds.insert(EntityKinds::of(&entity.kind));
+            false
+        })?;
+    }
+    Ok(model_of(summary.kinds))
+}
+
 fn infer_schema_mode(model: CollectionModel) -> SchemaMode {
     match model {
         CollectionModel::Table(_) => SchemaMode::Strict,

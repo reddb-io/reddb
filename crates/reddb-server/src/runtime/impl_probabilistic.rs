@@ -250,20 +250,20 @@ impl RedDBRuntime {
                 stored.insert(name);
             }
         }
-        let snapshot = db.catalog_model_snapshot();
-        for coll in snapshot.collections {
-            if coll.name == SKETCHES_STATE_COLLECTION
-                || coll.declared_model.is_some()
-                || stored.contains(&coll.name)
+        let contracts = db.contract_cache_map();
+        for name in store.list_collections() {
+            if name == SKETCHES_STATE_COLLECTION
+                || contracts.contains_key(&name)
+                || stored.contains(&name)
             {
                 continue;
             }
-            if coll.entities > 16 {
-                continue;
-            }
-            let Some(manager) = store.get_collection(&coll.name) else {
+            let Some(manager) = store.get_collection(&name) else {
                 continue;
             };
+            if manager.count() > 16 {
+                continue;
+            }
             let mut latest: Option<((u64, u64, u64), String, Vec<u8>)> = None;
             manager.try_for_each_entity(usize::MAX, |entity| {
                 if !SegmentManager::scan_entity_visible(None, entity) {
@@ -291,9 +291,9 @@ impl RedDBRuntime {
                 true
             })?;
             if let Some((_, kind, bytes)) = latest {
-                self.install_probabilistic_state(&kind, &coll.name, Some(&bytes));
+                self.install_probabilistic_state(&kind, &name, Some(&bytes));
                 if let Some(kind) = prob_wal_kind_for_tag(&kind) {
-                    self.mark_sketch_unsaved(kind, &coll.name);
+                    self.mark_sketch_unsaved(kind, &name);
                 }
             }
         }
