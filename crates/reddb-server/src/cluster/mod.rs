@@ -4,6 +4,7 @@ pub mod commit_resolution;
 pub mod control_plane;
 pub mod cross_range;
 pub mod demand_telemetry;
+pub mod dist_txn;
 pub mod drain;
 pub mod erasure;
 pub mod failure_domain;
