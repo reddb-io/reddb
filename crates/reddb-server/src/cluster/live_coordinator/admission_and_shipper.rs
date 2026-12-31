@@ -203,6 +203,15 @@ pub(super) enum MirrorEnqueueError {
     BackpressureTimeout,
 }
 
+impl std::fmt::Debug for MirrorEnqueueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ChannelClosed(_) => f.write_str("MirrorEnqueueError::ChannelClosed(..)"),
+            Self::BackpressureTimeout => f.write_str("MirrorEnqueueError::BackpressureTimeout"),
+        }
+    }
+}
+
 fn run_blocking_with_handle<F, T>(handle: &tokio::runtime::Handle, fut: F) -> Option<T>
 where
     F: Future<Output = T>,
