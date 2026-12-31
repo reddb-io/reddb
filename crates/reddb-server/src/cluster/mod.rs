@@ -36,6 +36,7 @@ pub mod scatter_partial;
 pub mod slot;
 #[cfg(not(target_family = "wasm"))]
 pub mod stateless_router;
+pub mod storage_port;
 pub mod strict_durability;
 pub mod supervisor;
 pub mod topology;
@@ -91,8 +92,8 @@ pub use join::{ControlPlaneSnapshot, JoinGrant, JoinRejection, JoinRequest, Seed
 #[cfg(not(target_family = "wasm"))]
 pub use live_coordinator::{
     parse_cluster_peers, ClusterCatalogEvent, ClusterConfig, ClusterPeerInfo,
-    LiveClusterCoordinator, RangeFileBackupOutcome, RangeRestoreOutcome, WireRangeArchiveManifest,
-    WireRangeOwnership, WireTieringPolicy,
+    LiveClusterCoordinator, MirrorShipperBackpressureSnapshot, RangeFileBackupOutcome,
+    RangeRestoreOutcome, WireRangeArchiveManifest, WireRangeOwnership, WireTieringPolicy,
 };
 pub use membership::{
     AdmissionOutcome, BaselineAssessment, ClusterId, ClusterIdError, ClusterMember, MemberKind,
@@ -146,6 +147,7 @@ pub use stateless_router::{
     RoutedPeerTarget, StatelessRouterConfig, StatelessRouterError, StatelessRouterNode,
     WatchTopologyOutcome,
 };
+pub use storage_port::{RangeCursorPosition, RangeStoragePort, RuntimeStoragePort};
 pub use supervisor::{
     BlockedFailover, BlockedReason, ClusterSignals, ClusterSupervisor, FailoverPlan,
     GossipDerivedSignals, GossipMemberSignals, HealthClass, HealthPolicy, HealthScore,
