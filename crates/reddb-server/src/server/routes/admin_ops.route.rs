@@ -551,6 +551,13 @@ const OPS_READ_ROUTES: &[RouteEntry] = &[
         ops_cluster_placement_policy_get,
     ),
     RouteEntry::with_aliases(
+        "ops.cluster.placement.reconciler",
+        RouteMethod::Get,
+        "/cluster/placement/reconciler",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/placement/reconciler"),
+        ops_cluster_placement_reconciler,
+    ),
+    RouteEntry::with_aliases(
         "ops.deployment.profiles",
         RouteMethod::Get,
         "/deployment/profiles",
@@ -2112,6 +2119,26 @@ fn ops_cluster_placement_policy_get(
     )
 }
 
+fn ops_cluster_placement_reconciler(
+    server: &RedDBServer,
+    _req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let payload = coord.autonomous_placement_status_json();
+    Some(serde_json_http_response(
+        200,
+        &payload,
+        "placement_reconciler_serialization_failed",
+        "autonomous placement reconciler status JSON",
+    ))
+}
+
 fn ops_deployment_profiles(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let profile = req
         .query
@@ -2472,6 +2499,161 @@ mod placement_advice_route_tests {
             assert_eq!(
                 allowed_status, 503,
                 "caller with ops:read:cluster on ops:cluster-placement-advice must pass auth and hit standalone 503 on {path}"
+            );
+            assert_eq!(
+                parse_json(&allowed_body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+        }
+    }
+    #[test]
+    fn placement_reconciler_route_registered_with_canonical_alias_and_ops_read_cluster_auth() {
+        let catalog = crate::server::routes::discovered_route_catalog();
+        let spec = catalog
+            .command("ops.cluster.placement.reconciler")
+            .expect("ops.cluster.placement.reconciler must be registered in route catalog");
+        assert_eq!(spec.method, RouteMethod::Get);
+        assert_eq!(spec.pattern, "/cluster/placement/reconciler");
+        assert_eq!(spec.family, "ops");
+        assert_eq!(spec.audience, RouteAudience::Operator);
+        assert_eq!(spec.auth, RouteAuth::OpsCapability("ops:read:cluster"));
+        assert_eq!(spec.stability, RouteStability::Stable);
+        assert!(
+            spec.middlewares
+                .contains(&RouteMiddleware::OpsPolicy("ops:read:cluster")),
+            "placement reconciler route must enforce OpsPolicy(\"ops:read:cluster\")"
+        );
+        assert!(
+            spec.aliases.iter().any(|alias| {
+                alias.method == RouteMethod::Get
+                    && alias.pattern == "/v1/ops/cluster/placement/reconciler"
+            }),
+            "canonical /v1/ops/cluster/placement/reconciler GET alias must be registered"
+        );
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Get, "/v1/ops/cluster/placement/reconciler")
+                .as_deref(),
+            Some("/cluster/placement/reconciler")
+        );
+    }
+    #[test]
+    fn placement_reconciler_standalone_returns_503_and_enforces_rbac_resource_name() {
+        let standalone = RedDBServer::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
+        for path in [
+            "/v1/ops/cluster/placement/reconciler",
+            "/cluster/placement/reconciler",
+        ] {
+            let (status, content_type, body) =
+                send(&standalone, "GET", path, BTreeMap::new(), None);
+            assert_eq!(status, 503, "standalone GET {path} must return 503");
+            assert_eq!(content_type, "application/json");
+            let json = parse_json(&body);
+            assert_eq!(json.get("ok"), Some(&serde_json::Value::Bool(false)));
+            assert_eq!(
+                json.get("code").and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+            let (post_status, _, _) = send(&standalone, "POST", path, BTreeMap::new(), None);
+            assert_eq!(post_status, 405, "POST {path} must return 405");
+        }
+
+        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.create_user("no_cap", "pw", Role::Read)
+            .expect("create no_cap user");
+        auth.create_user("advice_only", "pw", Role::Read)
+            .expect("create advice_only user");
+        auth.create_user("reconciler_reader", "pw", Role::Read)
+            .expect("create reconciler_reader user");
+        let advice_policy = Policy::from_json_str(
+            r#"{"id":"p_cluster_advice_only","version":1,"statements":[{"effect":"allow","actions":["ops:read:cluster"],"resources":["ops:cluster-placement-advice"]}]}"#,
+        )
+        .expect("parse advice policy");
+        auth.put_policy(advice_policy)
+            .expect("install advice policy");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::platform("advice_only")),
+            "p_cluster_advice_only",
+        )
+        .expect("attach advice policy");
+        let reconciler_policy = Policy::from_json_str(
+            r#"{"id":"p_cluster_reconciler_read","version":1,"statements":[{"effect":"allow","actions":["ops:read:cluster"],"resources":["ops:cluster-placement-reconciler"]}]}"#,
+        )
+        .expect("parse reconciler policy");
+        auth.put_policy(reconciler_policy)
+            .expect("install reconciler policy");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::platform("reconciler_reader")),
+            "p_cluster_reconciler_read",
+        )
+        .expect("attach reconciler policy");
+        auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(Arc::clone(&auth));
+        let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
+        let no_cap_token = auth
+            .authenticate("no_cap", "pw")
+            .expect("login no_cap")
+            .token;
+        let advice_only_token = auth
+            .authenticate("advice_only", "pw")
+            .expect("login advice_only")
+            .token;
+        let reconciler_reader_token = auth
+            .authenticate("reconciler_reader", "pw")
+            .expect("login reconciler_reader")
+            .token;
+        for path in [
+            "/v1/ops/cluster/placement/reconciler",
+            "/cluster/placement/reconciler",
+        ] {
+            let (anon_status, _, _) = send(&server, "GET", path, BTreeMap::new(), None);
+            assert_eq!(anon_status, 401, "anonymous GET {path} must return 401");
+            let (no_cap_status, _, no_cap_body) =
+                send(&server, "GET", path, BTreeMap::new(), Some(&no_cap_token));
+            assert_eq!(
+                no_cap_status, 403,
+                "caller without ops:read:cluster on {path} must return 403"
+            );
+            let deny_json = parse_json(&no_cap_body);
+            assert_eq!(
+                deny_json.get("action").and_then(serde_json::Value::as_str),
+                Some("ops:read:cluster")
+            );
+            assert_eq!(
+                deny_json
+                    .get("resource")
+                    .and_then(|r| r.get("name"))
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster-placement-reconciler")
+            );
+            let (wrong_res_status, _, _) = send(
+                &server,
+                "GET",
+                path,
+                BTreeMap::new(),
+                Some(&advice_only_token),
+            );
+            assert_eq!(
+                wrong_res_status, 403,
+                "caller with only ops:cluster-placement-advice on {path} must return 403"
+            );
+            let (allowed_status, _, allowed_body) = send(
+                &server,
+                "GET",
+                path,
+                BTreeMap::new(),
+                Some(&reconciler_reader_token),
+            );
+            assert_eq!(
+                allowed_status, 503,
+                "caller with ops:read:cluster on ops:cluster-placement-reconciler must pass auth and hit standalone 503 on {path}"
             );
             assert_eq!(
                 parse_json(&allowed_body)

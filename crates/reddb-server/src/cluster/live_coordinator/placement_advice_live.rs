@@ -1470,6 +1470,74 @@ impl LiveClusterCoordinator {
     }
 }
 
+pub(super) fn spawn_autonomous_placement_reconciler_loop_on(
+    handle: &tokio::runtime::Handle,
+    coord: std::sync::Weak<LiveClusterCoordinator>,
+) -> tokio::task::JoinHandle<()> {
+    handle.spawn(run_autonomous_placement_reconciler_loop(coord))
+}
+
+async fn run_autonomous_placement_reconciler_loop(coord: std::sync::Weak<LiveClusterCoordinator>) {
+    loop {
+        let sleep_ms = {
+            let Some(live) = coord.upgrade() else {
+                break;
+            };
+            if live.supervisor().is_stopped() {
+                break;
+            }
+            live.autonomous_placement_reconciler()
+                .config()
+                .interval_ms
+                .max(100)
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+        let Some(live) = coord.upgrade() else {
+            break;
+        };
+        if live.supervisor().is_stopped() {
+            break;
+        }
+        if !live.autonomous_placement_reconciler().config().enabled {
+            continue;
+        }
+        match live.run_autonomous_placement_cycle().await {
+            ReconcilerCycleOutcome::Skipped { .. } => {}
+            ReconcilerCycleOutcome::Executed {
+                report,
+                circuit_tripped,
+                ..
+            } => {
+                if report.applied > 0 || report.failed > 0 || circuit_tripped {
+                    tracing::info!(
+                        target: "reddb::cluster::placement",
+                        node_id = %live.node_id(),
+                        applied = report.applied,
+                        skipped = report.skipped,
+                        failed = report.failed,
+                        circuit_tripped,
+                        catalog_version = report.catalog_version,
+                        "autonomous placement reconciler cycle completed"
+                    );
+                }
+            }
+            ReconcilerCycleOutcome::Aborted {
+                error,
+                circuit_tripped,
+                ..
+            } => {
+                tracing::info!(
+                    target: "reddb::cluster::placement",
+                    node_id = %live.node_id(),
+                    error = %error,
+                    circuit_tripped,
+                    "autonomous placement reconciler cycle aborted"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
