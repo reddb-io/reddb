@@ -1942,7 +1942,7 @@ fn render_cluster_prometheus_metrics(
     use std::fmt::Write as _;
 
     let usize_to_u64 = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
-    let scalars: [(&str, &str, &str, u64); 14] = [
+    let scalars: [(&str, &str, &str, u64); 20] = [
         (
             "reddb_cluster_supervisor_term",
             "gauge",
@@ -2027,6 +2027,42 @@ fn render_cluster_prometheus_metrics(
             "Configured concurrency limit for simultaneous inbound range snapshot applies.",
             usize_to_u64(metrics.snapshot_apply_limit),
         ),
+        (
+            "reddb_cluster_parallel_commits_total",
+            "counter",
+            "Total distributed transactions committed via the 1-RTT parallel-commit fast path since process start.",
+            metrics.parallel_commits_total,
+        ),
+        (
+            "reddb_cluster_mirror_inflight_bytes",
+            "gauge",
+            "Current in-flight mirror replication payload bytes held against the bounded shipper budget.",
+            usize_to_u64(metrics.mirror_inflight_bytes),
+        ),
+        (
+            "reddb_cluster_mirror_backpressure_waits_total",
+            "counter",
+            "Total times mirror replication enqueue waited for inflight byte budget or queue capacity since process start.",
+            metrics.mirror_backpressure_waits_total,
+        ),
+        (
+            "reddb_cluster_autonomous_placement_cycles_total",
+            "counter",
+            "Total autonomous placement reconciler cycles evaluated since process start.",
+            metrics.autonomous_placement_cycles_total,
+        ),
+        (
+            "reddb_cluster_autonomous_placement_actions_applied_total",
+            "counter",
+            "Total range placement actions applied by the autonomous placement reconciler since process start.",
+            metrics.autonomous_placement_actions_applied_total,
+        ),
+        (
+            "reddb_cluster_autonomous_placement_circuit_open",
+            "gauge",
+            "1 when the autonomous placement reconciler circuit breaker is open, 0 otherwise.",
+            u64::from(metrics.autonomous_placement_circuit_open),
+        ),
     ];
     for (name, kind, help, value) in scalars {
         let _ = writeln!(body, "# HELP {name} {help}");
@@ -2106,6 +2142,12 @@ mod tests {
             },
             snapshot_apply_in_flight: 1,
             snapshot_apply_limit: 4,
+            parallel_commits_total: 9,
+            mirror_inflight_bytes: 65_536,
+            mirror_backpressure_waits_total: 3,
+            autonomous_placement_cycles_total: 12,
+            autonomous_placement_actions_applied_total: 4,
+            autonomous_placement_circuit_open: true,
         };
         let mut body = String::new();
         render_cluster_prometheus_metrics(&mut body, &snapshot);
@@ -2125,6 +2167,12 @@ mod tests {
             "# TYPE reddb_cluster_auto_splits_total counter\nreddb_cluster_auto_splits_total 2\n",
             "# TYPE reddb_cluster_snapshot_apply_in_flight gauge\nreddb_cluster_snapshot_apply_in_flight 1\n",
             "# TYPE reddb_cluster_snapshot_apply_limit gauge\nreddb_cluster_snapshot_apply_limit 4\n",
+            "# TYPE reddb_cluster_parallel_commits_total counter\nreddb_cluster_parallel_commits_total 9\n",
+            "# TYPE reddb_cluster_mirror_inflight_bytes gauge\nreddb_cluster_mirror_inflight_bytes 65536\n",
+            "# TYPE reddb_cluster_mirror_backpressure_waits_total counter\nreddb_cluster_mirror_backpressure_waits_total 3\n",
+            "# TYPE reddb_cluster_autonomous_placement_cycles_total counter\nreddb_cluster_autonomous_placement_cycles_total 12\n",
+            "# TYPE reddb_cluster_autonomous_placement_actions_applied_total counter\nreddb_cluster_autonomous_placement_actions_applied_total 4\n",
+            "# TYPE reddb_cluster_autonomous_placement_circuit_open gauge\nreddb_cluster_autonomous_placement_circuit_open 1\n",
             "reddb_cluster_snapshot_throttle_limit_bytes_per_sec{direction=\"send\"} 134217728\n",
             "reddb_cluster_snapshot_throttle_limit_bytes_per_sec{direction=\"recv\"} 134217728\n",
             "reddb_cluster_snapshot_bytes_total{direction=\"send\"} 8388608\n",
@@ -2148,5 +2196,11 @@ mod tests {
         let body = String::from_utf8(response.body.to_vec()).expect("utf8 metrics body");
         assert!(!body.contains("reddb_cluster_supervisor_term"));
         assert!(!body.contains("reddb_cluster_snapshot_apply_limit"));
+        assert!(!body.contains("reddb_cluster_parallel_commits_total"));
+        assert!(!body.contains("reddb_cluster_mirror_inflight_bytes"));
+        assert!(!body.contains("reddb_cluster_mirror_backpressure_waits_total"));
+        assert!(!body.contains("reddb_cluster_autonomous_placement_cycles_total"));
+        assert!(!body.contains("reddb_cluster_autonomous_placement_actions_applied_total"));
+        assert!(!body.contains("reddb_cluster_autonomous_placement_circuit_open"));
     }
 }

@@ -3468,6 +3468,12 @@ pub struct ClusterPrometheusMetrics {
     pub snapshot_recv: SnapshotThrottleMetrics,
     pub snapshot_apply_in_flight: usize,
     pub snapshot_apply_limit: usize,
+    pub parallel_commits_total: u64,
+    pub mirror_inflight_bytes: usize,
+    pub mirror_backpressure_waits_total: u64,
+    pub autonomous_placement_cycles_total: u64,
+    pub autonomous_placement_actions_applied_total: u64,
+    pub autonomous_placement_circuit_open: bool,
 }
 
 pub struct LiveClusterCoordinator {
@@ -3571,6 +3577,7 @@ pub struct LiveClusterCoordinator {
     dist_txn_participant: Arc<dist_txn_participant::DistTxnParticipantEngine>,
     dist_txn_client: Arc<dist_txn_client::DistTxnRpcClient>,
     dist_txn_coordinator: Arc<dist_txn_coordinator::DistTxnCoordinator>,
+    topology_broadcaster: Arc<crate::cluster::topology_stream::TopologyBroadcaster>,
     booted_at: Instant,
     #[cfg(test)]
     sim_hook: Mutex<Option<Arc<deterministic_sim::CoordinatorSimHook>>>,
@@ -3645,6 +3652,8 @@ impl LiveClusterCoordinator {
         let dist_txn_coordinator = Arc::new(dist_txn_coordinator::DistTxnCoordinator::new(
             &config.node_id,
         ));
+        let topology_broadcaster =
+            Arc::new(crate::cluster::topology_stream::TopologyBroadcaster::new());
         let coord = Arc::new(Self {
             config,
             cluster_id,
@@ -3751,11 +3760,13 @@ impl LiveClusterCoordinator {
             dist_txn_participant,
             dist_txn_client,
             dist_txn_coordinator,
+            topology_broadcaster,
             booted_at: Instant::now(),
             #[cfg(test)]
             sim_hook: Mutex::new(None),
         });
         supervisor.attach_cluster_coordinator(&coord);
+        coord.publish_topology_snapshot();
         coord
     }
     #[cfg(test)]
@@ -3845,6 +3856,13 @@ impl LiveClusterCoordinator {
         if admitted && lease_valid && !self.supervisor.is_stopped() {
             self.ever_admitted.store(true, Ordering::Release);
         }
+        let mirror_bp = self.mirror_shipper_backpressure_snapshot();
+        let reconciler = self.autonomous_placement_reconciler();
+        let reconciler_telemetry = reconciler.telemetry_snapshot();
+        let autonomous_placement_circuit_open = matches!(
+            reconciler.circuit_breaker_state(),
+            crate::cluster::placement_reconciler::CircuitBreakerState::Open { .. }
+        );
         ClusterPrometheusMetrics {
             supervisor_term: self.supervisor.current_term(),
             is_leader: self.supervisor.is_control_leader(),
@@ -3862,6 +3880,12 @@ impl LiveClusterCoordinator {
             snapshot_recv: self.snapshot_recv_limiter.snapshot_metrics(),
             snapshot_apply_in_flight: self.snapshot_apply_gate.active_count(),
             snapshot_apply_limit: self.snapshot_apply_gate.current_limit(),
+            parallel_commits_total: self.dist_txn_coordinator.parallel_commits_count(),
+            mirror_inflight_bytes: mirror_bp.inflight_bytes,
+            mirror_backpressure_waits_total: mirror_bp.backpressure_waits_total,
+            autonomous_placement_cycles_total: reconciler_telemetry.cycles_total,
+            autonomous_placement_actions_applied_total: reconciler_telemetry.actions_applied_total,
+            autonomous_placement_circuit_open,
         }
     }
     pub fn singleflight_read_metrics(&self) -> (u64, u64) {
@@ -3950,6 +3974,12 @@ impl LiveClusterCoordinator {
                 dist_txn_recovery::DistTxnRecoveryConfig::default(),
             );
         }
+        if self.autonomous_placement_reconciler().config().enabled {
+            let _ = placement_advice_live::spawn_autonomous_placement_reconciler_loop_on(
+                &recovery_handle,
+                Arc::downgrade(self),
+            );
+        }
         Ok(())
     }
     pub fn config(&self) -> &ClusterConfig {
@@ -4002,6 +4032,11 @@ impl LiveClusterCoordinator {
     }
     pub fn dist_txn_coordinator(&self) -> &Arc<dist_txn_coordinator::DistTxnCoordinator> {
         &self.dist_txn_coordinator
+    }
+    pub fn topology_broadcaster(
+        &self,
+    ) -> Arc<crate::cluster::topology_stream::TopologyBroadcaster> {
+        Arc::clone(&self.topology_broadcaster)
     }
     pub fn has_attached_runtime(&self) -> bool {
         self.runtime.get().is_some()
@@ -5435,6 +5470,7 @@ impl LiveClusterCoordinator {
                         .partition_catalog
                         .write()
                         .register_collection(trimmed, built_spec, mappings);
+                    self.publish_topology_snapshot();
                 }
             }
         }
@@ -5917,11 +5953,16 @@ impl LiveClusterCoordinator {
             self.catalog_applied.notify_waiters();
         }
         let _ = self.is_admitted_and_leased();
+        drop(_apply);
+        if max_applied > already {
+            self.publish_topology_snapshot();
+        }
     }
     fn apply_catalog_event(&self, event: ClusterCatalogEvent) {
         let mut evictions = Evictions::new();
         self.apply_catalog_change(event, &mut evictions);
         self.schedule_evictions(evictions);
+        self.publish_topology_snapshot();
     }
     fn apply_catalog_change(&self, event: ClusterCatalogEvent, evictions: &mut Evictions) {
         self.apply_catalog_change_inner(event, false, evictions);
@@ -6604,6 +6645,9 @@ impl LiveClusterCoordinator {
     }
     pub fn build_topology_reply(&self, filter_collection: &str) -> ClusterTopologyReply {
         self.sync_from_supervisor_log();
+        self.build_topology_reply_inner(filter_collection)
+    }
+    fn build_topology_reply_inner(&self, filter_collection: &str) -> ClusterTopologyReply {
         let catalog = self.catalog.read();
         let peers_map = self.peers.read();
         let snapshot = catalog.topology_snapshot();
@@ -6734,6 +6778,96 @@ impl LiveClusterCoordinator {
             peers,
             ranges,
         }
+    }
+    fn build_list_partition_maps(
+        &self,
+        reply: &ClusterTopologyReply,
+    ) -> Vec<reddb_grpc_proto::topology::TopologyListPartitionMap> {
+        use crate::cluster::partitioning::{PartitionSpec, DEFAULT_LIST_GROUP};
+        use reddb_grpc_proto::topology::TopologyListPartitionMap;
+
+        let mut collections: BTreeSet<String> = reply
+            .ranges
+            .iter()
+            .map(|range| range.collection.clone())
+            .collect();
+        {
+            let shard_cols = self.shard_columns.read();
+            for coll in shard_cols.keys() {
+                collections.insert(coll.clone());
+            }
+        }
+        let part_cat = self.partition_catalog.read();
+        let mut maps = Vec::new();
+        for collection in collections {
+            let Some(spec) = part_cat.collection_spec(&collection) else {
+                continue;
+            };
+            let list_def = match spec {
+                PartitionSpec::List {
+                    column,
+                    groups,
+                    allow_default,
+                    ..
+                } => Some((column.as_str(), groups, *allow_default)),
+                PartitionSpec::Composite { scheme, .. } => scheme.list_level(),
+                PartitionSpec::Hash { .. } | PartitionSpec::Range { .. } => None,
+            };
+            let Some((column, groups, allow_default)) = list_def else {
+                continue;
+            };
+            let mut value_to_partition = HashMap::new();
+            for (group, values) in groups {
+                for value in values {
+                    value_to_partition.insert(value.clone(), group.clone());
+                }
+            }
+            if value_to_partition.is_empty() && !allow_default {
+                continue;
+            }
+            maps.push(TopologyListPartitionMap {
+                collection,
+                column: column.to_string(),
+                value_to_partition,
+                default_partition: if allow_default {
+                    DEFAULT_LIST_GROUP.to_string()
+                } else {
+                    String::new()
+                },
+            });
+        }
+        maps
+    }
+    pub(crate) fn publish_topology_snapshot(&self) {
+        let reply = self.build_topology_reply_inner("");
+        let list_partitions = self.build_list_partition_maps(&reply);
+        let inventory_id = self.supervisor.inventory_id().unwrap_or_default();
+        let mut next =
+            crate::cluster::topology_stream::TopologySnapshotState::from_cluster_topology_reply(
+                &reply,
+                inventory_id,
+                list_partitions,
+            );
+        {
+            let draining = self.draining_peers.read();
+            for (node_id, peer) in &mut next.peers {
+                peer.draining = draining.contains(node_id);
+            }
+        }
+        if let Some(current) = self.topology_broadcaster.current_snapshot() {
+            if next.catalog_version <= current.catalog_version
+                && current.cluster_id == next.cluster_id
+                && current.inventory_id == next.inventory_id
+                && current.supervisor_term == next.supervisor_term
+                && current.supervisor_leader_id == next.supervisor_leader_id
+                && current.peers == next.peers
+                && current.ranges == next.ranges
+                && current.list_partitions == next.list_partitions
+            {
+                return;
+            }
+        }
+        let _ = self.topology_broadcaster.publish_snapshot(next);
     }
     fn topology_local_applied_lsn(&self, projected: &ClusterTopologyRange) -> Option<u64> {
         let collection = CollectionId::new(&projected.collection).ok()?;
@@ -7752,6 +7886,7 @@ impl LiveClusterCoordinator {
                             .partition_catalog
                             .write()
                             .register_collection(collection, spec, mappings);
+                        self.publish_topology_snapshot();
                     }
                 }
             }

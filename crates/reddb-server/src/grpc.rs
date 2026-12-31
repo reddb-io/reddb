@@ -315,13 +315,18 @@ impl RedDBGrpcServer {
                 .add_service(GrpcSupervisorService::new(Arc::clone(supervisor)).into_server())
                 .add_service(GrpcDistTxnService::new(Arc::clone(supervisor)).into_server());
         }
-        if let Some(broadcaster) = &self.topology_broadcaster {
+        let effective_broadcaster = self.topology_broadcaster.clone().or_else(|| {
+            self.supervisor
+                .as_ref()
+                .and_then(|s| s.cluster_coordinator())
+                .map(|c| c.topology_broadcaster())
+        });
+        if let Some(broadcaster) = effective_broadcaster {
             let topology_service = match &self.supervisor {
-                Some(supervisor) => GrpcTopologyService::with_supervisor(
-                    Arc::clone(broadcaster),
-                    Arc::clone(supervisor),
-                ),
-                None => GrpcTopologyService::new(Arc::clone(broadcaster)),
+                Some(supervisor) => {
+                    GrpcTopologyService::with_supervisor(broadcaster, Arc::clone(supervisor))
+                }
+                None => GrpcTopologyService::new(broadcaster),
             };
             router = router.add_service(topology_service.into_server());
         }
