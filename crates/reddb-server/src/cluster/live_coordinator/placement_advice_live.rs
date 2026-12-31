@@ -2433,7 +2433,7 @@ mod tests {
                 )
                 .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
             sup_cfg.lease_window_ms = 30_000;
-            sup_cfg.lease_safety_margin_ms = 500;
+            sup_cfg.lease_safety_margin_ms = 30_000;
             sup_cfg.heartbeat_interval_ms = 3_600_000;
             sup_cfg.election_timeout_base_ms = 3_600_000;
             let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
@@ -2542,9 +2542,9 @@ mod tests {
 
         for &ts in &[t0, t1, t2] {
             hub.record_passive_peer_rtt("us-east", "eu-west", 90.0, ts, true);
+            record_dominant_eu_windows(hub, "orders", 1, &[ts]);
+            record_dominant_eu_windows(hub, "sessions", 1, &[ts]);
         }
-        record_dominant_eu_windows(hub, "orders", 1, &[t0, t1, t2]);
-        record_dominant_eu_windows(hub, "sessions", 1, &[t0, t1, t2]);
         hub.record_member_volume_bytes(&us_id, 100 * GIB, 80 * GIB);
         hub.record_member_volume_bytes(&eu_id, 100 * GIB, 80 * GIB);
         hub.record_range_size_bytes("orders", 1, 16 * MIB);
