@@ -3,6 +3,7 @@ use super::*;
 thread_local! {
     static DEFER_PAGED_REGISTRY_FLUSH: std::cell::Cell<(u32, bool)> =
         const { std::cell::Cell::new((0, false)) };
+    static SUPPRESS_WRITE_HLC_STAMPING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     #[cfg(test)]
     static PROGRESS_READ_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
         const { std::cell::Cell::new(None) };
@@ -1218,10 +1219,21 @@ impl UnifiedStore {
     pub fn hlc_stamping_enabled(&self) -> bool {
         self.hlc_stamping_enabled.load(Ordering::Acquire)
     }
+    pub(crate) fn suppress_write_hlc_stamping() -> impl Drop {
+        struct SuppressGuard;
+        impl Drop for SuppressGuard {
+            fn drop(&mut self) {
+                SUPPRESS_WRITE_HLC_STAMPING.with(|depth| depth.set(depth.get().saturating_sub(1)));
+            }
+        }
+        SUPPRESS_WRITE_HLC_STAMPING.with(|depth| depth.set(depth.get().saturating_add(1)));
+        SuppressGuard
+    }
     #[inline]
     pub(crate) fn should_stamp_write_hlc(&self) -> bool {
         self.hlc_stamping_enabled()
             && self.format_version() >= reddb_file::native_store::STORE_VERSION_V14
+            && SUPPRESS_WRITE_HLC_STAMPING.with(|depth| depth.get() == 0)
     }
     pub(crate) fn next_write_hlc(&self) -> reddb_engine::hlc::HlcTimestamp {
         match self.write_hlc.now() {
