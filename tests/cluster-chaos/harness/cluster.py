@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import subprocess
 import time
 from harness.client import HOST, ServerError, http_request, keys, port, require, wait
@@ -12,6 +13,15 @@ from harness.journal import Journal
 from harness.relay import Relay
 NODES = ("node-1", "node-2", "node-3")
 TABLE = "owner_probe"
+
+
+class ProcessPauseUnsupportedError(NotImplementedError):
+    """Raised when POSIX SIGSTOP/SIGCONT process pause is unavailable on this OS."""
+
+
+def supports_process_pause():
+    """Return True when the current platform supports SIGSTOP/SIGCONT signaling."""
+    return hasattr(signal, "SIGSTOP") and hasattr(signal, "SIGCONT")
 @dataclass(frozen=True)
 class NodeSpec:
     """Optional per-node configuration for multi-region / witness topologies."""
@@ -41,6 +51,7 @@ class Cluster:
         witnesses=(),
         extra_env=None,
         node_env=None,
+        node_binaries=None,
         failover_ms=1250,
         heartbeat_ms=120,
         lease_window_ms=1100,
@@ -114,8 +125,16 @@ class Cluster:
             merged_regions.update(regions)
         self.regions = merged_regions
         self.node_env = spec_node_env
+        self.node_binaries = {str(k): Path(v) for k, v in (node_binaries or {}).items()}
+        unknown_binary_nodes = sorted(set(self.node_binaries) - set(self.nodes))
+        require(
+            not unknown_binary_nodes,
+            "unknown node(s) in node_binaries",
+            unknown_binary_nodes,
+        )
         self.journal = Journal(self.root / "client.jsonl")
         self.children = {}
+        self.paused_nodes = set()
         self.relays = {}
         with ExitStack() as ports:
             self.ports = {n: (port(ports), port(ports), port(ports)) for n in self.nodes}
@@ -131,6 +150,7 @@ class Cluster:
         self.secret = secrets.token_hex(32)
         for n in self.nodes:
             stack.callback(self.stop, n)
+        stack.callback(self.resume_all_paused)
     @staticmethod
     def _relay_kwargs_for(node, relay_kwargs):
         if not relay_kwargs:
@@ -140,8 +160,17 @@ class Cluster:
         if all(not isinstance(v, dict) for v in relay_kwargs.values()):
             return dict(relay_kwargs)
         return {}
+    def binary_for(self, node_id):
+        require(node_id in self.nodes, "unknown node", node_id)
+        return self.node_binaries.get(node_id, self.binary)
+    def set_node_binary(self, node_id, binary):
+        require(node_id in self.nodes, "unknown node", node_id)
+        if binary is None:
+            self.node_binaries.pop(node_id, None)
+        else:
+            self.node_binaries[node_id] = Path(binary)
     def topology_metadata(self):
-        return {
+        meta = {
             "cluster_id": self.cluster_id,
             "nodes": list(self.nodes),
             "data_nodes": list(self.data_nodes),
@@ -152,6 +181,11 @@ class Cluster:
             "failure_domains": dict(self.failure_domains),
             "regions": dict(self.regions),
         }
+        if self.node_binaries:
+            meta["node_binaries"] = {
+                n: str(self.binary_for(n)) for n in self.nodes
+            }
+        return meta
     def policy_metadata(self):
         return {
             "commit_policy": self.commit_policy,
@@ -161,8 +195,9 @@ class Cluster:
             "lease_safety_margin_ms": self.lease_safety_margin_ms,
             "election_timeout_ms": self.election_timeout_ms,
         }
-    def start(self, n, standalone=False):
+    def start(self, n, standalone=False, *, binary=None):
         require(n not in self.children, n)
+        node_binary = Path(binary) if binary is not None else self.binary_for(n)
         directory = self.root / n
         directory.mkdir(exist_ok=True)
         http, grpc, wire = self.ports[n]
@@ -175,7 +210,7 @@ class Cluster:
         )
         role = "standalone" if standalone else "cluster-member"
         args = [
-            self.binary,
+            node_binary,
             "server",
             "--no-auth",
             "--role",
@@ -229,22 +264,79 @@ class Cluster:
                 stdout=log,
                 stderr=log,
             )
-        self.journal.event("start", node=n, mode=role, pid=self.children[n].pid)
+        self.paused_nodes.discard(n)
+        self.journal.event(
+            "start",
+            node=n,
+            mode=role,
+            pid=self.children[n].pid,
+            binary=str(node_binary),
+        )
+    def pause_process(self, node_id):
+        """Freeze a running node process via SIGSTOP (POSIX only)."""
+        if not supports_process_pause():
+            raise ProcessPauseUnsupportedError(
+                f"SIGSTOP/SIGCONT process pause is unsupported on platform {os.name!r}"
+            )
+        require(node_id in self.nodes, "unknown node", node_id)
+        child = self.children.get(node_id)
+        require(child is not None and child.poll() is None, "process not running", node_id)
+        if node_id in self.paused_nodes:
+            return
+        child.send_signal(signal.SIGSTOP)
+        self.paused_nodes.add(node_id)
+        self.journal.event("pause_process", node=node_id, pid=getattr(child, "pid", None))
+    def resume_process(self, node_id, *, ignore_not_paused=False):
+        """Resume a SIGSTOP-paused node process via SIGCONT (POSIX only)."""
+        if not supports_process_pause():
+            if ignore_not_paused and node_id not in self.paused_nodes:
+                return
+            raise ProcessPauseUnsupportedError(
+                f"SIGSTOP/SIGCONT process pause is unsupported on platform {os.name!r}"
+            )
+        require(node_id in self.nodes, "unknown node", node_id)
+        if node_id not in self.paused_nodes:
+            if ignore_not_paused:
+                return
+            raise AssertionError(("process is not paused", node_id))
+        child = self.children.get(node_id)
+        try:
+            if child is not None and child.poll() is None:
+                child.send_signal(signal.SIGCONT)
+        finally:
+            self.paused_nodes.discard(node_id)
+        self.journal.event("resume_process", node=node_id, pid=getattr(child, "pid", None))
+    def _resume_if_paused(self, node_id, child):
+        if node_id not in self.paused_nodes:
+            return
+        sigcont = getattr(signal, "SIGCONT", None)
+        try:
+            if child is not None and child.poll() is None and sigcont is not None:
+                child.send_signal(sigcont)
+        except OSError:
+            pass
+        finally:
+            self.paused_nodes.discard(node_id)
+    def resume_all_paused(self):
+        """Best-effort SIGCONT for every tracked paused node prior to teardown."""
+        for node_id in list(self.paused_nodes):
+            self._resume_if_paused(node_id, self.children.get(node_id))
     def stop(self, n, *, require_alive=False):
         child = self.children.get(n)
         if require_alive:
             require(child is not None and child.poll() is None, "process exited before fault", n)
+        self._resume_if_paused(n, child)
         if child is not None:
             if child.poll() is None:
                 child.kill()
             code = child.wait(timeout=40)
             del self.children[n]
             self.journal.event("stop", node=n, exit=code)
-    def request(self, n, path, sql=None):
+    def request(self, n, path, sql=None, *, timeout=None):
         require(self.children[n].poll() is None, "process exited", n, self.root)
-        return http_request(HOST, self.ports[n][0], n, path, sql=sql)
-    def sql(self, n, query):
-        return self.request(n, "/query", query)
+        return http_request(HOST, self.ports[n][0], n, path, sql=sql, timeout=timeout)
+    def sql(self, n, query, *, timeout=None):
+        return self.request(n, "/query", query, timeout=timeout)
     def topology(self, n, table=None):
         collection = table or self.table
         state = self.request(n, f"/cluster/topology?collection={collection}")

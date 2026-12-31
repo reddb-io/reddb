@@ -1,6 +1,8 @@
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import random
+import signal
 import socket
 import socketserver
 import subprocess
@@ -9,16 +11,30 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 _CHAOS_DIR = Path(__file__).resolve().parent
 if str(_CHAOS_DIR) not in sys.path:
     sys.path.insert(0, str(_CHAOS_DIR))
-from harness.cluster import Cluster, NodeSpec
+from harness.cluster import (
+    Cluster,
+    NodeSpec,
+    ProcessPauseUnsupportedError,
+    supports_process_pause,
+)
 from harness.journal import (
     EVIDENCE_SCHEMA_VERSION,
     REQUIRED_EVIDENCE_FIELDS,
     EvidenceBundle,
     Journal,
     compute_latency_percentiles,
+)
+from harness.linearizability import (
+    HistoryRecorder,
+    LinearizabilityResult,
+    Op,
+    _precedes,
+    _try_apply,
+    check_linearizability,
 )
 from harness.relay import Relay
 from harness.runner import (
@@ -28,6 +44,7 @@ from harness.runner import (
     select_scenarios,
 )
 import owner_loss
+from scenarios import step02_process_pause_fencing
 QUALIFY_PY = _CHAOS_DIR / "qualify.py"
 OWNER_LOSS_PY = _CHAOS_DIR / "owner_loss.py"
 class _EchoHandler(socketserver.BaseRequestHandler):
@@ -87,6 +104,72 @@ class ScenarioDiscoveryTest(unittest.TestCase):
             [item["name"] for item in parsed],
             ["step01.old", "step01.blank", "step01.partition"],
         )
+    def test_discovers_step02_and_step03_without_changing_ci_default(self):
+        scenarios = discover_scenarios()
+        names = [s.name for s in scenarios]
+        self.assertIn("step02.pause_owner", names)
+        self.assertIn("step03.linearizability_partition", names)
+        step02 = select_scenarios(scenarios, suites=["step02"])
+        self.assertEqual([s.name for s in step02], ["step02.pause_owner"])
+        self.assertFalse(step02[0].ci)
+        step03 = select_scenarios(scenarios, suites=["step03"])
+        self.assertEqual([s.name for s in step03], ["step03.linearizability_partition"])
+        self.assertFalse(step03[0].ci)
+        ci_only = select_scenarios(scenarios, ci_only=True)
+        self.assertEqual(
+            [s.name for s in ci_only],
+            ["step01.old", "step01.blank", "step01.partition"],
+        )
+        for suite, expected_name in (
+            ("step02", "step02.pause_owner"),
+            ("step03", "step03.linearizability_partition"),
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-B", str(QUALIFY_PY), "--list", "--json", "--suite", suite],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            parsed = json.loads(proc.stdout)
+            self.assertEqual([item["name"] for item in parsed], [expected_name])
+    def test_step02_returns_explicit_skip_bundle_when_sigstop_unsupported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(
+                step02_process_pause_fencing, "supports_process_pause", return_value=False
+            ):
+                bundle = step02_process_pause_fencing.run_step02_pause_owner(
+                    Path(sys.executable), root, seed=7, commit="abc1234"
+                )
+            self.assertTrue(bundle.passed)
+            self.assertTrue(bundle.metrics.get("skipped"))
+            self.assertIn("SIGSTOP", bundle.metrics.get("skip_reason", ""))
+            evidence = json.loads((root / "evidence.json").read_text(encoding="utf-8"))
+            self.assertTrue(evidence["metrics"]["skipped"])
+            if not supports_process_pause():
+                out_dir = root / "qualify-out"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(QUALIFY_PY),
+                        str(sys.executable),
+                        str(out_dir),
+                        "--suite",
+                        "step02",
+                        "--no-lock",
+                        "--json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(summary["scenarios"]), 1)
+                self.assertTrue(summary["scenarios"][0].get("skipped"))
+                self.assertIn("SIGSTOP", summary["scenarios"][0].get("skip_reason", ""))
     def test_auto_discovers_step_and_workload_modules_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -372,5 +455,421 @@ class ClusterConfigTest(unittest.TestCase):
                 self.assertIn("n1", cluster.children)
                 cluster.stop("n1")
                 self.assertNotIn("n1", cluster.children)
+    def test_node_binaries_resolution_and_startup_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            default_bin = root / "red-v1"
+            upgrade_bin = root / "red-v2"
+            override_bin = root / "red-v3"
+            with ExitStack() as stack:
+                cluster = Cluster(
+                    default_bin,
+                    root,
+                    stack,
+                    nodes=("n1", "n2", "n3"),
+                    node_binaries={"n2": upgrade_bin},
+                )
+                self.assertEqual(cluster.binary_for("n1"), default_bin)
+                self.assertEqual(cluster.binary_for("n2"), upgrade_bin)
+                self.assertEqual(cluster.binary_for("n3"), default_bin)
+                meta = cluster.topology_metadata()
+                self.assertEqual(meta["node_binaries"]["n2"], str(upgrade_bin))
+                self.assertEqual(meta["node_binaries"]["n1"], str(default_bin))
+
+                cluster.set_node_binary("n1", upgrade_bin)
+                self.assertEqual(cluster.binary_for("n1"), upgrade_bin)
+                cluster.set_node_binary("n1", None)
+                self.assertEqual(cluster.binary_for("n1"), default_bin)
+
+                spawned_cmds = []
+                class _DummyProc:
+                    def __init__(self, pid):
+                        self.pid = pid
+                    def poll(self):
+                        return 0
+                    def kill(self):
+                        pass
+                    def wait(self, timeout=None):
+                        return 0
+                def _fake_popen(args, **kwargs):
+                    spawned_cmds.append(list(args))
+                    return _DummyProc(1000 + len(spawned_cmds))
+                with mock.patch("harness.cluster.subprocess.Popen", side_effect=_fake_popen):
+                    cluster.start("n1")
+                    cluster.start("n2")
+                    cluster.start("n3", binary=override_bin)
+                self.assertEqual(spawned_cmds[0][0], default_bin)
+                self.assertEqual(spawned_cmds[1][0], upgrade_bin)
+                self.assertEqual(spawned_cmds[2][0], override_bin)
+
+            with ExitStack() as stack:
+                with self.assertRaises(AssertionError):
+                    Cluster(
+                        default_bin,
+                        root / "bad",
+                        stack,
+                        nodes=("n1", "n2"),
+                        node_binaries={"n99": upgrade_bin},
+                    )
+    def test_pause_resume_unsupported_and_posix_cleanup_bookkeeping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            class _SignalChild:
+                def __init__(self, pid=4242):
+                    self.pid = pid
+                    self.events = []
+                    self.alive = True
+                def poll(self):
+                    return None if self.alive else 0
+                def send_signal(self, sig):
+                    self.events.append(("signal", sig))
+                def kill(self):
+                    self.events.append(("kill",))
+                    self.alive = False
+                def wait(self, timeout=None):
+                    self.events.append(("wait",))
+                    self.alive = False
+                    return 0
+
+            # 1. Platform without SIGSTOP/SIGCONT raises ProcessPauseUnsupportedError (NotImplementedError).
+            win_root = root / "win"
+            win_root.mkdir()
+            with ExitStack() as stack:
+                cluster = Cluster(Path(sys.executable), win_root, stack, nodes=("n1", "n2"))
+                cluster.children["n1"] = _SignalChild()
+                with mock.patch("harness.cluster.supports_process_pause", return_value=False):
+                    with self.assertRaises(ProcessPauseUnsupportedError) as ctx:
+                        cluster.pause_process("n1")
+                    self.assertIsInstance(ctx.exception, NotImplementedError)
+                    with self.assertRaises(ProcessPauseUnsupportedError):
+                        cluster.resume_process("n1")
+                    # ignore_not_paused=True is safe when node was never paused.
+                    cluster.resume_process("n1", ignore_not_paused=True)
+                cluster.children.clear()
+
+            # 2. POSIX pause/resume lifecycle + stop() always sends SIGCONT before kill().
+            fake_stop = getattr(signal, "SIGSTOP", 19)
+            fake_cont = getattr(signal, "SIGCONT", 18)
+            posix_root = root / "posix"
+            posix_root.mkdir()
+            with (
+                mock.patch("harness.cluster.supports_process_pause", return_value=True),
+                mock.patch.object(signal, "SIGSTOP", fake_stop, create=True),
+                mock.patch.object(signal, "SIGCONT", fake_cont, create=True),
+            ):
+                child1 = _SignalChild(pid=101)
+                child2 = _SignalChild(pid=102)
+                with ExitStack() as stack:
+                    cluster = Cluster(Path(sys.executable), posix_root, stack, nodes=("n1", "n2"))
+                    cluster.children["n1"] = child1
+                    cluster.children["n2"] = child2
+
+                    cluster.pause_process("n1")
+                    # Idempotent duplicate pause sends SIGSTOP only once.
+                    cluster.pause_process("n1")
+                    self.assertEqual(cluster.paused_nodes, {"n1"})
+                    self.assertEqual(child1.events, [("signal", fake_stop)])
+
+                    cluster.resume_process("n1")
+                    self.assertEqual(cluster.paused_nodes, set())
+                    self.assertEqual(
+                        child1.events,
+                        [("signal", fake_stop), ("signal", fake_cont)],
+                    )
+
+                    # Pause both n1 (stopped manually) and n2 (left paused for ExitStack teardown).
+                    cluster.pause_process("n1")
+                    cluster.pause_process("n2")
+                    cluster.stop("n1")
+                    self.assertNotIn("n1", cluster.paused_nodes)
+                    self.assertEqual(
+                        child1.events[-3:],
+                        [("signal", fake_cont), ("kill",), ("wait",)],
+                    )
+
+                # ExitStack teardown must have sent SIGCONT to n2 strictly before kill() and wait().
+                self.assertEqual(cluster.paused_nodes, set())
+                self.assertEqual(
+                    child2.events,
+                    [("signal", fake_stop), ("signal", fake_cont), ("kill",), ("wait",)],
+                )
+
+                # 3. Exception mid-scenario still resumes paused child before kill().
+                exc_root = root / "posix-exc"
+                exc_root.mkdir()
+                child3 = _SignalChild(pid=103)
+                with self.assertRaises(RuntimeError):
+                    with ExitStack() as stack:
+                        exc_cluster = Cluster(
+                            Path(sys.executable), exc_root, stack, nodes=("n1",)
+                        )
+                        exc_cluster.children["n1"] = child3
+                        exc_cluster.pause_process("n1")
+                        raise RuntimeError("boom while paused")
+                self.assertEqual(exc_cluster.paused_nodes, set())
+                self.assertEqual(
+                    child3.events,
+                    [("signal", fake_stop), ("signal", fake_cont), ("kill",), ("wait",)],
+                )
+
+
+class LinearizabilityCheckerTest(unittest.TestCase):
+    def _assert_valid_witness(self, ops, result, *, initial_states=None):
+        self.assertIsInstance(result, LinearizabilityResult)
+        self.assertTrue(result.ok, result.violation)
+        self.assertIsNone(result.violation)
+        self.assertIsNotNone(result.witness_order)
+        init_map = initial_states or {}
+        by_id = {op.op_id: op for op in ops}
+        by_key = {}
+        for op in ops:
+            by_key.setdefault(str(op.key), []).append(op)
+        for key_str, key_ops in by_key.items():
+            order = result.witness_order[key_str]
+            req_ids = {op.op_id for op in key_ops if op.outcome == "ok"}
+            self.assertTrue(req_ids.issubset(set(order)), (key_str, req_ids, order))
+            self.assertEqual(len(order), len(set(order)), "duplicate op_id in witness")
+            pos = {op_id: idx for idx, op_id in enumerate(order)}
+            # Replay state transitions and verify all real-time edges.
+            sample_key = key_ops[0].key
+            state = init_map.get(sample_key, None)
+            for op_id in order:
+                op = by_id[op_id]
+                self.assertNotEqual(op.outcome, "err")
+                ok, state = _try_apply(op, state)
+                self.assertTrue(ok, f"witness replay failed at op {op}")
+            for i_id in order:
+                for j_id in order:
+                    if i_id != j_id and _precedes(by_id[i_id], by_id[j_id]):
+                        self.assertLess(
+                            pos[i_id],
+                            pos[j_id],
+                            f"real-time violation in witness: {i_id} must precede {j_id}",
+                        )
+
+    # --- Positive controls ---
+    def test_positive_empty_and_sequential_multikey_history(self):
+        empty = check_linearizability([])
+        self.assertTrue(empty.ok)
+        self.assertEqual(empty.checked_keys, 0)
+        self.assertEqual(empty.ops_checked, 0)
+        self.assertEqual(empty.witness_order, {})
+
+        ops = [
+            Op(1, "c1", "k1", "read", invoke_ns=1, complete_ns=5, outcome="ok", observed=None),
+            Op(2, "c1", "k1", "write", value="v1", invoke_ns=10, complete_ns=15, outcome="ok"),
+            Op(3, "c2", "k1", "read", invoke_ns=20, complete_ns=25, outcome="ok", observed="v1"),
+            Op(4, "c2", "k1", "delete", invoke_ns=30, complete_ns=35, outcome="ok"),
+            Op(5, "c1", "k1", "read", invoke_ns=40, complete_ns=45, outcome="ok", observed=None),
+            Op(6, "c1", "k2", "write", value="x", invoke_ns=2, complete_ns=6, outcome="ok"),
+            Op(7, "c2", "k2", "read", invoke_ns=7, complete_ns=12, outcome="ok", observed="x"),
+        ]
+        res = check_linearizability(ops)
+        self.assertEqual(res.checked_keys, 2)
+        self.assertEqual(res.ops_checked, 7)
+        self._assert_valid_witness(ops, res)
+
+    def test_positive_concurrent_overlapping_rw_history(self):
+        ops = [
+            Op(1, "c1", "k0", "write", value="A", invoke_ns=0, complete_ns=50, outcome="ok"),
+            Op(2, "c2", "k0", "write", value="B", invoke_ns=10, complete_ns=60, outcome="ok"),
+            Op(3, "c3", "k0", "read", invoke_ns=5, complete_ns=25, outcome="ok", observed="B"),
+            Op(4, "c4", "k0", "read", invoke_ns=30, complete_ns=70, outcome="ok", observed="A"),
+            Op(5, "c1", "k0", "read", invoke_ns=80, complete_ns=90, outcome="ok", observed="A"),
+        ]
+        res = check_linearizability(ops)
+        self._assert_valid_witness(ops, res)
+
+    def test_positive_uncertain_write_that_took_effect_including_late_commit(self):
+        # Case A: uncertain write observed by concurrent/subsequent read.
+        ops = [
+            Op(1, "c1", "k0", "write", value="init", invoke_ns=0, complete_ns=10, outcome="ok"),
+            Op(2, "c1", "k0", "write", value="maybe", invoke_ns=15, complete_ns=20, outcome="uncertain"),
+            # Read after client timeout still sees "init", then later read sees "maybe"
+            # (valid under Jepsen [invoke_ns, +inf) uncertain semantics!).
+            Op(3, "c2", "k0", "read", invoke_ns=25, complete_ns=30, outcome="ok", observed="init"),
+            Op(4, "c2", "k0", "read", invoke_ns=35, complete_ns=40, outcome="ok", observed="maybe"),
+            Op(5, "c3", "k0", "write", value="final", invoke_ns=45, complete_ns=50, outcome="ok"),
+            Op(6, "c3", "k0", "read", invoke_ns=55, complete_ns=60, outcome="ok", observed="final"),
+        ]
+        res = check_linearizability(ops)
+        self._assert_valid_witness(ops, res)
+        self.assertIn(2, res.witness_order["k0"])
+
+    def test_positive_uncertain_write_that_did_not_take_effect(self):
+        ops = [
+            Op(1, "c1", "k0", "write", value="v1", invoke_ns=0, complete_ns=10, outcome="ok"),
+            Op(2, "c2", "k0", "write", value="lost-timeout", invoke_ns=15, complete_ns=25, outcome="uncertain"),
+            Op(3, "c3", "k0", "write", value="never-completed", invoke_ns=18, complete_ns=None, outcome="uncertain"),
+            Op(4, "c1", "k0", "read", invoke_ns=30, complete_ns=40, outcome="ok", observed="v1"),
+            Op(5, "c2", "k0", "read", invoke_ns=45, complete_ns=55, outcome="ok", observed="v1"),
+        ]
+        res = check_linearizability(ops)
+        self._assert_valid_witness(ops, res)
+        self.assertNotIn(2, res.witness_order["k0"])
+        self.assertNotIn(3, res.witness_order["k0"])
+
+    def test_positive_cas_valid_linearization(self):
+        ops = [
+            Op(1, "c1", "k0", "cas", expected=None, value="v1", invoke_ns=0, complete_ns=20, outcome="ok", observed=True),
+            # Concurrent CAS racing from None -> "v1b" loses cleanly (observed=False).
+            Op(2, "c2", "k0", "cas", expected=None, value="v1b", invoke_ns=5, complete_ns=25, outcome="ok", observed=False),
+            # Uncertain CAS v1 -> v2 actually succeeded and is observed by op 4.
+            Op(3, "c1", "k0", "cas", expected="v1", value="v2", invoke_ns=30, complete_ns=40, outcome="uncertain"),
+            Op(4, "c2", "k0", "cas", expected="v2", value="v3", invoke_ns=45, complete_ns=55, outcome="ok", observed="v3"),
+            Op(5, "c3", "k0", "read", invoke_ns=60, complete_ns=70, outcome="ok", observed="v3"),
+        ]
+        res = check_linearizability(ops)
+        self._assert_valid_witness(ops, res)
+
+    def test_positive_history_recorder_concurrent_threads_and_json_roundtrip(self):
+        recorder = HistoryRecorder()
+        store = {}
+        store_lock = threading.Lock()
+        keys_pool = ("k0", "k1", "k2", "k3")
+        errors = []
+
+        def worker(tid):
+            rng = random.Random(100 + tid)
+            try:
+                for step in range(25):
+                    key = rng.choice(keys_pool)
+                    roll = rng.random()
+                    if roll < 0.45:
+                        val = f"t{tid}-s{step}"
+                        h = recorder.invoke(f"c{tid}", key, "write", value=val, node="node-1")
+                        # Simulate occasional uncertain write (half actually apply, half drop).
+                        if step % 9 == 0:
+                            if step % 18 == 0:
+                                with store_lock:
+                                    store[key] = val
+                            recorder.complete(h, "uncertain", error="simulated timeout")
+                        else:
+                            with store_lock:
+                                store[key] = val
+                            recorder.complete(h, "ok", observed=val)
+                    else:
+                        h = recorder.invoke(f"c{tid}", key, "read", node="node-2")
+                        with store_lock:
+                            obs = store.get(key)
+                        recorder.complete(h, "ok", observed=obs)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+
+        recorded = recorder.ops()
+        self.assertEqual(len(recorded), 150)
+        # Verify monotonic timestamps per op.
+        for op in recorded:
+            self.assertIsNotNone(op.complete_ns)
+            self.assertLess(op.invoke_ns, op.complete_ns)
+
+        # Verify JSON round-trip for EvidenceBundle persistence.
+        serialized = recorder.to_dict()
+        roundtripped = HistoryRecorder.from_dict(json.loads(json.dumps(serialized)))
+        self.assertEqual(roundtripped, recorded)
+
+        res = check_linearizability(recorder)
+        self._assert_valid_witness(recorded, res)
+
+    # --- Negative controls (MUST detect violation!) ---
+    def test_negative_stale_read_after_completed_write(self):
+        # Strictly separated intervals AND exact boundary [1, 10] -> [10, 20].
+        for read_invoke in (11, 10):
+            with self.subTest(read_invoke=read_invoke):
+                ops = [
+                    Op(1, "c1", "k0", "write", value="v1", invoke_ns=1, complete_ns=10, outcome="ok"),
+                    Op(2, "c2", "k0", "read", invoke_ns=read_invoke, complete_ns=20, outcome="ok", observed=None),
+                ]
+                res = check_linearizability(ops)
+                self.assertFalse(res.ok)
+                self.assertIsNotNone(res.violation)
+                self.assertIsNone(res.witness_order)
+
+    def test_negative_lost_acknowledged_write(self):
+        ops = [
+            Op(1, "c1", "k0", "write", value="v1", invoke_ns=0, complete_ns=10, outcome="ok"),
+            Op(2, "c1", "k0", "write", value="v2", invoke_ns=15, complete_ns=25, outcome="ok"),
+            Op(3, "c2", "k0", "read", invoke_ns=30, complete_ns=40, outcome="ok", observed="v1"),
+        ]
+        res = check_linearizability(ops)
+        self.assertFalse(res.ok)
+        self.assertIn("k0", res.violation)
+        self.assertIsNone(res.witness_order)
+
+    def test_negative_split_brain_divergent_reads_and_impossible_cycle(self):
+        # Case 1: Concurrent reads r1=A and r2=B after both w(A) and w(B) completed.
+        ops_post_write = [
+            Op(1, "c1", "k0", "write", value="A", invoke_ns=0, complete_ns=10, outcome="ok"),
+            Op(2, "c2", "k0", "write", value="B", invoke_ns=0, complete_ns=10, outcome="ok"),
+            Op(3, "c3", "k0", "read", invoke_ns=20, complete_ns=30, outcome="ok", observed="A"),
+            Op(4, "c4", "k0", "read", invoke_ns=20, complete_ns=30, outcome="ok", observed="B"),
+        ]
+        res1 = check_linearizability(ops_post_write)
+        self.assertFalse(res1.ok)
+        self.assertIsNone(res1.witness_order)
+
+        # Case 2: Impossible cycle r1=A -> r2=B -> r3=A during overlapping w(A), w(B).
+        ops_cycle = [
+            Op(1, "c1", "k0", "write", value="A", invoke_ns=0, complete_ns=100, outcome="ok"),
+            Op(2, "c2", "k0", "write", value="B", invoke_ns=0, complete_ns=100, outcome="ok"),
+            Op(3, "c3", "k0", "read", invoke_ns=10, complete_ns=20, outcome="ok", observed="A"),
+            Op(4, "c3", "k0", "read", invoke_ns=30, complete_ns=40, outcome="ok", observed="B"),
+            Op(5, "c3", "k0", "read", invoke_ns=50, complete_ns=60, outcome="ok", observed="A"),
+        ]
+        res2 = check_linearizability(ops_cycle)
+        self.assertFalse(res2.ok)
+        self.assertIsNone(res2.witness_order)
+
+    def test_negative_dirty_read_of_failed_err_write(self):
+        ops = [
+            Op(1, "c1", "k0", "write", value="v1", invoke_ns=0, complete_ns=10, outcome="ok"),
+            Op(2, "c2", "k0", "write", value="dirty-err", invoke_ns=15, complete_ns=25, outcome="err"),
+            Op(3, "c3", "k0", "read", invoke_ns=30, complete_ns=40, outcome="ok", observed="dirty-err"),
+        ]
+        res = check_linearizability(ops)
+        self.assertFalse(res.ok)
+        self.assertIsNone(res.witness_order)
+
+    def test_negative_future_uncertain_write_and_double_apply_and_invalid_cas(self):
+        # Reading value of uncertain write before it was even invoked must fail.
+        ops_future = [
+            Op(1, "c1", "k0", "read", invoke_ns=0, complete_ns=10, outcome="ok", observed="future"),
+            Op(2, "c2", "k0", "write", value="future", invoke_ns=20, complete_ns=30, outcome="uncertain"),
+        ]
+        self.assertFalse(check_linearizability(ops_future).ok)
+
+        # Uncertain write cannot take effect twice.
+        ops_double = [
+            Op(1, "c1", "k0", "write", value="A", invoke_ns=0, complete_ns=10, outcome="uncertain"),
+            Op(2, "c2", "k0", "read", invoke_ns=5, complete_ns=12, outcome="ok", observed="A"),
+            Op(3, "c3", "k0", "write", value="B", invoke_ns=15, complete_ns=20, outcome="ok"),
+            Op(4, "c2", "k0", "read", invoke_ns=25, complete_ns=30, outcome="ok", observed="B"),
+            Op(5, "c2", "k0", "read", invoke_ns=35, complete_ns=40, outcome="ok", observed="A"),
+        ]
+        self.assertFalse(check_linearizability(ops_double).ok)
+
+        # CAS claiming ok when expected does not match current state must fail.
+        ops_bad_cas = [
+            Op(1, "c1", "k0", "write", value="v1", invoke_ns=0, complete_ns=10, outcome="ok"),
+            Op(2, "c2", "k0", "cas", expected="wrong", value="v2", invoke_ns=15, complete_ns=25, outcome="ok", observed=True),
+        ]
+        self.assertFalse(check_linearizability(ops_bad_cas).ok)
+
+        # Budget exhaustion fails explicitly instead of silently passing.
+        ops_budget = [
+            Op(1, "c1", "k0", "write", value="A", invoke_ns=0, complete_ns=50, outcome="ok"),
+            Op(2, "c2", "k0", "write", value="B", invoke_ns=0, complete_ns=50, outcome="ok"),
+            Op(3, "c3", "k0", "read", invoke_ns=60, complete_ns=70, outcome="ok", observed="B"),
+        ]
+        budget_res = check_linearizability(ops_budget, max_steps_per_key=1)
+        self.assertFalse(budget_res.ok)
+        self.assertIn("budget exhausted", budget_res.violation)
 if __name__ == "__main__":
     unittest.main()
