@@ -933,6 +933,13 @@ mod tests {
         let expected = values(expected);
         set_current_connection_id(7_031);
         runtime.exec("BEGIN");
+        assert_eq!(short(1, 1), Some(1));
+        assert_eq!(values(answers()), expected);
+        runtime.exec("UPDATE accounts SET n = 11 WHERE id = 1");
+        assert_eq!(short(1, 1), None);
+        assert_ne!(values(answers()), expected);
+        runtime.exec("ROLLBACK");
+        runtime.exec("BEGIN ISOLATION LEVEL SERIALIZABLE");
         assert_eq!(short(1, 1), None);
         assert_eq!(values(answers()), expected);
         runtime.exec("ROLLBACK");

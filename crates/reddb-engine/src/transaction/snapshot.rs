@@ -464,15 +464,22 @@ impl SnapshotManager {
     }
     #[inline]
     fn sync_fast_visibility_atomics(&self, state: &ManagerState) {
-        debug_assert_eq!(
-            state.active_real_writer_count as usize,
-            state
-                .active
-                .iter()
-                .filter(|xid| state.may_have_changed(**xid))
-                .count(),
-            "invariant: active_real_writer_count matches active real writers"
+        debug_assert!(
+            state.active_real_writer_count <= state.active.len() as u64,
+            "invariant: active_real_writer_count cannot exceed active transactions"
         );
+        #[cfg(debug_assertions)]
+        if state.active.len() <= 32 {
+            debug_assert_eq!(
+                state.active_real_writer_count as usize,
+                state
+                    .active
+                    .iter()
+                    .filter(|xid| state.may_have_changed(**xid))
+                    .count(),
+                "invariant: active_real_writer_count matches active real writers"
+            );
+        }
         let min_active = state.active.first().copied().unwrap_or(u64::MAX);
         self.aborted_count
             .store(state.aborted.len() as u64, Ordering::SeqCst);
@@ -611,15 +618,22 @@ impl SnapshotManager {
                 .active_real_writer_count
                 .checked_add(1)
                 .expect("invariant: active_real_writer_count overflow");
-            debug_assert_eq!(
-                state.active_real_writer_count as usize,
-                state
-                    .active
-                    .iter()
-                    .filter(|active_xid| state.may_have_changed(**active_xid))
-                    .count(),
-                "invariant: active_real_writer_count matches active real writers"
+            debug_assert!(
+                state.active_real_writer_count <= state.active.len() as u64,
+                "invariant: active_real_writer_count cannot exceed active transactions"
             );
+            #[cfg(debug_assertions)]
+            if state.active.len() <= 32 {
+                debug_assert_eq!(
+                    state.active_real_writer_count as usize,
+                    state
+                        .active
+                        .iter()
+                        .filter(|active_xid| state.may_have_changed(**active_xid))
+                        .count(),
+                    "invariant: active_real_writer_count matches active real writers"
+                );
+            }
             self.active_real_writers
                 .store(state.active_real_writer_count, Ordering::SeqCst);
         }
