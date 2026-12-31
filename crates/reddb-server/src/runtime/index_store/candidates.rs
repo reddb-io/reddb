@@ -501,6 +501,131 @@ impl IndexStore {
         let candidates = self.collect_candidates_from_sample(ids.into_iter())?;
         Ok(Some((candidates, stats)))
     }
+    pub(crate) fn partial_sorted_range_candidates(
+        &self,
+        collection: &str,
+        index_name: &str,
+        bounds: (Bound<CanonicalKey>, Bound<CanonicalKey>),
+        limit: usize,
+        same_family: bool,
+        filter: Option<&HashSet<u64>>,
+    ) -> RedDBResult<Option<HashCandidates>> {
+        self.hash.sample_candidate_memory().map_err(read_error)?;
+        let guard = self.sorted.partial_indices.read();
+        let Some(index) = guard.get(&(collection.to_owned(), index_name.to_owned())) else {
+            return Ok(None);
+        };
+        let (lower, upper) = (&bounds.0, &bounds.1);
+        let key = match (lower, upper) {
+            (Included(key) | Excluded(key), _) | (_, Included(key) | Excluded(key)) => key,
+            _ => return Ok(None),
+        };
+        if !same_family && !index.supports_range_key(key) {
+            return Ok(None);
+        }
+        if let (Included(low) | Excluded(low), Included(high) | Excluded(high)) = (lower, upper) {
+            if low.family() != high.family() {
+                return Ok(None);
+            }
+            if low > high
+                || (low == high && (matches!(lower, Excluded(_)) || matches!(upper, Excluded(_))))
+            {
+                return Ok(Some(Vec::new().into()));
+            }
+        }
+        let ids = index
+            .entries
+            .range(bounds)
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .filter(|id| filter.is_none_or(|set| set.contains(&id.raw())))
+            .take(limit);
+        self.collect_candidates_from_sample(ids).map(Some)
+    }
+    pub(crate) fn partial_sorted_in_candidates(
+        &self,
+        collection: &str,
+        index_name: &str,
+        mut keys: Vec<CanonicalKey>,
+        limit: usize,
+        filter: Option<&HashSet<u64>>,
+    ) -> RedDBResult<Option<HashCandidates>> {
+        keys.sort_unstable();
+        keys.dedup();
+        let key_pair = (collection.to_owned(), index_name.to_owned());
+        if !self.sorted.partial_indices.read().contains_key(&key_pair) {
+            return Ok(None);
+        }
+        self.hash.sample_candidate_memory().map_err(read_error)?;
+        let guard = self.sorted.partial_indices.read();
+        let Some(index) = guard.get(&key_pair) else {
+            return Ok(None);
+        };
+        if !keys.iter().all(|key| index.finds_every_equal(key)) {
+            return Ok(None);
+        }
+        let ids = keys
+            .iter()
+            .filter_map(|key| index.entries.get(key))
+            .flat_map(|ids| ids.iter().copied())
+            .filter(|id| filter.is_none_or(|set| set.contains(&id.raw())))
+            .take(limit);
+        self.collect_candidates_from_sample(ids).map(Some)
+    }
+    pub(crate) fn partial_composite_range_candidates(
+        &self,
+        collection: &str,
+        index_name: &str,
+        prefix: &[CanonicalKey],
+        low: CanonicalKey,
+        high: CanonicalKey,
+        limit: usize,
+    ) -> RedDBResult<Option<HashCandidates>> {
+        let key_pair = (collection.to_owned(), index_name.to_owned());
+        if !self.sorted.partial_composite.read().contains_key(&key_pair) {
+            return Ok(None);
+        }
+        self.hash.sample_candidate_memory().map_err(read_error)?;
+        let guard = self.sorted.partial_composite.read();
+        let Some(index) = guard.get(&key_pair) else {
+            return Ok(None);
+        };
+        let same_types = low.family() == high.family()
+            && prefix
+                .iter()
+                .chain([&low])
+                .enumerate()
+                .all(|(column, key)| index.stores_only_family(column, key.family()));
+        if !same_types {
+            return Ok(None);
+        }
+        if limit == 0 || low > high {
+            return Ok(Some(Vec::new().into()));
+        }
+        match &index.entries {
+            super::CompositeEntries::Empty => Ok(Some(Vec::new().into())),
+            super::CompositeEntries::PairScalar { f0, f1, map } => {
+                let Some((lo, hi)) =
+                    super::SortedCompositeIndex::pair_scalar_bounds(*f0, *f1, prefix, &low, &high)
+                else {
+                    return Ok(Some(Vec::new().into()));
+                };
+                let ids = map
+                    .range(lo..=hi)
+                    .flat_map(|(_, ids)| ids.iter().copied())
+                    .take(limit);
+                self.collect_candidates_from_sample(ids).map(Some)
+            }
+            super::CompositeEntries::Generic(map) => {
+                let lower = super::CompositeKey::from_prefix_and_tail(prefix, low);
+                let upper = super::CompositeKey::from_prefix_and_tail(prefix, high);
+                let ids = map
+                    .range(lower..=upper)
+                    .flat_map(|(_, ids)| ids.iter().copied())
+                    .take(limit);
+                self.collect_candidates_from_sample(ids).map(Some)
+            }
+        }
+    }
 }
 
 fn bitmap_workspace_bytes(ids: &[EntityId]) -> RedDBResult<usize> {

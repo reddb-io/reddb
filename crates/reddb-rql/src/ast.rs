@@ -120,6 +120,69 @@ pub const EXISTS_EXPR: &str = "__SQL_EXISTS";
 pub const MASKED_EXPR: &str = "__SQL_MASKED";
 pub const DOCUMENT_FIELD_EXPR: &str = "__SQL_DOCUMENT_FIELD";
 
+pub fn expr_depth_exceeds(expr: &Expr, max_depth: usize) -> bool {
+    let mut stack = vec![(expr, 1usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return true;
+        }
+        let next = depth + 1;
+        match node {
+            Expr::Literal { .. } | Expr::Column { .. } | Expr::Parameter { .. } => {}
+            Expr::BinaryOp { lhs, rhs, .. } => {
+                stack.push((lhs, next));
+                stack.push((rhs, next));
+            }
+            Expr::UnaryOp { operand, .. } | Expr::IsNull { operand, .. } => {
+                stack.push((operand, next));
+            }
+            Expr::Cast { inner, .. } => stack.push((inner, next)),
+            Expr::FunctionCall { args, .. } => {
+                for arg in args {
+                    stack.push((arg, next));
+                }
+            }
+            Expr::Case {
+                branches, else_, ..
+            } => {
+                for (cond, val) in branches {
+                    stack.push((cond, next));
+                    stack.push((val, next));
+                }
+                if let Some(other) = else_ {
+                    stack.push((other, next));
+                }
+            }
+            Expr::InList { target, values, .. } => {
+                stack.push((target, next));
+                for value in values {
+                    stack.push((value, next));
+                }
+            }
+            Expr::Between {
+                target, low, high, ..
+            } => {
+                stack.push((target, next));
+                stack.push((low, next));
+                stack.push((high, next));
+            }
+            Expr::Subquery { .. } => {}
+            Expr::WindowFunctionCall { args, window, .. } => {
+                for arg in args {
+                    stack.push((arg, next));
+                }
+                for e in &window.partition_by {
+                    stack.push((e, next));
+                }
+                for o in &window.order_by {
+                    stack.push((&o.expr, next));
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn visit_expr<'a, F: FnMut(&'a Expr)>(expr: &'a Expr, visit: &mut F) {
     visit(expr);
     match expr {

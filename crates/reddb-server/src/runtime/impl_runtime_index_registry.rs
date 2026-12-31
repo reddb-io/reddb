@@ -99,6 +99,25 @@ fn index_descriptor(entity: &UnifiedEntity) -> Option<IndexDescriptor> {
         return Some((key, None));
     }
     let method = index_method_kind_from_str(&raw_method, resolution)?;
+    let predicate = match named_text(named, "predicate_sql").filter(|raw| !raw.trim().is_empty()) {
+        Some(sql) => match super::partial_index::CompiledIndexPredicate::compile_from_sql(
+            &sql,
+            &collection,
+            None,
+        ) {
+            Ok(compiled) => Some(std::sync::Arc::new(compiled)),
+            Err(error) => {
+                tracing::warn!(
+                    collection = %collection,
+                    index = %name,
+                    %error,
+                    "ignoring persisted partial index with invalid predicate during load"
+                );
+                return None;
+            }
+        },
+        None => None,
+    };
     Some((
         key,
         Some(super::index_store::RegisteredIndex {
@@ -107,6 +126,7 @@ fn index_descriptor(entity: &UnifiedEntity) -> Option<IndexDescriptor> {
             columns,
             method,
             unique: named_bool(named, "unique").unwrap_or(false),
+            predicate,
         }),
     ))
 }
@@ -253,6 +273,41 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let _ = store.get_or_create_collection(RUNTIME_INDEX_REGISTRY_COLLECTION);
+        let mut map: HashMap<String, reddb_types::Value> = [
+            (
+                "collection".to_string(),
+                reddb_types::Value::text(index.collection.clone()),
+            ),
+            (
+                "name".to_string(),
+                reddb_types::Value::text(index.name.clone()),
+            ),
+            (
+                "columns".to_string(),
+                reddb_types::Value::text(index.columns.join("\u{1f}")),
+            ),
+            (
+                "method".to_string(),
+                reddb_types::Value::text(index_method_kind_as_str(index.method)),
+            ),
+            (
+                "resolution".to_string(),
+                reddb_types::Value::Integer(i64::from(index_method_kind_resolution(index.method))),
+            ),
+            (
+                "unique".to_string(),
+                reddb_types::Value::Boolean(index.unique),
+            ),
+            ("dropped".to_string(), reddb_types::Value::Boolean(false)),
+        ]
+        .into_iter()
+        .collect();
+        if let Some(sql) = index.predicate_sql() {
+            map.insert(
+                "predicate_sql".to_string(),
+                reddb_types::Value::text(sql.to_string()),
+            );
+        }
         let entity = UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {
@@ -260,39 +315,7 @@ impl RedDBRuntime {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                named: Some(Box::new(
-                    [
-                        (
-                            "collection".to_string(),
-                            reddb_types::Value::text(index.collection.clone()),
-                        ),
-                        (
-                            "name".to_string(),
-                            reddb_types::Value::text(index.name.clone()),
-                        ),
-                        (
-                            "columns".to_string(),
-                            reddb_types::Value::text(index.columns.join("\u{1f}")),
-                        ),
-                        (
-                            "method".to_string(),
-                            reddb_types::Value::text(index_method_kind_as_str(index.method)),
-                        ),
-                        (
-                            "resolution".to_string(),
-                            reddb_types::Value::Integer(i64::from(index_method_kind_resolution(
-                                index.method,
-                            ))),
-                        ),
-                        (
-                            "unique".to_string(),
-                            reddb_types::Value::Boolean(index.unique),
-                        ),
-                        ("dropped".to_string(), reddb_types::Value::Boolean(false)),
-                    ]
-                    .into_iter()
-                    .collect(),
-                )),
+                named: Some(Box::new(map)),
                 ..Default::default()
             }),
         );
@@ -519,7 +542,11 @@ impl RedDBRuntime {
         let mut resident = false;
         #[cfg(test)]
         let mut rebuilt_unique_indexes = 0usize;
-        for index in registered {
+        let contract = self.db().collection_contract_arc(collection);
+        for mut index in registered {
+            if let (Some(contract), Some(pred)) = (contract.as_deref(), index.predicate.as_ref()) {
+                index.predicate = Some(std::sync::Arc::new(pred.with_contract(contract)));
+            }
             if index.method == super::index_store::IndexMethodKind::BTree
                 && !index.columns.is_empty()
                 && self
@@ -547,13 +574,14 @@ impl RedDBRuntime {
             }
             resident = true;
             prepared
-                .create_index(
+                .create_index_with_predicate(
                     &index.name,
                     collection,
                     &index.columns,
                     index.method,
                     index.unique
                         && !matches!(index.method, super::index_store::IndexMethodKind::Hash),
+                    index.predicate.as_deref(),
                     &[],
                 )
                 .map_err(RedDBError::Internal)?;
@@ -664,6 +692,10 @@ impl RedDBRuntime {
                                     .iter()
                                     .map(|column| column.len() + 64)
                                     .sum::<usize>()
+                                + index
+                                    .predicate
+                                    .as_ref()
+                                    .map_or(0, |pred| pred.memory_bytes())
                         }))
                 };
             let before = latest

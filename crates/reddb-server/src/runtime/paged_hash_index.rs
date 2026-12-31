@@ -565,6 +565,7 @@ pub(super) struct HashProjection {
     key_bytes_max: usize,
     schema: Option<Arc<Vec<String>>>,
     pub(super) is_document: bool,
+    pub(super) predicate: Option<Arc<super::partial_index::CompiledIndexPredicate>>,
     #[cfg(test)]
     forced_digest: Option<[u8; 32]>,
 }
@@ -607,6 +608,15 @@ impl HashProjection {
         entity: &UnifiedEntity,
         bytes_max: usize,
     ) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(pred) = &self.predicate {
+            if !pred.matches_entity(
+                entity,
+                self.schema.as_deref().map(Vec::as_slice),
+                self.is_document,
+            ) {
+                return Ok(None);
+            }
+        }
         let limit = bytes_max.min(self.key_bytes_max);
         let id = entity.logical_id();
         match (&entity.kind, &entity.data) {
@@ -645,6 +655,11 @@ impl HashProjection {
         entity_id: EntityId,
         fields: &[(String, DbValue)],
     ) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(pred) = &self.predicate {
+            if !pred.matches_fields(fields, self.is_document, entity_id) {
+                return Ok(None);
+            }
+        }
         bounded_hash_index_key_from(&self.columns, self.key_bytes_max, |column| {
             self.field(column, entity_id, |name| {
                 fields.iter().find(|(c, _)| c == name).map(|(_, v)| v)
@@ -689,13 +704,14 @@ pub(super) fn earlier_schemas(schema: Option<&[String]>) -> Vec<Option<&[String]
         .collect()
 }
 
-fn projection_identity(
+pub(super) fn projection_identity(
     columns: &[String],
     schema: Option<&[String]>,
     uuid_keys: bool,
     uuid_columns: &[String],
     bigint_columns: &[String],
     is_document: bool,
+    predicate: Option<&super::partial_index::CompiledIndexPredicate>,
 ) -> SecondaryIndexIdentity {
     let codec_version = runtime_secondary_index_codec_version();
     let mut digest = Sha256::new();
@@ -725,6 +741,11 @@ fn projection_identity(
             digest.update((name.len() as u64).to_le_bytes());
             digest.update(name.as_bytes());
         }
+    }
+    if let Some(pred) = predicate {
+        digest.update(b"partial-predicate-v1");
+        digest.update((pred.canonical_identity.len() as u64).to_le_bytes());
+        digest.update(pred.canonical_identity.as_bytes());
     }
     SecondaryIndexIdentity {
         codec_version,
@@ -882,6 +903,10 @@ impl PagedHashIndex for RuntimeHashIndex {
         }
     }
     fn overlay_delete(&self, entity_id: EntityId, fields: &[(String, DbValue)]) {
+        if fields.is_empty() && self.projection.predicate.is_some() {
+            self.overlay.remove(entity_id);
+            return;
+        }
         match self.projection.raw_key_from_fields(entity_id, fields) {
             Ok(Some(_)) => self.overlay.remove(entity_id),
             Ok(None) => {}
@@ -990,6 +1015,7 @@ impl PagedHashIndex for RuntimeHashIndex {
         }
         let proj = &self.projection;
         if proj.is_document
+            || proj.predicate.is_some()
             || proj.columns.is_empty()
             || proj.columns.iter().any(|c| c.contains('.'))
         {
@@ -1086,6 +1112,11 @@ impl PagedHashIndex for RuntimeHashIndex {
             + self.join_index.as_ref().map_or(0, |(name, _)| name.len())
             + strings(&self.projection.columns)
             + self.projection.schema.as_ref().map_or(0, |s| strings(s))
+            + self
+                .projection
+                .predicate
+                .as_ref()
+                .map_or(0, |p| p.memory_bytes())
             + self.overlay.memory_bytes()
     }
     fn try_lookup_entities_with(
@@ -1510,7 +1541,18 @@ impl RuntimeHashIndex {
         {
             return None;
         }
-        Some(proj.columns.iter().map(String::as_str).collect())
+        let mut out: Vec<&str> = proj.columns.iter().map(String::as_str).collect();
+        if let Some(pred) = &proj.predicate {
+            for col in pred.columns.iter() {
+                if col.contains('.') {
+                    return None;
+                }
+                if !out.contains(&col.as_str()) {
+                    out.push(col.as_str());
+                }
+            }
+        }
+        Some(out)
     }
     fn probe_candidate_ids(
         &self,
@@ -1766,8 +1808,10 @@ impl RedDBRuntime {
             })
             .map(|d| d.name.clone())
             .collect();
-        let make_id =
-            |s, u, uc: &[String], bc: &[String]| projection_identity(cols, s, u, uc, bc, is_doc);
+        let pred_ref = index.predicate.as_deref();
+        let make_id = |s, u, uc: &[String], bc: &[String]| {
+            projection_identity(cols, s, u, uc, bc, is_doc, pred_ref)
+        };
         let fcols = |c: Option<&[String]>, list: &[String]| -> Vec<String> {
             c.map(|c| list.iter().filter(|&n| c.contains(n)).cloned().collect())
                 .unwrap_or_default()
@@ -1805,6 +1849,7 @@ impl RedDBRuntime {
             key_bytes_max: max_b,
             schema,
             is_document: is_doc,
+            predicate: index.predicate.clone(),
             #[cfg(test)]
             forced_digest: None,
         });
@@ -1816,6 +1861,7 @@ impl RedDBRuntime {
             proj.clone(),
         )?;
         let join_index = if matches!(index.method, IndexMethodKind::Hash)
+            && index.predicate.is_none()
             && cols.len() == 1
             && join::JoinProjection::supports(&cols[0])
             && is_doc
@@ -3089,6 +3135,7 @@ mod tests {
             key_bytes_max: 4 * 1024 * 1024,
             schema: store.get_collection("hash_rows").unwrap().column_schema(),
             is_document: false,
+            predicate: None,
             forced_digest: Some([7; 32]),
         });
         let id = SecondaryIndexIdentity {
@@ -3124,7 +3171,7 @@ mod tests {
         let store = rt.db().store();
         let schema = store.get_collection("hash_rows").unwrap().column_schema();
         let s = schema.as_deref().map(Vec::as_slice);
-        let base = projection_identity(&["email".into()], s, false, &[], &[], false);
+        let base = projection_identity(&["email".into()], s, false, &[], &[], false, None);
         let id = key_order::identity(&base, &[key_order::KeyOrder::Text]);
         let native = store.secondary_index("hash_rows", "by_email", &id).unwrap();
         let (pager, root) = (store.pager().unwrap(), native.root_page_id());
@@ -3298,7 +3345,8 @@ mod tests {
     }
     #[test]
     fn b90c_document_body_dot_id_and_table_no_spurious_logical_id_fallback() {
-        let id = |c: &str, d: bool| projection_identity(&[c.into()], None, false, &[], &[], d);
+        let id =
+            |c: &str, d: bool| projection_identity(&[c.into()], None, false, &[], &[], d, None);
         assert_ne!(id("id", false), id("id", true));
         assert_eq!(id("name", false), id("name", true));
         let (_dir, _, rt) = b90c_open("b90c_neg.rdb", false);

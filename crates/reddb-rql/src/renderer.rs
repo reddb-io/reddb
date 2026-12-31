@@ -106,6 +106,10 @@ fn render_insert(iq: &InsertQuery) -> String {
                     .join(", "),
             );
             sql.push(')');
+            if let Some(target_pred) = &clause.target_predicate {
+                sql.push_str(" WHERE ");
+                sql.push_str(&render_expr_sql(target_pred));
+            }
         }
         match &clause.action {
             crate::ast::OnConflictAction::DoNothing => sql.push_str(" DO NOTHING"),

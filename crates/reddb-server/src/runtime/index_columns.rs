@@ -195,6 +195,11 @@ impl RedDBRuntime {
             },
             unique: index.unique,
             if_not_exists: false,
+            predicate: index
+                .predicate
+                .as_ref()
+                .map(|p| Box::new((*p.expr).clone())),
+            predicate_sql: index.predicate_sql().map(str::to_string),
         };
         if let Err(error) = self.create_index("CREATE INDEX", &query, true) {
             let indexes = self.index_store_ref().list_indices(&index.collection);

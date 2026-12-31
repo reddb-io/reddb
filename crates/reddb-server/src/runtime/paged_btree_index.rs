@@ -257,6 +257,7 @@ pub(super) struct BtreeProjection {
     columns: Vec<String>,
     schema: Option<Arc<Vec<String>>>,
     is_document: bool,
+    pub(super) predicate: Option<Arc<super::partial_index::CompiledIndexPredicate>>,
 }
 
 impl BtreeProjection {
@@ -284,17 +285,22 @@ impl BtreeProjection {
         &self,
         entity_id: EntityId,
         fields: &[(String, Value)],
-    ) -> Result<Vec<u8>, StoreError> {
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(pred) = &self.predicate {
+            if !pred.matches_fields(fields, self.is_document, entity_id) {
+                return Ok(None);
+            }
+        }
         let mut output = [0; SECONDARY_KEY_BYTES_MAX];
         let mut length = 0;
         for column in &self.columns {
             let value = index_field_value_for_entity(fields, column, self.is_document, entity_id)
                 .unwrap_or(std::borrow::Cow::Owned(Value::Null));
             if !self.encode_column(column, value.as_ref(), &mut output, &mut length)? {
-                return Ok(vec![SCAN_REQUIRED]);
+                return Ok(Some(vec![SCAN_REQUIRED]));
             }
         }
-        Ok(output[..length].to_vec())
+        Ok(Some(output[..length].to_vec()))
     }
     pub(super) fn project_row(
         &self,
@@ -303,6 +309,15 @@ impl BtreeProjection {
     ) -> Result<Option<(usize, bool)>, StoreError> {
         if entity.xmax != 0 {
             return Ok(None);
+        }
+        if let Some(pred) = &self.predicate {
+            if !pred.matches_entity(
+                entity,
+                self.schema.as_deref().map(Vec::as_slice),
+                self.is_document,
+            ) {
+                return Ok(None);
+            }
         }
         let mut length = 0;
         let mut lacks_column = false;
@@ -362,7 +377,7 @@ impl SecondaryIndexProjector for BtreeProjection {
     }
 }
 
-fn ordered_identity(
+pub(super) fn ordered_identity(
     index: &RegisteredIndex,
     schema: Option<&[String]>,
     uuid_columns: &[String],
@@ -395,6 +410,11 @@ fn ordered_identity(
             digest.update((name.len() as u64).to_le_bytes());
             digest.update(name.as_bytes());
         }
+    }
+    if let Some(pred) = &index.predicate {
+        digest.update(b"partial-predicate-v1");
+        digest.update((pred.canonical_identity.len() as u64).to_le_bytes());
+        digest.update(pred.canonical_identity.as_bytes());
     }
     SecondaryIndexIdentity {
         codec_version,
@@ -1453,7 +1473,12 @@ impl RuntimeBtreeIndex {
                 .projection
                 .schema
                 .as_ref()
-                .map_or(0, |schema| schema.iter().map(|name| name.len() + 24).sum())) as u64
+                .map_or(0, |schema| schema.iter().map(|name| name.len() + 24).sum())
+            + self
+                .projection
+                .predicate
+                .as_ref()
+                .map_or(0, |pred| pred.memory_bytes())) as u64
             + self.overlay.read().memory_bytes()
             + self
                 .subtree_summary
@@ -1468,7 +1493,15 @@ impl RuntimeBtreeIndex {
     ) -> Result<(), String> {
         match self.current_key(entity_id, fields)? {
             Some(key) => self.overlay.write().insert(key, entity_id),
-            None => self.overlay.write().remove(entity_id),
+            None => {
+                if self.projection.predicate.is_some()
+                    && !fields.is_empty()
+                    && !self.overlay.read().touched.contains_key(&entity_id)
+                {
+                    return Ok(());
+                }
+                self.overlay.write().remove(entity_id);
+            }
         }
         Ok(())
     }
@@ -1481,7 +1514,6 @@ impl RuntimeBtreeIndex {
             return self
                 .projection
                 .project_fields(entity_id, fields)
-                .map(Some)
                 .map_err(|error| error.to_string());
         }
         let stored = self.runtime.upgrade().and_then(|inner| {
@@ -1511,7 +1543,10 @@ impl RuntimeBtreeIndex {
         if ids.is_empty() || rows.is_empty() {
             return Ok(true);
         }
-        if self.projection.is_document || self.projection.columns.iter().any(|c| c.contains('.')) {
+        if self.projection.is_document
+            || self.projection.predicate.is_some()
+            || self.projection.columns.iter().any(|c| c.contains('.'))
+        {
             return Ok(false);
         }
         let mut slots = Vec::with_capacity(self.projection.columns.len());
@@ -1556,6 +1591,11 @@ impl RuntimeBtreeIndex {
         fields: &[(String, Value)],
     ) -> Result<(), String> {
         let prior = self.prior_key(entity_id, fields)?;
+        if matches!(prior, subtree_summary::BasePriorKey::Absent)
+            && !self.overlay.read().touched.contains_key(&entity_id)
+        {
+            return Ok(());
+        }
         self.overlay.write().remove_with_prior(entity_id, prior);
         Ok(())
     }
@@ -1567,10 +1607,11 @@ impl RuntimeBtreeIndex {
         if fields.is_empty() {
             return Ok(subtree_summary::BasePriorKey::Unknown);
         }
-        self.projection
-            .project_fields(entity_id, fields)
-            .map(subtree_summary::BasePriorKey::Known)
-            .map_err(|error| error.to_string())
+        match self.projection.project_fields(entity_id, fields) {
+            Ok(Some(key)) => Ok(subtree_summary::BasePriorKey::Known(key)),
+            Ok(None) => Ok(subtree_summary::BasePriorKey::Absent),
+            Err(error) => Err(error.to_string()),
+        }
     }
     fn overlay_update(
         &self,
@@ -1580,10 +1621,16 @@ impl RuntimeBtreeIndex {
     ) -> Result<(), String> {
         let prior = self.prior_key(entity_id, old_fields)?;
         let new_key = self.current_key(entity_id, new_fields)?;
-        if let (subtree_summary::BasePriorKey::Known(old), Some(new)) = (&prior, &new_key) {
-            if old == new {
+        match (&prior, &new_key) {
+            (subtree_summary::BasePriorKey::Absent, None) => {
+                if !self.overlay.read().touched.contains_key(&entity_id) {
+                    return Ok(());
+                }
+            }
+            (subtree_summary::BasePriorKey::Known(old), Some(new)) if old == new => {
                 return Ok(());
             }
+            _ => {}
         }
         let mut overlay = self.overlay.write();
         match new_key {
@@ -2968,6 +3015,18 @@ impl IndexStore {
             .cloned()
             .collect()
     }
+    #[cfg(test)]
+    pub(super) fn paged_btree_candidate_names(
+        &self,
+        collection: &str,
+        filter: &Filter,
+    ) -> Vec<String> {
+        self.paged_btree_choices(collection, filter)
+            .into_iter()
+            .map(|(idx, _)| idx.name.clone())
+            .collect()
+    }
+
     fn paged_btree_ranked_candidates(
         &self,
         collection: &str,
@@ -2976,7 +3035,18 @@ impl IndexStore {
         include_in_lists: bool,
         long_in: bool,
     ) -> Vec<RankedBtreeCandidate> {
-        let providers = self.collection_paged_btrees(collection);
+        let providers: Vec<Arc<RuntimeBtreeIndex>> = self
+            .collection_paged_btrees(collection)
+            .into_iter()
+            .filter(|provider| {
+                provider.projection.predicate.as_ref().is_none_or(|pred| {
+                    super::partial_index::query_implies_index_predicate(
+                        Some(filter),
+                        pred.filter.as_ref(),
+                    )
+                })
+            })
+            .collect();
         if providers.is_empty() {
             return Vec::new();
         }
@@ -3178,6 +3248,7 @@ impl IndexStore {
             .values()
             .find(|p| {
                 p.collection == collection
+                    && p.projection.predicate.is_none()
                     && p.projection.columns.first().map(String::as_str) == Some(column)
             })
             .cloned()?;
@@ -3339,7 +3410,9 @@ impl IndexStore {
             return false;
         }
         self.paged_btrees.read().values().any(|provider| {
-            provider.collection == collection && provider.projection.columns == columns
+            provider.collection == collection
+                && provider.projection.predicate.is_none()
+                && provider.projection.columns == columns
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -3425,7 +3498,18 @@ impl IndexStore {
         collection: &str,
         filter: &Filter,
     ) -> Vec<(Arc<RuntimeBtreeIndex>, SkipRange)> {
-        let providers = self.collection_paged_btrees(collection);
+        let providers: Vec<Arc<RuntimeBtreeIndex>> = self
+            .collection_paged_btrees(collection)
+            .into_iter()
+            .filter(|provider| {
+                provider.projection.predicate.as_ref().is_none_or(|pred| {
+                    super::partial_index::query_implies_index_predicate(
+                        Some(filter),
+                        pred.filter.as_ref(),
+                    )
+                })
+            })
+            .collect();
         let single_col_btrees: std::collections::HashSet<&str> = providers
             .iter()
             .filter(|p| p.projection.columns.len() == 1)
@@ -4076,6 +4160,7 @@ impl IndexStore {
             .values()
             .find(|provider| {
                 provider.collection == table
+                    && provider.projection.predicate.is_none()
                     && matches!(provider.projection.columns.as_slice(), [name] if name == column)
                     && !provider
                         .projection
@@ -4299,7 +4384,9 @@ impl IndexStore {
             let guard = self.paged_btrees.read();
             let mut candidates: Vec<(Arc<RuntimeBtreeIndex>, Vec<usize>)> = guard
                 .values()
-                .filter(|provider| provider.collection == req.table)
+                .filter(|provider| {
+                    provider.collection == req.table && provider.projection.predicate.is_none()
+                })
                 .filter_map(|provider| {
                     let cols = &provider.projection.columns;
                     if cols.first().map(String::as_str) != Some(req.group_col) {
@@ -4815,6 +4902,7 @@ impl IndexStore {
             .values()
             .filter(|provider| {
                 provider.collection == table
+                    && provider.projection.predicate.is_none()
                     && predicate(provider)
                     && !provider
                         .projection
@@ -5383,6 +5471,7 @@ impl RedDBRuntime {
             columns: index.columns.clone(),
             schema,
             is_document,
+            predicate: index.predicate.clone(),
         });
         let schema = projection.schema.as_deref().map(Vec::as_slice);
         let earlier = super::paged_hash_index::earlier_schemas(schema);
@@ -5400,18 +5489,22 @@ impl RedDBRuntime {
             .iter()
             .map(|earlier| identity_of(*earlier, true))
             .collect();
-        let old_entries = OldEntries::of_published_tree(
-            self.db()
-                .store()
-                .published_secondary_identity(&index.collection, &index.name),
-            identity_of(schema, false),
-            earlier
-                .iter()
-                .map(|earlier| identity_of(*earlier, false))
-                .collect(),
-            self.nullable_index_columns(index),
-            &projection,
-        );
+        let old_entries = if index.predicate.is_some() {
+            None
+        } else {
+            OldEntries::of_published_tree(
+                self.db()
+                    .store()
+                    .published_secondary_identity(&index.collection, &index.name),
+                identity_of(schema, false),
+                earlier
+                    .iter()
+                    .map(|earlier| identity_of(*earlier, false))
+                    .collect(),
+                self.nullable_index_columns(index),
+                &projection,
+            )
+        };
         match &old_entries {
             Some(old) => self.db().store().register_optional_secondary_index_after(
                 &index.collection,
@@ -5446,7 +5539,11 @@ impl RedDBRuntime {
             manager.for_each_entity(|entity| {
                 match projection.project(entity, &mut key) {
                     Ok(Some(length)) => overlay.insert(key[..length].to_vec(), entity.id),
-                    Ok(None) => overlay.remove(entity.id),
+                    Ok(None) => {
+                        if index.predicate.is_none() || entity.xmax != 0 {
+                            overlay.remove(entity.id);
+                        }
+                    }
                     Err(_) => overlay.insert(vec![SCAN_REQUIRED], entity.id),
                 }
                 true
@@ -7532,6 +7629,7 @@ mod tests {
                     ("window_end".into(), Value::Integer(2050)),
                 ],
             )
+            .unwrap()
             .unwrap();
         {
             let overlay = provider.overlay.read();
@@ -8813,6 +8911,7 @@ mod tests {
                     ("amount".into(), Value::Integer(7777)),
                 ],
             )
+            .unwrap()
             .unwrap();
         overlay.insert_with_prior(new_key, new_eid, BasePriorKey::Absent);
         let deferred_set: std::collections::HashSet<EntityId> =
@@ -9144,6 +9243,7 @@ mod tests {
                     ("amount".into(), Value::Integer(5000)),
                 ],
             )
+            .unwrap()
             .unwrap();
         overlay.insert_with_prior(new_key, new_eid, BasePriorKey::Absent);
         let deferred_set: std::collections::HashSet<EntityId> =

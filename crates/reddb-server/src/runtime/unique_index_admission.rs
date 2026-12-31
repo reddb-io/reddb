@@ -1,19 +1,33 @@
 use super::index_store::{unique_index_key, RegisteredIndex};
 use crate::storage::EntityId;
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
+use reddb_rql::ast::Filter;
 use reddb_types::Value;
 use std::collections::HashSet;
 
-fn matches_target(index: &RegisteredIndex, target: Option<&[String]>) -> bool {
-    target.is_none_or(|target| {
-        target.len() == index.columns.len()
-            && target.iter().all(|column| {
-                index
-                    .columns
-                    .iter()
-                    .any(|indexed| indexed.eq_ignore_ascii_case(column))
-            })
-    })
+fn matches_target(
+    index: &RegisteredIndex,
+    target: Option<&[String]>,
+    target_predicate: Option<&Filter>,
+) -> bool {
+    let Some(target) = target else {
+        return true;
+    };
+    let cols_match = target.len() == index.columns.len()
+        && target.iter().all(|column| {
+            index
+                .columns
+                .iter()
+                .any(|indexed| indexed.eq_ignore_ascii_case(column))
+        });
+    if !cols_match {
+        return false;
+    }
+    if index.is_partial() {
+        index.predicate_implied_by(target_predicate)
+    } else {
+        true
+    }
 }
 
 fn duplicate_key_error(index: &RegisteredIndex, collection: &str) -> RedDBError {
@@ -44,18 +58,27 @@ thread_local! {
 
 impl RedDBRuntime {
     fn index_key(&self, index: &RegisteredIndex, fields: &[(String, Value)]) -> Option<Vec<u8>> {
-        unique_index_key(
-            &index.columns,
-            &self
-                .index_store_ref()
-                .bound_fields(&index.collection, fields),
-        )
+        let idx_store = self.index_store_ref();
+        let bound = idx_store.bound_fields(&index.collection, fields);
+        let is_document = idx_store.is_document_collection(&index.collection);
+        if !index.matches_fields(&bound, is_document, EntityId::new(0)) {
+            return None;
+        }
+        unique_index_key(&index.columns, &bound)
     }
     pub(crate) fn has_unique_target(&self, collection: &str, target: &[String]) -> bool {
+        self.has_unique_target_with_predicate(collection, target, None)
+    }
+    pub(crate) fn has_unique_target_with_predicate(
+        &self,
+        collection: &str,
+        target: &[String],
+        target_predicate: Option<&Filter>,
+    ) -> bool {
         self.index_store_ref()
             .unique_indexes(collection)
             .iter()
-            .any(|index| matches_target(index, Some(target)))
+            .any(|index| matches_target(index, Some(target), target_predicate))
     }
     pub(crate) fn unique_conflict_id(
         &self,
@@ -63,7 +86,22 @@ impl RedDBRuntime {
         fields: &[(String, Value)],
         target: Option<&[String]>,
     ) -> RedDBResult<Option<EntityId>> {
-        self.unique_conflict_id_excluding(collection, fields, target, None)
+        self.unique_conflict_id_excluding_with_predicate(collection, fields, target, None, None)
+    }
+    pub(crate) fn unique_conflict_id_with_predicate(
+        &self,
+        collection: &str,
+        fields: &[(String, Value)],
+        target: Option<&[String]>,
+        target_predicate: Option<&Filter>,
+    ) -> RedDBResult<Option<EntityId>> {
+        self.unique_conflict_id_excluding_with_predicate(
+            collection,
+            fields,
+            target,
+            target_predicate,
+            None,
+        )
     }
     pub(crate) fn unique_conflict_id_excluding(
         &self,
@@ -72,8 +110,18 @@ impl RedDBRuntime {
         target: Option<&[String]>,
         exclude: Option<EntityId>,
     ) -> RedDBResult<Option<EntityId>> {
+        self.unique_conflict_id_excluding_with_predicate(collection, fields, target, None, exclude)
+    }
+    pub(crate) fn unique_conflict_id_excluding_with_predicate(
+        &self,
+        collection: &str,
+        fields: &[(String, Value)],
+        target: Option<&[String]>,
+        target_predicate: Option<&Filter>,
+        exclude: Option<EntityId>,
+    ) -> RedDBResult<Option<EntityId>> {
         for index in self.index_store_ref().unique_indexes(collection) {
-            if !matches_target(&index, target) {
+            if !matches_target(&index, target, target_predicate) {
                 continue;
             }
             if let Some(key) = self.index_key(&index, fields) {
@@ -99,7 +147,7 @@ impl RedDBRuntime {
             .index_store_ref()
             .unique_indexes(collection)
             .into_iter()
-            .filter(|idx| matches_target(idx, Some(&target)))
+            .filter(|idx| !idx.is_partial() && matches_target(idx, Some(&target), None))
             .collect();
         if indexes.is_empty() {
             return Ok(None);
@@ -185,7 +233,7 @@ impl RedDBRuntime {
         let index = idx_store
             .unique_indexes(collection)
             .into_iter()
-            .find(|idx| matches_target(idx, Some(&target)))?;
+            .find(|idx| !idx.is_partial() && matches_target(idx, Some(&target), None))?;
         match self.unique_key_holder(&index, &key, None) {
             Ok((None, _)) => None,
             Ok((conflict, _)) => Some(Ok(conflict)),
@@ -276,6 +324,22 @@ impl RedDBRuntime {
                 passed.push(id);
                 if let Some(entity) = store.try_get(&index.collection, id, read_bytes_max)? {
                     if snapshots.row_reserves_unique_key(entity.xmin, entity.xmax, &own_xids) {
+                        if index.is_partial() {
+                            let schema = store
+                                .get_collection(&index.collection)
+                                .and_then(|m| m.column_schema());
+                            let is_doc = self
+                                .index_store_ref()
+                                .is_document_collection(&index.collection);
+                            if !index.matches_entity(
+                                &entity,
+                                schema.as_deref().map(Vec::as_slice),
+                                is_doc,
+                            ) {
+                                stale.push(id);
+                                continue;
+                            }
+                        }
                         if snapshots.is_active(entity.xmin) && !own_xids.contains(&entity.xmin) {
                             return Err(crate::runtime::insert_wait::key_owned_by(entity.xmin, format!(
                                 "serialization conflict: unique index '{}' is owned by active transaction {}; retry after it resolves",
@@ -343,8 +407,9 @@ impl RedDBRuntime {
             .list_indices(collection)
             .into_iter()
             .find(|index| {
-                matches!(index.method, super::index_store::IndexMethodKind::Hash)
-                    && matches_target(index, Some(columns))
+                !index.is_partial()
+                    && matches!(index.method, super::index_store::IndexMethodKind::Hash)
+                    && matches_target(index, Some(columns), None)
             })
             .and_then(|index| Some((self.index_key(&index, fields)?, index)));
         if let Some((key, index)) = candidates {
@@ -381,12 +446,13 @@ impl RedDBRuntime {
         fields: &[(String, Value)],
         accepted: &[Vec<(String, Value)>],
         target: Option<&[String]>,
+        target_predicate: Option<&Filter>,
     ) -> bool {
         self.index_store_ref()
             .unique_indexes(collection)
             .iter()
             .any(|index| {
-                matches_target(index, target)
+                matches_target(index, target, target_predicate)
                     && self.index_key(index, fields).is_some_and(|key| {
                         accepted
                             .iter()
@@ -428,6 +494,7 @@ impl RedDBRuntime {
         let has_uuid = self.index_store_ref().has_uuid_columns(collection);
         for index in unique_indexes {
             if rows.len() == 1
+                && !index.is_partial()
                 && !is_versioned
                 && !has_uuid
                 && index.columns.len() == 1
@@ -496,8 +563,10 @@ impl RedDBRuntime {
                 let rules =
                     reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
                 if !rules.is_empty() {
-                    unique_indexes
-                        .retain(|index| !rules.iter().any(|rule| rule.columns == index.columns));
+                    unique_indexes.retain(|index| {
+                        index.is_partial()
+                            || !rules.iter().any(|rule| rule.columns == index.columns)
+                    });
                     if unique_indexes.is_empty() {
                         return Ok(());
                     }
@@ -513,7 +582,7 @@ impl RedDBRuntime {
                 .is_some_and(|m| m.count() > 0 || m.has_backing());
         let has_uuid = self.index_store_ref().has_uuid_columns(collection);
         for index in unique_indexes {
-            let single_slot = if !has_uuid && index.columns.len() == 1 {
+            let single_slot = if !index.is_partial() && !has_uuid && index.columns.len() == 1 {
                 schema.iter().position(|col| col == &index.columns[0])
             } else {
                 None

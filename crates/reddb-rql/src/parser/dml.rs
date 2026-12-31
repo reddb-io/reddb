@@ -208,12 +208,17 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.expect_ident_ci("CONFLICT")?;
-        let target = if self.consume(&Token::LParen)? {
+        let (target, target_predicate) = if self.consume(&Token::LParen)? {
             let columns = self.parse_ident_list_into(Vec::new(), keyword_names)?;
             self.expect(Token::RParen)?;
-            Some(columns)
+            let target_predicate = if self.consume(&Token::Where)? {
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            (Some(columns), target_predicate)
         } else {
-            None
+            (None, None)
         };
         self.expect_ident_ci("DO")?;
         let action = if self.consume_ident_ci("NOTHING")? {
@@ -256,7 +261,11 @@ impl<'a> Parser<'a> {
                 predicate,
             }
         };
-        Ok(Some(OnConflictClause { target, action }))
+        Ok(Some(OnConflictClause {
+            target,
+            target_predicate,
+            action,
+        }))
     }
     fn parse_document_insert_columns(&mut self) -> Result<Vec<String>, ParseError> {
         if !self.check(&Token::LParen) {

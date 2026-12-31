@@ -72,6 +72,8 @@ impl RedDBRuntime {
             method: IndexMethod::BTree,
             unique: false,
             if_not_exists: false,
+            predicate: None,
+            predicate_sql: None,
         }))
     }
     pub(crate) fn execute_create_ranking(

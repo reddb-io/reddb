@@ -255,8 +255,19 @@ impl RedDBRuntime {
                 Default::default(),
             ),
             QueryExpr::Insert(insert) => {
-                match insert.on_conflict.as_ref().map(|clause| &clause.action) {
-                    Some(OnConflictAction::DoUpdate { predicate, .. }) => (
+                let Some(clause) = insert.on_conflict.as_ref() else {
+                    return Ok(());
+                };
+                if let Some(target_pred) = clause.target_predicate.as_deref() {
+                    let relations = self.written_relations(&insert.table, None);
+                    if let Some(column) =
+                        find_column(target_pred, |name| reads_masked(name, &relations))
+                    {
+                        return Err(condition_refusal(&column));
+                    }
+                }
+                match &clause.action {
+                    OnConflictAction::DoUpdate { predicate, .. } => (
                         &insert.table,
                         None,
                         None,

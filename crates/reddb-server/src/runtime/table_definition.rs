@@ -147,7 +147,8 @@ impl RedDBRuntime {
                 && !(index.name == "idx_id"
                     && index.columns == ["id"]
                     && matches!(index.method, IndexMethodKind::Hash)
-                    && !index.unique)
+                    && !index.unique
+                    && !index.is_partial())
         });
         indexes.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         statements.extend(indexes.iter().map(|index| create_index(&name, index)));
@@ -489,8 +490,12 @@ fn create_index(table: &str, index: &RegisteredIndex) -> String {
         IndexMethodKind::H3 { resolution } => format!("H3 ({resolution})"),
         method => index_method_name(method).to_string(),
     };
+    let where_clause = index
+        .predicate_sql()
+        .map(|sql| format!(" WHERE {sql}"))
+        .unwrap_or_default();
     format!(
-        "CREATE {}INDEX {} ON {table} ({}) USING {method}",
+        "CREATE {}INDEX {} ON {table} ({}) USING {method}{where_clause}",
         if index.unique { "UNIQUE " } else { "" },
         render_identifier(&index.name),
         names(&index.columns),

@@ -350,6 +350,7 @@ mod tests {
             columns,
             method: IndexMethodKind::Hash,
             unique: false,
+            predicate: None,
         });
         store
             .hash

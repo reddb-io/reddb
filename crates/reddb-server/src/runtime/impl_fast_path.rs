@@ -3925,6 +3925,7 @@ impl RedDBRuntime {
                 continue;
             }
             if idx.unique
+                || idx.is_partial()
                 || idx.columns.len() != 1
                 || !matches!(idx.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
             {
@@ -4966,6 +4967,7 @@ impl RedDBRuntime {
         let single_pk_stripe = if rules.len() == 1
             && rules[0].columns.len() == 1
             && unique_indexes.len() == 1
+            && !unique_indexes[0].is_partial()
             && unique_indexes[0].columns.len() == 1
             && unique_indexes[0].columns[0].eq_ignore_ascii_case(&rules[0].columns[0])
             && !self.needs_constraint_publication(table)

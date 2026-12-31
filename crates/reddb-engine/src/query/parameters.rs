@@ -615,19 +615,25 @@ fn bind_validated_parameters(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(OnConflictClause {
-                action:
-                    OnConflictAction::DoUpdate {
-                        assignments,
-                        predicate,
-                    },
+                target_predicate,
+                action,
                 ..
             }) = &mut bound.on_conflict
             {
-                for (_, assignment) in assignments {
-                    *assignment = substitute_params_in_expr(assignment.clone(), params)?;
+                if let Some(target_pred) = target_predicate {
+                    **target_pred = substitute_params_in_expr((**target_pred).clone(), params)?;
                 }
-                if let Some(predicate) = predicate {
-                    *predicate = substitute_params_in_expr(predicate.clone(), params)?;
+                if let OnConflictAction::DoUpdate {
+                    assignments,
+                    predicate,
+                } = action
+                {
+                    for (_, assignment) in assignments {
+                        *assignment = substitute_params_in_expr(assignment.clone(), params)?;
+                    }
+                    if let Some(predicate) = predicate {
+                        *predicate = substitute_params_in_expr(predicate.clone(), params)?;
+                    }
                 }
             }
             bound.value_exprs = new_exprs;
@@ -1028,19 +1034,25 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                 .flatten()
                 .for_each(|e| visit_expr(e, visit));
             if let Some(OnConflictClause {
-                action:
-                    OnConflictAction::DoUpdate {
-                        assignments,
-                        predicate,
-                    },
+                target_predicate,
+                action,
                 ..
             }) = &q.on_conflict
             {
-                assignments
-                    .iter()
-                    .map(|(_, e)| e)
-                    .chain(predicate)
-                    .for_each(|e| visit_expr(e, visit));
+                if let Some(target_pred) = target_predicate {
+                    visit_expr(target_pred.as_ref(), visit);
+                }
+                if let OnConflictAction::DoUpdate {
+                    assignments,
+                    predicate,
+                } = action
+                {
+                    assignments
+                        .iter()
+                        .map(|(_, e)| e)
+                        .chain(predicate)
+                        .for_each(|e| visit_expr(e, visit));
+                }
             }
         }
         QueryExpr::Update(q) => {

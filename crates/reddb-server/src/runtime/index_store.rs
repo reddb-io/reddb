@@ -1310,17 +1310,23 @@ fn copy_window<'a, K>(
 pub struct SortedIndexManager {
     indices: RwLock<HashMap<(String, String), SortedColumnIndex>>,
     composite: RwLock<HashMap<(String, Vec<String>), SortedCompositeIndex>>,
+    pub(super) partial_indices: RwLock<HashMap<(String, String), SortedColumnIndex>>,
+    pub(super) partial_composite: RwLock<HashMap<(String, String), SortedCompositeIndex>>,
 }
 
 impl SortedIndexManager {
     pub(crate) fn clear(&self) {
         self.indices.write().clear();
         self.composite.write().clear();
+        self.partial_indices.write().clear();
+        self.partial_composite.write().clear();
     }
     pub fn new() -> Self {
         Self {
             indices: RwLock::new(HashMap::new()),
             composite: RwLock::new(HashMap::new()),
+            partial_indices: RwLock::new(HashMap::new()),
+            partial_composite: RwLock::new(HashMap::new()),
         }
     }
     fn with_index<R>(
@@ -1358,7 +1364,142 @@ impl SortedIndexManager {
             .values()
             .map(SortedCompositeIndex::memory_bytes)
             .sum();
-        (single + composite) as u64
+        let partial_single: usize = self
+            .partial_indices
+            .read()
+            .values()
+            .map(SortedColumnIndex::memory_bytes)
+            .sum();
+        let partial_composite: usize = self
+            .partial_composite
+            .read()
+            .values()
+            .map(SortedCompositeIndex::memory_bytes)
+            .sum();
+        (single + composite + partial_single + partial_composite) as u64
+    }
+    pub(crate) fn install_partial_single(
+        &self,
+        collection: &str,
+        index_name: &str,
+        index: SortedColumnIndex,
+    ) {
+        self.partial_indices
+            .write()
+            .insert((collection.to_string(), index_name.to_string()), index);
+    }
+    pub(crate) fn install_partial_composite(
+        &self,
+        collection: &str,
+        index_name: &str,
+        index: SortedCompositeIndex,
+    ) {
+        self.partial_composite
+            .write()
+            .insert((collection.to_string(), index_name.to_string()), index);
+    }
+    pub(crate) fn drop_partial(&self, collection: &str, index_name: &str) {
+        let key = (collection.to_string(), index_name.to_string());
+        self.partial_indices.write().remove(&key);
+        self.partial_composite.write().remove(&key);
+    }
+    pub(crate) fn with_partial_index_mut(
+        &self,
+        collection: &str,
+        index_name: &str,
+        f: impl FnOnce(&mut SortedColumnIndex),
+    ) -> bool {
+        self.partial_indices
+            .write()
+            .get_mut(&(collection.to_string(), index_name.to_string()))
+            .map(f)
+            .is_some()
+    }
+    pub(crate) fn with_partial_composite_mut(
+        &self,
+        collection: &str,
+        index_name: &str,
+        f: impl FnOnce(&mut SortedCompositeIndex),
+    ) -> bool {
+        self.partial_composite
+            .write()
+            .get_mut(&(collection.to_string(), index_name.to_string()))
+            .map(f)
+            .is_some()
+    }
+    pub(crate) fn partial_entry_count(
+        &self,
+        collection: &str,
+        index_name: &str,
+        is_composite: bool,
+    ) -> Option<usize> {
+        let key = (collection.to_string(), index_name.to_string());
+        if is_composite {
+            self.partial_composite
+                .read()
+                .get(&key)
+                .map(SortedCompositeIndex::len)
+        } else {
+            self.partial_indices
+                .read()
+                .get(&key)
+                .map(SortedColumnIndex::len)
+        }
+    }
+    pub(crate) fn partial_insert_one(
+        &self,
+        collection: &str,
+        index_name: &str,
+        value: &Value,
+        entity_id: EntityId,
+    ) {
+        self.with_partial_index_mut(collection, index_name, |index| {
+            Self::insert_into_index(index, value, entity_id);
+        });
+    }
+    pub(crate) fn partial_delete_one(
+        &self,
+        collection: &str,
+        index_name: &str,
+        value: &Value,
+        entity_id: EntityId,
+    ) {
+        self.with_partial_index_mut(collection, index_name, |index| {
+            Self::delete_from_index(index, value, entity_id);
+        });
+    }
+    pub(crate) fn partial_composite_insert_one(
+        &self,
+        collection: &str,
+        index_name: &str,
+        columns: &[String],
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+        is_document: bool,
+    ) {
+        self.with_partial_composite_mut(collection, index_name, |idx| {
+            idx.insert_fields_with_model(columns, entity_id, fields, is_document);
+        });
+    }
+    pub(crate) fn partial_composite_delete_one(
+        &self,
+        collection: &str,
+        index_name: &str,
+        columns: &[String],
+        entity_id: EntityId,
+        old_fields: &[(String, Value)],
+        is_document: bool,
+    ) {
+        if let Some(old_tuple) = SortedCompositeIndex::extract_composite_key_for_entity(
+            columns,
+            old_fields,
+            is_document,
+            entity_id,
+        ) {
+            self.with_partial_composite_mut(collection, index_name, |idx| {
+                idx.remove_key(&old_tuple, entity_id);
+            });
+        }
     }
     pub fn build_composite(
         &self,
@@ -1867,6 +2008,7 @@ pub struct RegisteredIndex {
     pub columns: Vec<String>,
     pub method: IndexMethodKind,
     pub unique: bool,
+    pub predicate: Option<Arc<super::partial_index::CompiledIndexPredicate>>,
 }
 
 impl RegisteredIndex {
@@ -1874,9 +2016,69 @@ impl RegisteredIndex {
     pub(crate) fn is_hash(&self) -> bool {
         matches!(self.method, IndexMethodKind::Hash)
     }
+    #[inline]
+    pub(crate) fn is_partial(&self) -> bool {
+        self.predicate.is_some()
+    }
+    #[inline]
+    pub(crate) fn predicate_sql(&self) -> Option<&str> {
+        self.predicate.as_deref().map(|pred| pred.sql.as_ref())
+    }
+    #[inline]
+    pub(crate) fn predicate_columns(&self) -> &[String] {
+        self.predicate
+            .as_deref()
+            .map_or(&[], |pred| pred.columns.as_ref())
+    }
+    #[inline]
+    pub(crate) fn matches_fields(
+        &self,
+        fields: &[(String, Value)],
+        is_document: bool,
+        entity_id: EntityId,
+    ) -> bool {
+        match &self.predicate {
+            Some(pred) => pred.matches_fields(fields, is_document, entity_id),
+            None => true,
+        }
+    }
+    #[inline]
+    pub(crate) fn matches_entity(
+        &self,
+        entity: &UnifiedEntity,
+        schema: Option<&[String]>,
+        is_document: bool,
+    ) -> bool {
+        match &self.predicate {
+            Some(pred) => pred.matches_entity(entity, schema, is_document),
+            None => true,
+        }
+    }
+    #[inline]
+    pub(crate) fn predicate_implied_by(&self, query: Option<&reddb_rql::ast::Filter>) -> bool {
+        match &self.predicate {
+            Some(pred) => {
+                super::partial_index::query_implies_index_predicate(query, pred.filter.as_ref())
+            }
+            None => true,
+        }
+    }
+    #[inline]
+    pub(crate) fn unique_key_for_fields(
+        &self,
+        fields: &[(String, Value)],
+        is_document: bool,
+        entity_id: EntityId,
+    ) -> Option<Vec<u8>> {
+        if !self.matches_fields(fields, is_document, entity_id) {
+            return None;
+        }
+        unique_index_key(&self.columns, fields)
+    }
     fn is_cron_on(&self, table: &str, column: &str) -> bool {
         self.collection == table
             && self.method == IndexMethodKind::Cron
+            && self.predicate.is_none()
             && self.columns.first().is_some_and(|col| col == column)
     }
     pub fn hash_lookup_name(&self) -> Cow<'_, str> {
@@ -2555,6 +2757,14 @@ impl IndexStore {
             .composite
             .write()
             .extend(prepared.sorted.composite.into_inner());
+        self.sorted
+            .partial_indices
+            .write()
+            .extend(prepared.sorted.partial_indices.into_inner());
+        self.sorted
+            .partial_composite
+            .write()
+            .extend(prepared.sorted.partial_composite.into_inner());
         registry.extend(prepared.registry.into_inner());
         drop(registry);
         drop(_publication);
@@ -2600,12 +2810,32 @@ impl IndexStore {
             prepared.sorted.composite.into_inner(),
             collection,
         );
+        let mut partial_single = self.sorted.partial_indices.write();
+        swap_collection_entries(
+            &mut partial_single,
+            prepared.sorted.partial_indices.into_inner(),
+            collection,
+        );
+        let mut partial_composite = self.sorted.partial_composite.write();
+        swap_collection_entries(
+            &mut partial_composite,
+            prepared.sorted.partial_composite.into_inner(),
+            collection,
+        );
         let mut paged = self.paged_btrees.write();
         swap_collection_entries(&mut paged, prepared.paged_btrees.into_inner(), collection);
         self.has_paged_btrees
             .store(!paged.is_empty(), Ordering::Release);
         swap_collection_entries(&mut registry, prepared.registry.into_inner(), collection);
-        drop((paged, composite, sorted, registry, _indexed_mutation));
+        drop((
+            paged,
+            partial_composite,
+            partial_single,
+            composite,
+            sorted,
+            registry,
+            _indexed_mutation,
+        ));
         if prepared_lsn > 0 {
             self.record_collection_indexed_lsn(collection, prepared_lsn);
         }
@@ -2632,7 +2862,10 @@ impl IndexStore {
     }
     fn has_single_id_index(&self, collection: &str) -> bool {
         self.registry.read().values().any(|idx| {
-            idx.collection == collection && idx.columns.len() == 1 && idx.columns[0] == "id"
+            idx.collection == collection
+                && idx.predicate.is_none()
+                && idx.columns.len() == 1
+                && idx.columns[0] == "id"
         })
     }
     pub(crate) fn needs_auto_id_index(
@@ -2848,7 +3081,8 @@ impl IndexStore {
             return Ok(true);
         }
         let all_direct = relevant.iter().all(|idx| {
-            !idx.columns.iter().any(|c| c.contains('.'))
+            idx.predicate.is_none()
+                && !idx.columns.iter().any(|c| c.contains('.'))
                 && match (idx.method, idx.columns.len()) {
                     (
                         IndexMethodKind::Hash | IndexMethodKind::Bitmap | IndexMethodKind::BTree,
@@ -3096,6 +3330,19 @@ impl IndexStore {
         unique: bool,
         entities: &[(EntityId, Vec<(String, Value)>)],
     ) -> Result<usize, String> {
+        self.create_index_with_predicate(name, collection, columns, method, unique, None, entities)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_index_with_predicate(
+        &self,
+        name: &str,
+        collection: &str,
+        columns: &[String],
+        method: IndexMethodKind,
+        unique: bool,
+        predicate: Option<&super::partial_index::CompiledIndexPredicate>,
+        entities: &[(EntityId, Vec<(String, Value)>)],
+    ) -> Result<usize, String> {
         #[cfg(test)]
         {
             let hook = self.before_build.lock().clone();
@@ -3106,10 +3353,16 @@ impl IndexStore {
         let is_document = self.is_document_collection(collection);
         let col = columns.first().map(|s| s.as_str()).unwrap_or("");
         check_path_columns(columns)?;
+        let matches = |entity_id: EntityId, fields: &[(String, Value)]| -> bool {
+            predicate.is_none_or(|pred| pred.matches_fields(fields, is_document, entity_id))
+        };
         let fill_hash = |target: &str, use_unique_key: bool| -> Result<usize, String> {
             self.create_hash_table(collection, target, columns)?;
             let mut count = 0;
             for (entity_id, fields) in entities {
+                if !matches(*entity_id, fields) {
+                    continue;
+                }
                 let key = if use_unique_key {
                     unique_index_key_for_entity(columns, fields, is_document, *entity_id)
                 } else {
@@ -3132,6 +3385,9 @@ impl IndexStore {
                 );
                 let mut index = CronIndex::default();
                 for (id, fields) in entities {
+                    if !matches(*id, fields) {
+                        continue;
+                    }
                     if let Some(value) = index_field_value_for_entity(fields, col, is_document, *id)
                     {
                         index.update(*id, value.as_ref(), true);
@@ -3146,6 +3402,9 @@ impl IndexStore {
                 self.bitmap.create_index(collection, col);
                 let mut count = 0;
                 for (entity_id, fields) in entities {
+                    if !matches(*entity_id, fields) {
+                        continue;
+                    }
                     if let Some(value) =
                         index_field_value_for_entity(fields, col, is_document, *entity_id)
                     {
@@ -3164,12 +3423,38 @@ impl IndexStore {
             IndexMethodKind::BTree => {
                 let pocket = format!("{name}_hash");
                 if columns.len() > 1 {
-                    let count = self.sorted.build_composite_with_model(
-                        collection,
-                        columns,
-                        entities,
-                        is_document,
-                    );
+                    let count = if predicate.is_some() {
+                        let mut index = SortedCompositeIndex::new();
+                        let mut count = 0;
+                        for (eid, fields) in entities {
+                            if !matches(*eid, fields) {
+                                continue;
+                            }
+                            if let Some(key) =
+                                SortedCompositeIndex::extract_composite_key_for_entity(
+                                    columns,
+                                    fields,
+                                    is_document,
+                                    *eid,
+                                )
+                            {
+                                index.insert_key(key, *eid);
+                                count += 1;
+                            } else {
+                                index.unindexed_rows = index.unindexed_rows.saturating_add(1);
+                            }
+                        }
+                        self.sorted
+                            .install_partial_composite(collection, name, index);
+                        count
+                    } else {
+                        self.sorted.build_composite_with_model(
+                            collection,
+                            columns,
+                            entities,
+                            is_document,
+                        )
+                    };
                     if unique {
                         fill_hash(&pocket, false)?;
                     }
@@ -3179,6 +3464,9 @@ impl IndexStore {
                 let mut count = 0;
                 self.create_hash_table(collection, &pocket, columns)?;
                 for (entity_id, fields) in entities {
+                    if !matches(*entity_id, fields) {
+                        continue;
+                    }
                     if let Some(value) =
                         index_field_value_for_entity(fields, col, is_document, *entity_id)
                     {
@@ -3196,7 +3484,11 @@ impl IndexStore {
                             .map_err(|err| err.to_string())?;
                     }
                 }
-                self.sorted.install_single_index(collection, col, sorted);
+                if predicate.is_some() {
+                    self.sorted.install_partial_single(collection, name, sorted);
+                } else {
+                    self.sorted.install_single_index(collection, col, sorted);
+                }
                 Ok(count)
             }
         }
@@ -3311,7 +3603,11 @@ impl IndexStore {
                 self.bitmap.drop_index(collection, col);
             }
             IndexMethodKind::BTree => {
-                self.drop_unused_sorted(&registry, collection, &info.columns);
+                if info.is_partial() {
+                    self.sorted.drop_partial(collection, name);
+                } else {
+                    self.drop_unused_sorted(&registry, collection, &info.columns);
+                }
                 self.hash.drop_index(collection, &format!("{name}_hash"));
             }
             IndexMethodKind::H3 { .. } => {}
@@ -3326,6 +3622,7 @@ impl IndexStore {
     ) {
         let in_use = registry.values().any(|index| {
             index.collection == collection
+                && !index.is_partial()
                 && index.columns == columns
                 && matches!(
                     index.method,
@@ -3418,6 +3715,7 @@ impl IndexStore {
             .values()
             .find(|index| {
                 index.collection == collection
+                    && !index.is_partial()
                     && index.columns.len() == 1
                     && index.columns[0] == column
             })
@@ -3435,9 +3733,37 @@ impl IndexStore {
             .values()
             .find(|index| {
                 index.collection == collection
+                    && !index.is_partial()
                     && index.columns.len() == 1
                     && index.columns[0] == column
                     && matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
+            })
+            .cloned()
+    }
+    pub(crate) fn find_hash_index_for_column_matching(
+        &self,
+        collection: &str,
+        column: &str,
+        filter: &reddb_rql::ast::Filter,
+    ) -> Option<RegisteredIndex> {
+        #[cfg(test)]
+        HASH_INDEX_SEARCHES.with(|searches| searches.set(searches.get() + 1));
+        self.registry
+            .read()
+            .values()
+            .filter(|index| {
+                index.collection == collection
+                    && index.columns.len() == 1
+                    && index.columns[0] == column
+                    && matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
+                    && index.predicate_implied_by(Some(filter))
+            })
+            .min_by(|left, right| {
+                (!left.unique, !left.is_partial(), left.name.as_str()).cmp(&(
+                    !right.unique,
+                    !right.is_partial(),
+                    right.name.as_str(),
+                ))
             })
             .cloned()
     }
@@ -3482,11 +3808,15 @@ impl IndexStore {
     ) -> bool {
         self.registry.read().values().any(|index| {
             is_enforced_unique(collection, index)
-                && index.columns.iter().any(|column| {
-                    modified_columns
-                        .iter()
-                        .any(|modified| modified.eq_ignore_ascii_case(column))
-                })
+                && index
+                    .columns
+                    .iter()
+                    .chain(index.predicate_columns().iter())
+                    .any(|column| {
+                        modified_columns
+                            .iter()
+                            .any(|modified| modified.eq_ignore_ascii_case(column))
+                    })
         })
     }
     pub fn entries_indexed(&self, index: &RegisteredIndex) -> Option<u64> {
@@ -3504,9 +3834,19 @@ impl IndexStore {
                 .index_stats(&index.collection, &index.name)
                 .map_or(0, |s| s.total_entries as u64),
             IndexMethodKind::BTree | IndexMethodKind::H3 { .. } => {
-                self.sorted
-                    .entry_count(&index.collection, &index.columns)
-                    .unwrap_or(0) as u64
+                if index.is_partial() {
+                    self.sorted
+                        .partial_entry_count(
+                            &index.collection,
+                            &index.name,
+                            index.columns.len() > 1,
+                        )
+                        .unwrap_or(0) as u64
+                } else {
+                    self.sorted
+                        .entry_count(&index.collection, &index.columns)
+                        .unwrap_or(0) as u64
+                }
             }
             IndexMethodKind::Bitmap => index
                 .columns
@@ -3516,6 +3856,19 @@ impl IndexStore {
         })
     }
     pub fn indexed_columns_set(&self, collection: &str) -> HashSet<String> {
+        self.registry
+            .read()
+            .values()
+            .filter(|idx| idx.collection == collection)
+            .flat_map(|idx| {
+                idx.columns
+                    .iter()
+                    .chain(idx.predicate_columns().iter())
+                    .cloned()
+            })
+            .collect()
+    }
+    pub fn indexed_key_columns_set(&self, collection: &str) -> HashSet<String> {
         self.registry
             .read()
             .values()
@@ -3569,15 +3922,28 @@ impl IndexStore {
         match idx.method {
             IndexMethodKind::Hash => insert_hash(&idx.name, idx.unique),
             IndexMethodKind::BTree => {
-                let found = self.sorted.with_index_mut(collection, col, |sorted_index| {
-                    for (entity_id, value) in values() {
-                        SortedIndexManager::insert_into_index(
-                            sorted_index,
-                            value.as_ref(),
-                            entity_id,
-                        );
-                    }
-                });
+                let found = if idx.is_partial() {
+                    self.sorted
+                        .with_partial_index_mut(collection, &idx.name, |sorted_index| {
+                            for (entity_id, value) in values() {
+                                SortedIndexManager::insert_into_index(
+                                    sorted_index,
+                                    value.as_ref(),
+                                    entity_id,
+                                );
+                            }
+                        })
+                } else {
+                    self.sorted.with_index_mut(collection, col, |sorted_index| {
+                        for (entity_id, value) in values() {
+                            SortedIndexManager::insert_into_index(
+                                sorted_index,
+                                value.as_ref(),
+                                entity_id,
+                            );
+                        }
+                    })
+                };
                 if !found {
                     crate::bail_if!(
                         bail_if_missing_always || values().next().is_some(),
@@ -3664,18 +4030,37 @@ impl IndexStore {
             let composite_btree =
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
             if composite_btree {
-                self.sorted.composite_insert_batch_with_model(
-                    collection,
-                    &idx.columns,
-                    rows,
-                    is_document,
-                );
+                if idx.is_partial() {
+                    self.sorted
+                        .with_partial_composite_mut(collection, &idx.name, |comp| {
+                            for (entity_id, fields) in rows {
+                                if idx.matches_fields(fields, is_document, *entity_id) {
+                                    comp.insert_fields_with_model(
+                                        &idx.columns,
+                                        *entity_id,
+                                        fields,
+                                        is_document,
+                                    );
+                                }
+                            }
+                        });
+                } else {
+                    self.sorted.composite_insert_batch_with_model(
+                        collection,
+                        &idx.columns,
+                        rows,
+                        is_document,
+                    );
+                }
             }
             if let Some(pocket) = idx.composite_key_pocket() {
                 self.hash
                     .with_index_mut(collection, &pocket, |hash_index| {
                         hash_index.reserve(rows.len());
                         for (entity_id, fields) in rows {
+                            if !idx.matches_fields(fields, is_document, *entity_id) {
+                                continue;
+                            }
                             if let Some(key) = hash_index_key_for_entity(
                                 &idx.columns,
                                 fields,
@@ -3696,6 +4081,9 @@ impl IndexStore {
             let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
             self.insert_single_column_batch(collection, idx, col, rows.len(), false, || {
                 rows.iter().filter_map(move |(entity_id, fields)| {
+                    if !idx.matches_fields(fields, is_document, *entity_id) {
+                        return None;
+                    }
                     index_field_value_for_entity(fields, col, is_document, *entity_id)
                         .map(|value| (*entity_id, value))
                 })
@@ -3753,10 +4141,14 @@ impl IndexStore {
         let (has_non_paged_relevant, fallback_needed) = {
             let registry = self.registry.read();
             let (mut any, mut fallback) = (false, false);
-            for idx in registry
-                .values()
-                .filter(|idx| idx.collection == collection && !self.index_is_paged(idx))
-            {
+            for idx in registry.values().filter(|idx| idx.collection == collection) {
+                if idx.is_partial() {
+                    fallback = true;
+                    break;
+                }
+                if self.index_is_paged(idx) {
+                    continue;
+                }
                 any = true;
                 let direct = match idx.columns.as_slice() {
                     [c] => has_col(c),
@@ -4043,13 +4435,25 @@ impl IndexStore {
         fields: &[(String, Value)],
         insert: bool,
     ) -> Result<(), String> {
-        if insert {
-            self.hash
-                .paged_overlay_insert(collection, entity_id, fields);
-        } else {
-            self.hash
-                .paged_overlay_delete(collection, entity_id, fields);
-            self.hash.note_paged_retired(collection, entity_id);
+        self.mutate_column_entries_inner(collection, entity_id, fields, insert, true)
+    }
+    fn mutate_column_entries_inner(
+        &self,
+        collection: &str,
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+        insert: bool,
+        include_partial: bool,
+    ) -> Result<(), String> {
+        if include_partial {
+            if insert {
+                self.hash
+                    .paged_overlay_insert(collection, entity_id, fields);
+            } else {
+                self.hash
+                    .paged_overlay_delete(collection, entity_id, fields);
+                self.hash.note_paged_retired(collection, entity_id);
+            }
         }
         let is_document = self.is_document_collection(collection);
         let registry = self.registry.read();
@@ -4057,90 +4461,149 @@ impl IndexStore {
             .values()
             .filter(|idx| idx.collection == collection && !self.index_is_paged(idx))
         {
-            let composite_btree =
-                matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
-            if composite_btree {
+            if idx.is_partial() && !include_partial {
+                continue;
+            }
+            if idx.is_partial() && !idx.matches_fields(fields, is_document, entity_id) {
+                continue;
+            }
+            self.mutate_single_resident_index(
+                collection,
+                idx,
+                entity_id,
+                fields,
+                insert,
+                is_document,
+            )?;
+        }
+        Ok(())
+    }
+    fn mutate_single_resident_index(
+        &self,
+        collection: &str,
+        idx: &RegisteredIndex,
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+        insert: bool,
+        is_document: bool,
+    ) -> Result<(), String> {
+        let composite_btree = matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
+        if composite_btree {
+            if idx.is_partial() {
                 if insert {
-                    self.sorted.composite_insert_one(
+                    self.sorted.partial_composite_insert_one(
                         collection,
+                        &idx.name,
                         &idx.columns,
                         entity_id,
                         fields,
                         is_document,
                     );
                 } else {
-                    self.sorted.composite_entity_update_with_model(
+                    self.sorted.partial_composite_delete_one(
                         collection,
+                        &idx.name,
                         &idx.columns,
                         entity_id,
                         fields,
-                        &[],
                         is_document,
                     );
                 }
+            } else if insert {
+                self.sorted.composite_insert_one(
+                    collection,
+                    &idx.columns,
+                    entity_id,
+                    fields,
+                    is_document,
+                );
+            } else {
+                self.sorted.composite_entity_update_with_model(
+                    collection,
+                    &idx.columns,
+                    entity_id,
+                    fields,
+                    &[],
+                    is_document,
+                );
             }
-            if let Some(pocket) = idx.composite_key_pocket() {
-                if let Some(key) =
-                    hash_index_key_for_entity(&idx.columns, fields, is_document, entity_id)
-                {
-                    self.mutate_hash_slice(collection, &pocket, &key, entity_id, insert)?;
+        }
+        if let Some(pocket) = idx.composite_key_pocket() {
+            if let Some(key) =
+                hash_index_key_for_entity(&idx.columns, fields, is_document, entity_id)
+            {
+                self.mutate_hash_slice(collection, &pocket, &key, entity_id, insert)?;
+            }
+            return Ok(());
+        }
+        if composite_btree {
+            return Ok(());
+        }
+        let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
+        let Some(value) = index_field_value_for_entity(fields, col, is_document, entity_id) else {
+            return Ok(());
+        };
+        let mut stack = [0u8; 16];
+        match idx.method {
+            IndexMethodKind::Cron => {
+                self.update_cron_postings(idx, entity_id, value.as_ref(), insert)?
+            }
+            IndexMethodKind::Hash => {
+                if insert && idx.unique && matches!(value.as_ref(), Value::Null) {
+                    return Ok(());
                 }
-                continue;
+                let key = value_to_bytes_cow(value.as_ref(), &mut stack);
+                self.mutate_hash_slice(collection, &idx.name, &key, entity_id, insert)?;
             }
-            if composite_btree {
-                continue;
-            }
-            let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
-            let Some(value) = index_field_value_for_entity(fields, col, is_document, entity_id)
-            else {
-                continue;
-            };
-            let mut stack = [0u8; 16];
-            match idx.method {
-                IndexMethodKind::Cron => {
-                    self.update_cron_postings(idx, entity_id, value.as_ref(), insert)?
-                }
-                IndexMethodKind::Hash => {
-                    if insert && idx.unique && matches!(value.as_ref(), Value::Null) {
-                        continue;
-                    }
+            IndexMethodKind::Bitmap => {
+                if insert {
                     let key = value_to_bytes_cow(value.as_ref(), &mut stack);
-                    self.mutate_hash_slice(collection, &idx.name, &key, entity_id, insert)?;
+                    self.bitmap
+                        .insert(collection, col, entity_id, &key)
+                        .map_err(|err| err.to_string())?;
+                } else {
+                    let _ = self.bitmap.remove(collection, col, entity_id);
                 }
-                IndexMethodKind::Bitmap => {
+            }
+            IndexMethodKind::BTree => {
+                let key = value_to_bytes_cow(value.as_ref(), &mut stack);
+                let mut name_buf = [0u8; 128];
+                let pocket = hash_pocket_name_cow(&idx.name, &mut name_buf);
+                if idx.is_partial() {
                     if insert {
-                        let key = value_to_bytes_cow(value.as_ref(), &mut stack);
-                        self.bitmap
-                            .insert(collection, col, entity_id, &key)
-                            .map_err(|err| err.to_string())?;
+                        self.sorted.partial_insert_one(
+                            collection,
+                            &idx.name,
+                            value.as_ref(),
+                            entity_id,
+                        );
                     } else {
-                        let _ = self.bitmap.remove(collection, col, entity_id);
+                        self.sorted.partial_delete_one(
+                            collection,
+                            &idx.name,
+                            value.as_ref(),
+                            entity_id,
+                        );
                     }
+                } else if insert {
+                    self.require_sorted(collection, col)?;
+                    self.sorted
+                        .insert_one(collection, col, value.as_ref(), entity_id);
+                } else {
+                    self.sorted
+                        .delete_one(collection, col, value.as_ref(), entity_id);
                 }
-                IndexMethodKind::BTree => {
-                    let key = value_to_bytes_cow(value.as_ref(), &mut stack);
-                    let mut name_buf = [0u8; 128];
-                    let pocket = hash_pocket_name_cow(&idx.name, &mut name_buf);
+                self.mutate_hash_slice(collection, &pocket, &key, entity_id, insert)?;
+            }
+            IndexMethodKind::H3 { resolution } => {
+                if insert {
+                    self.require_sorted(collection, col)?;
+                }
+                if let Some(cell) = h3_cell_value(value.as_ref(), resolution) {
                     if insert {
-                        self.require_sorted(collection, col)?;
-                        self.sorted
-                            .insert_one(collection, col, value.as_ref(), entity_id);
+                        self.sorted.insert_one(collection, col, &cell, entity_id);
                     } else {
-                        self.sorted
-                            .delete_one(collection, col, value.as_ref(), entity_id);
-                    }
-                    self.mutate_hash_slice(collection, &pocket, &key, entity_id, insert)?;
-                }
-                IndexMethodKind::H3 { resolution } => {
-                    if insert {
-                        self.require_sorted(collection, col)?;
-                    }
-                    if let Some(cell) = h3_cell_value(value.as_ref(), resolution) {
-                        if insert {
-                            self.sorted.insert_one(collection, col, &cell, entity_id);
-                        } else {
-                            self.sorted.delete_one(collection, col, &cell, entity_id);
-                        }
+                        self.sorted.delete_one(collection, col, &cell, entity_id);
                     }
                 }
             }
@@ -4302,31 +4765,65 @@ impl IndexStore {
             .values()
             .filter(|idx| idx.collection == collection && !self.index_is_paged(idx))
         {
-            let keep_old = keep_moved && is_enforced_unique(collection, idx);
+            let old_matches = idx.matches_fields(old_fields, is_document, old_id);
+            let new_matches = idx.matches_fields(new_fields, is_document, new_id);
+            if !old_matches && !new_matches {
+                continue;
+            }
+            let keep_old = keep_moved && old_matches && is_enforced_unique(collection, idx);
             let composite_btree =
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
             if composite_btree {
-                self.sorted.composite_entity_update_with_model(
-                    collection,
-                    &idx.columns,
-                    old_id,
-                    old_fields,
-                    &[],
-                    is_document,
-                );
-                self.sorted.composite_insert_one(
-                    collection,
-                    &idx.columns,
-                    new_id,
-                    new_fields,
-                    is_document,
-                );
+                if idx.is_partial() {
+                    if old_matches {
+                        self.sorted.partial_composite_delete_one(
+                            collection,
+                            &idx.name,
+                            &idx.columns,
+                            old_id,
+                            old_fields,
+                            is_document,
+                        );
+                    }
+                    if new_matches {
+                        self.sorted.partial_composite_insert_one(
+                            collection,
+                            &idx.name,
+                            &idx.columns,
+                            new_id,
+                            new_fields,
+                            is_document,
+                        );
+                    }
+                } else {
+                    self.sorted.composite_entity_update_with_model(
+                        collection,
+                        &idx.columns,
+                        old_id,
+                        old_fields,
+                        &[],
+                        is_document,
+                    );
+                    self.sorted.composite_insert_one(
+                        collection,
+                        &idx.columns,
+                        new_id,
+                        new_fields,
+                        is_document,
+                    );
+                }
             }
             if let Some(pocket) = idx.composite_key_pocket() {
-                let old_k =
-                    hash_index_key_for_entity(&idx.columns, old_fields, is_document, old_id);
-                let new_k =
-                    hash_index_key_for_entity(&idx.columns, new_fields, is_document, new_id);
+                let old_k = old_matches
+                    .then(|| {
+                        hash_index_key_for_entity(&idx.columns, old_fields, is_document, old_id)
+                    })
+                    .flatten();
+                let new_k = new_matches
+                    .then(|| {
+                        hash_index_key_for_entity(&idx.columns, new_fields, is_document, new_id)
+                    })
+                    .flatten();
                 self.replace_hash_posting(
                     collection,
                     &pocket,
@@ -4342,8 +4839,12 @@ impl IndexStore {
                 continue;
             }
             let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
-            let old_val = index_field_value_for_entity(old_fields, col, is_document, old_id);
-            let new_val = index_field_value_for_entity(new_fields, col, is_document, new_id);
+            let old_val = old_matches
+                .then(|| index_field_value_for_entity(old_fields, col, is_document, old_id))
+                .flatten();
+            let new_val = new_matches
+                .then(|| index_field_value_for_entity(new_fields, col, is_document, new_id))
+                .flatten();
             match idx.method {
                 IndexMethodKind::Cron => {
                     if let Some(v) = old_val {
@@ -4376,12 +4877,23 @@ impl IndexStore {
                     }
                 }
                 IndexMethodKind::BTree => {
-                    if let Some(v) = old_val.as_deref() {
-                        self.sorted.delete_one(collection, col, v, old_id);
-                    }
-                    if let Some(v) = new_val.as_deref() {
-                        self.require_sorted(collection, col)?;
-                        self.sorted.insert_one(collection, col, v, new_id);
+                    if idx.is_partial() {
+                        if let Some(v) = old_val.as_deref() {
+                            self.sorted
+                                .partial_delete_one(collection, &idx.name, v, old_id);
+                        }
+                        if let Some(v) = new_val.as_deref() {
+                            self.sorted
+                                .partial_insert_one(collection, &idx.name, v, new_id);
+                        }
+                    } else {
+                        if let Some(v) = old_val.as_deref() {
+                            self.sorted.delete_one(collection, col, v, old_id);
+                        }
+                        if let Some(v) = new_val.as_deref() {
+                            self.require_sorted(collection, col)?;
+                            self.sorted.insert_one(collection, col, v, new_id);
+                        }
                     }
                     let mut name_buf = [0u8; 128];
                     let pocket = hash_pocket_name_cow(&idx.name, &mut name_buf);
@@ -4423,21 +4935,31 @@ impl IndexStore {
         let value = |fields: &[(String, Value)], column: &String| {
             fields.iter().rposition(|(name, _)| name == column)
         };
+        let is_document = self.is_document_collection(collection);
         let mut moved = Vec::new();
         for index in self.registry.read().values() {
-            if !is_enforced_unique(collection, index)
-                || index.columns.iter().all(|column| {
-                    match (value(old_fields, column), value(new_fields, column)) {
-                        (Some(old), Some(new)) => old_fields[old].1 == new_fields[new].1,
-                        _ => false,
-                    }
-                })
-            {
+            if !is_enforced_unique(collection, index) {
                 continue;
             }
-            let old_key = unique_index_key(&index.columns, old_fields);
-            if old_key.is_some() && old_key != unique_index_key(&index.columns, new_fields) {
+            let same_cols = index
+                .columns
+                .iter()
+                .chain(index.predicate_columns().iter())
+                .all(
+                    |column| match (value(old_fields, column), value(new_fields, column)) {
+                        (Some(old), Some(new)) => old_fields[old].1 == new_fields[new].1,
+                        (None, None) => true,
+                        _ => false,
+                    },
+                );
+            if same_cols {
+                continue;
+            }
+            let old_key = index.unique_key_for_fields(old_fields, is_document, EntityId::new(0));
+            let new_key = index.unique_key_for_fields(new_fields, is_document, EntityId::new(0));
+            if old_key.is_some() && old_key != new_key {
                 moved.extend(index.columns.iter().cloned());
+                moved.extend(index.predicate_columns().iter().cloned());
             }
         }
         moved
@@ -4447,9 +4969,10 @@ impl IndexStore {
             let Some((collection, fields)) = self.take_moved_keys(old_id) else {
                 continue;
             };
+            let is_document = self.is_document_collection(&collection);
             self.hash.paged_overlay_delete(&collection, old_id, &fields);
             for index in self.unique_indexes(&collection) {
-                if let Some(key) = unique_index_key(&index.columns, &fields) {
+                if let Some(key) = index.unique_key_for_fields(&fields, is_document, old_id) {
                     let _ = self
                         .hash
                         .remove(&collection, &index.hash_lookup_name(), &key, old_id);
@@ -4493,6 +5016,7 @@ impl IndexStore {
         for idx in registry.values() {
             if idx.collection != collection
                 || idx.name == skip_index_name
+                || idx.is_partial()
                 || self.index_is_paged(idx)
                 || idx.columns.len() != 1
             {
@@ -4547,10 +5071,14 @@ impl IndexStore {
                 .paged_overlay_insert(collection, old_id, &old_fields);
             if let Some((new_id, new_fields)) = new {
                 let new_fields = self.bound_fields(collection, new_fields);
+                let is_document = self.is_document_collection(collection);
                 for index in self.unique_indexes(collection) {
-                    let key = unique_index_key(&index.columns, &old_fields);
+                    let key = index.unique_key_for_fields(&old_fields, is_document, old_id);
                     let Some(key) = key.filter(|key| {
-                        unique_index_key(&index.columns, &new_fields).as_ref() == Some(key)
+                        index
+                            .unique_key_for_fields(&new_fields, is_document, new_id)
+                            .as_ref()
+                            == Some(key)
                     }) else {
                         continue;
                     };
@@ -4604,14 +5132,76 @@ impl IndexStore {
         if indexed_cols.is_empty() {
             return Ok(());
         }
+        let is_document = self.is_document_collection(collection);
+        // Handle all partial resident indexes on full `old_fields` and `new_fields`
+        // (4-way truth table: F->F noop, F->T insert, T->F delete, T->T update if key changed).
+        let partial_resident: Vec<RegisteredIndex> = self
+            .registry
+            .read()
+            .values()
+            .filter(|idx| {
+                idx.collection == collection && idx.is_partial() && !self.index_is_paged(idx)
+            })
+            .cloned()
+            .collect();
+        for idx in &partial_resident {
+            let old_matches = idx.matches_fields(old_fields, is_document, entity_id);
+            let new_matches = idx.matches_fields(new_fields, is_document, entity_id);
+            match (old_matches, new_matches) {
+                (false, false) => {}
+                (false, true) => {
+                    self.mutate_single_resident_index(
+                        collection,
+                        idx,
+                        entity_id,
+                        new_fields,
+                        true,
+                        is_document,
+                    )?;
+                }
+                (true, false) => {
+                    self.mutate_single_resident_index(
+                        collection,
+                        idx,
+                        entity_id,
+                        old_fields,
+                        false,
+                        is_document,
+                    )?;
+                }
+                (true, true) => {
+                    let key_unchanged = idx.columns.iter().all(|col| {
+                        index_field_value_for_entity(old_fields, col, is_document, entity_id)
+                            == index_field_value_for_entity(new_fields, col, is_document, entity_id)
+                    });
+                    if !key_unchanged {
+                        self.mutate_single_resident_index(
+                            collection,
+                            idx,
+                            entity_id,
+                            old_fields,
+                            false,
+                            is_document,
+                        )?;
+                        self.mutate_single_resident_index(
+                            collection,
+                            idx,
+                            entity_id,
+                            new_fields,
+                            true,
+                            is_document,
+                        )?;
+                    }
+                }
+            }
+        }
         let composite_pockets: Vec<(RegisteredIndex, String)> = self
             .registry
             .read()
             .values()
-            .filter(|idx| idx.collection == collection)
+            .filter(|idx| idx.collection == collection && !idx.is_partial())
             .filter_map(|idx| Some((idx.clone(), idx.composite_key_pocket()?.into_owned())))
             .collect();
-        let is_document = self.is_document_collection(collection);
         for (idx, pocket) in &composite_pockets {
             let old_key =
                 hash_index_key_for_entity(&idx.columns, old_fields, is_document, entity_id);
@@ -4631,7 +5221,13 @@ impl IndexStore {
         }
         let damage = crate::application::entity::row_damage_vector(old_fields, new_fields);
         let mutate = |col: &String, val: Value, insert: bool| {
-            self.mutate_column_entries(collection, entity_id, &[(col.clone(), val)], insert)
+            self.mutate_column_entries_inner(
+                collection,
+                entity_id,
+                &[(col.clone(), val)],
+                insert,
+                false,
+            )
         };
         for (col, old_value, new_value) in &damage.changed {
             if indexed_cols.contains(col) {
@@ -4846,6 +5442,9 @@ impl<'a> DirectBackfill<'a> {
 }
 
 fn direct_batch_delete_supported(idx: &RegisteredIndex) -> bool {
+    if idx.is_partial() {
+        return false;
+    }
     let composite_btree = matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
     let has_composite_pocket = idx.composite_key_pocket().is_some();
     let single_col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
@@ -5362,6 +5961,7 @@ mod tests {
             columns: cols(cs),
             method: m,
             unique: u,
+            predicate: None,
         });
     }
     fn add_idx(s: &IndexStore, n: &str, c: &str, cs: &[&str], m: IndexMethodKind, u: bool) {

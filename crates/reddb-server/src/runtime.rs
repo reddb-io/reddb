@@ -2118,6 +2118,9 @@ mod old_index_entries;
 mod paged_btree_index;
 mod paged_count;
 mod paged_hash_index;
+pub(crate) mod partial_index;
+#[cfg(test)]
+mod partial_index_tests;
 mod sealed_timeseries;
 pub(crate) use sealed_timeseries::{
     pages as sealed_timeseries_pages, ARCHIVE_KEY_PREFIX as SEALED_TIMESERIES_PREFIX,

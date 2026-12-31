@@ -262,7 +262,15 @@ mod write_adapter {
             Ok(())
         }
         pub(crate) fn has_row_uniqueness_target(&self, target: &[String]) -> bool {
-            self.runtime.has_unique_target(self.collection, target)
+            self.has_row_uniqueness_target_with_predicate(target, None)
+        }
+        pub(crate) fn has_row_uniqueness_target_with_predicate(
+            &self,
+            target: &[String],
+            target_predicate: Option<&reddb_rql::ast::Filter>,
+        ) -> bool {
+            self.runtime
+                .has_unique_target_with_predicate(self.collection, target, target_predicate)
                 || self
                     .db
                     .collection_contract_arc(self.collection)
@@ -277,19 +285,32 @@ mod write_adapter {
             fields: &[(String, Value)],
             target: Option<&[String]>,
         ) -> RedDBResult<Option<crate::storage::EntityId>> {
-            let conflict = find_row_uniqueness_conflict(
+            self.row_uniqueness_conflict_id_with_predicate(fields, target, None)
+        }
+        pub(crate) fn row_uniqueness_conflict_id_with_predicate(
+            &self,
+            fields: &[(String, Value)],
+            target: Option<&[String]>,
+            target_predicate: Option<&reddb_rql::ast::Filter>,
+        ) -> RedDBResult<Option<crate::storage::EntityId>> {
+            let conflict = find_row_uniqueness_conflict_with_predicate(
                 self.runtime,
                 self.db,
                 self.collection,
                 fields,
                 target,
+                target_predicate,
                 None,
             )?;
             if let Some(conflict) = conflict {
                 return Ok(Some(conflict.entity_id));
             }
-            self.runtime
-                .unique_conflict_id(self.collection, fields, target)
+            self.runtime.unique_conflict_id_with_predicate(
+                self.collection,
+                fields,
+                target,
+                target_predicate,
+            )
         }
         pub(crate) fn has_row_uniqueness_conflict_with_rows(
             &self,
@@ -297,11 +318,26 @@ mod write_adapter {
             existing_fields: &[Vec<(String, Value)>],
             target: Option<&[String]>,
         ) -> RedDBResult<bool> {
+            self.has_row_uniqueness_conflict_with_rows_with_predicate(
+                fields,
+                existing_fields,
+                target,
+                None,
+            )
+        }
+        pub(crate) fn has_row_uniqueness_conflict_with_rows_with_predicate(
+            &self,
+            fields: &[(String, Value)],
+            existing_fields: &[Vec<(String, Value)>],
+            target: Option<&[String]>,
+            target_predicate: Option<&reddb_rql::ast::Filter>,
+        ) -> RedDBResult<bool> {
             if self.runtime.has_unique_batch_conflict(
                 self.collection,
                 fields,
                 existing_fields,
                 target,
+                target_predicate,
             ) {
                 return Ok(true);
             }
@@ -309,10 +345,13 @@ mod write_adapter {
                 return Ok(false);
             };
             if target.is_some_and(|target| {
-                self.runtime.has_unique_target(self.collection, target)
-                    && !resolved_uniqueness_rules(&contract)
-                        .iter()
-                        .any(|rule| uniqueness_columns_match(&rule.columns, target))
+                self.runtime.has_unique_target_with_predicate(
+                    self.collection,
+                    target,
+                    target_predicate,
+                ) && !resolved_uniqueness_rules(&contract)
+                    .iter()
+                    .any(|rule| uniqueness_columns_match(&rule.columns, target))
             }) {
                 return Ok(false);
             }
@@ -1135,18 +1174,64 @@ fn find_row_uniqueness_conflict(
     target: Option<&[String]>,
     exclude_id: Option<crate::storage::EntityId>,
 ) -> RedDBResult<Option<UniquenessConflict>> {
+    find_row_uniqueness_conflict_with_predicate(
+        runtime, db, collection, fields, target, None, exclude_id,
+    )
+}
+
+fn find_row_uniqueness_conflict_with_predicate(
+    runtime: &crate::RedDBRuntime,
+    db: &crate::storage::unified::devx::RedDB,
+    collection: &str,
+    fields: &[(String, Value)],
+    target: Option<&[String]>,
+    target_predicate: Option<&reddb_rql::ast::Filter>,
+    exclude_id: Option<crate::storage::EntityId>,
+) -> RedDBResult<Option<UniquenessConflict>> {
     let Some(contract) = db.collection_contract_arc(collection) else {
+        if let Some(target) = target {
+            crate::bail_if!(
+                !runtime.has_unique_target_with_predicate(collection, target, target_predicate),
+                Query,
+                "no unique or primary-key constraint on collection '{}' matches ON CONFLICT ({})",
+                collection,
+                target.join(", ")
+            );
+        }
         return Ok(None);
     };
-    if contract.declared_model != crate::catalog::CollectionModel::TABLE
-        || resolved_uniqueness_rules(&contract).is_empty()
-    {
+    let rules = resolved_uniqueness_rules(&contract);
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE || rules.is_empty() {
+        if let Some(target) = target {
+            crate::bail_if!(
+                !runtime.has_unique_target_with_predicate(collection, target, target_predicate),
+                Query,
+                "no unique or primary-key constraint on collection '{}' matches ON CONFLICT ({})",
+                collection,
+                target.join(", ")
+            );
+        }
         return Ok(None);
     }
     let Some(manager) = db.store().get_collection(collection) else {
         return Ok(None);
     };
     if runtime.vcs_is_versioned(collection)? {
+        if let Some(target) = target {
+            let in_rules = rules
+                .iter()
+                .any(|rule| uniqueness_columns_match(&rule.columns, target));
+            if !in_rules {
+                crate::bail_if!(
+                    !runtime.has_unique_target_with_predicate(collection, target, target_predicate),
+                    Query,
+                    "no unique or primary-key constraint on collection '{}' matches ON CONFLICT ({})",
+                    collection,
+                    target.join(", ")
+                );
+                return Ok(None);
+            }
+        }
         let (snapshot, _retention) = runtime.native_read_snapshot()?;
         let mut rows = Vec::new();
         manager.try_for_each_entity(usize::MAX, |entity| {
@@ -1167,14 +1252,13 @@ fn find_row_uniqueness_conflict(
             &contract, collection, fields, &rows, target, exclude_id,
         )?);
     }
-    let rules = resolved_uniqueness_rules(&contract);
     let columns: Vec<Vec<String>> = rules.iter().map(|rule| rule.columns.clone()).collect();
     if let Some(target) = target {
         crate::bail_if!(
             !rules
                 .iter()
                 .any(|rule| uniqueness_columns_match(&rule.columns, target))
-                && !runtime.has_unique_target(collection, target),
+                && !runtime.has_unique_target_with_predicate(collection, target, target_predicate),
             Query,
             "no unique or primary-key constraint on collection '{}' matches ON CONFLICT ({})",
             collection,

@@ -503,16 +503,35 @@ impl RedDBRuntime {
         cache.insert(table.to_string(), scanned.clone());
         Ok(Some(scanned))
     }
+    fn compile_conflict_target_predicate(
+        &self,
+        collection: &str,
+        clause: &reddb_rql::ast::OnConflictClause,
+    ) -> Option<Filter> {
+        let expr = clause.target_predicate.as_deref()?;
+        let mut filter = reddb_rql::sql_lowering::expr_to_filter(expr);
+        if let Some(contract) = self.db().collection_contract_arc(collection) {
+            super::partial_index::bind_filter_with_contract(&contract, &mut filter);
+        }
+        Some(filter)
+    }
     fn conflict_unique_indexes(
         &self,
         collection: &str,
         target: Option<&[String]>,
+        target_predicate: Option<&Filter>,
     ) -> RedDBResult<Vec<index_store::RegisteredIndex>> {
         let indexes: Vec<_> = self
             .index_store_ref()
             .list_indices(collection)
             .into_iter()
-            .filter(|i| i.unique && target.is_none_or(|t| conflict_columns_match(&i.columns, t)))
+            .filter(|i| {
+                i.unique
+                    && target.is_none_or(|t| {
+                        conflict_columns_match(&i.columns, t)
+                            && (!i.is_partial() || i.predicate_implied_by(target_predicate))
+                    })
+            })
             .collect();
         if let Some(target) = target {
             bail_if!(
@@ -529,14 +548,16 @@ impl RedDBRuntime {
         col: &str,
         fields: &[(String, Value)],
         target: Option<&[String]>,
+        target_predicate: Option<&Filter>,
     ) -> RedDBResult<Option<EntityId>> {
-        let indexes = self.conflict_unique_indexes(col, target)?;
+        let indexes = self.conflict_unique_indexes(col, target, target_predicate)?;
         let Some(manager) = self.dml_store().get_collection(col) else {
             return Ok(None);
         };
+        let is_document = self.index_store_ref().is_document_collection(col);
         let stored = StoredRows::of(&self.db(), col);
         let check = |entity: UnifiedEntity,
-                     cols: &[String],
+                     idx: &index_store::RegisteredIndex,
                      key: &[Value]|
          -> RedDBResult<Option<EntityId>> {
             let Some(rec) = runtime_any_record_from_entity_ref(&stored.read(&entity)) else {
@@ -549,13 +570,19 @@ impl RedDBRuntime {
                     .map_err(RedDBError::Internal)?;
                 return Ok(None);
             }
-            if conflict_index_key(&existing, cols).as_deref() == Some(key) {
+            if !idx.matches_fields(&existing, is_document, entity.id) {
+                return Ok(None);
+            }
+            if conflict_index_key(&existing, &idx.columns).as_deref() == Some(key) {
                 self.check_conflict_key_owner(col, entity.xmin)?;
                 return Ok(Some(entity.logical_id()));
             }
             Ok(None)
         };
         for idx in indexes {
+            if !idx.matches_fields(fields, is_document, EntityId::new(0)) {
+                continue;
+            }
             let Some(key) = conflict_index_key(fields, &idx.columns) else {
                 continue;
             };
@@ -564,7 +591,7 @@ impl RedDBRuntime {
                 if let Ok(cands) = self.index_store_ref().hash_lookup(col, &pocket, &bytes) {
                     for cid in cands {
                         if let Some(e) = self.dml_store().get(col, cid) {
-                            if let Some(hit) = check(e, &idx.columns, &key)? {
+                            if let Some(hit) = check(e, &idx, &key)? {
                                 return Ok(Some(hit));
                             }
                         }
@@ -573,7 +600,7 @@ impl RedDBRuntime {
                 }
             }
             for entity in manager.query_all(|_| true) {
-                if let Some(hit) = check(entity, &idx.columns, &key)? {
+                if let Some(hit) = check(entity, &idx, &key)? {
                     return Ok(Some(hit));
                 }
             }
@@ -585,12 +612,13 @@ impl RedDBRuntime {
         col: &str,
         fields: &[(String, Value)],
         target: Option<&[String]>,
+        target_predicate: Option<&Filter>,
     ) -> RedDBResult<Option<EntityId>> {
-        let hit = self.unique_index_conflict_id(col, fields, target)?;
+        let hit = self.unique_index_conflict_id(col, fields, target, target_predicate)?;
         if hit.is_none() {
             if let Some(t) = target {
                 bail_if!(
-                    self.unique_index_conflict_id(col, fields, None)?.is_some(),
+                    self.unique_index_conflict_id(col, fields, None, None)?.is_some(),
                     Query,
                     "unique index conflict on collection '{col}' is not covered by ON CONFLICT ({})",
                     t.join(", ")
@@ -605,15 +633,20 @@ impl RedDBRuntime {
         fields: &[(String, Value)],
         existing: &[Vec<(String, Value)>],
         target: Option<&[String]>,
+        target_predicate: Option<&Filter>,
     ) -> RedDBResult<bool> {
-        for idx in self.conflict_unique_indexes(col, target)? {
+        let is_document = self.index_store_ref().is_document_collection(col);
+        for idx in self.conflict_unique_indexes(col, target, target_predicate)? {
+            if !idx.matches_fields(fields, is_document, EntityId::new(0)) {
+                continue;
+            }
             let Some(key) = conflict_index_key(fields, &idx.columns) else {
                 continue;
             };
-            if existing
-                .iter()
-                .any(|e| conflict_index_key(e, &idx.columns).as_ref() == Some(&key))
-            {
+            if existing.iter().any(|e| {
+                idx.matches_fields(e, is_document, EntityId::new(0))
+                    && conflict_index_key(e, &idx.columns).as_ref() == Some(&key)
+            }) {
                 return Ok(true);
             }
         }
@@ -625,12 +658,19 @@ impl RedDBRuntime {
         fields: &[(String, Value)],
         existing: &[Vec<(String, Value)>],
         target: Option<&[String]>,
+        target_predicate: Option<&Filter>,
     ) -> RedDBResult<bool> {
-        let hit = self.has_unique_index_conflict_with_fields(col, fields, existing, target)?;
+        let hit = self.has_unique_index_conflict_with_fields(
+            col,
+            fields,
+            existing,
+            target,
+            target_predicate,
+        )?;
         if !hit {
             if let Some(t) = target {
                 bail_if!(
-                    self.has_unique_index_conflict_with_fields(col, fields, existing, None)?,
+                    self.has_unique_index_conflict_with_fields(col, fields, existing, None, None)?,
                     Query,
                     "unique index conflict on collection '{col}' is not covered by ON CONFLICT ({})",
                     t.join(", ")
@@ -670,7 +710,10 @@ impl RedDBRuntime {
             return Ok(false);
         };
         let (t, cols) = (&q.table, clause.target.as_deref());
-        if let Some(cid) = self.on_conflict_unique_index_conflict_id(t, fields, cols)? {
+        let target_pred = self.compile_conflict_target_predicate(t, clause);
+        if let Some(cid) =
+            self.on_conflict_unique_index_conflict_id(t, fields, cols, target_pred.as_ref())?
+        {
             match &clause.action {
                 OnConflictAction::DoNothing => return Ok(true),
                 OnConflictAction::DoSelect => unreachable!("DO SELECT requires a relational table"),
@@ -691,8 +734,13 @@ impl RedDBRuntime {
         }
         if matches!(&clause.action, OnConflictAction::DoNothing) {
             if let Some(rows) = accepted {
-                return self
-                    .has_on_conflict_unique_index_conflict_with_fields(t, fields, rows, cols);
+                return self.has_on_conflict_unique_index_conflict_with_fields(
+                    t,
+                    fields,
+                    rows,
+                    cols,
+                    target_pred.as_ref(),
+                );
             }
         }
         Ok(false)
@@ -1370,8 +1418,13 @@ impl RedDBRuntime {
         if ctx.select_returning.is_some() {
             self.authorize_insert_conflict_row(ctx.query, fields)?;
         }
+        let target_pred = self.compile_conflict_target_predicate(t, clause);
         let cid = WriteEnforcer::new(self, &self.db(), t)
-            .row_uniqueness_conflict_id(fields, clause.target.as_deref())?;
+            .row_uniqueness_conflict_id_with_predicate(
+                fields,
+                clause.target.as_deref(),
+                target_pred.as_ref(),
+            )?;
         if let (Some(cid), Some(ret)) = (cid, ctx.select_returning) {
             return Ok(RowConflictOutcome::Return(Box::new(
                 self.return_insert_conflict(ctx.raw, ctx.query, cid, ret)?,
@@ -1436,11 +1489,13 @@ impl RedDBRuntime {
             }
         }
         if (ctx.batch_upsert || matches!(&clause.action, OnConflictAction::DoNothing))
-            && WriteEnforcer::new(self, &self.db(), t).has_row_uniqueness_conflict_with_rows(
-                fields,
-                accepted,
-                clause.target.as_deref(),
-            )?
+            && WriteEnforcer::new(self, &self.db(), t)
+                .has_row_uniqueness_conflict_with_rows_with_predicate(
+                    fields,
+                    accepted,
+                    clause.target.as_deref(),
+                    target_pred.as_ref(),
+                )?
         {
             bail_if!(
                 ctx.batch_upsert,
@@ -2071,8 +2126,10 @@ impl RedDBRuntime {
             .as_deref()
             .filter(|i| !i.is_empty())
             .ok_or_else(|| RedDBError::query("ON CONFLICT DO SELECT requires RETURNING"))?;
+        let target_pred = self.compile_conflict_target_predicate(t, clause);
         bail_if!(
-            !WriteEnforcer::new(self, &db, t).has_row_uniqueness_target(target),
+            !WriteEnforcer::new(self, &db, t)
+                .has_row_uniqueness_target_with_predicate(target, target_pred.as_ref()),
             Query,
             "no unique or primary-key constraint on collection '{t}' matches ON CONFLICT ({})",
             target.join(", ")
