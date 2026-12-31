@@ -291,6 +291,7 @@ Cluster members are symmetric and non-owner: no member can independently prove i
 - **Native HTTP health probes:** `/health/startup`, `/health/live`, and `/health/ready` against the in-pod HTTP listener (`probes.type: httpGet`). The default startup probe allows about 30 minutes for local recovery. Readiness also waits for initial range copies and a quorum lease in a cluster.
 - **Exec probes** (`probes.type: exec`) run `red health --http` for both startup and liveness. They can pass during recovery. Readiness runs `red health ready --http`.
 - **Bounded disk residency:** Configure `storage.memoryBudget` (e.g. `"1536MiB"`, `"256MiB"` — uses `B`/`KiB`/`MiB`/`GiB` units) alongside container memory requests/limits. When unset, RedDB automatically detects the container cgroup memory limit.
+- **Subsystem startup policy:** Leave `config.startupPolicy` empty to inherit the server default (`adaptive`), or set it to `adaptive`, `eager`, or `lazy` to emit `REDDB_STARTUP_POLICY` on server pods.
 
 ## Plain Kubernetes Manifests
 

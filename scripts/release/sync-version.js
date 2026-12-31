@@ -296,6 +296,9 @@ function apply(target) {
     if (!match) throw new Error(`no appVersion line`)
     before = match[1]
     updated = original.replace(/^appVersion: ".*"/m, `appVersion: "${version}"`)
+    const imagePattern = /^(\s+image:\s+ghcr\.io\/reddb-io\/reddb:).+$/m
+    if (!imagePattern.test(updated)) throw new Error(`no artifacthub.io/images reddb line`)
+    updated = updated.replace(imagePattern, `$1${version}`)
   } else if (target.type === 'pyproject-toml') {
     const match = original.match(/^version = "(.+?)"/m)
     if (!match) throw new Error(`no top-level version line in [project]`)

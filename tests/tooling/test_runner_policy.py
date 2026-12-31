@@ -502,14 +502,26 @@ for (const native_trial of ['true', 'false', '']) {
         script = script.replace('${{ matrix.asset_name }}', 'windows-x86_64')
         build = f'build --locked --release --target {target}'
         client = f'{build} --bin red_client -p reddb-io-client --no-default-features'
+        server = f'build --locked --profile release-pgo --target {target} --bin red'
+        fake_cargo = (
+            'cargo() {\n'
+            '  echo "$*"\n'
+            '  if [[ "$*" == *"--profile release-pgo"* ]]; then\n'
+            f'    mkdir -p "target/{target}/release-pgo"\n'
+            f'    printf stub > "target/{target}/release-pgo/red.exe"\n'
+            '  fi\n'
+            '}\n'
+        )
         for part, expected in [('ffi', [f'{build} -p reddb-io-ffi']),
-                               ('server', [client, f'{build} -p reddb-io']),
-                               ('', [f'{build} -p reddb-io-ffi', client, f'{build} -p reddb-io'])]:
+                               ('server', [client, server]),
+                               ('', [f'{build} -p reddb-io-ffi', client, server])]:
             with self.subTest(part=part), tempfile.TemporaryDirectory() as directory:
                 commands = script.replace('${{ matrix.part }}', part)
                 result = subprocess.run(['bash'], cwd=directory, text=True, capture_output=True,
-                                        input='cargo() { echo "$*"; }\n' + commands, check=True)
+                                        input=fake_cargo + commands, check=True)
                 self.assertEqual(result.stdout.splitlines(), expected)
+                if part != 'ffi':
+                    self.assertTrue((Path(directory) / 'target' / target / 'release' / 'red.exe').is_file())
 
     def test_native_promotion_skips_compilation_but_keeps_smoke_and_upload(self):
         jobs = RELEASE['jobs']

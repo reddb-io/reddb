@@ -555,7 +555,11 @@ jobs:
             cp "target/${{ matrix.target }}/release-pgo/red" "target/${{ matrix.target }}/release/red"
             rm -rf "$PGO_DIR"
           else
-            cargo build --locked --release --target ${{ matrix.target }} -p reddb-io
+            # Hybrid release-pgo profile (opt-level=s + hot-crate opt-level=3, fat LTO, cgu=1, strip=symbols).
+            cargo build --locked --profile release-pgo --target ${{ matrix.target }} --bin red
+            EXT=""; [[ "${{ matrix.target }}" == *windows* ]] && EXT=".exe"
+            mkdir -p "target/${{ matrix.target }}/release"
+            cp "target/${{ matrix.target }}/release-pgo/red${EXT}" "target/${{ matrix.target }}/release/red${EXT}"
           fi
 
       - name: Check trial server before stripping
