@@ -324,6 +324,7 @@ pub(super) struct FastPointLookupPlan {
     table: String,
     hash_index_name: Arc<str>,
     is_unique_index: bool,
+    plain_columns_only: bool,
     source: FastPointLookupSource,
     filter_col_type: Option<DataType>,
     out_columns: Vec<String>,
@@ -2454,10 +2455,23 @@ impl RedDBRuntime {
         param: &Value,
     ) -> Option<RedDBResult<(&'a [Arc<str>], Option<Vec<Value>>)>> {
         let plan = token.downcast_ref::<FastPointLookupPlan>()?;
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some() {
+            return None;
+        }
         if !plan.is_unique_index
             || plan.is_document()
             || plan.runtime_id != self.runtime_cache_id()
             || plan.ddl_epoch != self.ddl_epoch()
+            || self
+                .inner
+                .transaction_state
+                .in_transaction(current_connection_id())
+            || self
+                .resource_limits()
+                .max_result_bytes
+                .is_some_and(|n| n > 0)
+            || !matches!(self.ensure_integrity_tombstones_loaded(), Ok(false))
         {
             return None;
         }
@@ -2472,6 +2486,82 @@ impl RedDBRuntime {
             |_, _, values| row = Some(values),
         )?;
         Some(Ok((&plan.out_col_names, matches.first().and(row))))
+    }
+    #[doc(hidden)]
+    pub fn try_visit_prepared_fast_get_token<E>(
+        &self,
+        token: &(dyn std::any::Any + Send + Sync),
+        param: &Value,
+        sql: &str,
+        in_sql_tx: bool,
+        mut on_row: impl FnMut(&[Arc<str>], &[&Value]) -> Result<(), E>,
+    ) -> Option<Result<RedDBResult<bool>, E>> {
+        use crate::telemetry::slow_query_logger::QueryKind;
+        let plan = token.downcast_ref::<FastPointLookupPlan>()?;
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some() {
+            return None;
+        }
+        if !plan.is_unique_index
+            || plan.is_document()
+            || plan.out_has_rid_column
+            || plan.runtime_id != self.runtime_cache_id()
+            || plan.ddl_epoch != self.ddl_epoch()
+            || self
+                .resource_limits()
+                .max_result_bytes
+                .is_some_and(|n| n > 0)
+        {
+            return None;
+        }
+        let conn_in_tx = self
+            .inner
+            .transaction_state
+            .in_transaction(current_connection_id());
+        if in_sql_tx {
+            if !plan.plain_columns_only || !conn_in_tx || self.current_xid().is_none() {
+                return None;
+            }
+        } else if conn_in_tx {
+            return None;
+        }
+        if !matches!(self.ensure_integrity_tombstones_loaded(), Ok(false)) {
+            return None;
+        }
+        if in_sql_tx {
+            let started = std::time::Instant::now();
+            self.inner.node_load_telemetry.query_start();
+            let outcome = match self.fast_indexed_read_preflight() {
+                None => None,
+                Some(Err(err)) => Some(Ok(Err(err))),
+                Some(Ok(())) => {
+                    match self.execute_fast_unique_table_get_borrowed(plan, param, &mut on_row) {
+                        None => None,
+                        Some(Err(err)) => Some(Err(err)),
+                        Some(Ok(found)) => Some(Ok(Ok(found))),
+                    }
+                }
+            };
+            let Some(result) = outcome else {
+                self.inner.node_load_telemetry.query_finish();
+                return None;
+            };
+            let failed = matches!(&result, Err(_) | Ok(Err(_)));
+            let kind = if failed {
+                QueryKind::Internal
+            } else {
+                QueryKind::Select
+            };
+            self.finish_query_telemetry(sql, started, kind, failed);
+            return Some(result);
+        }
+        if let Err(err) = self.fast_indexed_read_preflight()? {
+            return Some(Ok(Err(err)));
+        }
+        match self.execute_fast_unique_table_get_borrowed(plan, param, &mut on_row)? {
+            Ok(found) => Some(Ok(Ok(found))),
+            Err(err) => Some(Err(err)),
+        }
     }
     fn is_fast_select_table_blocked(&self, table: &str, check_masking: bool) -> bool {
         self.inner.views.read().contains_key(table)
@@ -2784,12 +2874,24 @@ impl RedDBRuntime {
         };
         let (collection_mutation, unscoped_mutation) =
             idx_store.collection_mutation_handles(&tq.table);
+        let plain_columns_only = !tq.select_items.is_empty()
+            && tq.select_items.iter().all(|item| {
+                matches!(
+                    item,
+                    SelectItem::Expr {
+                        expr: Expr::Column { .. },
+                        alias: None,
+                        ..
+                    }
+                )
+            });
         Some(Ok(Arc::new(FastPointLookupPlan {
             runtime_id,
             ddl_epoch,
             table: tq.table,
             hash_index_name,
             is_unique_index: idx.unique || is_unique_index,
+            plain_columns_only,
             source,
             filter_col_type,
             out_columns,
@@ -3213,6 +3315,319 @@ impl RedDBRuntime {
             }
         }
         Some((records, scanned))
+    }
+    fn execute_fast_unique_table_get_borrowed<E>(
+        &self,
+        plan: &FastPointLookupPlan,
+        raw_param: &Value,
+        on_row: &mut impl FnMut(&[Arc<str>], &[&Value]) -> Result<(), E>,
+    ) -> Option<Result<bool, E>> {
+        let FastPointLookupSource::Table {
+            filter_col_idx,
+            out_col_indices,
+            expected_row_schema,
+            projected_columns,
+            projects_all,
+            schema_epoch,
+        } = &plan.source
+        else {
+            return None;
+        };
+        if out_col_indices.len() > 16
+            || self.is_rls_enabled(&plan.table)
+            || self.has_active_masking_for(&plan.table)
+            || plan.has_explicit_retention
+            || !plan.manager.metadata_expiry_projection_ready()
+            || plan.manager.has_any_metadata_expiry_versions()
+        {
+            return None;
+        }
+        let idx_store = self.index_store_ref();
+        if !idx_store.collection_indexes_queryable(&plan.table) {
+            return None;
+        }
+        let coerced = coerce_point_param(raw_param, plan.filter_col_type)?;
+        let key = encode_stack_hash_key(coerced.as_ref())?;
+        let manager = &plan.manager;
+        if manager.column_schema_epoch() != *schema_epoch
+            && !table_schema_matches(manager, expected_row_schema)
+        {
+            return None;
+        }
+        let snap_mgr = self.snapshot_manager();
+        let tx_state = self.prepare_fast_indexed_read(&plan.table, &snap_mgr)?;
+        let width = out_col_indices.len();
+        let mut visit_entity = |entity: &UnifiedEntity| -> Result<Option<bool>, E> {
+            let Some(visible) = tx_state.entity_visible(&snap_mgr, entity) else {
+                return Ok(None);
+            };
+            if !visible {
+                return Ok(Some(false));
+            }
+            let Some(row) = entity.data.as_row() else {
+                return Ok(None);
+            };
+            let Some(filter_val) = row_col_val(row, expected_row_schema, *filter_col_idx) else {
+                return Ok(None);
+            };
+            if !crate::runtime::join_filter::compare_runtime_values(
+                filter_val,
+                coerced.as_ref(),
+                CompareOp::Eq,
+            ) {
+                return Ok(Some(false));
+            }
+            if *projects_all && row_has_extra_named_fields(row, expected_row_schema) {
+                return Ok(None);
+            }
+            let mut refs = [&Value::Null; 16];
+            for (slot, &out_col) in refs.iter_mut().zip(out_col_indices.iter()) {
+                let FastTableOutColumn::RowCol(ci) = out_col else {
+                    return Ok(None);
+                };
+                let Some(val) = row_col_val(row, expected_row_schema, ci) else {
+                    return Ok(None);
+                };
+                *slot = val;
+            }
+            on_row(&plan.out_col_names, &refs[..width])?;
+            Ok(Some(true))
+        };
+        let mut projected_stack = [""; 16];
+        let projected_refs: &[&str] =
+            if !projected_columns.is_empty() && projected_columns.len() <= projected_stack.len() {
+                for (dst, src) in projected_stack.iter_mut().zip(projected_columns.iter()) {
+                    *dst = src.as_str();
+                }
+                &projected_stack[..projected_columns.len()]
+            } else {
+                &[]
+            };
+        let projected_owned: Vec<&str> = if projected_columns.len() > projected_stack.len() {
+            projected_columns.iter().map(String::as_str).collect()
+        } else {
+            Vec::new()
+        };
+        let projected_slice = if !projected_owned.is_empty() {
+            projected_owned.as_slice()
+        } else {
+            projected_refs
+        };
+        let projected_opt = (!projected_slice.is_empty()).then_some(projected_slice);
+        #[cfg(all(test, not(target_family = "wasm")))]
+        let sim_hook_active = self.inner.fast_lookup_sim_hook.lock().is_some();
+        #[cfg(not(all(test, not(target_family = "wasm"))))]
+        let sim_hook_active = false;
+        let use_cached_hash = idx_store.hash.topology_generation() == plan.hash_index_gen;
+        let cur_gen = || {
+            plan.collection_mutation
+                .generation()
+                .wrapping_add(plan.unscoped_mutation.generation())
+        };
+        let mut matched = false;
+        for attempt in 0..4usize {
+            let gen_before = if attempt > 0 { cur_gen() } else { 0 };
+            let mut stack_ids = [EntityId::new(0); 4];
+            let mut stack_len = 0usize;
+            let mut spill_ids: Option<Vec<EntityId>> = None;
+            let mut owned_candidates: Option<HashCandidates> = None;
+            let capture = |slice: &[EntityId]| {
+                if slice.len() <= stack_ids.len() {
+                    stack_ids[..slice.len()].copy_from_slice(slice);
+                    stack_len = slice.len();
+                } else {
+                    spill_ids = Some(slice.to_vec());
+                }
+            };
+            let resident_ok = if use_cached_hash {
+                plan.hash_index
+                    .lookup_resident_with(key.as_bytes(), capture)
+            } else {
+                idx_store
+                    .hash
+                    .lookup_resident_with(
+                        &plan.table,
+                        &plan.hash_index_name,
+                        key.as_bytes(),
+                        capture,
+                    )
+                    .ok()?
+            };
+            matched = false;
+            let mut fallback = false;
+            let mut callback_err: Option<E> = None;
+            let mut handled_direct_paged = false;
+            if resident_ok.is_some() {
+                if let Some(v) = spill_ids.as_mut() {
+                    if v.len() > 1 {
+                        v.sort_unstable();
+                    }
+                } else if stack_len > 1 {
+                    stack_ids[..stack_len].sort_unstable();
+                }
+            } else {
+                if use_cached_hash && !sim_hook_active {
+                    let direct = plan
+                        .hash_index
+                        .try_lookup_paged_entities_direct(
+                            self,
+                            manager.as_ref(),
+                            key.as_bytes(),
+                            projected_opt,
+                            1,
+                            |entity| {
+                                if matched {
+                                    return false;
+                                }
+                                match visit_entity(entity) {
+                                    Ok(Some(true)) => {
+                                        matched = true;
+                                        false
+                                    }
+                                    Ok(Some(false)) => true,
+                                    Ok(None) => {
+                                        fallback = true;
+                                        false
+                                    }
+                                    Err(err) => {
+                                        callback_err = Some(err);
+                                        false
+                                    }
+                                }
+                            },
+                        )
+                        .ok()?;
+                    if direct.is_some() {
+                        handled_direct_paged = true;
+                    }
+                }
+                if !handled_direct_paged {
+                    let mut owned = if use_cached_hash {
+                        plan.hash_index.lookup_owned_direct(key.as_bytes()).ok()?
+                    } else {
+                        idx_store
+                            .hash
+                            .lookup_owned(&plan.table, &plan.hash_index_name, key.as_bytes())
+                            .ok()?
+                    };
+                    if owned.len() > 1 {
+                        owned.as_mut_slice().sort_unstable();
+                    }
+                    owned_candidates = Some(owned);
+                }
+            }
+            if let Some(err) = callback_err {
+                return Some(Err(err));
+            }
+            if !handled_direct_paged {
+                let candidates: &[EntityId] = if let Some(owned) = owned_candidates.as_deref() {
+                    owned
+                } else if let Some(v) = spill_ids.as_deref() {
+                    v
+                } else {
+                    &stack_ids[..stack_len]
+                };
+                if !sim_hook_active
+                    && !candidates.is_empty()
+                    && (candidates.len() >= 2 || !projected_slice.is_empty())
+                {
+                    let mut visit_fallback = false;
+                    if manager
+                        .try_visit_ids_projected(
+                            candidates,
+                            usize::MAX,
+                            projected_slice,
+                            |_pos, entity_opt| {
+                                if matched {
+                                    return Ok(false);
+                                }
+                                let Some(entity) = entity_opt else {
+                                    return Ok(true);
+                                };
+                                match visit_entity(&entity) {
+                                    Ok(Some(true)) => {
+                                        matched = true;
+                                        Ok(false)
+                                    }
+                                    Ok(Some(false)) => Ok(true),
+                                    Ok(None) => {
+                                        visit_fallback = true;
+                                        Ok(false)
+                                    }
+                                    Err(err) => {
+                                        callback_err = Some(err);
+                                        Ok(false)
+                                    }
+                                }
+                            },
+                        )
+                        .is_err()
+                        || visit_fallback
+                    {
+                        fallback = true;
+                    }
+                } else {
+                    for &id in candidates {
+                        let outcome = if let Some(res) =
+                            manager.get_with(id, |entity| visit_entity(entity))
+                        {
+                            res
+                        } else {
+                            match manager.try_get(id, usize::MAX) {
+                                Ok(Some(entity)) => visit_entity(&entity),
+                                Ok(None) => continue,
+                                Err(_) => Ok(None),
+                            }
+                        };
+                        match outcome {
+                            Ok(Some(true)) => {
+                                matched = true;
+                                break;
+                            }
+                            Ok(Some(false)) => {}
+                            Ok(None) => {
+                                fallback = true;
+                                break;
+                            }
+                            Err(err) => {
+                                callback_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(err) = callback_err {
+                return Some(Err(err));
+            }
+            if fallback {
+                return None;
+            }
+            if matched && !snap_mgr.replays_changes() {
+                break;
+            }
+            let gen_after = cur_gen();
+            let snapshot_clean = tx_state.is_clean_after_read(&snap_mgr, &plan.table);
+            let clean_read = snapshot_clean
+                && !plan.collection_mutation.has_pending_inserts()
+                && !plan.collection_mutation.is_active()
+                && !plan.unscoped_mutation.is_active()
+                && gen_after == gen_before;
+            if clean_read {
+                break;
+            }
+            if attempt + 1 < 4 && snapshot_clean {
+                std::thread::yield_now();
+                continue;
+            }
+            return None;
+        }
+        #[cfg(test)]
+        {
+            FAST_POINT_LOOKUP_HITS.with(|c| c.set(c.get() + 1));
+            self.inner.short_ways.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Ok(matched))
     }
     fn execute_fast_int_in_lookup_plan(
         &self,
@@ -4890,6 +5305,130 @@ impl RedDBRuntime {
         }
         let plan = token.downcast_ref::<FastParamInsertPlan>()?;
         self.execute_fast_param_insert_plan_count(plan, params)
+    }
+    #[doc(hidden)]
+    pub fn try_execute_prepared_fast_insert_batch(
+        &self,
+        token: &(dyn std::any::Any + Send + Sync),
+        rows: &mut Vec<Vec<Value>>,
+    ) -> Option<RedDBResult<u64>> {
+        if rows.is_empty()
+            || !self.fast_param_insert_context_eligible()
+            || super::execution_context::session_read_only_active()
+        {
+            return None;
+        }
+        let plan = token.downcast_ref::<FastParamInsertPlan>()?;
+        if plan.row_count != 1 {
+            return None;
+        }
+        let _statement_lock = self.try_fast_write_lock()?;
+        if plan.runtime_id != self.runtime_cache_id() || plan.ddl_epoch != self.ddl_epoch() {
+            return None;
+        }
+        let in_tx = self
+            .inner
+            .transaction_state
+            .in_transaction(current_connection_id());
+        if !in_tx && self.primary_replication().is_some() {
+            return None;
+        }
+        if rows
+            .iter()
+            .any(|row| row.len() != plan.expected_param_count)
+        {
+            return None;
+        }
+        let literals = plan.cells.iter().filter_map(|cell| match cell {
+            FastInsertCell::Literal(value) => Some(value),
+            FastInsertCell::Param(_) => None,
+        });
+        let all_values = rows.iter().flat_map(|row| row.iter()).chain(literals);
+        if !self.caller_may_write(&plan.table, plan.statement.as_ref(), all_values) {
+            return None;
+        }
+        if let Some(err) = fast_cancelled_err() {
+            return Some(err);
+        }
+        if let Err(err) = self.check_dml_write_gates(&plan.table, MutationKind::Insert, true) {
+            return Some(Err(err));
+        }
+        let row_count = rows.len();
+        let _write = (!in_tx && row_count > crate::storage::unified::store::ROWS_NOT_ANNOUNCED)
+            .then(|| self.begin_active_write(&plan.table, row_count));
+        if !in_tx {
+            if let Err(err) = self.checkpoint_before_statement_for(
+                super::memory_admission::WritePaceScope::Collection(&plan.table),
+            ) {
+                return Some(Err(err));
+            }
+        }
+        let _sql_insert = super::execution_context::SqlInsertScope::enter(&plan.table);
+        let lock_reason = if in_tx {
+            TableLockReason::Transaction
+        } else if row_count > 1 {
+            TableLockReason::SeveralRows
+        } else {
+            plan.table_lock
+        };
+        let _table_lock = InsertTableLock::because(lock_reason);
+        let mut batch_rows = if plan.identity_row {
+            std::mem::take(rows)
+        } else {
+            let mut evaluated = Vec::with_capacity(row_count);
+            for params in rows.iter() {
+                let mut out = Vec::with_capacity(plan.cells.len());
+                for cell in &plan.cells {
+                    let val = match cell {
+                        FastInsertCell::Param(idx) => params.get(*idx)?,
+                        FastInsertCell::Literal(val) => val,
+                    };
+                    out.push(val.clone());
+                }
+                evaluated.push(out);
+            }
+            rows.clear();
+            evaluated
+        };
+        let run = || {
+            if batch_rows.len() == 1 {
+                let row = batch_rows.pop().expect("invariant: len == 1");
+                self.create_single_row_columnar_fast(plan, row, false)
+                    .map(|(inserted, _)| inserted)
+            } else {
+                self.create_rows_batch_columnar_count(
+                    plan.table.clone(),
+                    Arc::clone(&plan.given_columns),
+                    batch_rows,
+                    plan.suppress_events,
+                )
+            }
+        };
+        let inserted_res = if in_tx {
+            self.with_deferred_store_wal_if_transaction(run)
+        } else {
+            run()
+        };
+        #[cfg(test)]
+        {
+            FAST_PARAM_INSERT_HITS.with(|c| c.set(c.get() + 1));
+            self.inner
+                .short_ways
+                .inserts
+                .fetch_add(1, Ordering::Relaxed);
+            if in_tx {
+                FAST_PARAM_INSERT_TX_HITS.with(|c| c.set(c.get() + 1));
+            }
+        }
+        match inserted_res {
+            Ok(inserted) => {
+                if inserted > 0 {
+                    self.note_table_write(&plan.table);
+                }
+                Some(Ok(inserted as u64))
+            }
+            Err(err) => Some(Err(err)),
+        }
     }
     fn execute_fast_param_insert_plan_count(
         &self,
@@ -7734,6 +8273,226 @@ mod tests {
             .try_execute_prepared_fast_insert_binds(token.as_ref(), &mut next)
             .is_none());
         assert_eq!(next.as_ref(), &[vi(2), vt("second")]);
+    }
+    #[test]
+    fn prepared_insert_batch_commits_columnar_and_rejects_duplicates_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::RedDBOptions::persistent(dir.path().join("batch_col.rdb"))
+            .with_auto_checkpoint(0);
+        {
+            let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
+            rt.exec("CREATE TABLE batch_col (id INTEGER PRIMARY KEY, val TEXT NOT NULL)");
+            let sql = "INSERT INTO batch_col (id, val) VALUES ($1, $2)";
+            let (_, token) = rt.resolve_prepared_fast_insert_token(sql).unwrap();
+
+            // Standalone columnar batch moves owned rows and persists them.
+            let mut rows = vec![
+                vec![vi(1), vt("a")],
+                vec![vi(2), vt("b")],
+                vec![vi(3), vt("c")],
+            ];
+            assert_eq!(
+                rt.try_execute_prepared_fast_insert_batch(token.as_ref(), &mut rows)
+                    .unwrap()
+                    .unwrap(),
+                3
+            );
+            assert!(rows.is_empty());
+
+            // Intra-batch duplicate rejects without inserting earlier rows in the batch.
+            let mut intra_dup = vec![vec![vi(4), vt("d")], vec![vi(4), vt("dup")]];
+            assert!(rt
+                .try_execute_prepared_fast_insert_batch(token.as_ref(), &mut intra_dup)
+                .unwrap()
+                .is_err());
+
+            // Duplicate against existing row rejects without inserting earlier rows in the batch.
+            let mut existing_dup = vec![vec![vi(5), vt("e")], vec![vi(2), vt("dup")]];
+            assert!(rt
+                .try_execute_prepared_fast_insert_batch(token.as_ref(), &mut existing_dup)
+                .unwrap()
+                .is_err());
+
+            // Nested transaction batch works and respects savepoint rollback.
+            rt.exec("BEGIN");
+            let mut tx_rows = vec![vec![vi(6), vt("f")], vec![vi(7), vt("g")]];
+            assert_eq!(
+                rt.try_execute_prepared_fast_insert_batch(token.as_ref(), &mut tx_rows)
+                    .unwrap()
+                    .unwrap(),
+                2
+            );
+            rt.exec("SAVEPOINT sp_batch");
+            let mut sp_rows = vec![vec![vi(8), vt("h")], vec![vi(9), vt("i")]];
+            assert_eq!(
+                rt.try_execute_prepared_fast_insert_batch(token.as_ref(), &mut sp_rows)
+                    .unwrap()
+                    .unwrap(),
+                2
+            );
+            rt.exec("ROLLBACK TO SAVEPOINT sp_batch");
+            rt.exec("RELEASE SAVEPOINT sp_batch");
+            rt.exec("COMMIT");
+
+            // Session read-only declines fast batch without touching rows.
+            {
+                let _ro = crate::runtime::execution_context::SessionReadOnlyGuard::install(true);
+                let mut ro_rows = vec![vec![vi(10), vt("ro")]];
+                assert!(rt
+                    .try_execute_prepared_fast_insert_batch(token.as_ref(), &mut ro_rows)
+                    .is_none());
+                assert_eq!(ro_rows.len(), 1);
+            }
+            rt.checkpoint().unwrap();
+        }
+        let rt = RedDBRuntime::with_options(opts).unwrap();
+        let res = rt.exec("SELECT id, val FROM batch_col ORDER BY id");
+        let ids: Vec<i64> = res
+            .result
+            .records
+            .iter()
+            .map(|r| match r.get("id") {
+                Some(Value::Integer(n)) => *n,
+                other => panic!("unexpected id: {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 6, 7]);
+    }
+    #[test]
+    fn prepared_fast_get_borrowed_supports_autocommit_and_sql_transactions() {
+        let rt = RedDBRuntime::mem();
+        rt.exec("CREATE TABLE tx_get (id INTEGER PRIMARY KEY, val TEXT)");
+        rt.exec("INSERT INTO tx_get (id, val) VALUES (1, 'one'), (2, 'two')");
+        let sql = "SELECT id, val FROM tx_get WHERE id = $1";
+        let (_, token) = rt.resolve_prepared_fast_select_token(sql).unwrap().unwrap();
+
+        // Autocommit hit and miss.
+        let mut got = None;
+        let hit = rt
+            .try_visit_prepared_fast_get_token::<()>(
+                token.as_ref(),
+                &vi(1),
+                sql,
+                false,
+                |_, vals| {
+                    got = Some(vals.iter().map(|v| (*v).clone()).collect::<Vec<_>>());
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(hit);
+        assert_eq!(got, Some(vec![vi(1), vt("one")]));
+        let miss = rt
+            .try_visit_prepared_fast_get_token::<()>(token.as_ref(), &vi(99), sql, false, |_, _| {
+                panic!("miss should not invoke callback")
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!miss);
+
+        // Inside SQL transaction: counts telemetry, sees committed rows, declines after dirty write.
+        rt.exec("BEGIN");
+        let before = rt.query_latency_rollup().count;
+        let mut tx_got = None;
+        let tx_hit = rt
+            .try_visit_prepared_fast_get_token::<()>(
+                token.as_ref(),
+                &vi(2),
+                sql,
+                true,
+                |_, vals| {
+                    tx_got = Some(vals.iter().map(|v| (*v).clone()).collect::<Vec<_>>());
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(tx_hit);
+        assert_eq!(tx_got, Some(vec![vi(2), vt("two")]));
+        assert_eq!(rt.query_latency_rollup().count, before + 1);
+
+        rt.exec("UPDATE tx_get SET val = 'updated' WHERE id = 2");
+        let before_dirty = rt.query_latency_rollup().count;
+        assert!(rt
+            .try_visit_prepared_fast_get_token::<()>(token.as_ref(), &vi(2), sql, true, |_, _| {
+                Ok(())
+            })
+            .is_none());
+        assert_eq!(rt.query_latency_rollup().count, before_dirty);
+
+        // Calling autocommit fast path while a SQL transaction is active must decline without on_row.
+        assert!(rt
+            .try_visit_prepared_fast_get_token::<()>(token.as_ref(), &vi(1), sql, false, |_, _| {
+                panic!("autocommit fast get must decline while a SQL transaction is active")
+            })
+            .is_none());
+        assert!(rt
+            .try_execute_prepared_fast_get_token(token.as_ref(), &vi(1))
+            .is_none());
+        rt.exec("ROLLBACK");
+
+        // Integrity tombstones must decline both autocommit and transactional fast gets before on_row.
+        rt.record_integrity_tombstone("tx_get", 0, u64::MAX)
+            .unwrap();
+        assert!(rt
+            .try_visit_prepared_fast_get_token::<()>(token.as_ref(), &vi(1), sql, false, |_, _| {
+                panic!("tombstoned autocommit fast get must not invoke callback")
+            })
+            .is_none());
+        assert!(rt
+            .try_execute_prepared_fast_get_token(token.as_ref(), &vi(1))
+            .is_none());
+        rt.exec("BEGIN");
+        assert!(rt
+            .try_visit_prepared_fast_get_token::<()>(token.as_ref(), &vi(1), sql, true, |_, _| {
+                panic!("tombstoned transactional fast get must not invoke callback")
+            })
+            .is_none());
+        rt.exec("ROLLBACK");
+
+        // max_result_bytes must disable both autocommit and transactional fast gets.
+        let limited = RedDBRuntime::with_pool_and_limits(
+            crate::RedDBOptions::in_memory(),
+            crate::ConnectionPoolConfig::default(),
+            crate::runtime::resource_limits::ResourceLimits {
+                max_result_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        limited.exec("CREATE TABLE tx_get (id INTEGER PRIMARY KEY, val TEXT)");
+        limited.exec("INSERT INTO tx_get (id, val) VALUES (1, 'one')");
+        let (_, limited_token) = limited
+            .resolve_prepared_fast_select_token(sql)
+            .unwrap()
+            .unwrap();
+        assert!(limited
+            .try_visit_prepared_fast_get_token::<()>(
+                limited_token.as_ref(),
+                &vi(1),
+                sql,
+                false,
+                |_, _| panic!("max_result_bytes must decline autocommit fast get"),
+            )
+            .is_none());
+        assert!(limited
+            .try_execute_prepared_fast_get_token(limited_token.as_ref(), &vi(1))
+            .is_none());
+        limited.exec("BEGIN");
+        assert!(limited
+            .try_visit_prepared_fast_get_token::<()>(
+                limited_token.as_ref(),
+                &vi(1),
+                sql,
+                true,
+                |_, _| panic!("max_result_bytes must decline transactional fast get"),
+            )
+            .is_none());
+        limited.exec("ROLLBACK");
     }
     #[test]
     fn b72a_txn_prepared_insert_schema_change_invalidation_negative_control() {

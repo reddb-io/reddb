@@ -1285,6 +1285,15 @@ impl ShardedHashIndex {
         let shard = self.shard_for(key).read();
         Ok(shard.get(key).to_vec().into())
     }
+    pub(crate) fn lookup_paged_integer_range(
+        &self,
+        keys: RangeInclusive<i64>,
+    ) -> Result<Option<HashCandidates>, HashIndexError> {
+        match &self.paged {
+            Some(provider) => provider.lookup_integer_range(keys),
+            None => Ok(None),
+        }
+    }
     pub(crate) fn try_lookup_paged_entities_direct(
         &self,
         runtime: &crate::RedDBRuntime,
