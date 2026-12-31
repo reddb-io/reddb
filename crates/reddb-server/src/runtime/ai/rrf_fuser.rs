@@ -50,7 +50,7 @@ where
         .into_iter()
         .map(|(id, rrf_score)| FusedItem { id, rrf_score })
         .collect();
-    fused.sort_by(|a, b| {
+    fused.sort_unstable_by(|a, b| {
         b.rrf_score
             .partial_cmp(&a.rrf_score)
             .unwrap_or(std::cmp::Ordering::Equal)

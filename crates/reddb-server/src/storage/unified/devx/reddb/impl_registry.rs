@@ -5,6 +5,20 @@ use crate::storage::timeseries::HypertableSpec;
 use crate::storage::{DeployProfile, StoragePackaging};
 use std::collections::HashMap;
 
+fn cmp_collection_contract_by_name(
+    left: &CollectionContract,
+    right: &CollectionContract,
+) -> std::cmp::Ordering {
+    left.name.cmp(&right.name)
+}
+
+fn cmp_analytics_job_by_id(
+    left: &PhysicalAnalyticsJob,
+    right: &PhysicalAnalyticsJob,
+) -> std::cmp::Ordering {
+    left.id.cmp(&right.id)
+}
+
 impl RedDB {
     pub(crate) fn read_column_block_page(
         &self,
@@ -68,7 +82,7 @@ impl RedDB {
             } else {
                 metadata.tree_definitions.push(definition.clone());
             }
-            metadata.tree_definitions.sort_by(|left, right| {
+            metadata.tree_definitions.sort_unstable_by(|left, right| {
                 left.collection
                     .cmp(&right.collection)
                     .then_with(|| left.name.cmp(&right.name))
@@ -445,7 +459,7 @@ impl RedDB {
             }
             metadata
                 .collection_contracts
-                .sort_by(|left, right| left.name.cmp(&right.name));
+                .sort_unstable_by(cmp_collection_contract_by_name);
         })?;
         self.invalidate_collection_contract_cache();
         Ok(())
@@ -619,7 +633,7 @@ impl RedDB {
             }
             metadata
                 .collection_contracts
-                .sort_by(|left, right| left.name.cmp(&right.name));
+                .sort_unstable_by(cmp_collection_contract_by_name);
             if let Some(ttl_ms) = contract.default_ttl_ms {
                 metadata
                     .collection_ttl_defaults_ms
@@ -999,7 +1013,7 @@ impl RedDB {
             Self::mark_projection_dependent_jobs_stale(metadata, &name, now);
             metadata
                 .graph_projections
-                .sort_by(|left, right| left.name.cmp(&right.name));
+                .sort_unstable_by(|left, right| left.name.cmp(&right.name));
             projection
         })
     }
@@ -1174,7 +1188,7 @@ impl RedDB {
             };
             metadata
                 .analytics_jobs
-                .sort_by(|left, right| left.id.cmp(&right.id));
+                .sort_unstable_by(cmp_analytics_job_by_id);
             job
         })
     }
@@ -1225,7 +1239,7 @@ impl RedDB {
             let job = existing.clone();
             metadata
                 .analytics_jobs
-                .sort_by(|left, right| left.id.cmp(&right.id));
+                .sort_unstable_by(cmp_analytics_job_by_id);
             Some(job)
         })
         .and_then(|job| {

@@ -152,6 +152,9 @@ impl DistanceResult {
     pub fn new(id: u64, distance: f32) -> Self {
         Self { id, distance }
     }
+    pub(crate) fn cmp_by_distance_and_id(a: &Self, b: &Self) -> Ordering {
+        cmp_f32(a.distance, b.distance).then_with(|| a.id.cmp(&b.id))
+    }
 }
 
 impl PartialEq for DistanceResult {

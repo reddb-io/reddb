@@ -124,7 +124,7 @@ impl ContextFusion {
                 .push((i, chunk.relevance));
         }
         for (source, mut items) in by_source {
-            items.sort_by(|a, b| {
+            items.sort_unstable_by(|a, b| {
                 b.1.partial_cmp(&a.1)
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.0.cmp(&b.0))

@@ -851,7 +851,7 @@ pub fn batch_top_k_with_zones(
         }
     }
     let mut order: Vec<usize> = (0..chunks.len()).collect();
-    order.sort_by(|&ia, &ib| {
+    order.sort_unstable_by(|&ia, &ib| {
         cmp_zones_best_first(chunks[ia].2.as_ref(), chunks[ib].2.as_ref(), &lead_key)
             .then_with(|| ia.cmp(&ib))
     });
@@ -874,7 +874,7 @@ pub(crate) fn best_first_block_order(
     lead_key: &SortKeySpec,
 ) -> Vec<usize> {
     let mut order: Vec<usize> = (0..zones.len()).collect();
-    order.sort_by(|&ia, &ib| {
+    order.sort_unstable_by(|&ia, &ib| {
         cmp_zones_best_first(zones[ia].as_ref(), zones[ib].as_ref(), lead_key)
             .then_with(|| ia.cmp(&ib))
     });

@@ -199,7 +199,7 @@ fn collect_unified_wal_segments(
             prev_hash: manifest.prev_hash.clone(),
         });
     }
-    out.sort_by_key(|w| w.lsn_start);
+    out.sort_unstable_by_key(|w| w.lsn_start);
     Ok(out)
 }
 

@@ -107,7 +107,7 @@ impl WalAppendCoordinator {
             if pending.is_empty() {
                 break;
             }
-            pending.sort_by_key(|(lsn, _)| *lsn);
+            pending.sort_unstable_by_key(|(lsn, _)| *lsn);
             let mut idx = 0;
             while idx < pending.len() && pending[idx].0 < cursor {
                 idx += 1;

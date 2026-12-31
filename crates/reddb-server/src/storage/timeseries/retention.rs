@@ -143,7 +143,7 @@ impl RetentionRegistry {
         };
         let mut out: Vec<(String, RetentionPolicy)> =
             guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         out
     }
     pub fn get_policy(&self, collection: &str) -> Option<RetentionPolicy> {

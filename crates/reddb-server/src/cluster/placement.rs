@@ -652,7 +652,7 @@ impl ClusterState {
             .filter(|(_, f)| f.traffic as f64 > threshold)
             .map(|(key, f)| (key.clone(), f.traffic))
             .collect();
-        hot.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        hot.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         for (key, traffic) in hot {
             let owner = self.owner_of[&key].clone();
             hotspots.push(HotspotRange {
@@ -1009,7 +1009,7 @@ fn validate_and_sort_range_specs(
         }
     }
     let mut sorted = range_specs.to_vec();
-    sorted.sort_by(|left, right| {
+    sorted.sort_unstable_by(|left, right| {
         let left_key = left.range_bounds.as_ref().unwrap_or(&left.bounds);
         let right_key = right.range_bounds.as_ref().unwrap_or(&right.bounds);
         left_key
@@ -1060,14 +1060,7 @@ fn plan_colocated_collection(
             parent_collection,
         });
     }
-    parent_ranges.sort_by(|left, right| {
-        let left_key = left.range_bounds().unwrap_or_else(|| left.bounds());
-        let right_key = right.range_bounds().unwrap_or_else(|| right.bounds());
-        left_key
-            .cmp(right_key)
-            .then_with(|| left.bounds().cmp(right.bounds()))
-            .then_with(|| left.range_id().cmp(&right.range_id()))
-    });
+    parent_ranges.sort_unstable_by(super::ownership::cmp_range_ownership_ref_by_bounds);
     if parent_ranges.len() != sorted_specs.len() {
         return Err(CollectionPlacementError::ColocationRangeCountMismatch {
             collection: collection.clone(),
@@ -1405,7 +1398,7 @@ fn order_owner_pool_for_range<'a>(
             .copied()
             .filter(|m| m.failure_domains.region() == Some(fixed))
             .collect();
-        group.sort_by(|l, r| l.node_id.cmp(&r.node_id));
+        group.sort_unstable_by(super::failure_domain::cmp_member_layout_by_node_id);
         if !group.is_empty() {
             let offset = range_index % group.len();
             group.rotate_left(offset);
@@ -1424,12 +1417,7 @@ fn order_owner_pool_for_range<'a>(
     }
     if priority_regions.is_empty() {
         let mut all = owner_pool.to_vec();
-        all.sort_by(|l, r| {
-            l.failure_domains
-                .region()
-                .cmp(&r.failure_domains.region())
-                .then_with(|| l.node_id.cmp(&r.node_id))
-        });
+        all.sort_unstable_by(cmp_member_layout_by_region_and_node_id);
         if !all.is_empty() {
             let offset = range_index % all.len();
             all.rotate_left(offset);
@@ -1442,7 +1430,7 @@ fn order_owner_pool_for_range<'a>(
             .copied()
             .filter(|m| m.failure_domains.region() == Some(reg))
             .collect();
-        group.sort_by(|l, r| l.node_id.cmp(&r.node_id));
+        group.sort_unstable_by(super::failure_domain::cmp_member_layout_by_node_id);
         if !group.is_empty() {
             for m in &group {
                 assigned_ids.insert(m.node_id.as_str());
@@ -1459,12 +1447,7 @@ fn order_owner_pool_for_range<'a>(
         .copied()
         .filter(|m| !assigned_ids.contains(m.node_id.as_str()))
         .collect();
-    rest.sort_by(|l, r| {
-        l.failure_domains
-            .region()
-            .cmp(&r.failure_domains.region())
-            .then_with(|| l.node_id.cmp(&r.node_id))
-    });
+    rest.sort_unstable_by(cmp_member_layout_by_region_and_node_id);
     if !rest.is_empty() {
         if tiers.is_empty() {
             let offset = range_index % rest.len();
@@ -1473,6 +1456,16 @@ fn order_owner_pool_for_range<'a>(
         tiers.push(rest);
     }
     tiers.into_iter().flatten().collect()
+}
+
+fn cmp_member_layout_by_region_and_node_id(
+    left: &&MemberLayoutView,
+    right: &&MemberLayoutView,
+) -> std::cmp::Ordering {
+    left.failure_domains
+        .region()
+        .cmp(&right.failure_domains.region())
+        .then_with(|| left.node_id.cmp(&right.node_id))
 }
 
 fn select_mirrors_for_policy_owner<'a>(
@@ -1490,7 +1483,7 @@ fn select_mirrors_for_policy_owner<'a>(
         .copied()
         .filter(|m| m.node_id != owner.node_id)
         .collect();
-    candidates.sort_by(|l, r| l.node_id.cmp(&r.node_id));
+    candidates.sort_unstable_by(super::failure_domain::cmp_member_layout_by_node_id);
     let mut chosen_ids: BTreeSet<&str> = BTreeSet::from([owner.node_id.as_str()]);
     let mut used_regions: BTreeSet<&str> = owner.failure_domains.region().into_iter().collect();
     let mut used_spread: BTreeSet<&str> = BTreeSet::new();

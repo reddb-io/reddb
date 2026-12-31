@@ -698,7 +698,7 @@ pub(crate) fn read_partition_range(
                 }
                 cursor_off = last_off.saturating_add(1);
             }
-            rows.sort_by_key(|event| event.offset);
+            rows.sort_unstable_by(cmp_stream_event_by_offset);
             let mut out = Vec::with_capacity(rows.len().min(limit));
             let mut bytes_acc = 0u64;
             for event in rows {
@@ -772,7 +772,7 @@ pub(crate) fn read_partition_range(
             }
         }
     });
-    rows.sort_by_key(|event| event.offset);
+    rows.sort_unstable_by(cmp_stream_event_by_offset);
     let mut out = Vec::with_capacity(rows.len().min(limit));
     let mut bytes_acc = 0u64;
     for event in rows {
@@ -843,7 +843,7 @@ pub(crate) fn read_partition_range_filtered(
             }
         }
     });
-    rows.sort_by_key(|event| event.offset);
+    rows.sort_unstable_by(cmp_stream_event_by_offset);
     let mut out = Vec::with_capacity(rows.len().min(limit));
     let mut bytes_acc = 0u64;
     for event in rows {
@@ -944,6 +944,10 @@ pub(crate) fn all_partition_bounds_filtered(
     map
 }
 
+fn cmp_stream_event_by_offset(a: &StreamEventRow, b: &StreamEventRow) -> std::cmp::Ordering {
+    a.offset.cmp(&b.offset)
+}
+
 pub(crate) fn scan_partition_events_ordered(
     store: &UnifiedStore,
     snap_ctx: Option<&SnapshotContext>,
@@ -964,7 +968,7 @@ pub(crate) fn scan_partition_events_ordered(
             }
         }
     });
-    rows.sort_by_key(|event| event.offset);
+    rows.sort_unstable_by(cmp_stream_event_by_offset);
     rows
 }
 

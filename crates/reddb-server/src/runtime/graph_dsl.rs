@@ -482,7 +482,7 @@ pub(super) fn top_runtime_scores(
     top_k: usize,
 ) -> Vec<RuntimeGraphCentralityScore> {
     let mut pairs: Vec<_> = scores.into_iter().collect();
-    pairs.sort_by(|left, right| {
+    pairs.sort_unstable_by(|left, right| {
         right
             .1
             .partial_cmp(&left.1)

@@ -149,7 +149,7 @@ impl RedDBRuntime {
                     && matches!(index.method, IndexMethodKind::Hash)
                     && !index.unique)
         });
-        indexes.sort_by(|left, right| left.name.cmp(&right.name));
+        indexes.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         statements.extend(indexes.iter().map(|index| create_index(&name, index)));
         let left_out = &mut definition.left_out;
         if !declared
@@ -178,7 +178,7 @@ impl RedDBRuntime {
             .filter(|((collection, policy), _)| collection == table && policy != "__tenant_iso")
             .map(|(_, policy)| Arc::clone(policy))
             .collect();
-        policies.sort_by(|left, right| left.name.cmp(&right.name));
+        policies.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         for policy in policies {
             match &policy.source_sql {
                 Some(sql) => statements.push(sql.trim().to_string()),

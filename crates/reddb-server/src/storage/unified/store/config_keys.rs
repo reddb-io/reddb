@@ -271,7 +271,9 @@ impl UnifiedStore {
         }
         let mut inserts = Vec::new();
         for (canonical, mut source) in winners {
-            source.rows.sort_by_key(|(entity, _)| entity.id.raw());
+            source
+                .rows
+                .sort_unstable_by_key(|(entity, _)| entity.id.raw());
             for (mut entity, metadata) in source.rows {
                 let EntityData::Row(row) = &mut entity.data else {
                     unreachable!("legacy config source was classified from a row");

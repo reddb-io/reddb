@@ -296,7 +296,7 @@ fn collect_blocks_from_store(
         });
         Ok(())
     })?;
-    blocks.sort_by_key(|block| block.block_height);
+    blocks.sort_unstable_by_key(|block| block.block_height);
     Ok(Some(blocks))
 }
 

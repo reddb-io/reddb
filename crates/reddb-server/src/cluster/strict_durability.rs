@@ -271,7 +271,7 @@ impl StrictQuorumSpec {
     }
     pub fn verify_quorum_intersection(&self) -> Result<(), StrictQuorumError> {
         let mut eligible_remote = self.eligible_remote_replicas();
-        eligible_remote.sort_by(|left, right| {
+        eligible_remote.sort_unstable_by(|left, right| {
             left.region
                 .cmp(&right.region)
                 .then_with(|| left.node_id.cmp(&right.node_id))

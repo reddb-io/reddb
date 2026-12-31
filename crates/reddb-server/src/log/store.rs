@@ -240,7 +240,7 @@ impl LogCollection {
                 if ids.len() as u64 <= *max {
                     return 0;
                 }
-                ids.sort_by_key(|(log_id, _)| *log_id);
+                ids.sort_unstable_by_key(|(log_id, _)| *log_id);
                 let to_delete = ids.len() as u64 - max;
                 let mut deleted = 0u64;
                 for (_, entity_id) in ids.iter().take(to_delete as usize) {
@@ -276,7 +276,7 @@ impl LogCollection {
                     }
                     true
                 });
-                entries.sort_by_key(|(log_id, _, _)| *log_id);
+                entries.sort_unstable_by_key(|(log_id, _, _)| *log_id);
                 let total_size: u64 = entries.iter().map(|(_, _, s)| s).sum();
                 if total_size <= *max_bytes {
                     return 0;

@@ -26,24 +26,10 @@ pub struct HITSResult {
 
 impl HITSResult {
     pub fn top_hubs(&self, n: usize) -> Vec<(String, f64)> {
-        let mut sorted: Vec<_> = self
-            .hub_scores
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        sorted.truncate(n);
-        sorted
+        super::top_f64_scores(&self.hub_scores, n)
     }
     pub fn top_authorities(&self, n: usize) -> Vec<(String, f64)> {
-        let mut sorted: Vec<_> = self
-            .authority_scores
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        sorted.truncate(n);
-        sorted
+        super::top_f64_scores(&self.authority_scores, n)
     }
 }
 
@@ -399,10 +385,7 @@ pub struct ClusteringResult {
 
 impl ClusteringResult {
     pub fn top(&self, n: usize) -> Vec<(String, f64)> {
-        let mut sorted: Vec<_> = self.local.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        sorted.truncate(n);
-        sorted
+        super::top_f64_scores(&self.local, n)
     }
 }
 

@@ -256,7 +256,7 @@ fn meta_rows(store: &UnifiedStore, collection: &str) -> RedDBResult<Vec<(Unified
         }
         true
     })?;
-    rows.sort_by_key(|(entity, _)| entity.id.raw());
+    rows.sort_unstable_by_key(|(entity, _)| entity.id.raw());
     Ok(rows)
 }
 

@@ -2847,7 +2847,7 @@ impl RedDBRuntime {
                         )
                     );
                     let mut entries = ops.latest_vault_entries(col, prefix.as_deref())?;
-                    entries.sort_by(|a, b| a.key.cmp(&b.key));
+                    entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
                     let mut res = vault_metadata_columns_result();
                     let mut visible = Vec::new();
                     for e in entries {

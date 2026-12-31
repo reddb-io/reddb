@@ -95,7 +95,7 @@ pub(super) fn history_versions<T>(mut versions: Vec<T>) -> Vec<T>
 where
     T: KeyedVersion,
 {
-    versions.sort_by_key(|version| version.version());
+    versions.sort_unstable_by_key(|version| version.version());
     versions
 }
 

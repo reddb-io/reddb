@@ -744,7 +744,7 @@ pub fn finalize_group_map(
             AggregateRow { key, results }
         })
         .collect();
-    out.sort_by(|a, b| compare_group_keys(&a.key, &b.key));
+    out.sort_unstable_by(|a, b| compare_group_keys(&a.key, &b.key));
     out
 }
 

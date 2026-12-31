@@ -336,7 +336,7 @@ pub(super) fn policies_snapshot(
     let enabled = runtime.inner.rls_enabled_tables.read().clone();
     let rls_policies = runtime.inner.rls_policies.read();
     let mut rls_entries: Vec<_> = rls_policies.iter().collect();
-    rls_entries.sort_by(
+    rls_entries.sort_unstable_by(
         |((left_collection, left_name), _), ((right_collection, right_name), _)| {
             left_collection
                 .cmp(right_collection)

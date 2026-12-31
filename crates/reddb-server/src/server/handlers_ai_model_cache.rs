@@ -461,7 +461,7 @@ fn install_artifacts(
         let mut files = Vec::new();
         let mut total: u64 = 0;
         let mut entries = collect_files_relative(fixture_dir)?;
-        entries.sort_by(|a, b| a.relative.cmp(&b.relative));
+        entries.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
         if entries.is_empty() {
             return Err(format!(
                 "fixture_dir '{}' contains no files to install",

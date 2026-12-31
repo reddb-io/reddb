@@ -2123,7 +2123,7 @@ impl PrimaryQueueStore {
                         xmax: e.xmax,
                     })
                 });
-                out.sort_by_key(|m| m.position);
+                out.sort_unstable_by_key(|m| m.position);
                 out
             },
         )

@@ -558,7 +558,7 @@ fn snapshot_store_observations<E>(
             attention_reasons,
         });
     }
-    collections.sort_by(|left, right| left.name.cmp(&right.name));
+    collections.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     let summary = CatalogSnapshot {
         name: name.to_string(),
         total_entities: stats_by_collection
@@ -1458,7 +1458,7 @@ pub fn collection_attention(snapshot: &CatalogModelSnapshot) -> Vec<CollectionDe
         .filter(|collection| collection.attention_required)
         .cloned()
         .collect::<Vec<_>>();
-    collections.sort_by(|left, right| {
+    collections.sort_unstable_by(|left, right| {
         right
             .attention_score
             .cmp(&left.attention_score)
@@ -1474,7 +1474,7 @@ pub fn index_attention(snapshot: &CatalogModelSnapshot) -> Vec<CatalogIndexStatu
         .filter(|status| status.attention_score > 0)
         .cloned()
         .collect::<Vec<_>>();
-    statuses.sort_by(|left, right| {
+    statuses.sort_unstable_by(|left, right| {
         right
             .attention_score
             .cmp(&left.attention_score)
@@ -1492,7 +1492,7 @@ pub fn graph_projection_attention(
         .filter(|status| status.attention_score > 0)
         .cloned()
         .collect::<Vec<_>>();
-    statuses.sort_by(|left, right| {
+    statuses.sort_unstable_by(|left, right| {
         right
             .attention_score
             .cmp(&left.attention_score)
@@ -1508,7 +1508,7 @@ pub fn analytics_job_attention(snapshot: &CatalogModelSnapshot) -> Vec<CatalogAn
         .filter(|status| status.attention_score > 0)
         .cloned()
         .collect::<Vec<_>>();
-    statuses.sort_by(|left, right| {
+    statuses.sort_unstable_by(|left, right| {
         right
             .attention_score
             .cmp(&left.attention_score)

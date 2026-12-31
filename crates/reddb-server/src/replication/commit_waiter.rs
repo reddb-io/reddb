@@ -172,7 +172,7 @@ impl CommitWaiter {
             .iter()
             .map(|(k, v)| (k.clone(), *v))
             .collect();
-        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v.sort_unstable();
         v
     }
     pub fn commit_watermark(&self, required: u32) -> u64 {

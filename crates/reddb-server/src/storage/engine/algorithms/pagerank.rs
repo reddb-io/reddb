@@ -27,10 +27,7 @@ pub struct PageRankResult {
 
 impl PageRankResult {
     pub fn top(&self, n: usize) -> Vec<(String, f64)> {
-        let mut sorted: Vec<_> = self.scores.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        sorted.truncate(n);
-        sorted
+        super::top_f64_scores(&self.scores, n)
     }
     pub fn score(&self, node_id: &str) -> Option<f64> {
         self.scores.get(node_id).copied()

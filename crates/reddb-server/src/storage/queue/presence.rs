@@ -103,7 +103,7 @@ impl ConsumerPresenceRegistry {
                 }
             })
             .collect();
-        rows.sort_by(|a, b| {
+        rows.sort_unstable_by(|a, b| {
             a.queue
                 .cmp(&b.queue)
                 .then_with(|| a.group.cmp(&b.group))
