@@ -243,6 +243,7 @@ impl RedDBRuntime {
     fn validate_create_table_prechecks(&self, query: &CreateTableQuery) -> RedDBResult<()> {
         self.check_ddl_writable(WriteKind::Ddl, &query.name)?;
         analyze_create_table(query).map_err(RedDBError::query)?;
+        validate_create_table_placement(query)?;
         if let Some(policy) = &query.ai_policy {
             validate_ai_policy_modalities(policy)?;
         }
@@ -1438,6 +1439,29 @@ impl RedDBRuntime {
                         output.as_str()
                     );
                     format!("analytics '{}' disabled on '{name}'", output.as_str())
+                }
+                Op::SetPlacement { partition, options } => {
+                    if partition.is_some() && options.colocate_with.is_some() {
+                        crate::bail!(
+                            Query,
+                            "COLOCATE_WITH cannot be specified on a partition-level placement clause"
+                        );
+                    }
+                    if options
+                        .colocate_with
+                        .as_deref()
+                        .is_some_and(|target| target.trim().eq_ignore_ascii_case(name))
+                    {
+                        crate::bail!(Query, "table '{name}' cannot specify COLOCATE_WITH itself");
+                    }
+                    crate::cluster::placement_ddl::compile_table_placement_policy(options)
+                        .map_err(RedDBError::query)?;
+                    match partition {
+                        Some(part) => {
+                            format!("placement policy updated for partition '{part}' on '{name}'")
+                        }
+                        None => format!("placement policy updated on '{name}'"),
+                    }
                 }
             };
             messages.push(msg);
@@ -2917,9 +2941,64 @@ fn apply_alter_operations_to_contract(
             | Op::DisableTenancy
             | Op::SetVersioned(_)
             | Op::AddSigner { .. }
-            | Op::RevokeSigner { .. } => {}
+            | Op::RevokeSigner { .. }
+            | Op::SetPlacement { .. } => {}
         }
     }
+}
+
+fn validate_create_table_placement(query: &CreateTableQuery) -> RedDBResult<()> {
+    if let Some(placement) = query.placement.as_ref() {
+        if placement
+            .colocate_with
+            .as_deref()
+            .is_some_and(|target| target.trim().eq_ignore_ascii_case(&query.name))
+        {
+            crate::bail!(
+                Query,
+                "table '{}' cannot specify COLOCATE_WITH itself",
+                query.name
+            );
+        }
+        crate::cluster::placement_ddl::compile_table_placement_policy(placement)
+            .map_err(RedDBError::query)?;
+    }
+    if let Some(partition_spec) = query.partition_by.as_ref() {
+        let compiled = crate::cluster::placement_ddl::compile_partition_definitions(partition_spec)
+            .map_err(RedDBError::query)?;
+        if let Some(table_placement) = query
+            .placement
+            .as_ref()
+            .filter(|_| !compiled.partition_layers.is_empty())
+        {
+            let mut check_store = crate::cluster::placement_policy::PlacementPolicyStore::new();
+            let mut table_only = table_placement.clone();
+            table_only.colocate_with = None;
+            if !table_only.is_empty() {
+                crate::cluster::placement_ddl::apply_set_placement_to_store(
+                    &mut check_store,
+                    "default",
+                    &query.name,
+                    None,
+                    &table_only,
+                )
+                .map_err(RedDBError::query)?;
+            }
+            for def in &partition_spec.list_partitions {
+                if let Some(part_placement) = def.placement.as_ref() {
+                    crate::cluster::placement_ddl::apply_set_placement_to_store(
+                        &mut check_store,
+                        "default",
+                        &query.name,
+                        Some(&def.name),
+                        part_placement,
+                    )
+                    .map_err(RedDBError::query)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn retention_timestamp_column_exists(contract: &CollectionContract) -> bool {
@@ -4965,5 +5044,46 @@ mod tests {
         let rt = open_replica(&path);
         assert!(rt.vector_partition_by("agent_memories").unwrap().is_empty());
         assert!(rt.vector_partition_by("plain_vecs").unwrap().is_empty());
+    }
+    #[test]
+    fn create_and_alter_table_declarative_placement_ddl_validates_end_to_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("geo_placement_ddl.rdb");
+        let rt = open_replica(&path);
+        rt.exec(
+            "CREATE TABLE geo_orders (id INT PRIMARY KEY, region TEXT, amount INT) \
+             PARTITION BY LIST (region) ( \
+               PARTITION us VALUES ('us-east', 'us-west') WITH (PRIMARY_REGION = 'us-east'), \
+               PARTITION eu VALUES ('eu-west', 'eu-central') WITH (PRIMARY_REGION = 'eu-west'), \
+               PARTITION rest DEFAULT \
+             ) \
+             WITH (REGIONS = ('us-east', 'us-west', 'eu-west', 'eu-central'), SURVIVE = 'region', MIN_REPLICAS = 3)",
+        );
+        rt.exec(
+            "ALTER TABLE geo_orders \
+             SET PLACEMENT (PRIMARY_REGION = 'us-east', REGIONS = ('us-east', 'eu-west'), SURVIVE = 'region', MIN_REPLICAS = 3)",
+        );
+        rt.exec(
+            "ALTER TABLE geo_orders PARTITION eu \
+             SET PLACEMENT (PRIMARY_REGION = 'eu-west', OWNER_REGIONS = ('eu-west'))",
+        );
+        rt.exec(
+            "CREATE TABLE geo_shards (id INT PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 8 \
+             WITH (LOCALITY = 'GLOBAL', REGIONS = ('us-east', 'eu-west'))",
+        );
+        for invalid in [
+            "CREATE TABLE bad_survive (id INT PRIMARY KEY) WITH (SURVIVE = 'datacenter')",
+            "CREATE TABLE bad_dup (id INT PRIMARY KEY, r TEXT) \
+             PARTITION BY LIST (r) (PARTITION a VALUES ('us'), PARTITION b VALUES ('us'))",
+            "CREATE TABLE bad_self (id INT PRIMARY KEY) WITH (COLOCATE_WITH = 'bad_self')",
+            "CREATE TABLE bad_widen (id INT PRIMARY KEY, r TEXT) \
+             WITH (REGIONS = ('us-east')) \
+             PARTITION BY LIST (r) (PARTITION eu VALUES ('eu-west') WITH (PRIMARY_REGION = 'eu-west'))",
+            "ALTER TABLE geo_orders SET PLACEMENT (SURVIVE = 'unknown')",
+            "ALTER TABLE geo_orders SET PLACEMENT (COLOCATE_WITH = 'geo_orders')",
+            "ALTER TABLE geo_orders PARTITION eu SET PLACEMENT (COLOCATE_WITH = 'geo_shards')",
+        ] {
+            assert!(rt.is_err(invalid), "expected error for {invalid}");
+        }
     }
 }

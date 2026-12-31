@@ -1464,6 +1464,7 @@ pub struct CreateTableQuery {
     pub ai_policy: Option<reddb_types::catalog::AiPolicy>,
     pub durability: Option<String>,
     pub schema_mode: Option<reddb_types::catalog::SchemaMode>,
+    pub placement: Option<PlacementOptionsSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -1519,10 +1520,49 @@ pub struct CreateVectorQuery {
     pub partition_by: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlacementOptionsSpec {
+    pub primary_region: Option<String>,
+    pub regions: Option<Vec<String>>,
+    pub owner_regions: Option<Vec<String>>,
+    pub replica_regions: Option<Vec<String>>,
+    pub survive: Option<String>,
+    pub min_replicas: Option<usize>,
+    pub min_regions: Option<usize>,
+    pub colocate_with: Option<String>,
+    pub locality: Option<String>,
+    pub spread_key: Option<String>,
+}
+
+impl PlacementOptionsSpec {
+    pub fn is_empty(&self) -> bool {
+        self.primary_region.is_none()
+            && self.regions.is_none()
+            && self.owner_regions.is_none()
+            && self.replica_regions.is_none()
+            && self.survive.is_none()
+            && self.min_replicas.is_none()
+            && self.min_regions.is_none()
+            && self.colocate_with.is_none()
+            && self.locality.is_none()
+            && self.spread_key.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPartitionDef {
+    pub name: String,
+    pub values: Vec<String>,
+    pub is_default: bool,
+    pub placement: Option<PlacementOptionsSpec>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionSpec {
     pub kind: PartitionKind,
     pub column: String,
+    pub list_partitions: Vec<ListPartitionDef>,
+    pub hash_partitions: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1715,6 +1755,10 @@ pub enum AlterOperation {
     UnsetRetention,
     AddAnalytics(Vec<reddb_types::catalog::AnalyticsViewDescriptor>),
     DropAnalytics(reddb_types::catalog::AnalyticsOutput),
+    SetPlacement {
+        partition: Option<String>,
+        options: PlacementOptionsSpec,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

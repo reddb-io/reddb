@@ -39,6 +39,7 @@ pub mod sql;
 pub mod sql_lowering;
 pub mod stored_function;
 
+pub use ast::{ListPartitionDef, PlacementOptionsSpec};
 pub use conformance::{render_cell, CellType};
 pub use lexer::{Lexer, LexerError, Position, Spanned, SpannedRef, Token, TokenRef};
 pub use limits::ParserLimits;

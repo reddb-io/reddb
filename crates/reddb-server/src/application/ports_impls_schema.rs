@@ -42,6 +42,8 @@ fn to_partition_spec(spec: CreateTablePartitionSpec) -> PartitionSpec {
     PartitionSpec {
         kind: to_partition_kind(spec.kind),
         column: spec.column,
+        list_partitions: Vec::new(),
+        hash_partitions: None,
     }
 }
 
