@@ -296,3 +296,47 @@ impl Lifecycle {
 fn now_ms() -> u64 {
     crate::utils::now_unix_millis()
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::api::RedDBOptions;
+    use crate::runtime::RedDBRuntime;
+
+    #[test]
+    fn cold_start_omits_recovery_for_memory_only() {
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::memory_only().with_background_work(false))
+                .expect("open memory-only runtime");
+        let phases = runtime.lifecycle().cold_start_phases();
+        let durations = phases.durations_ms();
+        assert!(durations.iter().any(|(name, _)| *name == "total"));
+        assert!(!durations
+            .iter()
+            .any(|(name, _)| matches!(*name, "restore" | "wal_replay")));
+    }
+
+    #[test]
+    fn cold_start_includes_nonoverlapping_restore_and_replay_on_reopen() {
+        for paged in [false, true] {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let options = RedDBOptions::persistent(directory.path().join("phases.rdb"))
+                .with_bounded_disk_residency(paged)
+                .with_background_work(false);
+            {
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("create database");
+                runtime.checkpoint().expect("save database");
+            }
+            for read_only in [true, false] {
+                let runtime = RedDBRuntime::with_options(options.clone().with_read_only(read_only))
+                    .expect("reopen database");
+                let phases = runtime.lifecycle().cold_start_phases();
+                assert!(phases.started_at_ms > 0);
+                assert!(phases.started_at_ms <= phases.restore_started_at_ms);
+                assert!(phases.restore_started_at_ms <= phases.restore_ready_at_ms);
+                assert!(phases.restore_ready_at_ms <= phases.wal_replay_started_at_ms);
+                assert!(phases.wal_replay_started_at_ms <= phases.wal_replay_ready_at_ms);
+                assert!(phases.wal_replay_ready_at_ms <= phases.ready_at_ms);
+            }
+        }
+    }
+}

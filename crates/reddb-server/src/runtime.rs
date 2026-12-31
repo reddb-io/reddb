@@ -1405,6 +1405,7 @@ struct RuntimeInner {
     started_at_unix_ms: u128,
     probabilistic: probabilistic_store::ProbabilisticStore,
     index_store: index_store::IndexStore,
+    batch_insert_config: batch_insert::BatchInsertConfig,
     cdc: crate::replication::cdc::CdcBuffer,
     pub(crate) checkpoint_projection_stats: CheckpointProjectionStats,
     pub(crate) scrub_state: parking_lot::Mutex<ScrubRuntimeState>,
@@ -1460,6 +1461,7 @@ struct RuntimeInner {
         parking_lot::RwLock<Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>>>,
     views: lock_order::SharedViews,
     materialized_views: parking_lot::RwLock<crate::storage::cache::result::MaterializedViewCache>,
+    view_scheduler: Arc<parking_lot::Mutex<impl_materialized_view::ViewScheduler>>,
     altered_views: parking_lot::Mutex<HashSet<String>>,
     pub(crate) retention_sweeper:
         parking_lot::RwLock<crate::runtime::retention_sweeper::RetentionSweeperState>,
@@ -1540,13 +1542,16 @@ struct RuntimeInner {
     lease_lifecycle: std::sync::OnceLock<Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>>,
     serverless_wal_archive:
         std::sync::OnceLock<Arc<crate::runtime::serverless_wal_archive::ServerlessWalArchive>>,
-    replica_apply_metrics: Arc<crate::replication::logical::ReplicaApplyMetrics>,
+    replica_apply_metrics:
+        std::sync::LazyLock<Arc<crate::replication::logical::ReplicaApplyMetrics>>,
     replica_relay_materialization: parking_lot::ReentrantMutex<()>,
     routing_primary_endpoints: parking_lot::RwLock<reddb_wire::routing::RoutingEndpoints>,
     #[cfg(not(target_family = "wasm"))]
     volume_observations: parking_lot::Mutex<impl_volume_topology::Observations>,
-    replica_link_metrics: Arc<crate::replication::reconnect::ReplicaLinkMetrics>,
-    replica_watermark_signal: Arc<crate::replication::lsn_wait::LsnWaitRegistry>,
+    replica_link_metrics:
+        std::sync::LazyLock<Arc<crate::replication::reconnect::ReplicaLinkMetrics>>,
+    replica_watermark_signal:
+        std::sync::LazyLock<Arc<crate::replication::lsn_wait::LsnWaitRegistry>>,
     replication_state: impl_failover::RuntimeReplicationState,
     quota_bucket: crate::runtime::quota_bucket::QuotaBucket,
     schema_vocabulary: parking_lot::RwLock<crate::runtime::schema_vocabulary::SchemaVocabulary>,
@@ -1565,8 +1570,10 @@ struct RuntimeInner {
     occupancy_sampler: std::sync::Arc<occupancy_sampler::OccupancySampler>,
     node_load_telemetry: std::sync::Arc<node_load_telemetry::NodeLoadTelemetry>,
     queue_presence: std::sync::Arc<crate::storage::queue::presence::ConsumerPresenceRegistry>,
+    topology_init: parking_lot::Mutex<()>,
+    ai_transport: parking_lot::Mutex<Option<Box<ai::transport::AiTransport>>>,
     vector_introspection:
-        std::sync::Arc<crate::storage::vector::introspection::VectorIntrospectionRegistry>,
+        std::sync::LazyLock<crate::storage::vector::introspection::VectorIntrospectionRegistry>,
     queue_wait_registry: std::sync::Arc<queue_wait_registry::QueueWaitRegistry>,
     stream_coordinator: std::sync::Arc<stream_coordinator::StreamCoordinator>,
     queue_hot_index: std::sync::Arc<queue_hot_index::QueueHotIndex>,
@@ -1667,10 +1674,29 @@ impl RedDBRuntime {
         queued_max: usize,
         queue_timeout_ms: u64,
     ) -> crate::transport::execution_admission::ExecutionAdmission {
-        let admission =
-            crate::transport::execution_admission::ExecutionAdmission::new(active_max, queued_max);
-        {
+        let admission = {
             let mut slot = self.inner.execution_admission.write();
+            let resize = slot.active_max() != active_max || slot.queued_max() != queued_max;
+            if resize && !slot.is_exclusive() {
+                tracing::warn!(
+                    target: "reddb::admission",
+                    active_max = slot.active_max(),
+                    queued_max = slot.queued_max(),
+                    requested_active = active_max,
+                    requested_queued = queued_max,
+                    "keeping the shared execution budget while listeners or permits hold it"
+                );
+                return slot.clone();
+            }
+            self.inner
+                .execution_queue_timeout_ms
+                .store(queue_timeout_ms, AtomicOrdering::Release);
+            if !resize {
+                return slot.clone();
+            }
+            let admission = crate::transport::execution_admission::ExecutionAdmission::new(
+                active_max, queued_max,
+            );
             let prev_policy = slot.analytics_reserve_policy();
             if prev_policy.is_enabled() {
                 let preserved = if prev_policy.validate_for_active_max(active_max).is_ok() {
@@ -1695,13 +1721,11 @@ impl RedDBRuntime {
             });
             admission.attach_dashboard_dedupe(dedupe_coord);
             *slot = admission.clone();
-        }
+            admission
+        };
         if !admission.analytics_reserve_policy().is_enabled() {
             self.apply_execution_admission_reserve_config();
         }
-        self.inner
-            .execution_queue_timeout_ms
-            .store(queue_timeout_ms, AtomicOrdering::Release);
         admission
     }
     pub(crate) fn execution_queue_timeout(&self) -> std::time::Duration {
@@ -2180,6 +2204,22 @@ pub mod serverless_snapshot_publication;
 pub mod serverless_wal_archive;
 #[cfg(test)]
 mod session_policy_index_tests;
+#[cfg(test)]
+fn with_large_stack(test: fn()) {
+    use crate::storage::query::nesting::STATEMENT_STACK_BYTES;
+    let stack = if cfg!(debug_assertions) {
+        8 * STATEMENT_STACK_BYTES
+    } else {
+        STATEMENT_STACK_BYTES
+    };
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(test)
+        .expect("")
+        .join()
+        .expect("");
+}
+
 #[cfg(test)]
 mod view_name_tests;
 pub use owned_query_result::OwnedQueryResult;

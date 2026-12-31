@@ -3,6 +3,7 @@ use super::secondary_index::{PublishedSecondaryIndex, SecondaryIndexIdentity};
 use super::*;
 use crate::storage::compact::catalog_aliases::CanonicalCatalogPlan;
 use crate::storage::engine::{Page, PageType, HEADER_SIZE};
+use crate::utils::now_unix_millis;
 use parking_lot::RwLock;
 use reddb_engine::storage::collection_read::{EncodedRecord, PagedCollection};
 use reddb_engine::storage::manager::{BackingRefusal, BackingReservation, CleanBackingCut};
@@ -1757,7 +1758,14 @@ impl UnifiedStore {
     }
     pub fn open_read_only_with_config(
         path: impl AsRef<Path>,
+        config: UnifiedStoreConfig,
+    ) -> Result<Self, StoreError> {
+        Self::open_read_only_timed(path, config, &mut RecoveryTimings::default())
+    }
+    pub(crate) fn open_read_only_timed(
+        path: impl AsRef<Path>,
         mut config: UnifiedStoreConfig,
+        timings: &mut RecoveryTimings,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
         config.embedded_wal_path = None;
@@ -1785,10 +1793,14 @@ impl UnifiedStore {
         store.pager = Some(Arc::new(pager));
         store.db_path = Some(path.to_path_buf());
         let wal_path = unified_wal_path(path);
+        let restore_start = now_unix_millis();
         StoreCommitCoordinator::restore_checkpoint_page_images_from_path(&store, &wal_path)
             .map_err(StoreError::Io)?;
         let catalog = store.load_from_pages(None)?;
+        let replay_start = now_unix_millis();
+        timings.restore_ms = Some(restore_start..replay_start);
         StoreCommitCoordinator::replay_read_only(&store, &wal_path).map_err(StoreError::Io)?;
+        timings.wal_replay_ms = Some(replay_start..now_unix_millis());
         store.activate_result_cache_epoch()?;
         store.require_normalized_red_config_keys()?;
         store.report_retired_collections(path);
@@ -1822,8 +1834,16 @@ impl UnifiedStore {
     }
     pub(crate) fn open_with_config_for_recovery(
         path: impl AsRef<Path>,
+        config: UnifiedStoreConfig,
+        catalog_plan: Option<&CanonicalCatalogPlan>,
+    ) -> Result<Self, StoreError> {
+        Self::open_paged_timed(path, config, catalog_plan, &mut RecoveryTimings::default())
+    }
+    pub(crate) fn open_paged_timed(
+        path: impl AsRef<Path>,
         mut config: UnifiedStoreConfig,
         catalog_plan: Option<&CanonicalCatalogPlan>,
+        timings: &mut RecoveryTimings,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
         let mut pager_config = PagerConfig {
@@ -1893,6 +1913,7 @@ impl UnifiedStore {
             Some(path.to_path_buf()),
             commit,
         );
+        let restore_start = now_unix_millis();
         let started = Instant::now();
         if let Some(commit) = &store.commit {
             commit
@@ -1903,9 +1924,13 @@ impl UnifiedStore {
         let started = Instant::now();
         let catalog_load = store.load_from_pages(catalog_plan)?;
         trace_startup_phase(path, "paged_catalog_and_roots", started);
-        let started = Instant::now();
+        let replay_start = now_unix_millis();
+        timings.restore_ms = Some(restore_start..replay_start);
         if let Some(commit) = &store.commit {
+            let started = Instant::now();
             commit.replay_into(&store).map_err(StoreError::Io)?;
+            timings.wal_replay_ms = Some(replay_start..now_unix_millis());
+            trace_startup_phase(path, "paged_wal_replay", started);
         }
         store.settle_held_pages()?;
         store.activate_result_cache_epoch()?;
@@ -1916,7 +1941,6 @@ impl UnifiedStore {
                 "normalized legacy red.config keys before boot config consumers"
             );
         }
-        trace_startup_phase(path, "paged_wal_replay", started);
         store.report_retired_collections(path);
         if catalog_load.migrated {
             store.mark_paged_registry_dirty();

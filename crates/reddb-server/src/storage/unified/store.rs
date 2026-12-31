@@ -23,6 +23,12 @@ use reddb_engine::storage::metadata_codec::serialize_paged_entity_record_with_co
 pub(crate) use reddb_engine::storage::metadata_codec::DenseCheckpointRows;
 use reddb_types::types::Value;
 
+#[derive(Default)]
+pub(crate) struct RecoveryTimings {
+    pub(crate) restore_ms: Option<std::ops::Range<u64>>,
+    pub(crate) wal_replay_ms: Option<std::ops::Range<u64>>,
+}
+
 pub(crate) fn trace_startup_phase(path: &Path, phase: &'static str, started: std::time::Instant) {
     tracing::debug!(
         target: "reddb::storage::startup",

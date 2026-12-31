@@ -113,7 +113,7 @@ mod handlers_capabilities;
 mod handlers_collection_policy;
 mod handlers_ec;
 mod handlers_edge_sync;
-pub(crate) mod handlers_entity;
+mod handlers_entity;
 mod handlers_failover;
 mod handlers_geo;
 mod handlers_graph;
@@ -238,6 +238,7 @@ pub struct RedDBServer {
     rest_publications: Arc<rest::Publications>,
     rest_meter: Arc<std::sync::Mutex<Option<RedDBRuntime>>>,
     execution_admission: ExecutionAdmission,
+    buffered_workers: usize,
     buffered_pool: Arc<axum_edge::BufferedPool>,
     kept_metrics: Arc<handlers_admin_metrics::KeptMetrics>,
     health_limiter: HttpConnectionLimiter,
@@ -353,19 +354,14 @@ impl RedDBServer {
     }
     pub fn with_options(runtime: RedDBRuntime, options: ServerOptions) -> Self {
         let http_limits = HttpLimitsResolved::from_tuning_plan(&runtime.auto_tuning_plan());
-        let execution_admission = runtime.configure_execution_admission(
-            http_limits.execution_workers,
-            http_limits
-                .max_handlers
-                .saturating_sub(http_limits.execution_workers),
-            http_limits.handler_timeout_ms,
-        );
+        let execution_admission = runtime.execution_admission();
         Self {
             runtime,
             options,
             auth_store: None,
             replication: None,
             http_limiter: HttpConnectionLimiter::new(http_limits.max_handlers),
+            buffered_workers: execution_admission.active_max(),
             execution_admission,
             buffered_pool: Arc::default(),
             kept_metrics: Arc::default(),
@@ -412,23 +408,17 @@ impl RedDBServer {
     #[doc(hidden)]
     pub fn with_http_limiter_cap(mut self, cap: usize) -> Self {
         self.http_limiter = HttpConnectionLimiter::new(cap);
-        let execution_workers = self.execution_admission.active_max().min(cap);
-        self.buffered_pool = Arc::default();
-        self.execution_admission = self.runtime.configure_execution_admission(
-            execution_workers,
-            cap.saturating_sub(execution_workers),
-            self.handler_timeout.as_millis().min(u64::MAX as u128) as u64,
-        );
-        self
+        let workers = self.buffered_workers.min(cap);
+        self.with_http_execution_workers(workers)
     }
-    pub fn with_http_limits(mut self, limits: HttpLimitsResolved) -> Self {
+    pub fn with_http_limits(self, limits: HttpLimitsResolved) -> Self {
+        self.with_listener_limits(limits)
+            .configure_execution_budget()
+    }
+    pub(crate) fn with_listener_limits(mut self, limits: HttpLimitsResolved) -> Self {
         self.http_limiter = HttpConnectionLimiter::new(limits.max_handlers);
+        self.buffered_workers = limits.execution_workers;
         self.buffered_pool = Arc::default();
-        self.execution_admission = self.runtime.configure_execution_admission(
-            limits.execution_workers,
-            limits.max_handlers.saturating_sub(limits.execution_workers),
-            limits.handler_timeout_ms,
-        );
         self.handler_timeout = Duration::from_millis(limits.handler_timeout_ms);
         self.retry_after_secs = limits.retry_after_secs;
         self.principal_limiter = PrincipalConnectionLimiter::new(limits.max_inflight_per_principal);
@@ -464,16 +454,23 @@ impl RedDBServer {
     }
     #[doc(hidden)]
     pub fn http_execution_workers(&self) -> usize {
-        self.execution_admission.active_max()
+        self.buffered_workers
     }
     #[doc(hidden)]
     pub fn with_http_execution_workers(mut self, workers: usize) -> Self {
         assert!(workers > 0, "HTTP execution workers must be positive");
         let workers = workers.min(self.http_limiter.cap());
+        self.buffered_workers = workers;
         self.buffered_pool = Arc::default();
+        self.configure_execution_budget()
+    }
+    fn configure_execution_budget(mut self) -> Self {
+        drop(self.execution_admission);
         self.execution_admission = self.runtime.configure_execution_admission(
-            workers,
-            self.http_limiter.cap().saturating_sub(workers),
+            self.buffered_workers,
+            self.http_limiter
+                .cap()
+                .saturating_sub(self.buffered_workers),
             self.handler_timeout.as_millis().min(u64::MAX as u128) as u64,
         );
         self
@@ -1022,6 +1019,121 @@ impl RedDBServer {
             \r\n";
         let _ = stream.write_all(RESPONSE);
         let _ = stream.flush();
+    }
+}
+
+#[cfg(test)]
+mod shared_execution_budget_tests {
+    use super::*;
+
+    #[test]
+    fn default_http_limits_keep_the_runtime_budget_in_use() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        let gate = runtime.execution_admission();
+        let permit = gate.try_acquire_classified(true).unwrap();
+        let mut limits = HttpLimitsResolved::from_tuning_plan(&runtime.auto_tuning_plan());
+        limits.handler_timeout_ms = 500;
+        let http = RedDBServer::new(runtime.clone()).with_http_limits(limits);
+        assert_eq!(
+            runtime.execution_queue_timeout(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(http.http_execution_active(), 1);
+        assert_eq!(runtime.execution_admission().active(), 1);
+        drop(permit);
+        assert_eq!(http.http_execution_active(), 0);
+    }
+
+    #[test]
+    fn additional_listeners_share_the_configured_execution_limit() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        let mut limits = HttpLimitsResolved::from_tuning_plan(&runtime.auto_tuning_plan());
+        limits.execution_workers = 1;
+        limits.max_handlers = 3;
+        limits.handler_timeout_ms = 500;
+        let http = RedDBServer::new(runtime.clone()).with_http_limits(limits);
+        let permit = http
+            .execution_admission()
+            .try_acquire_classified(true)
+            .unwrap();
+        limits.execution_workers = 4;
+        limits.max_handlers = 10;
+        limits.handler_timeout_ms = 750;
+        let https = RedDBServer::new(runtime.clone()).with_http_limits(limits);
+        assert_eq!(https.http_execution_workers(), 4);
+        assert_eq!(https.execution_admission().active_max(), 1);
+        assert!(https
+            .execution_admission()
+            .try_acquire_classified(true)
+            .is_none());
+        for surface in [ServerSurface::AdminOnly, ServerSurface::MetricsOnly] {
+            let listener = RedDBServer::with_options(
+                runtime.clone(),
+                ServerOptions {
+                    surface,
+                    ..ServerOptions::default()
+                },
+            );
+            assert_eq!(listener.http_execution_workers(), 1);
+            assert_eq!(listener.http_execution_active(), 1);
+        }
+        let gate = runtime.execution_admission();
+        assert_eq!(gate.queued_max(), 2);
+        assert_eq!(
+            runtime.execution_queue_timeout(),
+            Duration::from_millis(500)
+        );
+        assert!(gate.try_acquire_classified(true).is_none());
+        drop(permit);
+        assert!(gate.try_acquire_classified(true).is_some());
+    }
+
+    #[test]
+    fn transaction_and_pre_auth_permits_prevent_execution_budget_resize() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        let http = RedDBServer::new(runtime.clone()).with_http_execution_workers(1);
+        let transaction = runtime
+            .execution_admission()
+            .transaction_gate()
+            .try_acquire()
+            .unwrap();
+        let http = http.with_http_execution_workers(2);
+        assert_eq!(runtime.execution_admission().active_max(), 1);
+        drop(transaction);
+
+        let login = runtime
+            .execution_admission()
+            .pre_auth()
+            .try_acquire()
+            .unwrap();
+        let http = http.with_http_execution_workers(2);
+        assert_eq!(runtime.execution_admission().active_max(), 1);
+        drop(login);
+        let http = http.with_http_execution_workers(2);
+        assert_eq!(http.execution_admission().active_max(), 2);
+    }
+
+    #[test]
+    fn a_single_builder_can_resize_until_the_budget_is_shared() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        let http = RedDBServer::new(runtime.clone())
+            .with_http_execution_workers(3)
+            .with_http_execution_workers(1);
+        assert_eq!(runtime.execution_admission().active_max(), 1);
+        let peer = http.clone().with_http_execution_workers(2);
+        assert_eq!(peer.execution_admission().active_max(), 1);
+        drop(peer);
+        let permit = http
+            .execution_admission()
+            .try_acquire_classified(true)
+            .unwrap();
+        let http = http.with_http_execution_workers(2);
+        assert_eq!(http.execution_admission().active(), 1);
+        assert_eq!(runtime.execution_admission().active_max(), 1);
+        drop(permit);
+        let http = http.with_http_execution_workers(2);
+        assert_eq!(http.execution_admission().active_max(), 2);
+        assert_eq!(runtime.execution_admission().active_max(), 2);
     }
 }
 

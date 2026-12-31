@@ -267,6 +267,14 @@ pub fn command_help_text(name: &str) -> Option<String> {
     Some(out)
 }
 
+fn startup_policy_flag() -> FlagSchema {
+    flag(
+        "startup-policy",
+        "Initialization of optional resources (env REDDB_STARTUP_POLICY, default adaptive)",
+    )
+    .with_choices(&["adaptive", "eager", "lazy"])
+}
+
 fn server_flags() -> Vec<FlagSchema> {
     let mut flags = vec![
         flag("path", "Persistent database file path (omit for in-memory)").with_short('d')
@@ -287,6 +295,7 @@ fn server_flags() -> Vec<FlagSchema> {
         flag("wire-tls-cert", "Path to TLS certificate PEM for wire TLS"),
         flag("wire-tls-key", "Path to TLS private key PEM for wire TLS"),
         flag("pg-bind", "PostgreSQL wire protocol bind address (enables psql / JDBC / DBeaver clients)"),
+        startup_policy_flag(),
         flag("topology", "Deployment topology (env REDDB_TOPOLOGY)")
             .with_choices(&["standalone", "primary-replica", "cluster", "serverless"]),
         flag("node-role", "Operational node role (env REDDB_NODE_ROLE)")
@@ -365,6 +374,7 @@ fn server_flags() -> Vec<FlagSchema> {
 fn replica_flags() -> Vec<FlagSchema> {
     let mut flags =
         vec![
+        startup_policy_flag(),
         flag(
             "primary-addr",
             "Primary gRPC address (e.g. http://primary:55055)",

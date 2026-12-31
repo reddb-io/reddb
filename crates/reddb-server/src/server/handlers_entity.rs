@@ -1,17 +1,17 @@
 use super::*;
+use crate::application::batch_insert::{self, create_rows_batch, BatchOutcome};
 use crate::application::entity_payload::{self, json_string_array_field, parse_kv_value};
 use crate::application::patch_payload::{check_patch_of_a_key, lifetime_of_a_key, new_document};
 use crate::application::{
-    CreateRowInput, CreateRowsBatchInput, CreateTreeInput, DeleteTreeNodeInput, DropTreeInput,
-    EntityUseCases, InsertTreeNodeInput, MoveTreeNodeInput, OperationContext, RebalanceTreeInput,
-    RuntimeEntityPortCtx, TreeNodeInput, TreePositionInput, ValidateTreeInput,
+    CreateRowInput, CreateTreeInput, DeleteTreeNodeInput, DropTreeInput, InsertTreeNodeInput,
+    MoveTreeNodeInput, OperationContext, RebalanceTreeInput, RuntimeEntityPortCtx, TreeNodeInput,
+    TreePositionInput, ValidateTreeInput,
 };
 use crate::presentation::{entity_json, query_result_json};
 use crate::runtime::ai::batch_client::AiBatchClient;
-use crate::runtime::batch_insert::BatchTransaction;
 use crate::runtime::impl_kv::KvAtomicOps;
 use crate::runtime::write_gate::WriteKind;
-use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
+use crate::runtime::RuntimeQueryResult;
 use crate::server::header_escape_guard::HeaderEscapeGuard;
 use crate::server::transport::{map_runtime_error, run_use_case};
 
@@ -84,18 +84,6 @@ fn create_entity_simple<I>(
 
 fn json_string_array(items: Vec<String>) -> JsonValue {
     JsonValue::Array(items.into_iter().map(JsonValue::String).collect())
-}
-
-fn create_rows_batch(
-    runtime: &RedDBRuntime,
-    collection: &str,
-    rows: Vec<CreateRowInput>,
-) -> RedDBResult<Vec<CreateEntityOutput>> {
-    EntityUseCases::new(runtime).create_rows_batch(CreateRowsBatchInput {
-        collection: collection.to_string(),
-        rows,
-        suppress_events: false,
-    })
 }
 
 impl RedDBServer {
@@ -396,11 +384,11 @@ impl RedDBServer {
             Err(r) => return r,
         };
         let Some(items) = payload.as_array() else {
-            return batch_outcome_to_http(BatchOutcome::from_error(
-                &BatchInsertError::BodyNotJsonArray,
+            return batch_outcome_to_http(BatchOutcome::Rejected(
+                BatchInsertError::BodyNotJsonArray,
             ));
         };
-        batch_outcome_to_http(process_batch_insert(
+        batch_outcome_to_http(batch_insert::execute(
             &self.runtime,
             collection,
             items,
@@ -849,187 +837,19 @@ impl RedDBServer {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct BatchOutcome {
-    pub status: u16,
-    pub body: Vec<u8>,
-}
-
-impl BatchOutcome {
-    fn ok(count: usize) -> Self {
-        Self {
-            status: 200,
-            body: crate::json!({ "ok": true, "count": count as f64 })
-                .to_string_compact()
-                .into_bytes(),
-        }
-    }
-    pub(crate) fn from_error(err: &crate::runtime::batch_insert::BatchInsertError) -> Self {
-        let mut object = crate::json_map!({ "ok": false, "code": err.code().to_string() });
-        let message = err.message();
-        let tainted = crate::json_field::SerializedJsonField::tainted(&message);
-        object.insert("error".to_string(), tainted.clone());
-        object.insert("message".to_string(), tainted);
-        if let Some(index) = err.row_index() {
-            object.insert("row_index".to_string(), JsonValue::Number(index as f64));
-        }
-        Self {
-            status: err.http_status(),
-            body: JsonValue::Object(object).to_string_compact().into_bytes(),
-        }
-    }
-    fn from_runtime_error(err: &RedDBError) -> Self {
-        let message = err.to_string();
-        Self {
-            status: 400,
-            body: crate::json!({
-                "ok": false,
-                "error": crate::json_field::SerializedJsonField::tainted(&message),
-            })
-            .to_string_compact()
-            .into_bytes(),
-        }
-    }
-}
-
 fn batch_outcome_to_http(outcome: BatchOutcome) -> HttpResponse {
+    let status = match &outcome {
+        BatchOutcome::Inserted { .. } => 200,
+        BatchOutcome::Replayed(receipt) => receipt.status,
+        BatchOutcome::Rejected(error) => error.http_status(),
+        BatchOutcome::Failed(_) => 400,
+    };
     HttpResponse {
-        status: outcome.status,
-        body: outcome.body.into(),
+        status,
+        body: outcome.into_json().into(),
         content_type: "application/json",
         extra_headers: Vec::new(),
     }
-}
-
-pub(crate) fn process_batch_insert(
-    runtime: &RedDBRuntime,
-    collection: &str,
-    items: &[JsonValue],
-    idempotency_key: Option<&str>,
-) -> BatchOutcome {
-    use crate::runtime::batch_insert::{
-        lock_durable_commit, lookup_durable_receipt, unix_time_ms, BatchInsertConfig,
-        BatchInsertError,
-    };
-    let config = BatchInsertConfig::from_env();
-    let now_ms = unix_time_ms();
-    let cache_key = idempotency_key.filter(|k| !k.is_empty());
-    let conn_id = crate::runtime::execution_context::current_connection_id();
-    if cache_key.is_some() && runtime.connection_in_transaction(conn_id) {
-        return BatchOutcome::from_runtime_error(&RedDBError::invalid_op(
-            "batch Idempotency-Key is autocommit-only",
-        ));
-    }
-    let lookup = |key: &str, now: u64| match lookup_durable_receipt(runtime, collection, key, now) {
-        Ok(Some(r)) => Some(BatchOutcome {
-            status: r.status,
-            body: r.body,
-        }),
-        Ok(None) => None,
-        Err(err) => Some(BatchOutcome::from_runtime_error(&err)),
-    };
-    if let Some(hit) = cache_key.and_then(|key| lookup(key, now_ms)) {
-        return hit;
-    }
-    if items.len() > config.max_rows {
-        return BatchOutcome::from_error(&BatchInsertError::BatchTooLarge {
-            limit: config.max_rows,
-            got: items.len(),
-        });
-    }
-    let mut row_inputs = Vec::with_capacity(items.len());
-    let store = runtime.db().store();
-    for (index, item) in items.iter().enumerate() {
-        let input = match entity_payload::parse_create_row_input(collection.to_string(), item) {
-            Ok(input) => input,
-            Err(err) => {
-                return BatchOutcome::from_error(&BatchInsertError::RowParseFailure {
-                    index,
-                    reason: err.to_string(),
-                });
-            }
-        };
-        if let Some(reason) = schema_validate_row(store.as_ref(), &input) {
-            return BatchOutcome::from_error(&BatchInsertError::RowSchemaRejected {
-                index,
-                reason,
-            });
-        }
-        row_inputs.push(input);
-    }
-    let count = row_inputs.len();
-    if let Some(key) = cache_key {
-        let _commit = lock_durable_commit(collection, key);
-        if let Some(hit) = lookup(key, unix_time_ms()) {
-            return hit;
-        }
-        let outcome = BatchOutcome::ok(count);
-        let window_ms = u64::try_from(config.idempotency_window.as_millis()).unwrap_or(u64::MAX);
-        let expires_at_ms = unix_time_ms().saturating_add(window_ms);
-        return match commit_batch_with_durable_receipt(
-            runtime,
-            collection,
-            row_inputs,
-            key,
-            &outcome,
-            expires_at_ms,
-        ) {
-            Ok(()) => outcome,
-            Err(error) => match lookup_durable_receipt(runtime, collection, key, unix_time_ms()) {
-                Ok(Some(r)) => BatchOutcome {
-                    status: r.status,
-                    body: r.body,
-                },
-                _ => BatchOutcome::from_runtime_error(&error),
-            },
-        };
-    }
-    match create_rows_batch(runtime, collection, row_inputs) {
-        Ok(_) => BatchOutcome::ok(count),
-        Err(err) => BatchOutcome::from_runtime_error(&err),
-    }
-}
-
-fn commit_batch_with_durable_receipt(
-    runtime: &RedDBRuntime,
-    collection: &str,
-    rows: Vec<CreateRowInput>,
-    idempotency_key: &str,
-    outcome: &BatchOutcome,
-    expires_at_ms: u64,
-) -> RedDBResult<()> {
-    let transaction = BatchTransaction::begin(runtime)?;
-    runtime.with_deferred_store_wal_if_transaction(|| {
-        create_rows_batch(runtime, collection, rows)?;
-        crate::runtime::batch_insert::insert_durable_receipt(
-            runtime,
-            collection,
-            idempotency_key,
-            outcome.status,
-            &outcome.body,
-            expires_at_ms,
-        )
-    })?;
-    transaction.commit().map(|_| ())
-}
-
-fn schema_validate_row(
-    store: &crate::storage::unified::UnifiedStore,
-    input: &CreateRowInput,
-) -> Option<String> {
-    use crate::runtime::analytics_schema_registry as reg;
-    let text_field = |name: &str| {
-        input.fields.iter().find_map(|(k, v)| match v {
-            Value::Text(t) if k.eq_ignore_ascii_case(name) => Some(t.to_string()),
-            _ => None,
-        })
-    };
-    let event_name = text_field("event_name")?;
-    reg::latest(store, &event_name)?;
-    let payload_json = text_field("payload").unwrap_or_else(|| "{}".to_string());
-    reg::validate(store, &event_name, &payload_json)
-        .err()
-        .map(|err| reg::validation_error_to_reddb(err).to_string())
 }
 
 fn parse_tree_node_input(

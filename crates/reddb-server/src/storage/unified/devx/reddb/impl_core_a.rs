@@ -1,5 +1,7 @@
 use super::*;
 use crate::api::DurabilityMode;
+use crate::storage::unified::store::{trace_startup_phase, RecoveryTimings};
+use crate::utils::now_unix_millis;
 
 #[cfg(test)]
 fn flush_local_only_qualification_phase(started: &std::time::Instant, name: &str) {
@@ -249,21 +251,26 @@ fn promote_ready_replica_rebootstrap(
 fn operational_store_from_embedded_artifact(
     path: &Path,
     config: UnifiedStoreConfig,
+    timings: &mut RecoveryTimings,
 ) -> Result<Option<UnifiedStore>, Box<dyn std::error::Error>> {
     use crate::storage::EmbeddedRdbArtifact;
     if EmbeddedRdbArtifact::try_open(path).is_err() {
         return Ok(None);
     }
     let _writer = reddb_file::EmbeddedRdbWriterLock::acquire(path)?;
+    let restore_start = now_unix_millis();
     let (artifact, snapshot) = EmbeddedRdbArtifact::try_open_with_snapshot(path)?;
     EmbeddedRdbArtifact::check_recovered_wal(&artifact)?;
     let source = match snapshot {
         Some(snapshot) => UnifiedStore::load_from_bytes_with_config(&snapshot, config.clone())?,
         None => UnifiedStore::with_config(config.clone()),
     };
+    let replay_start = now_unix_millis();
+    timings.restore_ms = Some(restore_start..replay_start);
     for payload in EmbeddedRdbArtifact::read_wal_payloads(&artifact)? {
         source.apply_encoded_store_wal_action(&payload)?;
     }
+    timings.wal_replay_ms = Some(replay_start..now_unix_millis());
     source.normalize_red_config_keys()?;
     let parent = path
         .parent()
@@ -460,6 +467,12 @@ impl RedDB {
         Self::open_with_options(&RedDBOptions::persistent(path.as_ref()))
     }
     pub fn open_with_options(options: &RedDBOptions) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with_timings(options, &mut RecoveryTimings::default())
+    }
+    pub(crate) fn open_with_timings(
+        options: &RedDBOptions,
+        timings: &mut RecoveryTimings,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         if options.mode == StorageMode::InMemory {
             crate::bail_if!(
                 options.data_path.is_some()
@@ -521,12 +534,14 @@ impl RedDB {
                     .principal()
                     .map(str::to_string)
                     .unwrap_or_else(|| crate::crypto::uuid::Uuid::new_v4().to_string());
+                let started = std::time::Instant::now();
                 let snapshot = Self::bootstrap_replica_snapshot(
                     primary_addr,
                     &local_path,
                     &replica_id,
                     &request_auth,
                 );
+                trace_startup_phase(&local_path, "replica_snapshot_bootstrap", started);
                 if request_auth.principal().is_some() {
                     let snapshot_lsn = snapshot
                         .map_err(|_| "authenticated replica snapshot bootstrap failed")?
@@ -558,6 +573,7 @@ impl RedDB {
                     std::fs::create_dir_all(parent)?;
                 }
                 let snapshot = reddb_file::ServerlessWriterLeaseTempFile::new("snapshot-hydration");
+                let started = std::time::Instant::now();
                 match backend.download(snapshot_key, snapshot.path()) {
                     Ok(true) => {
                         if bootstrap_writer_lock.is_some() {
@@ -584,6 +600,7 @@ impl RedDB {
                         .into());
                     }
                 }
+                trace_startup_phase(&local_path, "remote_snapshot_hydration", started);
             } else if !local_path.exists() {
                 if let Some(parent) = local_path.parent() {
                     if !parent.exists() {
@@ -612,8 +629,12 @@ impl RedDB {
                     .with_head_key(options.default_backup_head_key())
                     .with_last_copy(options.remote_key.clone())
                     .allow_incomplete(allow_incomplete);
-                    let restored = match recovery.plan_restore(target_time_ms) {
+                    let started = std::time::Instant::now();
+                    let plan = recovery.plan_restore(target_time_ms);
+                    trace_startup_phase(&local_path, "remote_pitr_plan", started);
+                    let restored = match plan {
                         Ok(plan) => {
+                            let started = std::time::Instant::now();
                             let report =
                                 recovery
                                     .execute_restore(&plan, &local_path)
@@ -621,6 +642,7 @@ impl RedDB {
                                         let _ = std::fs::remove_file(&local_path);
                                         format!("restore from the remote store failed: {err}")
                                     })?;
+                            trace_startup_phase(&local_path, "remote_pitr_restore", started);
                             Ok(report)
                         }
                         Err(err) => Err(err),
@@ -655,10 +677,13 @@ impl RedDB {
                     }
                 }
                 if !restored_via_pitr {
+                    let started = std::time::Instant::now();
                     let remote_key =
                         Self::resolve_remote_bootstrap_key(options, !auto_restore_requested)
                             .map_err(|e| format!("remote bootstrap key resolution failed: {e}"))?;
+                    trace_startup_phase(&local_path, "remote_snapshot_lookup", started);
                     if let Some(key) = remote_key {
+                        let started = std::time::Instant::now();
                         match backend.download(&key, &local_path) {
                             Ok(true) => {}
                             Ok(false)
@@ -677,6 +702,7 @@ impl RedDB {
                                 return Err(format!("remote backend download failed: {e}").into());
                             }
                         }
+                        trace_startup_phase(&local_path, "remote_snapshot_download", started);
                     }
                 }
             }
@@ -732,14 +758,14 @@ impl RedDB {
                     || crate::storage::EmbeddedRdbArtifact::try_open(&path_buf).is_ok()), "bounded disk residency requires a native paged database; restore legacy snapshots into an independent paged copy first".into());
             let existed_before = path_buf.exists();
             let store = if options.read_only {
-                UnifiedStore::open_read_only_with_config(&path_buf, store_config.clone())?
+                UnifiedStore::open_read_only_timed(&path_buf, store_config.clone(), timings)?
             } else {
                 if options.create_if_missing && !existed_before {
                     if let Some(parent) = path_buf.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
                 }
-                UnifiedStore::open_with_config(&path_buf, store_config.clone())?
+                UnifiedStore::open_paged_timed(&path_buf, store_config.clone(), None, timings)?
             };
             if !existed_before && !options.read_only && store.list_collections().is_empty() {
                 store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
@@ -748,6 +774,7 @@ impl RedDB {
             Some((store, Some(path_buf.clone()), true))
         } else if embedded_single_file_selected(options) {
             if path_buf.exists() {
+                let restore_start = now_unix_millis();
                 let validation_started = std::time::Instant::now();
                 match crate::storage::EmbeddedRdbArtifact::try_open_with_snapshot(&path_buf) {
                     Ok((artifact, snapshot)) => {
@@ -802,11 +829,13 @@ impl RedDB {
                                 (store, artifact)
                             }
                         };
-                        crate::storage::unified::store::trace_startup_phase(
+                        trace_startup_phase(
                             &path_buf,
                             "embedded_snapshot_decode",
                             snapshot_decode_started,
                         );
+                        let replay_start = now_unix_millis();
+                        timings.restore_ms = Some(restore_start..replay_start);
                         let wal_replay_started = std::time::Instant::now();
                         for payload in
                             crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&artifact)?
@@ -815,11 +844,8 @@ impl RedDB {
                                 .apply_encoded_store_wal_action(&payload)
                                 .map_err(|err| format!("replay embedded rdb wal action: {err}"))?;
                         }
-                        crate::storage::unified::store::trace_startup_phase(
-                            &path_buf,
-                            "embedded_wal_replay",
-                            wal_replay_started,
-                        );
+                        timings.wal_replay_ms = Some(replay_start..now_unix_millis());
+                        trace_startup_phase(&path_buf, "embedded_wal_replay", wal_replay_started);
                         Some((store, Some(path_buf.clone()), false))
                     }
                     Err(_) if Self::is_binary_dump(&path_buf)? => {
@@ -834,6 +860,7 @@ impl RedDB {
                             embedded_store_config.clone(),
                         )
                         .map_err(|err| format!("load legacy embedded snapshot: {err}"))?;
+                        timings.restore_ms = Some(restore_start..now_unix_millis());
                         if !options.read_only {
                             crate::storage::EmbeddedRdbArtifact::create_with_snapshot(
                                 &path_buf, &snapshot,
@@ -880,24 +907,23 @@ impl RedDB {
             opened
         } else if path_buf.exists() {
             if Self::is_binary_dump(&path_buf)? {
-                (
-                    UnifiedStore::load_from_file(&path_buf)?,
-                    Some(path_buf),
-                    false,
-                )
+                let restore_start = now_unix_millis();
+                let store = UnifiedStore::load_from_file(&path_buf)?;
+                timings.restore_ms = Some(restore_start..now_unix_millis());
+                (store, Some(path_buf), false)
             } else if options.read_only {
                 (
-                    UnifiedStore::open_read_only_with_config(&path_buf, store_config.clone())?,
+                    UnifiedStore::open_read_only_timed(&path_buf, store_config.clone(), timings)?,
                     Some(path_buf),
                     true,
                 )
             } else if let Some(store) =
-                operational_store_from_embedded_artifact(&path_buf, store_config.clone())?
+                operational_store_from_embedded_artifact(&path_buf, store_config.clone(), timings)?
             {
                 (store, Some(path_buf), true)
             } else {
                 (
-                    UnifiedStore::open_with_config(&path_buf, store_config.clone())?,
+                    UnifiedStore::open_paged_timed(&path_buf, store_config.clone(), None, timings)?,
                     Some(path_buf),
                     true,
                 )
@@ -911,7 +937,7 @@ impl RedDB {
                 )
                 .into()
             );
-            let store = UnifiedStore::open_with_config(&path_buf, store_config)?;
+            let store = UnifiedStore::open_paged_timed(&path_buf, store_config, None, timings)?;
             if !options.read_only && store.list_collections().is_empty() {
                 store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
                 store.flush_paged_registry()?;
@@ -1895,6 +1921,40 @@ thread_local! {
 #[cfg(test)]
 mod serverless_readiness_tests {
     use super::*;
+    #[test]
+    fn cold_start_traces_remote_hydration_before_local_restore_and_replay() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let snapshot = directory.path().join("snapshot.rdb");
+        let source = RedDBOptions::persistent(&snapshot).with_bounded_disk_residency(false);
+        RedDB::open_with_options(&source)
+            .expect("open source")
+            .flush()
+            .expect("save snapshot");
+        let mut options = RedDBOptions::persistent(directory.path().join("hydrated.rdb"));
+        options.remote_backend = Some(Arc::new(crate::storage::backend::LocalBackend));
+        options.remote_bootstrap_key = Some(snapshot.to_string_lossy().into_owned());
+        let log_path = directory.path().join("startup.log");
+        let log = File::create(&log_path).expect("create trace");
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("reddb::storage::startup=debug")
+            .with_ansi(false)
+            .with_writer(move || log.try_clone().expect("trace file"))
+            .finish();
+        let mut timings = RecoveryTimings::default();
+        tracing::subscriber::with_default(subscriber, || {
+            RedDB::open_with_timings(&options, &mut timings).expect("hydrate snapshot");
+        });
+        let trace = std::fs::read_to_string(log_path).expect("read trace");
+        let remote = trace.find("remote_snapshot_hydration").expect("hydration");
+        let restore = trace.find("embedded_snapshot_decode").expect("decode");
+        let replay = trace.find("embedded_wal_replay").expect("replay");
+        assert!(remote < restore && restore < replay);
+        assert_eq!(
+            timings.restore_ms.expect("local restore").end,
+            timings.wal_replay_ms.expect("local replay").start
+        );
+    }
+
     #[test]
     fn native_readiness_does_not_wait_for_metadata_publication() {
         let directory = tempfile::tempdir().expect("");

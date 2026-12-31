@@ -197,6 +197,8 @@ pub struct RedDBOptions {
     pub replication: ReplicationConfig,
     pub replica_loop_enabled: bool,
     pub background_work: bool,
+    pub startup_policy: crate::startup::StartupPolicy,
+    pub(crate) prepare_topology: bool,
     pub auth: AuthConfig,
     pub control_events: crate::runtime::control_events::ControlEventConfig,
     pub query_audit: crate::runtime::query_audit::QueryAuditConfig,
@@ -246,6 +248,7 @@ impl fmt::Debug for RedDBOptions {
             .field("replication", &self.replication)
             .field("replica_loop_enabled", &self.replica_loop_enabled)
             .field("background_work", &self.background_work)
+            .field("startup_policy", &self.startup_policy)
             .field("auth", &self.auth)
             .field("control_events", &self.control_events)
             .field("query_audit", &self.query_audit)
@@ -293,6 +296,8 @@ impl Default for RedDBOptions {
             replication: ReplicationConfig::standalone(),
             replica_loop_enabled: true,
             background_work: true,
+            startup_policy: Default::default(),
+            prepare_topology: true,
             auth: AuthConfig::default(),
             control_events: crate::runtime::control_events::ControlEventConfig::default(),
             query_audit: crate::runtime::query_audit::QueryAuditConfig::default(),

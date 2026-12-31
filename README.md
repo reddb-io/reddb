@@ -315,6 +315,45 @@ Running [RedDB in Docker](https://docs.reddb.io/guide/server/#container)? Mount 
 For a [cold backup](./docs/legacy/operations/backup.md), **stop the server and copy the entire data directory**.
 The files beside the `.rdb` file can contain the newest writes.
 
+### Choose when to initialize optional resources
+
+`red server` and `red replica` use `adaptive` by default. A local server waits for
+the first topology request before creating its topology graph. Nodes with peers
+prepare it at startup. A stored vector artifact or cached AI answer prompts RedDB
+to prepare the vector cache or AI HTTP client, respectively. No provider request
+is sent during startup.
+
+Use `--startup-policy eager` to prepare these resources and start the periodic
+view scheduler at boot, or `--startup-policy lazy` to defer optional work.
+Restored periodic views still run on schedule. The startup policy does not change
+recovery, authorization, or the configured replication role. A node that
+requests peer coordination needs at least one remote peer and a gRPC listener
+or the shared port. Invalid peer settings stop startup.
+
+The flag takes precedence over `REDDB_STARTUP_POLICY`, then the `startup.policy`
+setting in the JSON file selected by `REDDB_CONFIG_FILE`. Module overrides take
+precedence over the global policy. Restart to apply changes.
+
+```json
+{
+  "startup": {
+    "policy": "adaptive",
+    "overrides": {
+      "vector": "eager",
+      "graph": "lazy",
+      "ai": "lazy",
+      "analytics": "lazy"
+    }
+  }
+}
+```
+
+Here `analytics` controls the periodic materialized view scheduler. To measure
+startup through the first authenticated query on a disposable database, run
+`python scripts/bench/server-startup.py --binary target/release/red` on Linux
+or Windows (with `psutil`). Add `--reopen` to measure a restart or `--queries 500`
+to sample throughput and p99 for sequential HTTP requests after the idle period.
+
 ## Build with RedDB
 
 - **Embedded** · [TypeScript SDK](./drivers/js/) · [Rust client](./crates/reddb-client/) · [WebAssembly](./packages/browser/)

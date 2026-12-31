@@ -1,3 +1,4 @@
+use crate::application::batch_insert::{self, BatchOutcome};
 use crate::application::query_payload::UnifiedSearchInput;
 use crate::application::{
     admin_payload as ap, graph_payload as gp, query_payload as qp, AdminUseCases as Admin,
@@ -287,41 +288,62 @@ fn debug_tainted_reply<T: std::fmt::Debug>(res: RedDBResult<T>) -> PayloadRes {
     )))
 }
 
-fn grpc_batch_outcome_to_reply(
-    outcome: crate::server::handlers_entity::BatchOutcome,
-) -> Result<Response<BatchInsertReply>, Status> {
-    let body: JsonValue = crate::json::from_slice(&outcome.body)
+fn grpc_batch_outcome_to_reply(outcome: BatchOutcome) -> RpcRes<BatchInsertReply> {
+    let success = |count| Ok(Response::new(BatchInsertReply { ok: true, count }));
+    let receipt = match outcome {
+        BatchOutcome::Inserted { count, .. } => return success(count as u64),
+        BatchOutcome::Rejected(error) => {
+            let status = match error {
+                crate::runtime::batch_insert::BatchInsertError::BatchTooLarge { .. } => {
+                    Status::resource_exhausted(error.message())
+                }
+                _ => Status::failed_precondition(error.message()),
+            };
+            return Err(grpc_batch_error(
+                status,
+                error.code(),
+                error.row_index().map(|i| i as u64),
+            ));
+        }
+        BatchOutcome::Failed(error) => {
+            return Err(grpc_batch_error(
+                Status::failed_precondition(error.to_string()),
+                "BatchError",
+                None,
+            ));
+        }
+        BatchOutcome::Replayed(receipt) => receipt,
+    };
+    let body: JsonValue = crate::json::from_slice(&receipt.body)
         .map_err(|e| Status::internal(format!("batch outcome body not JSON: {e}")))?;
-    if (200..300).contains(&outcome.status) {
-        let count = body.get("count").and_then(JsonValue::as_u64).unwrap_or(0);
-        return Ok(Response::new(BatchInsertReply { ok: true, count }));
+    if receipt.is_success() {
+        return success(body.get("count").and_then(JsonValue::as_u64).unwrap_or(0));
     }
     let code = body
         .get("code")
         .and_then(JsonValue::as_str)
-        .unwrap_or("BatchError")
-        .to_string();
+        .unwrap_or("BatchError");
     let message = body
         .get("message")
         .and_then(JsonValue::as_str)
         .or_else(|| body.get("error").and_then(JsonValue::as_str))
-        .unwrap_or("batch insert failed")
-        .to_string();
-    let mut status = match (outcome.status, code.as_str()) {
+        .unwrap_or("batch insert failed");
+    let status = match (receipt.status, code) {
         (413, _) | (_, "BatchTooLarge") => Status::resource_exhausted(message),
         _ => Status::failed_precondition(message),
     };
+    let row_index = body.get("row_index").and_then(JsonValue::as_u64);
+    Err(grpc_batch_error(status, code, row_index))
+}
+
+fn grpc_batch_error(mut status: Status, code: &str, row_index: Option<u64>) -> Status {
     if let Ok(val) = code.parse() {
         status.metadata_mut().insert("x-batch-error-code", val);
     }
-    if let Some(val) = body
-        .get("row_index")
-        .and_then(JsonValue::as_u64)
-        .and_then(|i| i.to_string().parse().ok())
-    {
+    if let Some(val) = row_index.and_then(|i| i.to_string().parse().ok()) {
         status.metadata_mut().insert("x-row-index", val);
     }
-    Err(status)
+    status
 }
 
 fn read_snapshot_sidecar(path: &std::path::Path) -> Result<Option<Vec<u8>>, Status> {
@@ -2312,14 +2334,7 @@ impl RedDb for GrpcRuntime {
         })?;
         let rt = self.runtime.clone();
         let outcome = self
-            .replicated_write(move || {
-                Ok(crate::server::handlers_entity::process_batch_insert(
-                    &rt,
-                    &coll,
-                    &rows,
-                    key.as_deref(),
-                ))
-            })
+            .replicated_write(move || Ok(batch_insert::execute(&rt, &coll, &rows, key.as_deref())))
             .await?;
         grpc_batch_outcome_to_reply(outcome)
     }

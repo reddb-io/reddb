@@ -1,21 +1,7 @@
 use super::continuous_materialized_view::{persist_descriptor, MaterializedViewDescriptor};
 use super::*;
-use crate::storage::query::nesting::{MAX_NESTED_LEVELS, STATEMENT_STACK_BYTES};
+use crate::storage::query::nesting::MAX_NESTED_LEVELS;
 use reddb_rql::limits::MAX_CHAINED_JOINS;
-
-fn with_large_stack(test: fn()) {
-    let stack = if cfg!(debug_assertions) {
-        8 * STATEMENT_STACK_BYTES
-    } else {
-        STATEMENT_STACK_BYTES
-    };
-    std::thread::Builder::new()
-        .stack_size(stack)
-        .spawn(test)
-        .expect("")
-        .join()
-        .expect("");
-}
 
 fn ok(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
     runtime.exec(sql)

@@ -1685,15 +1685,50 @@ impl ClusterConfig {
         let topology_cluster = std::env::var("REDDB_TOPOLOGY")
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("cluster"));
-        let peers_raw = std::env::var("REDDB_CLUSTER_PEERS")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
-        let sup_peers_raw = std::env::var("REDDB_SUPERVISOR_PEERS")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
+        let peers_raw = crate::utils::secret_from_env("REDDB_CLUSTER_PEERS")?;
         if !topology_cluster && peers_raw.is_none() {
             return Ok(None);
         }
+        let sup_peers_raw = crate::utils::secret_from_env("REDDB_SUPERVISOR_PEERS")?;
+        let peers = Self::parse_peers(peers_raw.as_deref(), sup_peers_raw.as_deref())?;
+        Self::from_env_with_peers(
+            peers,
+            default_node_id,
+            default_grpc_addr,
+            default_http_addr,
+            default_redwire_addr,
+        )
+        .map(Some)
+    }
+    pub(crate) fn parse_peers(
+        peers_raw: Option<&str>,
+        sup_peers_raw: Option<&str>,
+    ) -> Result<Vec<ClusterPeerInfo>, String> {
+        let peers = if let Some(raw) = peers_raw {
+            parse_cluster_peers(raw)?
+        } else if let Some(raw) = sup_peers_raw {
+            crate::replication::supervisor::parse_supervisor_peers(raw)?
+                .into_iter()
+                .map(|p| {
+                    if matches!(p.kind, crate::replication::election::MemberKind::Witness) {
+                        ClusterPeerInfo::witness(p.id, p.addr)
+                    } else {
+                        ClusterPeerInfo::data(p.id, p.addr, "", "")
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(peers)
+    }
+    pub(crate) fn from_env_with_peers(
+        mut peers: Vec<ClusterPeerInfo>,
+        default_node_id: &str,
+        default_grpc_addr: &str,
+        default_http_addr: &str,
+        default_redwire_addr: &str,
+    ) -> Result<Self, String> {
         let node_id = std::env::var("REDDB_NODE_ID")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -1714,22 +1749,6 @@ impl ClusterConfig {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| default_redwire_addr.to_string());
-        let mut peers = if let Some(raw) = peers_raw {
-            parse_cluster_peers(&raw)?
-        } else if let Some(raw) = sup_peers_raw {
-            crate::replication::supervisor::parse_supervisor_peers(&raw)?
-                .into_iter()
-                .map(|p| {
-                    if matches!(p.kind, crate::replication::election::MemberKind::Witness) {
-                        ClusterPeerInfo::witness(p.id, p.addr)
-                    } else {
-                        ClusterPeerInfo::data(p.id, p.addr, "", "")
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         let self_info = ClusterPeerInfo::data(
             node_id.clone(),
             grpc_addr.clone(),
@@ -1819,7 +1838,7 @@ impl ClusterConfig {
                 };
             }
         }
-        Ok(Some(cfg))
+        Ok(cfg)
     }
     pub fn data_peers_sorted(&self) -> Vec<ClusterPeerInfo> {
         let mut out: Vec<_> = self

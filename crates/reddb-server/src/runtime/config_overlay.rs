@@ -31,6 +31,7 @@ pub fn config_file_path() -> String {
 
 fn decided_at_start(key: &str) -> bool {
     key == "durability.mode"
+        || key.starts_with("startup.")
         || key.starts_with("storage.deploy.")
         || crate::auth::enforcement_mode::check_setting(key).is_err()
         || crate::auth::login_config::WITHOUT_EFFECT.contains(&key)
@@ -113,6 +114,9 @@ fn unused_settings(store: &UnifiedStore, path: &str) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut replaced = Vec::new();
     for (key, value) in settings {
+        if key.starts_with("startup.") {
+            continue;
+        }
         if crate::auth::login_config::WITHOUT_EFFECT.contains(&key.as_str()) {
             continue;
         }

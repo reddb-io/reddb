@@ -573,32 +573,54 @@ impl RedDBRuntime {
         name: &str,
         outputs: &[AnalyticsOutput],
     ) -> RedDBResult<()> {
+        self.lock_system_graph_with_analytics(name, outputs)
+            .map(drop)
+    }
+    pub(crate) fn lock_system_graph_with_analytics(
+        &self,
+        name: &str,
+        outputs: &[AnalyticsOutput],
+    ) -> RedDBResult<parking_lot::MutexGuard<'_, ()>> {
+        let guard = self.inner.topology_init.lock();
         let db = self.db();
         let store = db.store();
-        if store.get_collection(name).is_some() {
-            return Ok(());
+        let has_contract = db.collection_contract_arc(name).is_some();
+        if store.get_collection(name).is_none() {
+            if db.options().read_only || has_contract {
+                store.get_or_create_collection(name);
+            } else {
+                store
+                    .create_collection(name)
+                    .map_err(RedDBError::internal)?;
+            }
+        } else if has_contract {
+            return Ok(guard);
         }
-        let analytics_config = outputs
-            .iter()
-            .map(|output| AnalyticsViewDescriptor {
-                output: *output,
-                algorithm: None,
-                resolution: None,
-                max_iterations: None,
-                tolerance: None,
-            })
-            .collect();
-        store
-            .create_collection(name)
-            .map_err(RedDBError::internal)?;
-        let contract = keyed_collection_contract(name, CollectionModel::GRAPH, analytics_config);
-        db.save_collection_contract(contract)
-            .map_err(RedDBError::internal)?;
-        if !db.contract_save_publishes_immediately() {
-            db.persist_metadata().map_err(RedDBError::internal)?;
+        if !has_contract {
+            let analytics_config = outputs
+                .iter()
+                .map(|output| AnalyticsViewDescriptor {
+                    output: *output,
+                    algorithm: None,
+                    resolution: None,
+                    max_iterations: None,
+                    tolerance: None,
+                })
+                .collect();
+            let contract =
+                keyed_collection_contract(name, CollectionModel::GRAPH, analytics_config);
+            if db.options().read_only {
+                db.cache_read_only_bootstrap_contract(contract);
+            } else {
+                db.save_collection_contract(contract)
+                    .map_err(RedDBError::internal)?;
+                if !db.contract_save_publishes_immediately() {
+                    db.persist_metadata().map_err(RedDBError::internal)?;
+                }
+            }
         }
         self.invalidate_result_cache_process_only();
-        Ok(())
+        Ok(guard)
     }
     pub fn execute_create_collection(
         &self,

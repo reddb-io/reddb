@@ -3,10 +3,15 @@ use std::pin::Pin;
 
 use super::starting_port::StartingPort;
 use super::*;
+use crate::operational_bootstrap::{OperationalBootstrapPlan, OperationalTopology};
+use crate::replication::supervisor::SupervisorNode;
+mod coordination;
 use crate::server::tls::{self, HttpTlsProfile};
+use crate::startup::StartupPolicy;
 use crate::transport::{
     TransportDescriptor, TransportKind, TransportReadiness, TransportRole, TransportSet,
 };
+use coordination::{start_coordination, Coordination};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServerShape {
@@ -77,6 +82,7 @@ struct BoundTransport {
 
 struct ServeContext {
     config: ServerCommandConfig,
+    http_limits: Option<crate::server::HttpLimitsResolved>,
     runtime: RedDBRuntime,
     auth_store: Arc<AuthStore>,
     readiness: TransportReadiness,
@@ -85,10 +91,57 @@ struct ServeContext {
     grpc_server: Option<RedDBGrpcServer>,
 }
 
+#[derive(Debug)]
+pub struct ServerStartup {
+    pub policy: StartupPolicy,
+    coordination: Coordination,
+}
+
+impl ServerStartup {
+    pub fn resolve(plan: &OperationalBootstrapPlan, policy: Option<&str>) -> Result<Self, String> {
+        Self::resolve_inputs(
+            plan.topology,
+            &plan.process_role,
+            &plan.config_file_path,
+            policy,
+        )
+    }
+    fn from_env(role: &str) -> Result<Self, String> {
+        let topology = env_nonempty("REDDB_TOPOLOGY")
+            .as_deref()
+            .and_then(OperationalTopology::parse)
+            .unwrap_or(OperationalTopology::Standalone);
+        Self::resolve_inputs(
+            topology,
+            role,
+            &crate::runtime::config_overlay::config_file_path(),
+            None,
+        )
+    }
+    fn resolve_inputs(
+        topology: OperationalTopology,
+        role: &str,
+        path: &str,
+        policy: Option<&str>,
+    ) -> Result<Self, String> {
+        let environment = env_nonempty("REDDB_STARTUP_POLICY");
+        let policy = StartupPolicy::resolve(path, policy.or(environment.as_deref()))?;
+        let coordination = match role {
+            "witness" | "router" => Coordination::Local,
+            _ => Coordination::resolve(topology)?,
+        };
+        Ok(Self {
+            policy,
+            coordination,
+        })
+    }
+}
+
 type TransportFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 pub struct BootedNode {
     config: ServerCommandConfig,
+    coordination: Coordination,
     http_tls_profile: HttpTlsProfile,
     runtime: RedDBRuntime,
     auth_store: Arc<AuthStore>,
@@ -102,12 +155,33 @@ pub struct BootedNode {
     _telemetry_guard: Option<crate::telemetry::TelemetryGuard>,
 }
 
+fn validate_peer_transport(
+    coordination: &Coordination,
+    transports: &TransportSet,
+) -> Result<(), String> {
+    if *coordination != Coordination::Local
+        && !transports
+            .descriptors()
+            .iter()
+            .any(|t| supports_peers(t.kind))
+    {
+        return Err("peer coordination requires a gRPC listener or the shared port".into());
+    }
+    Ok(())
+}
+
 impl BootedNode {
-    fn boot(config: ServerCommandConfig) -> Result<Self, String> {
+    fn boot(config: ServerCommandConfig, startup: ServerStartup) -> Result<Self, String> {
         let Some(shape) = ServerShape::detect(&config) else {
             return Err("at least one server bind address must be configured".to_string());
         };
         let transport_set = transport_set(&config);
+        validate_peer_transport(&startup.coordination, &transport_set)?;
+        if startup.coordination != Coordination::Local {
+            startup
+                .coordination
+                .validate_peers(&std::env::var("REDDB_NODE_ID").unwrap_or_default())?;
+        }
         let http_tls_profile = HttpTlsProfile::from_env()?;
         if http_tls_profile != HttpTlsProfile::Default
             && !transport_set
@@ -149,7 +223,10 @@ impl BootedNode {
         for bound in &mut front {
             bound.starting = bound.listener.as_ref().and_then(StartingPort::answer);
         }
-        let db_options = config.to_db_options()?;
+        let mut db_options = config.to_db_options()?;
+        db_options.startup_policy = startup.policy;
+        db_options.prepare_topology = startup.coordination != Coordination::Local
+            || db_options.replication.role != crate::replication::ReplicationRole::Standalone;
         let rt_config = detect_runtime_config();
         let worker_threads = config.workers.unwrap_or(rt_config.suggested_workers);
         let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
@@ -160,15 +237,17 @@ impl BootedNode {
             .map_err(|err| format!("tokio runtime: {err}"))?;
         let (runtime, auth_store, telemetry_guard) =
             build_runtime_and_auth_store(&config, db_options.clone())?;
+        tracing::info!(
+            target: "reddb::startup",
+            policy = ?startup.policy,
+            coordination = startup.coordination.name(),
+            workers = worker_threads,
+            "server startup plan"
+        );
         let backup_tasks = spawn_backup_tasks_if_configured(&db_options, &runtime);
-        if matches!(
-            shape,
-            ServerShape::Router | ServerShape::Dual | ServerShape::Http
-        ) {
-            spawn_admin_metrics_listeners(&runtime, &auth_store);
-        }
         Ok(Self {
             config,
+            coordination: startup.coordination,
             http_tls_profile,
             runtime,
             auth_store,
@@ -190,6 +269,11 @@ impl BootedNode {
         let mut readiness = std::mem::take(&mut self.readiness);
         let mut context = ServeContext {
             config: self.config.clone(),
+            http_limits: matches!(
+                ServerShape::detect(&self.config),
+                Some(ServerShape::Router | ServerShape::Dual | ServerShape::Http)
+            )
+            .then(|| configure_http_budget(&self.config, &self.runtime)),
             runtime: self.runtime.clone(),
             auth_store: self.auth_store.clone(),
             readiness: TransportReadiness::default(),
@@ -211,8 +295,35 @@ impl BootedNode {
                 }
             }
             context.readiness = readiness;
-            let shared_grpc = build_shared_grpc_server(&context, &transports)?;
-            context.grpc_server = shared_grpc;
+            let peer = transports
+                .iter()
+                .map(|bound| &bound.descriptor)
+                .find(|t| supports_peers(t.kind));
+            let supervisor = if self.coordination == Coordination::Local {
+                None
+            } else {
+                let peer = peer.ok_or("no peer listener available after binding transports")?;
+                let address = |kind| {
+                    transports
+                        .iter()
+                        .map(|bound| &bound.descriptor)
+                        .find(|t| t.kind == kind || t.kind == TransportKind::Router)
+                        .map(|t| t.bind_addr.as_str())
+                };
+                let http_addr = address(TransportKind::Http)
+                    .map(|a| format!("http://{a}"))
+                    .unwrap_or_default();
+                let redwire_addr = address(TransportKind::Wire).unwrap_or_default();
+                Some(start_coordination(
+                    self.coordination,
+                    &context.runtime,
+                    &peer.bind_addr,
+                    &http_addr,
+                    redwire_addr,
+                )?)
+            };
+            context.grpc_server =
+                peer.map(|peer| build_shared_grpc_server(&context, peer, supervisor));
             let mut primary: Option<TransportFuture> = None;
             for bound in transports {
                 let kind = bound.descriptor.kind;
@@ -232,6 +343,9 @@ impl BootedNode {
             let Some(primary) = primary else {
                 return Err("no server transport started".to_string());
             };
+            if context.http_limits.is_some() {
+                spawn_admin_metrics_listeners(&context.runtime, &context.auth_store);
+            }
             primary.await
         })
     }
@@ -359,27 +473,34 @@ pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
 }
 
 pub fn bootstrap_server(config: ServerCommandConfig) -> Result<BootedNode, String> {
-    BootedNode::boot(config)
+    let startup = ServerStartup::from_env(&config.role)?;
+    BootedNode::boot(config, startup)
 }
 
 pub fn run_server(config: ServerCommandConfig) -> Result<(), String> {
-    if config.role == "witness" {
-        return run_witness_server(config);
-    }
-    if config.role == "router" {
-        return run_stateless_router_server(config);
-    }
-    let Some(shape) = ServerShape::detect(&config) else {
-        return Err("at least one server bind address must be configured".to_string());
-    };
-    let handle = thread::Builder::new()
-        .name(shape.thread_name().to_string())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || bootstrap_server(config)?.run())
-        .map_err(|err| format!("failed to spawn server thread: {err}"))?;
-    match handle.join() {
-        Ok(result) => result,
-        Err(_) => Err("server thread panicked".to_string()),
+    ServerStartup::from_env(&config.role)?.run(config)
+}
+
+impl ServerStartup {
+    pub fn run(self, config: ServerCommandConfig) -> Result<(), String> {
+        if config.role == "witness" {
+            return run_witness_server(config);
+        }
+        if config.role == "router" {
+            return run_stateless_router_server(config);
+        }
+        let Some(shape) = ServerShape::detect(&config) else {
+            return Err("at least one server bind address must be configured".to_string());
+        };
+        let handle = thread::Builder::new()
+            .name(shape.thread_name().to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || BootedNode::boot(config, self)?.run())
+            .map_err(|err| format!("failed to spawn server thread: {err}"))?;
+        match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err("server thread panicked".to_string()),
+        }
     }
 }
 
@@ -626,132 +747,30 @@ fn bind_degrading_listener(
     }
 }
 
+fn supports_peers(kind: TransportKind) -> bool {
+    matches!(
+        kind,
+        TransportKind::Grpc | TransportKind::GrpcTls | TransportKind::Router
+    )
+}
+
 fn build_shared_grpc_server(
     context: &ServeContext,
-    transports: &[BoundTransport],
-) -> Result<Option<RedDBGrpcServer>, String> {
-    let Some(bind_addr) = transports
-        .iter()
-        .find(|bound| bound.descriptor.kind == TransportKind::Grpc)
-        .or_else(|| {
-            transports
-                .iter()
-                .find(|bound| bound.descriptor.kind == TransportKind::GrpcTls)
-        })
-        .map(|bound| bound.descriptor.bind_addr.clone())
-    else {
-        return Ok(None);
-    };
-    let grpc = RedDBGrpcServer::with_options(
+    peer: &TransportDescriptor,
+    supervisor: Option<Arc<SupervisorNode>>,
+) -> RedDBGrpcServer {
+    let mut grpc = RedDBGrpcServer::with_options(
         context.runtime.clone(),
         GrpcServerOptions {
-            bind_addr: bind_addr.clone(),
+            bind_addr: peer.bind_addr.clone(),
             tls: None,
         },
         context.auth_store.clone(),
     );
-    let http_addr = transports
-        .iter()
-        .find(|bound| bound.descriptor.kind == TransportKind::Http)
-        .map(|bound| format!("http://{}", bound.descriptor.bind_addr))
-        .unwrap_or_default();
-    let wire_addr = transports
-        .iter()
-        .find(|bound| bound.descriptor.kind == TransportKind::Wire)
-        .map(|bound| bound.descriptor.bind_addr.clone())
-        .unwrap_or_default();
-    attach_env_supervisor(grpc, &context.runtime, &bind_addr, &http_addr, &wire_addr).map(Some)
-}
-
-fn attach_env_supervisor(
-    grpc: RedDBGrpcServer,
-    runtime: &RedDBRuntime,
-    bind_addr: &str,
-    http_addr: &str,
-    redwire_addr: &str,
-) -> Result<RedDBGrpcServer, String> {
-    let default_node_id = runtime.node_id();
-    let managed = std::env::var_os("REDDB_CLUSTER_VOTERS").is_some();
-    let strict_layout_env = std::env::var_os("REDDB_CLUSTER_SPREAD_KEY").is_some()
-        || std::env::var_os("REDDB_CLUSTER_FAILURE_DOMAINS").is_some();
-    let default_advertise = format!("http://{bind_addr}");
-    let profile = runtime.db().options().replication.failover_profile;
-    match crate::cluster::ClusterConfig::from_env(
-        &default_node_id,
-        &default_advertise,
-        http_addr,
-        redwire_addr,
-    ) {
-        Ok(Some(mut cluster_cfg)) => {
-            let mut sup_cfg = build_sharded_supervisor_config(&mut cluster_cfg, profile, managed)?;
-            let inventory = if managed {
-                Some(cluster_cfg.prepare_inventory(&mut sup_cfg)?)
-            } else {
-                if cluster_cfg.spread_key.is_some() || !cluster_cfg.failure_domains.is_empty() {
-                    cluster_cfg.validate_layout(None)?;
-                }
-                None
-            };
-            require_supervisor_secret(runtime.db().options().auth.enabled, &sup_cfg)?;
-            let supervisor =
-                crate::replication::supervisor::SupervisorNode::new_data_with_inventory(
-                    runtime.clone(),
-                    sup_cfg,
-                    inventory,
-                );
-            let coordinator =
-                crate::cluster::LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
-            coordinator.attach_runtime(runtime.clone(), tokio::runtime::Handle::current())?;
-            tracing::info!(
-                target: "reddb::cluster",
-                node_id = %coordinator.node_id(),
-                cluster_id = %coordinator.cluster_id(),
-                peers = coordinator.config().peers.len(),
-                managed,
-                rf = coordinator.config().replication_factor,
-                "sharded multi-writer cluster coordinator attached"
-            );
-            return Ok(grpc.with_supervisor(supervisor));
-        }
-        Ok(None) if managed => {
-            return Err("REDDB_CLUSTER_VOTERS requires REDDB_CLUSTER_PEERS".into())
-        }
-        Err(err) if managed || strict_layout_env => return Err(err),
-        Ok(None) => {}
-        Err(err) => {
-            tracing::error!(
-                target: "reddb::cluster",
-                error = %err,
-                "invalid cluster environment configuration; cluster coordinator disabled"
-            );
-        }
+    if let Some(supervisor) = supervisor {
+        grpc = grpc.with_supervisor(supervisor);
     }
-    Ok(
-        match crate::replication::supervisor::SupervisorConfig::from_env(
-            &default_node_id,
-            &default_advertise,
-            profile,
-            false,
-        ) {
-            Ok(Some(sup_cfg)) => {
-                require_supervisor_secret(runtime.db().options().auth.enabled, &sup_cfg)?;
-                let supervisor = crate::replication::supervisor::SupervisorNode::new_data(
-                    runtime.clone(),
-                    sup_cfg,
-                );
-                grpc.with_supervisor(supervisor)
-            }
-            Ok(None) => grpc,
-            Err(err) => {
-                tracing::error!(
-                    target: "reddb::replication::supervisor",
-                    error = %err,
-                    "invalid supervisor environment configuration; supervisor disabled"
-                );
-                grpc
-            }
-        },
-    )
+    grpc
 }
 
 fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
@@ -853,8 +872,7 @@ fn build_witness_supervisor_config(
 > {
     let profile = RedDBOptions::default().replication.failover_profile;
     let managed = std::env::var("REDDB_CLUSTER_VOTERS").is_ok_and(|v| !v.trim().is_empty());
-    let has_cluster_peers =
-        std::env::var("REDDB_CLUSTER_PEERS").is_ok_and(|v| !v.trim().is_empty());
+    let has_cluster_peers = crate::utils::secret_from_env("REDDB_CLUSTER_PEERS")?.is_some();
     if managed || has_cluster_peers {
         let Some(mut cluster_cfg) =
             crate::cluster::ClusterConfig::from_env(default_node_id, advertise_addr, "", "")?
@@ -1029,6 +1047,7 @@ fn serve_transport(
 ) -> Result<TransportFuture, String> {
     let ServeContext {
         config,
+        http_limits,
         runtime,
         auth_store,
         readiness,
@@ -1036,30 +1055,18 @@ fn serve_transport(
         worker_threads,
         grpc_server,
     } = context;
+    let http_limits = || http_limits.ok_or("HTTP listener without a configured budget");
     let bind_addr = bound.descriptor.bind_addr.clone();
     let kept = bound.starting.map(StartingPort::finish).unwrap_or_default();
     match (bound.descriptor.kind, bound.listener, bound.prepared) {
         (TransportKind::Router, Some(listener), PreparedTransport::Plain) => {
             let http_server =
                 build_http_server(runtime.clone(), auth_store.clone(), bind_addr.clone());
-            let http_server = apply_http_limits(http_server, config, runtime);
+            let http_server = http_server.with_listener_limits(http_limits()?);
             let http_server = apply_websocket_allowed_origins(http_server, config);
             let mut http_server = apply_ui_bundle(http_server, config)?;
             crate::edge_sync::apply_edge_sync_config_from_env(&mut http_server)?;
-            let grpc_server = attach_env_supervisor(
-                RedDBGrpcServer::with_options(
-                    runtime.clone(),
-                    GrpcServerOptions {
-                        bind_addr: bind_addr.clone(),
-                        tls: None,
-                    },
-                    auth_store.clone(),
-                ),
-                runtime,
-                &bind_addr,
-                &format!("http://{bind_addr}"),
-                &bind_addr,
-            )?;
+            let grpc_server = shared_grpc_server(grpc_server)?;
             let wire_runtime = Arc::new(runtime.clone());
             let cpus = rt_config.available_cpus;
             let workers = *worker_threads;
@@ -1088,7 +1095,7 @@ fn serve_transport(
                 bind_addr.clone(),
                 readiness.clone(),
             );
-            let server = apply_http_limits(server, config, runtime);
+            let server = server.with_listener_limits(http_limits()?);
             let server = apply_websocket_allowed_origins(server, config);
             let mut server = apply_ui_bundle(server, config)?;
             crate::edge_sync::apply_edge_sync_config_from_env(&mut server)?;
@@ -1107,7 +1114,7 @@ fn serve_transport(
             },
         ) => {
             let server = build_http_server(runtime.clone(), auth_store.clone(), bind_addr.clone());
-            let server = apply_http_limits(server, config, runtime);
+            let server = server.with_listener_limits(http_limits()?);
             let mut server = apply_websocket_allowed_origins(server, config);
             crate::edge_sync::apply_edge_sync_config_from_env(&mut server)?;
             Ok(Box::pin(async move {
@@ -1422,6 +1429,104 @@ fn keep_owners_for_their_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_coordination_follows_topology_and_peer_configuration() {
+        if crate::ran_with_test_env(&[
+            ("REDDB_NODE_ID", "n2"),
+            ("REDDB_SUPERVISOR_SHARED_SECRET", "test-peer-settings"),
+            ("REDDB_CLUSTER_VOTERS", ""),
+            ("REDDB_CLUSTER_PEERS", ""),
+            ("REDDB_CLUSTER_PEERS_FILE", ""),
+            ("REDDB_SUPERVISOR_PEERS", ""),
+            ("REDDB_SUPERVISOR_PEERS_FILE", ""),
+        ]) {
+            return;
+        }
+        let local = OperationalTopology::Standalone;
+        assert!(Coordination::resolve(local).is_err());
+        unsafe { std::env::remove_var("REDDB_CLUSTER_VOTERS") };
+        for topology in [
+            local,
+            OperationalTopology::Serverless,
+            OperationalTopology::PrimaryReplica,
+        ] {
+            assert_eq!(
+                Coordination::resolve(topology).unwrap(),
+                Coordination::Local
+            );
+        }
+        let empty = Coordination::resolve(OperationalTopology::Cluster).unwrap();
+        assert!(empty.validate_peers("n1").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers");
+        std::fs::write(&path, "n1=http://n1:55055").unwrap();
+        unsafe { std::env::set_var("REDDB_SUPERVISOR_PEERS_FILE", &path) };
+        let supervisor = Coordination::resolve(local).unwrap();
+        assert!(matches!(supervisor, Coordination::Supervisor(_)));
+        assert!(supervisor.validate_peers("n1").is_err());
+        assert!(supervisor.validate_peers("n2").is_ok());
+        let cluster = Coordination::resolve(OperationalTopology::Cluster).unwrap();
+        assert!(cluster.validate_peers("n1").is_err());
+        unsafe { std::env::set_var("REDDB_CLUSTER_PEERS_FILE", &path) };
+        let inferred = Coordination::resolve(local).unwrap();
+        assert!(matches!(inferred, Coordination::Cluster { .. }));
+        let router = crate::cluster::StatelessRouterConfig::from_env(
+            "n2",
+            "127.0.0.1:5000".into(),
+            "127.0.0.1:5050".into(),
+        )
+        .expect("router seed from file");
+        assert_eq!(router.seed_peers[0].node_id, "n1");
+        let (witness, _) = build_witness_supervisor_config("n2", "http://n2:55055")
+            .expect("witness peer from file");
+        assert!(witness.remote_peers().iter().any(|peer| peer.id == "n1"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(inferred.validate_peers("n2").is_ok());
+        assert!(Coordination::resolve(local).is_err());
+    }
+    #[test]
+    fn startup_coordination_needs_a_remote_address() {
+        let cluster = Coordination::Cluster {
+            peers: crate::cluster::parse_cluster_peers("n1=http://n1:55055,n2=").unwrap(),
+            managed: false,
+        };
+        let supervisor = Coordination::Supervisor(
+            crate::replication::supervisor::parse_supervisor_peers("n2=red://n2:5050").unwrap(),
+        );
+        assert!(cluster.validate_peers("n1").is_err());
+        assert!(supervisor.validate_peers("n1").is_err());
+    }
+    #[test]
+    fn startup_coordination_requires_grpc_only_for_peers() {
+        for (kind, supports_grpc) in [
+            (TransportKind::Router, true),
+            (TransportKind::Grpc, true),
+            (TransportKind::GrpcTls, true),
+            (TransportKind::Http, false),
+            (TransportKind::Https, false),
+            (TransportKind::Wire, false),
+            (TransportKind::WireTls, false),
+            (TransportKind::Postgres, false),
+        ] {
+            let transports = TransportSet::new(vec![TransportDescriptor::new(
+                kind,
+                "127.0.0.1:0".into(),
+                true,
+                TransportRole::Primary,
+            )]);
+            assert!(validate_peer_transport(&Coordination::Local, &transports).is_ok());
+            for mode in [
+                Coordination::Supervisor(Vec::new()),
+                Coordination::Cluster {
+                    peers: Vec::new(),
+                    managed: false,
+                },
+            ] {
+                let result = validate_peer_transport(&mode, &transports);
+                assert_eq!(result.is_ok(), supports_grpc, "{mode:?} with {kind:?}");
+            }
+        }
+    }
     #[tokio::test]
     async fn b139_router_terminates_during_stalled_topology_poll() {
         check_router_shutdown(false).await;
@@ -1493,17 +1598,17 @@ mod tests {
         drop(stalled_peer);
         assert!(weak.upgrade().is_none(), "topology watcher still running");
     }
-    fn b97_attach_unmanaged_supervisor(auth_enabled: bool) -> Result<RedDBGrpcServer, String> {
+    fn b97_attach_unmanaged_supervisor(auth_enabled: bool) -> Result<Arc<SupervisorNode>, String> {
         let mut options = RedDBOptions::in_memory();
         options.auth.enabled = auth_enabled;
-        let auth_store = Arc::new(AuthStore::new(options.auth.clone()));
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        let grpc = RedDBGrpcServer::with_options(
-            runtime.clone(),
-            GrpcServerOptions::default(),
-            auth_store,
-        );
-        attach_env_supervisor(grpc, &runtime, "127.0.0.1:55055", "", "")
+        start_coordination(
+            ServerStartup::from_env("standalone")?.coordination,
+            &runtime,
+            "127.0.0.1:55055",
+            "",
+            "",
+        )
     }
     #[test]
     fn b97_auth_enabled_unmanaged_supervisor_without_secret_fails_startup() {

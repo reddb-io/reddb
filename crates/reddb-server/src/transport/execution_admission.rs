@@ -1131,6 +1131,13 @@ impl std::fmt::Debug for ExecutionAdmission {
 }
 
 impl ExecutionAdmission {
+    pub(crate) fn is_exclusive(&mut self) -> bool {
+        let Some(inner) = Arc::get_mut(&mut self.inner) else {
+            return false;
+        };
+        Arc::get_mut(&mut inner.txn_gate.inner).is_some()
+            && Arc::get_mut(&mut inner.pre_auth.inner).is_some()
+    }
     pub(crate) fn for_host() -> Self {
         let cores = std::thread::available_parallelism()
             .map(|parallelism| parallelism.get())

@@ -1141,7 +1141,7 @@ impl RedDBServer {
         if let Some(secs) = cold_start_secs {
             let _ = writeln!(
                 body,
-                "# HELP reddb_cold_start_duration_seconds Seconds from process start to /health/ready 200."
+                "# HELP reddb_cold_start_duration_seconds Seconds from runtime initialization to internal readiness."
             );
             let _ = writeln!(body, "# TYPE reddb_cold_start_duration_seconds gauge");
             let _ = writeln!(body, "reddb_cold_start_duration_seconds {}", secs);
@@ -1150,7 +1150,7 @@ impl RedDBServer {
         if !phases.is_empty() {
             let _ = writeln!(
                 body,
-                "# HELP reddb_cold_start_phase_seconds Per-phase cold-start duration."
+                "# HELP reddb_cold_start_phase_seconds Runtime startup durations. Restore and WAL replay cover the local store."
             );
             let _ = writeln!(body, "# TYPE reddb_cold_start_phase_seconds gauge");
             for (name, dur_ms) in phases {

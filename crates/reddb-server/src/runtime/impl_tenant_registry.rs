@@ -174,7 +174,7 @@ impl RedDBRuntime {
             refresh,
             retention_duration_ms: descriptor.retention_duration_ms,
         };
-        self.inner.materialized_views.write().register(def);
+        self.register_materialized_view(def);
         self.note_altered_view(&view_name);
         self.ensure_materialized_view_backing(&view_name)
             .map_err(|err| {

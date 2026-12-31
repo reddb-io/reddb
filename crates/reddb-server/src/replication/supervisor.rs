@@ -180,14 +180,20 @@ impl SupervisorConfig {
         profile: FailoverProfile,
         require_for_witness: bool,
     ) -> Result<Option<Self>, String> {
-        let peers_raw = std::env::var("REDDB_SUPERVISOR_PEERS")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
+        let peers_raw = crate::utils::secret_from_env("REDDB_SUPERVISOR_PEERS")?;
         let peers = match peers_raw {
             Some(raw) => parse_supervisor_peers(&raw)?,
             None if require_for_witness => Vec::new(),
             None => return Ok(None),
         };
+        Self::from_env_with_peers(default_node_id, default_advertise_addr, profile, peers).map(Some)
+    }
+    pub(crate) fn from_env_with_peers(
+        default_node_id: &str,
+        default_advertise_addr: &str,
+        profile: FailoverProfile,
+        peers: Vec<SupervisorPeer>,
+    ) -> Result<Self, String> {
         let node_id = std::env::var("REDDB_NODE_ID")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -224,7 +230,7 @@ impl SupervisorConfig {
                 cfg.cluster_id = Some(trimmed.to_string());
             }
         }
-        Ok(Some(cfg))
+        Ok(cfg)
     }
     pub fn with_shared_secret(mut self, secret: impl Into<String>) -> Self {
         self.shared_secret = Some(secret.into());
