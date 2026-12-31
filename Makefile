@@ -133,7 +133,7 @@ test-chaos-all:
 .PHONY: test-chaos-membership
 test-chaos-membership:
 	cargo test --locked -p reddb-io-server --lib chaos_live_set_
-	cargo test --locked -p reddb-io-server --test multi_writer_cluster_drill_e2e chaos_live_set_
+	cargo test --locked -p reddb-io-server --test server_cluster multi_writer_cluster_drill_e2e::chaos_live_set_
 
 # Storage regressions are deliberately non-ignored and fail this target on any loss,
 # duplicate allocation, growth beyond the warmup plateau, or checkpoint regression.
@@ -161,7 +161,7 @@ storage-apocalypse-inline:
 storage-apocalypse-engine:
 	cargo test --locked -p reddb-io-server --lib storage::engine:: -- --test-threads=1
 storage-apocalypse-integration:
-	cargo test --locked -p reddb-io-server --test cold_control_events --test offline_compaction --test pager_allocation_recovery --test pager_freelist_flush_recovery --test pager_flush_transaction --test paged_checkpoint_rebuild --test single_file_collection_model_recovery --test btree_delete_stack --test btree_mixed_width_split --test checkpoint_open_transaction --test checkpoint_concurrent_transaction --test checkpoint_gc_provenance --test checkpoint_sparse_update --test vacuum_snapshot_horizon --no-fail-fast -- --test-threads=1
+	cargo test --locked -p reddb-io-server --test server_storage_wal --no-fail-fast -- --test-threads=1 cold_control_events:: offline_compaction:: pager_allocation_recovery:: pager_freelist_flush_recovery:: pager_flush_transaction:: paged_checkpoint_rebuild:: single_file_collection_model_recovery:: btree_delete_stack:: btree_mixed_width_split:: checkpoint_open_transaction:: checkpoint_concurrent_transaction:: checkpoint_gc_provenance:: checkpoint_sparse_update:: vacuum_snapshot_horizon::
 
 .PHONY: test-memory-regressions
 test-memory-regressions:

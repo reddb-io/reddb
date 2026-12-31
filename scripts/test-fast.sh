@@ -109,7 +109,8 @@ run_step() {
 }
 total_start="$(date +%s)"
 run_step "unit+bin" ./scripts/cargo-fast.sh test --quiet --locked --workspace --lib --bins \
-  --test legacy_row --test primitive_wire_compat
+  --test legacy_row
+run_step "primitive_wire_compat" ./scripts/cargo-fast.sh test --quiet --locked -p reddb-io-server --test server_wire_http_grpc primitive_wire_compat::
 run_step "red_client" ./scripts/cargo-fast.sh build --quiet --locked -p reddb-io-client --no-default-features --bin red_client
 for test_entry in "${FAST_TESTS[@]}"; do
   test_name="${test_entry%%:*}"

@@ -491,7 +491,7 @@ jobs:
           cargo check --locked --all --features backend-s3
           cargo test --locked -p reddb-io-server --features backend-s3,backend-d1,backend-turso,http-tls-pq,otel,turbo-crash-inject --lib -- storage::backend:: server::tls telemetry::otel
           cargo test --locked -p reddb-io-server --features backend-s3,backend-d1,backend-turso,http-tls-pq,otel,turbo-crash-inject --test integration_turbo_crash_inject
-          cargo test --locked -p reddb-io-server --features backend-s3 --test operational_backup_restore
+          cargo test --locked -p reddb-io-server --features backend-s3 --test server_storage_wal operational_backup_restore::
           cargo test --locked -p reddb-io-server --features backend-s3 --test s3_rotating_credentials_live --no-run
           cargo test --locked -p reddb-io-server --features backend-s3 --test operational_offline_r2_live --no-run
           cargo test --locked -p reddb-io-server --features backend-s3 --test serverless_archive_r2_live --no-run
@@ -533,7 +533,8 @@ jobs:
       - name: Real `red` binary against an R2-semantics S3 server
         run: cargo test --locked -p reddb-io --features backend-s3 --test serverless_wal_archive
       - name: Takeover after a stale restore
-        run: cargo test --locked -p reddb-io-server --features backend-s3 --test serverless_wal_archive_takeover
+        run: |
+          cargo test --locked -p reddb-io-server --features backend-s3 --test server_cluster serverless_wal_archive_takeover::
 
   rql-conformance:
     # PRD #1098 / ADR 0053 — the `reddb-io-rql` crate owns the

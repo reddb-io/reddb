@@ -1,0 +1,85 @@
+use crate::runtime_ext;
+use reddb_server::RedDBRuntime;
+use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
+
+fn runtime() -> RedDBRuntime {
+    RedDBRuntime::in_memory().expect("")
+}
+
+fn exec(rt: &RedDBRuntime, sql: &str) {
+    rt.exec(sql);
+}
+
+fn delivery_ids(result: &reddb_server::RuntimeQueryResult) -> Vec<String> {
+    result
+        .result
+        .records
+        .iter()
+        .map(|rec| match rec.get("delivery_id") {
+            Some(Value::Text(s)) => s.to_string(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn queue_claim_acquires_deliveries_and_locks_them() {
+    let rt = runtime();
+    exec(&rt, "CREATE QUEUE qclaim");
+    exec(&rt, "QUEUE PUSH qclaim 'job-1'");
+    exec(&rt, "QUEUE PUSH qclaim 'job-2'");
+    exec(&rt, "QUEUE PUSH qclaim 'job-3'");
+    let first = rt.exec(
+        "UPDATE qclaim SET status = 'processing' WHERE status = 'pending' \
+             CLAIM LIMIT 2 ORDER BY enqueued_at ASC",
+    );
+    assert_eq!(first.affected_rows, 2);
+    let first_ids = delivery_ids(&first);
+    assert_eq!(first_ids.len(), 2);
+    let second =
+        rt.exec("UPDATE qclaim SET status = 'processing' CLAIM LIMIT 5 ORDER BY enqueued_at ASC");
+    assert_eq!(second.affected_rows, 1);
+}
+
+#[test]
+fn queue_claim_delivery_id_is_a_real_lifecycle_handle() {
+    let rt = runtime();
+    exec(&rt, "CREATE QUEUE qack");
+    exec(&rt, "QUEUE PUSH qack 'payload-1'");
+    let claimed =
+        rt.exec("UPDATE qack SET status = 'processing' CLAIM LIMIT 1 ORDER BY enqueued_at ASC");
+    assert_eq!(claimed.affected_rows, 1);
+    let delivery_id = delivery_ids(&claimed).into_iter().next().expect("");
+    exec(
+        &rt,
+        &format!("QUEUE ACK qack WITH delivery_id = '{delivery_id}'"),
+    );
+    let empty =
+        rt.exec("UPDATE qack SET status = 'processing' CLAIM LIMIT 5 ORDER BY enqueued_at ASC");
+    assert_eq!(empty.affected_rows, 0);
+}
+
+#[test]
+fn queue_claim_descending_order_is_rejected() {
+    let rt = runtime();
+    exec(&rt, "CREATE QUEUE qdesc");
+    exec(&rt, "QUEUE PUSH qdesc 'job-1'");
+    let err = rt.exec_err(
+        "UPDATE qdesc SET status = 'processing' \
+             CLAIM LIMIT 1 ORDER BY enqueued_at DESC",
+    );
+    let msg = format!("{err:?}");
+    assert!(msg.contains("cannot be expressed") && msg.contains("FIFO"));
+}
+
+#[test]
+fn queue_claim_exact_is_rejected() {
+    let rt = runtime();
+    exec(&rt, "CREATE QUEUE qexact");
+    exec(&rt, "QUEUE PUSH qexact 'job-1'");
+    let err = rt
+        .exec_err("UPDATE qexact SET status = 'processing' CLAIM EXACT 3 ORDER BY enqueued_at ASC");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("CLAIM EXACT") && msg.contains("cannot be expressed"));
+}

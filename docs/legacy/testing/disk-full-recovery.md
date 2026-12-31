@@ -3,7 +3,7 @@
 Run locally:
 
 ```sh
-cargo test -p reddb-io-server --test wal_vfs
+cargo test -p reddb-io-server --test server_storage_wal wal_vfs::
 cargo test -p reddb-io-server --lib disk_full_wal_recovers
 ```
 

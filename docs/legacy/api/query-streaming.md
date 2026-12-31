@@ -198,7 +198,7 @@ mid-stream failure.
 ## Conformance
 
 The full behavioural matrix is exercised end-to-end over real HTTP in
-`crates/reddb-server/tests/e2e_issue_809_query_stream_matrix.rs`: paging,
+`crates/reddb-server/tests/grouped/wire_http_grpc/e2e_issue_809_query_stream_matrix.rs`: paging,
 streaming chunk order, descriptor-first emission, cursor expiry /
 invalidation, authorization scope, disconnect and cancellation, a
 representative long-running read, and the read-only gate. The per-slice

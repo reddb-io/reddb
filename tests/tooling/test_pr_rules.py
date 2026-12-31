@@ -96,7 +96,7 @@ class PrRules(unittest.TestCase):
 
     def test_docs_tests_and_workflows_need_none(self):
         for path in ["docs/pages/index.html", "README.md", "crates/reddb-server/README.md", ".github/workflows/ci.yml",
-                     "scripts/bench/perf_gate.py", "tests/grouped/sql_core.rs", "crates/reddb-server/tests/copy_from_file.rs",
+                     "scripts/bench/perf_gate.py", "tests/grouped/sql_core.rs", "crates/reddb-server/tests/grouped/sql_query/copy_from_file.rs",
                      "crates/reddb-server/benches/ai_batch_bench.rs", "crates/reddb-server/src/runtime/view_name_tests.rs",
                      "crates/reddb-server/src/storage/unified/store/checkpoint_reader_deferral_test.rs",
                      "drivers/js-client/test/params.test.mjs", "packages/docs-site/src/app.ts"]:
@@ -112,7 +112,7 @@ class PrRules(unittest.TestCase):
 
     def test_rust_and_its_tests_run_the_tests(self):
         for path, run in [("crates/reddb-server/src/lib.rs", True), ("tests/grouped/sql_core.rs", True), ("Cargo.lock", True),
-                          ("crates/reddb-server/tests/copy_from_file.rs", True), (".config/nextest.toml", True),
+                          ("crates/reddb-server/tests/grouped/sql_query/copy_from_file.rs", True), (".config/nextest.toml", True),
                           (".github/workflows/tests.yml", True), ("crates/reddb-server/README.md", False),
                           ("drivers/js/src/index.ts", False), ("docs/pages/index.html", False), ("scripts/bench/perf_gate.py", False)]:
             with self.subTest(path=path):

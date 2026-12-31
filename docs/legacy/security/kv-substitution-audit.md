@@ -222,7 +222,7 @@ regression test against that shape should land alongside that work.
 No action required for issue #109. The reported attack vector relies
 on textual substitution that this codebase does not perform. Pinned
 six regression tests in
-`crates/reddb-server/tests/kv_substitution_audit.rs` to assert the
+`crates/reddb-server/tests/grouped/auth_vault/kv_substitution_audit.rs` to assert the
 typed-value contract structurally:
 
 - `unknown_dollar_reference_fails_at_parse` — the reporter's exact

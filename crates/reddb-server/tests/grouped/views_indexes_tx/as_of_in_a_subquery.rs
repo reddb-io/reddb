@@ -1,0 +1,120 @@
+use crate::runtime_ext;
+use reddb_server::RedDBRuntime;
+use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
+
+fn run(runtime: &RedDBRuntime, sql: &str) {
+    runtime.exec(sql);
+}
+
+fn start() -> RedDBRuntime {
+    let runtime = RedDBRuntime::in_memory().expect("");
+    for sql in [
+        "CREATE TABLE users (id INT, email TEXT)",
+        "ALTER TABLE users SET VERSIONED = true",
+        "CREATE TABLE plain (id INT, n INT)",
+        "INSERT INTO plain (id, n) VALUES (1, 0)",
+        "INSERT INTO plain (id, n) VALUES (3, 0)",
+        "INSERT INTO users (id, email) VALUES (1, 'old')",
+        "CHECKPOINT 'one'",
+        "CREATE TAG 'v1'",
+        "INSERT INTO users (id, email) VALUES (3, 'late')",
+        "UPDATE users SET email = 'new' WHERE id = 1",
+    ] {
+        run(&runtime, sql);
+    }
+    runtime
+}
+
+fn values(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec<String> {
+    let answer = runtime.exec(sql);
+    let mut values: Vec<_> = answer
+        .result
+        .records
+        .iter()
+        .map(|record| match record.get(column) {
+            Some(Value::Text(text)) => text.to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    values.sort();
+    values
+}
+
+#[test]
+fn a_version_inside_the_statement_is_refused_and_nothing_changes() {
+    let runtime = start();
+    let refused = |sql: &str| {
+        let error = match runtime.execute_query(sql) {
+            Ok(_) => panic!("{sql}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("AS OF works only"));
+    };
+    for past in [
+        "users AS OF TAG 'v1'",
+        "users u AS OF TAG 'v1'",
+        "users AS  OF TAG 'v1'",
+        "users AS\nOF TAG 'v1'",
+        "users as /* then */ of tag 'v1'",
+        "users AS -- then\n OF TAG 'v1'",
+    ] {
+        for sql in [
+            "SELECT email FROM (SELECT email FROM PAST) q",
+            "WITH q AS (SELECT id, email FROM PAST) SELECT id, email FROM q",
+            "SELECT id FROM users WHERE id IN (SELECT id FROM PAST)",
+            "SELECT id FROM plain WHERE EXISTS (SELECT 1 FROM PAST)",
+            "SELECT id, (SELECT email FROM PAST LIMIT 1) AS e FROM plain",
+            "SELECT id FROM PAST UNION ALL SELECT id FROM plain",
+            "SELECT id FROM plain UNION ALL SELECT id FROM PAST",
+            "SELECT id FROM users AS OF BRANCH 'main' WHERE id IN (SELECT id FROM PAST)",
+            "INSERT INTO plain (id) SELECT id FROM PAST",
+            "UPDATE plain SET n = 1 WHERE id IN (SELECT id FROM PAST)",
+            "DELETE FROM users WHERE id IN (SELECT id FROM PAST)",
+            "DELETE FROM users WHERE id NOT IN (SELECT id FROM PAST)",
+            "CREATE VIEW v AS SELECT id FROM PAST",
+            "CREATE MATERIALIZED VIEW m AS SELECT id FROM PAST",
+            "CREATE VIEW w AS SELECT id FROM plain WHERE id IN (SELECT id FROM PAST)",
+        ] {
+            refused(&sql.replace("PAST", past));
+        }
+    }
+    assert_eq!(
+        values(&runtime, "SELECT email FROM users", "email"),
+        ["late", "new"]
+    );
+    let changed = "SELECT id FROM plain WHERE n = 1 OR id > 3";
+    assert!(values(&runtime, changed, "id").is_empty());
+    for view in ["v", "m", "w"] {
+        run(
+            &runtime,
+            &format!("CREATE VIEW {view} AS SELECT id FROM plain"),
+        );
+    }
+}
+
+#[test]
+fn the_version_of_the_statement_counts_everywhere_in_it() {
+    let runtime = start();
+    for sql in [
+        "SELECT email FROM users AS OF TAG 'v1'",
+        "SELECT email FROM users u AS OF TAG 'v1' WHERE id > 0",
+        "SELECT email FROM users AS OF TAG 'v1' WHERE id IN (SELECT id FROM users)",
+        "SELECT email FROM users AS OF TAG 'v1' WHERE id IN (SELECT id FROM users AS OF TAG 'v1')",
+        "SELECT email FROM users AS  OF TAG 'v1'",
+        "SELECT email FROM users as\tof tag 'v1'",
+        "SELECT email FROM users AS\r\n    OF TAG 'v1'",
+        "SELECT email FROM users AS /* then */ OF TAG 'v1'",
+        "SELECT email FROM users AS -- then\n OF TAG 'v1'",
+    ] {
+        assert_eq!(values(&runtime, sql, "email"), ["old"]);
+    }
+    assert_eq!(
+        values(
+            &runtime,
+            "SELECT email FROM users WHERE email <> 'as of' AND id IN (SELECT id FROM plain)",
+            "email"
+        ),
+        ["late", "new"]
+    );
+}

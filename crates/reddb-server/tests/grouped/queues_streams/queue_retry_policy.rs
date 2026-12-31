@@ -1,0 +1,279 @@
+use crate::runtime_ext;
+use reddb_server::auth::Role;
+use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
+use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
+use std::thread;
+use std::time::Duration;
+
+fn runtime() -> RedDBRuntime {
+    RedDBRuntime::in_memory().expect("")
+}
+
+fn exec(rt: &RedDBRuntime, sql: &str) {
+    rt.exec(sql);
+}
+
+fn read_one_message_id(rt: &RedDBRuntime, sql: &str) -> Option<String> {
+    let result = rt.exec(sql);
+    result
+        .result
+        .records
+        .first()
+        .and_then(|rec| rec.get("message_id"))
+        .map(|v| format!("{v:?}"))
+}
+
+fn text_value(record: &reddb_server::storage::query::UnifiedRecord, column: &str) -> String {
+    match record.get(column) {
+        Some(reddb_types::Value::Text(value)) => value.to_string(),
+        Some(reddb_types::Value::UnsignedInteger(value)) => value.to_string(),
+        Some(reddb_types::Value::Integer(value)) => value.to_string(),
+        other => panic!("{column} {other:?}"),
+    }
+}
+
+fn delivered_message_id(rt: &RedDBRuntime, queue: &str, group: &str) -> String {
+    let sql = format!("QUEUE READ {queue} GROUP {group} CONSUMER c1 COUNT 1");
+    let result = rt.exec(&sql);
+    let record = result
+        .result
+        .records
+        .first()
+        .unwrap_or_else(|| panic!("{sql}"));
+    let value = record
+        .get("message_id")
+        .unwrap_or_else(|| panic!("{record:?}"));
+    match value {
+        reddb_types::Value::Text(s) => s.to_string(),
+        reddb_types::Value::UnsignedInteger(v) => v.to_string(),
+        reddb_types::Value::Integer(v) => v.to_string(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_work_queue_counts_each_delivery_once_even_after_nack() {
+    for limit in [1, 3, 5] {
+        for with_dlq in [false, true] {
+            for (durability, restart) in [
+                ("", false),
+                ("LEASE_DURABILITY VOLATILE", false),
+                ("", true),
+            ] {
+                let dir = tempfile::tempdir().expect("");
+                let open = || {
+                    RedDBRuntime::with_options(RedDBOptions::persistent(
+                        dir.path().join("jobs.rdb"),
+                    ))
+                    .expect("")
+                };
+                let mut rt = if restart { open() } else { runtime() };
+                let target = if with_dlq { "WITH DLQ failed_jobs" } else { "" };
+                let create =
+                    format!("CREATE QUEUE jobs WORK {durability} MAX_ATTEMPTS {limit} {target}");
+                exec(&rt, &create);
+                exec(&rt, "QUEUE GROUP CREATE jobs workers");
+                exec(&rt, "QUEUE PUSH jobs 'job'");
+                let read = "QUEUE READ jobs GROUP workers CONSUMER w COUNT 1";
+                for attempt in 1..=limit {
+                    let result = rt.exec(read);
+                    let rows = result.result.records;
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(text_value(&rows[0], "delivery_count"), attempt.to_string());
+                    assert_eq!(text_value(&rows[0], "payload"), "job");
+                    let id = text_value(&rows[0], "delivery_id");
+                    exec(&rt, &format!("QUEUE NACK jobs WITH delivery_id = '{id}'"));
+                    if restart {
+                        rt.flush().expect("");
+                        drop(rt);
+                        rt = open();
+                    }
+                    if with_dlq {
+                        let dead = rt.exec("QUEUE PEEK failed_jobs 2");
+                        assert_eq!(dead.result.records.len(), usize::from(attempt == limit));
+                        if attempt == limit {
+                            assert_eq!(text_value(&dead.result.records[0], "payload"), "job");
+                        }
+                    }
+                }
+                assert!(rt.exec(read).result.records.is_empty());
+                let len = rt.exec("QUEUE LEN jobs");
+                assert_eq!(text_value(&len.result.records[0], "len"), "0");
+            }
+        }
+    }
+}
+
+#[test]
+fn default_retry_delay_defers_requeue_after_nack() {
+    let rt = runtime();
+    exec(
+        &rt,
+        "CREATE QUEUE qretry_default RETRY_DELAY 500ms MAX_ATTEMPTS 5",
+    );
+    exec(&rt, "QUEUE GROUP CREATE qretry_default workers");
+    exec(&rt, "QUEUE PUSH qretry_default 'payload-1'");
+    let mid = delivered_message_id(&rt, "qretry_default", "workers");
+    exec(
+        &rt,
+        &format!("QUEUE NACK qretry_default GROUP workers '{mid}'"),
+    );
+    let after = rt.exec("QUEUE READ qretry_default GROUP workers CONSUMER c1 COUNT 1");
+    assert!(after.result.records.is_empty());
+    thread::sleep(Duration::from_millis(650));
+    let later = rt.exec("QUEUE READ qretry_default GROUP workers CONSUMER c1 COUNT 1");
+    assert_eq!(later.result.records.len(), 1);
+}
+
+#[test]
+fn retry_delay_keeps_ordering_key_blocked_after_nack() {
+    let rt = runtime();
+    exec(
+        &rt,
+        "CREATE QUEUE qretry_keyed RETRY_DELAY 500ms MAX_ATTEMPTS 5",
+    );
+    exec(&rt, "QUEUE GROUP CREATE qretry_keyed workers");
+    exec(&rt, "QUEUE PUSH qretry_keyed 'payload-1' KEY 'account-7'");
+    exec(&rt, "QUEUE PUSH qretry_keyed 'payload-2' KEY 'account-7'");
+    let mid = delivered_message_id(&rt, "qretry_keyed", "workers");
+    exec(
+        &rt,
+        &format!("QUEUE NACK qretry_keyed GROUP workers '{mid}'"),
+    );
+    let early = rt.exec("QUEUE READ qretry_keyed GROUP workers CONSUMER c1 COUNT 1");
+    assert!(early.result.records.is_empty());
+    thread::sleep(Duration::from_millis(650));
+    let later = rt.exec("QUEUE READ qretry_keyed GROUP workers CONSUMER c1 COUNT 1");
+    assert_eq!(later.result.records.len(), 1);
+}
+
+#[test]
+fn nack_delay_override_takes_precedence_over_queue_default() {
+    let rt = runtime();
+    exec(
+        &rt,
+        "CREATE QUEUE qretry_override RETRY_DELAY 10ms MAX_ATTEMPTS 5",
+    );
+    exec(&rt, "QUEUE GROUP CREATE qretry_override workers");
+    exec(&rt, "QUEUE PUSH qretry_override 'payload-1'");
+    let mid = delivered_message_id(&rt, "qretry_override", "workers");
+    exec(
+        &rt,
+        &format!("QUEUE NACK qretry_override GROUP workers '{mid}' WITH DELAY 1s"),
+    );
+    thread::sleep(Duration::from_millis(150));
+    let early = rt.exec("QUEUE READ qretry_override GROUP workers CONSUMER c1 COUNT 1");
+    assert!(early.result.records.is_empty());
+}
+
+#[test]
+fn nack_delay_override_is_rejected_for_read_only_identity() {
+    let rt = runtime();
+    exec(&rt, "CREATE QUEUE qretry_unauth");
+    exec(&rt, "QUEUE GROUP CREATE qretry_unauth workers");
+    exec(&rt, "QUEUE PUSH qretry_unauth 'payload-1'");
+    let mid = delivered_message_id(&rt, "qretry_unauth", "workers");
+    set_current_auth_identity("alice".to_string(), Role::Read);
+    let err = rt.exec_err(&format!(
+        "QUEUE NACK qretry_unauth GROUP workers '{mid}' WITH DELAY 30s"
+    ));
+    clear_current_auth_identity();
+    let msg = format!("{err:?}");
+    assert!(msg.contains("not authorized"));
+    set_current_auth_identity("bob".to_string(), Role::Write);
+    let ok = rt.execute_query(&format!(
+        "QUEUE NACK qretry_unauth GROUP workers '{mid}' WITH DELAY 30s"
+    ));
+    clear_current_auth_identity();
+    ok.expect("");
+}
+
+#[test]
+fn nack_promotes_to_dlq_once_max_attempts_reached() {
+    let rt = runtime();
+    exec(
+        &rt,
+        "CREATE QUEUE qretry_dlq WITH DLQ qretry_dlq_dead MAX_ATTEMPTS 2 RETRY_DELAY 10ms",
+    );
+    exec(&rt, "QUEUE GROUP CREATE qretry_dlq workers");
+    exec(&rt, "QUEUE PUSH qretry_dlq 'payload-1'");
+    let mid1 = delivered_message_id(&rt, "qretry_dlq", "workers");
+    exec(
+        &rt,
+        &format!("QUEUE NACK qretry_dlq GROUP workers '{mid1}'"),
+    );
+    thread::sleep(Duration::from_millis(50));
+    let mid2 = delivered_message_id(&rt, "qretry_dlq", "workers");
+    assert_eq!(mid1, mid2);
+    let nack_result = rt.exec(&format!("QUEUE NACK qretry_dlq GROUP workers '{mid2}'"));
+    let nack_msg = format!("{:?}", nack_result.result);
+    assert!(nack_msg.contains("dead-letter"));
+    let after = rt.exec("SELECT * FROM QUEUE qretry_dlq");
+    assert!(after.result.records.is_empty());
+    let _ = read_one_message_id;
+}
+
+#[test]
+fn terminal_nack_carries_ordering_key_to_dlq_and_unblocks_successor() {
+    let rt = runtime();
+    exec(
+        &rt,
+        "CREATE QUEUE qretry_keyed_dlq WITH DLQ qretry_keyed_dead MAX_ATTEMPTS 1",
+    );
+    exec(&rt, "QUEUE GROUP CREATE qretry_keyed_dlq workers");
+    exec(
+        &rt,
+        "QUEUE PUSH qretry_keyed_dlq 'payload-1' KEY 'account-7'",
+    );
+    exec(
+        &rt,
+        "QUEUE PUSH qretry_keyed_dlq 'payload-2' KEY 'account-7'",
+    );
+    let mid = delivered_message_id(&rt, "qretry_keyed_dlq", "workers");
+    exec(
+        &rt,
+        &format!("QUEUE NACK qretry_keyed_dlq GROUP workers '{mid}'"),
+    );
+    let dlq = rt.exec("SELECT payload, key FROM QUEUE qretry_keyed_dead");
+    assert_eq!(dlq.result.records.len(), 1);
+    assert_eq!(text_value(&dlq.result.records[0], "payload"), "payload-1");
+    assert_eq!(text_value(&dlq.result.records[0], "key"), "account-7");
+    let successor = rt.exec("QUEUE READ qretry_keyed_dlq GROUP workers CONSUMER c1 COUNT 1");
+    assert_eq!(successor.result.records.len(), 1);
+    assert_eq!(
+        text_value(&successor.result.records[0], "payload"),
+        "payload-2"
+    );
+}
+
+#[test]
+fn nack_drop_when_no_dlq_configured_at_max_attempts() {
+    let rt = runtime();
+    exec(
+        &rt,
+        "CREATE QUEUE qretry_drop MAX_ATTEMPTS 1 RETRY_DELAY 5ms",
+    );
+    exec(&rt, "QUEUE GROUP CREATE qretry_drop workers");
+    exec(&rt, "QUEUE PUSH qretry_drop 'payload-1'");
+    let mid = delivered_message_id(&rt, "qretry_drop", "workers");
+    let nack = rt.exec(&format!("QUEUE NACK qretry_drop GROUP workers '{mid}'"));
+    let nack_msg = format!("{:?}", nack.result);
+    assert!(nack_msg.contains("dropped"));
+}
+
+#[test]
+fn alter_queue_set_retry_delay_persists_to_config() {
+    let rt = runtime();
+    exec(&rt, "CREATE QUEUE qretry_alter MAX_ATTEMPTS 5");
+    exec(&rt, "ALTER QUEUE qretry_alter SET RETRY_DELAY 250ms");
+    exec(&rt, "QUEUE GROUP CREATE qretry_alter workers");
+    exec(&rt, "QUEUE PUSH qretry_alter 'payload-1'");
+    let mid = delivered_message_id(&rt, "qretry_alter", "workers");
+    exec(
+        &rt,
+        &format!("QUEUE NACK qretry_alter GROUP workers '{mid}'"),
+    );
+    let early = rt.exec("QUEUE READ qretry_alter GROUP workers CONSUMER c1 COUNT 1");
+    assert!(early.result.records.is_empty());
+}

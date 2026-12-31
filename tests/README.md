@@ -62,6 +62,23 @@ Reserve a top-level `tests/*.rs` file for a separate `[[test]]` target with its 
 | `grouped_surface_contracts` | [grouped/surface_contracts.rs](grouped/surface_contracts.rs) | `surface_contracts`, `regress/`, SQL output regressions |
 | `grouped_timeseries_retention` | [grouped/timeseries_retention.rs](grouped/timeseries_retention.rs) | `timeseries_metrics`, `timeseries_remaining`, `events_retention`, hypertables |
 
+### Grouped server harnesses (`crates/reddb-server/tests/grouped/`)
+
+`crates/reddb-server/Cargo.toml` also sets `autotests = false` and groups server integration suites by domain (`cargo test --locked -p reddb-io-server --test <target> <module>::`):
+
+| Cargo `--test` target | Harness file | Domain covered |
+| --- | --- | --- |
+| `server_auth_vault` | [grouped/auth_vault.rs](../crates/reddb-server/tests/grouped/auth_vault.rs) | Vault, RLS/row policies, rights, control events, security audits |
+| `server_cluster` | [grouped/cluster.rs](../crates/reddb-server/tests/grouped/cluster.rs) | Multi-node cluster E2E, ADR 0089, failover, consensus, serverless runtime |
+| `server_parsers` | [grouped/parsers.rs](../crates/reddb-server/tests/grouped/parsers.rs) | Parser hardening (`proptest`), parser conformance corpus, snapshot redaction lint |
+| `server_queues_streams` | [grouped/queues_streams.rs](../crates/reddb-server/tests/grouped/queues_streams.rs) | Queue leases/claims/read-wait, durable streams, event filters |
+| `server_replication` | [grouped/replication.rs](../crates/reddb-server/tests/grouped/replication.rs) | Primary-replica WAL streaming, relay, basebackup, rebootstrap, failover |
+| `server_sql_query` | [grouped/sql_query.rs](../crates/reddb-server/tests/grouped/sql_query.rs) | SQL execution, joins, aggregates, columnar, DML, windows, parity |
+| `server_storage_wal` | [grouped/storage_wal.rs](../crates/reddb-server/tests/grouped/storage_wal.rs) | Checkpoints, pager, WAL, B-tree, compaction, forks, vacuum, durability, recovery |
+| `server_timeseries_vector_graph` | [grouped/timeseries_vector_graph.rs](../crates/reddb-server/tests/grouped/timeseries_vector_graph.rs) | Time series, vector search, graph, persisted FTS, blockchain, analytics |
+| `server_views_indexes_tx` | [grouped/views_indexes_tx.rs](../crates/reddb-server/tests/grouped/views_indexes_tx.rs) | Views, virtual columns, documents, indexes, result cache, transactions |
+| `server_wire_http_grpc` | [grouped/wire_http_grpc.rs](../crates/reddb-server/tests/grouped/wire_http_grpc.rs) | gRPC, PGWire, RedWire, query streams, UI bridge, AI transport |
+
 ### Shared test helpers
 
 Reuse existing helpers instead of creating new ad hoc utilities:
@@ -76,5 +93,5 @@ Reuse existing helpers instead of creating new ad hoc utilities:
 
 - Keep private Rust unit tests in the owning module (`#[cfg(test)] mod tests`) so they can access internals without exposing new APIs. Run `cargo test --locked -p reddb-io-wire --lib` for an example.
 - Use `crates/<crate>/tests/` for a focused crate's public API (`reddb-types`, `reddb-crypto`, `reddb-rql`, `reddb-wire`, `reddb-file`, `reddb-engine`, `reddb-client`, `reddb-mcu`, `unreliable-libc`). Cargo discovers these targets in their own package. For example, run `cargo test --locked -p reddb-io-wire --test protocol_authority`.
-- `crates/reddb-server/tests/` holds server-specific suites (such as `insta` snapshots, `proptest` parser hardening, multi-node cluster E2E, and `primary_replica_file` tests that rely on `reddb-server`-only dev-dependencies or `crates/reddb-server/tests/support/`). Prefer adding new general SQL/runtime/API integration cases to `tests/grouped/` instead of adding another standalone binary in `crates/reddb-server/tests/`.
+- In `crates/reddb-server/tests/`, place new server-specific cases inside the matching `grouped/<domain>/` harness above. Standalone top-level targets there are reserved for `insta` snapshot suites (`*_snapshots.rs`), `tracked_alloc` global-allocator suites, feature-gated suites (`turbo-crash-inject`, `backend-s3`), and `vault_existing_baseline.rs`.
 - Keep driver and package tests beside their manifests under [drivers](../drivers/) and [packages](../packages/). Their language-specific runners use those directories. Share inputs across drivers through the fixture index above.
