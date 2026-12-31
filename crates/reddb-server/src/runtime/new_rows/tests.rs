@@ -121,6 +121,41 @@ fn a_statement_whose_write_fails_leaves_nothing() {
 }
 
 #[test]
+fn a_bulk_insert_logs_the_stored_bytes_in_statement_order() {
+    use crate::storage::{EntityId, UnifiedStore};
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = primary(&directory);
+    run(&runtime, "CREATE TABLE t (note TEXT, id INT, amount INT)");
+    run(&runtime, "CREATE INDEX t_id ON t USING HASH (id)");
+    let from = runtime.primary_replication().unwrap().current_logical_lsn();
+    let values = (0..1100)
+        .map(|n| format!("({n}, 'row-{n}', {})", n % 17))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(
+        &runtime,
+        &format!("INSERT INTO t (amount, note, id) VALUES {values}"),
+    );
+    let records = changes_after(&runtime, from);
+    assert_eq!(records.len(), 1100);
+    let store = runtime.db().store();
+    let ids: Vec<_> = records.iter().map(|r| EntityId::new(r.entity_id)).collect();
+    let stored = store.get_batch("t", &ids);
+    for (n, (record, row)) in records.iter().zip(stored).enumerate() {
+        let row = row.unwrap();
+        assert_eq!(record.operation, ChangeOperation::Insert);
+        assert_eq!(
+            row.data.as_row().unwrap().get_field("amount"),
+            Some(&reddb_types::Value::Integer(n as i64))
+        );
+        assert_eq!(
+            record.entity_bytes.as_deref(),
+            Some(UnifiedStore::serialize_entity(&row, store.format_version()).as_slice())
+        );
+    }
+}
+
+#[test]
 fn rows_of_a_transaction_reach_the_replicas_once() {
     let directory = tempfile::tempdir().expect("");
     let runtime = primary(&directory);
