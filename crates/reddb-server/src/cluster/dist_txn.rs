@@ -29,9 +29,17 @@ const PARTICIPANT_MIN_ENCODED_LEN: usize = 2 + 1 + 8 + 8;
 const STATUS_TAG_PENDING: u8 = 0;
 const STATUS_TAG_COMMITTED: u8 = 1;
 const STATUS_TAG_ABORTED: u8 = 2;
+const STATUS_TAG_STAGING: u8 = 0x04;
 
 const INTENT_OP_PUT: u8 = 1;
 const INTENT_OP_DELETE: u8 = 2;
+
+const _: () = assert!(STATUS_TAG_PENDING != STATUS_TAG_COMMITTED);
+const _: () = assert!(STATUS_TAG_PENDING != STATUS_TAG_ABORTED);
+const _: () = assert!(STATUS_TAG_PENDING != STATUS_TAG_STAGING);
+const _: () = assert!(STATUS_TAG_COMMITTED != STATUS_TAG_ABORTED);
+const _: () = assert!(STATUS_TAG_COMMITTED != STATUS_TAG_STAGING);
+const _: () = assert!(STATUS_TAG_ABORTED != STATUS_TAG_STAGING);
 
 const _: () = assert!(MAX_PARTICIPANTS_PER_TXN == 256);
 const _: () = assert!(MAX_ABORT_REASON_BYTES == 512);
@@ -188,6 +196,10 @@ impl ParticipantRange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DistTxnStatus {
     Pending,
+    Staging {
+        #[serde(with = "hlc_timestamp_serde")]
+        commit_hlc: HlcTimestamp,
+    },
     Committed {
         #[serde(with = "hlc_timestamp_serde")]
         commit_hlc: HlcTimestamp,
@@ -200,6 +212,10 @@ pub enum DistTxnStatus {
 impl DistTxnStatus {
     pub fn is_pending(&self) -> bool {
         matches!(self, Self::Pending)
+    }
+
+    pub fn is_staging(&self) -> bool {
+        matches!(self, Self::Staging { .. })
     }
 
     pub fn is_committed(&self) -> bool {
@@ -266,13 +282,48 @@ impl DistTxnRecord {
                 self.updated_at_ms = self.updated_at_ms.max(now_ms);
                 Ok(())
             }
-            (DistTxnStatus::Pending, DistTxnStatus::Committed { .. })
-            | (DistTxnStatus::Pending, DistTxnStatus::Aborted { .. }) => {
+            (DistTxnStatus::Pending, DistTxnStatus::Staging { .. }) => {
+                self.status = next;
+                self.updated_at_ms = self.updated_at_ms.max(now_ms);
+                assert!(
+                    self.status.is_staging(),
+                    "invariant: transition from Pending enters Staging state"
+                );
+                Ok(())
+            }
+            (
+                DistTxnStatus::Staging {
+                    commit_hlc: staged_hlc,
+                },
+                DistTxnStatus::Staging {
+                    commit_hlc: next_hlc,
+                },
+            ) if staged_hlc == next_hlc => {
+                self.updated_at_ms = self.updated_at_ms.max(now_ms);
+                Ok(())
+            }
+            (
+                DistTxnStatus::Staging {
+                    commit_hlc: staged_hlc,
+                },
+                DistTxnStatus::Committed { commit_hlc },
+            ) if commit_hlc >= staged_hlc => {
                 self.status = next;
                 self.updated_at_ms = self.updated_at_ms.max(now_ms);
                 assert!(
                     self.status.is_terminal(),
-                    "invariant: transition from Pending enters terminal state"
+                    "invariant: transition from Staging enters terminal state"
+                );
+                Ok(())
+            }
+            (DistTxnStatus::Pending, DistTxnStatus::Committed { .. })
+            | (DistTxnStatus::Pending, DistTxnStatus::Aborted { .. })
+            | (DistTxnStatus::Staging { .. }, DistTxnStatus::Aborted { .. }) => {
+                self.status = next;
+                self.updated_at_ms = self.updated_at_ms.max(now_ms);
+                assert!(
+                    self.status.is_terminal(),
+                    "invariant: transition enters terminal state"
                 );
                 Ok(())
             }
@@ -311,6 +362,10 @@ impl DistTxnRecord {
         match &self.status {
             DistTxnStatus::Pending => {
                 out.push(STATUS_TAG_PENDING);
+            }
+            DistTxnStatus::Staging { commit_hlc } => {
+                out.push(STATUS_TAG_STAGING);
+                out.extend_from_slice(&commit_hlc.to_be_bytes());
             }
             DistTxnStatus::Committed { commit_hlc } => {
                 out.push(STATUS_TAG_COMMITTED);
@@ -785,7 +840,7 @@ fn validate_status_for_start(
 ) -> Result<(), DistTxnError> {
     match status {
         DistTxnStatus::Pending => Ok(()),
-        DistTxnStatus::Committed { commit_hlc } => {
+        DistTxnStatus::Staging { commit_hlc } | DistTxnStatus::Committed { commit_hlc } => {
             if *commit_hlc < start_hlc {
                 return Err(DistTxnError::CommitTimestampBeforeStart {
                     start_hlc,
@@ -809,6 +864,9 @@ fn validate_status_for_start(
 fn decode_status(cursor: &mut &[u8]) -> Result<DistTxnStatus, DistTxnCodecError> {
     match read_u8(cursor)? {
         STATUS_TAG_PENDING => Ok(DistTxnStatus::Pending),
+        STATUS_TAG_STAGING => Ok(DistTxnStatus::Staging {
+            commit_hlc: HlcTimestamp::from_be_bytes(read_array_12(cursor)?),
+        }),
         STATUS_TAG_COMMITTED => Ok(DistTxnStatus::Committed {
             commit_hlc: HlcTimestamp::from_be_bytes(read_array_12(cursor)?),
         }),
@@ -1045,6 +1103,9 @@ mod tests {
     fn dist_txn_record_codec_round_trips_all_statuses_and_serde_json() {
         let cases = [
             sample_record(DistTxnStatus::Pending),
+            sample_record(DistTxnStatus::Staging {
+                commit_hlc: HlcTimestamp::new(1_700_000_000_200, 4),
+            }),
             sample_record(DistTxnStatus::Committed {
                 commit_hlc: HlcTimestamp::new(1_700_000_000_250, 9),
             }),
@@ -1471,5 +1532,188 @@ mod tests {
         let parsed_key: WaitDieKey =
             serde_json::from_str(&key_json).expect("deserialize WaitDieKey");
         assert_eq!(parsed_key, high_prio_young);
+    }
+
+    #[test]
+    fn dist_txn_staging_transitions_enforce_monotonic_commit_hlc_and_immutability() {
+        let staging_hlc = HlcTimestamp::new(1_700_000_000_400, 2);
+        let earlier_hlc = HlcTimestamp::new(1_700_000_000_399, 9);
+        let later_hlc = HlcTimestamp::new(1_700_000_000_500, 1);
+
+        let mut record = sample_record(DistTxnStatus::Pending);
+        assert!(!record.status.is_staging());
+        assert_eq!(
+            record.transition_to(
+                DistTxnStatus::Staging {
+                    commit_hlc: HlcTimestamp::new(1_699_999_999_999, 0),
+                },
+                1_700_000_000_450,
+            ),
+            Err(DistTxnError::CommitTimestampBeforeStart {
+                start_hlc: record.start_hlc,
+                commit_hlc: HlcTimestamp::new(1_699_999_999_999, 0),
+            })
+        );
+
+        let staging = DistTxnStatus::Staging {
+            commit_hlc: staging_hlc,
+        };
+        record
+            .transition_to(staging.clone(), 1_700_000_000_410)
+            .expect("Pending -> Staging succeeds");
+        assert!(record.status.is_staging());
+        assert!(!record.status.is_pending());
+        assert!(!record.status.is_terminal());
+        assert!(!record.is_heartbeat_expired(u64::MAX));
+
+        // Idempotent Staging replay succeeds; changing staging HLC or regressing fails.
+        record
+            .transition_to(staging.clone(), 1_700_000_000_420)
+            .expect("idempotent Staging replay succeeds");
+        for bad in [
+            DistTxnStatus::Staging {
+                commit_hlc: later_hlc,
+            },
+            DistTxnStatus::Pending,
+            DistTxnStatus::Committed {
+                commit_hlc: earlier_hlc,
+            },
+        ] {
+            assert!(matches!(
+                record.transition_to(bad, 1_700_000_000_430),
+                Err(DistTxnError::ConflictingTransition { .. })
+            ));
+        }
+
+        // Staging -> Committed with commit_hlc >= staging_hlc enters immutable terminal state.
+        record
+            .transition_to(
+                DistTxnStatus::Committed {
+                    commit_hlc: later_hlc,
+                },
+                1_700_000_000_510,
+            )
+            .expect("Staging -> Committed succeeds");
+        assert!(record.status.is_committed());
+        assert!(matches!(
+            record.transition_to(staging.clone(), 1_700_000_000_520),
+            Err(DistTxnError::ConflictingTransition { .. })
+        ));
+
+        // Exact-HLC Staging -> Committed and Staging -> Aborted both preserve immutability.
+        let mut exact_commit = sample_record(staging.clone());
+        exact_commit
+            .transition_to(
+                DistTxnStatus::Committed {
+                    commit_hlc: staging_hlc,
+                },
+                1_700_000_000_450,
+            )
+            .expect("Staging -> Committed at exact staging_hlc succeeds");
+        assert!(exact_commit.status.is_committed());
+
+        let mut aborted = sample_record(staging.clone());
+        aborted
+            .transition_to(
+                DistTxnStatus::Aborted {
+                    reason: "staging_incomplete_on_recovery".to_string(),
+                },
+                1_700_000_000_460,
+            )
+            .expect("Staging -> Aborted succeeds");
+        assert!(aborted.status.is_aborted());
+        assert!(matches!(
+            aborted.transition_to(staging, 1_700_000_000_470),
+            Err(DistTxnError::ConflictingTransition { .. })
+        ));
+    }
+
+    #[test]
+    fn dist_txn_crash_corrupted_staging_record_rejected() {
+        let staging_hlc = HlcTimestamp::new(1_700_000_000_400, 7);
+        let staging_record = sample_record(DistTxnStatus::Staging {
+            commit_hlc: staging_hlc,
+        });
+        let encoded = staging_record.encode().expect("encode staging record");
+        assert_eq!(
+            DistTxnRecord::decode(&encoded).expect("decode staging record"),
+            staging_record
+        );
+
+        // Locate and verify wire tag 0x04 in encoded payload, and reject bit flips.
+        let mut flipped = encoded.clone();
+        flipped[encoded.len() / 2] ^= 0x01;
+        assert_eq!(
+            DistTxnRecord::decode(&flipped),
+            Err(DistTxnCodecError::ChecksumMismatch)
+        );
+
+        // Crafted Staging payload truncated mid-HLC (fewer than 12 bytes after tag 0x04).
+        let mut truncated_staging = Vec::new();
+        truncated_staging.extend_from_slice(&DIST_TXN_RECORD_MAGIC);
+        truncated_staging.push(DIST_TXN_CODEC_VERSION);
+        truncated_staging.extend_from_slice(sample_txn_id(7).as_bytes());
+        write_str_u16(&mut truncated_staging, "CN=node-1");
+        write_str_u16(&mut truncated_staging, "accounts");
+        truncated_staging.extend_from_slice(&7u64.to_le_bytes());
+        truncated_staging.extend_from_slice(&HlcTimestamp::new(100, 0).to_be_bytes());
+        truncated_staging.extend_from_slice(&10u32.to_le_bytes());
+        truncated_staging.push(STATUS_TAG_STAGING);
+        truncated_staging.extend_from_slice(&[0u8; 6]);
+        let digest = blake3::hash(&truncated_staging);
+        truncated_staging.extend_from_slice(digest.as_bytes());
+        assert_eq!(
+            DistTxnRecord::decode(&truncated_staging),
+            Err(DistTxnCodecError::CorruptEncoding {
+                reason: "unexpected end of buffer",
+            })
+        );
+
+        // Crafted Staging payload with commit_hlc < start_hlc is rejected on decode validation.
+        let mut invalid_hlc_staging = Vec::new();
+        invalid_hlc_staging.extend_from_slice(&DIST_TXN_RECORD_MAGIC);
+        invalid_hlc_staging.push(DIST_TXN_CODEC_VERSION);
+        invalid_hlc_staging.extend_from_slice(sample_txn_id(8).as_bytes());
+        write_str_u16(&mut invalid_hlc_staging, "CN=node-1");
+        write_str_u16(&mut invalid_hlc_staging, "accounts");
+        invalid_hlc_staging.extend_from_slice(&7u64.to_le_bytes());
+        invalid_hlc_staging.extend_from_slice(&HlcTimestamp::new(500, 0).to_be_bytes());
+        invalid_hlc_staging.extend_from_slice(&10u32.to_le_bytes());
+        invalid_hlc_staging.push(STATUS_TAG_STAGING);
+        invalid_hlc_staging.extend_from_slice(&HlcTimestamp::new(400, 0).to_be_bytes());
+        invalid_hlc_staging.extend_from_slice(&0u16.to_le_bytes());
+        invalid_hlc_staging.extend_from_slice(&1_000u64.to_le_bytes());
+        invalid_hlc_staging.extend_from_slice(&500u64.to_le_bytes());
+        let digest_hlc = blake3::hash(&invalid_hlc_staging);
+        invalid_hlc_staging.extend_from_slice(digest_hlc.as_bytes());
+        assert_eq!(
+            DistTxnRecord::decode(&invalid_hlc_staging),
+            Err(DistTxnCodecError::Validation(
+                DistTxnError::CommitTimestampBeforeStart {
+                    start_hlc: HlcTimestamp::new(500, 0),
+                    commit_hlc: HlcTimestamp::new(400, 0),
+                }
+            ))
+        );
+
+        // Unknown status tag (0x03) is rejected cleanly.
+        let mut unknown_tag = Vec::new();
+        unknown_tag.extend_from_slice(&DIST_TXN_RECORD_MAGIC);
+        unknown_tag.push(DIST_TXN_CODEC_VERSION);
+        unknown_tag.extend_from_slice(sample_txn_id(9).as_bytes());
+        write_str_u16(&mut unknown_tag, "CN=node-1");
+        write_str_u16(&mut unknown_tag, "accounts");
+        unknown_tag.extend_from_slice(&7u64.to_le_bytes());
+        unknown_tag.extend_from_slice(&HlcTimestamp::new(100, 0).to_be_bytes());
+        unknown_tag.extend_from_slice(&10u32.to_le_bytes());
+        unknown_tag.push(0x03);
+        let digest_unknown = blake3::hash(&unknown_tag);
+        unknown_tag.extend_from_slice(digest_unknown.as_bytes());
+        assert_eq!(
+            DistTxnRecord::decode(&unknown_tag),
+            Err(DistTxnCodecError::CorruptEncoding {
+                reason: "unknown dist txn status tag",
+            })
+        );
     }
 }

@@ -5,7 +5,7 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -36,9 +36,16 @@ use crate::cluster::ownership::{CollectionId, RangeId};
 pub const DEFAULT_TXN_HEARTBEAT_TTL_MS: u64 = 10_000;
 pub const MAX_BUFFERED_LEGS_PER_TXN: usize = 4_096;
 pub const DEFAULT_DIST_TXN_PRIORITY: u32 = 10;
+pub const ENV_DIST_TXN_PARALLEL_COMMITS: &str = "REDDB_CLUSTER_DIST_TXN_PARALLEL_COMMITS";
+
+const PARALLEL_COMMIT_STAGING_HEADROOM_MS: u64 = 25;
+const PARALLEL_COMMIT_LOGICAL_HEADROOM: u32 = 1_024;
+const PARALLEL_COMMIT_LOGICAL_SAFE_CEILING: u32 = u32::MAX - 4_096;
 
 const _: () = assert!(DEFAULT_TXN_HEARTBEAT_TTL_MS > 0);
 const _: () = assert!(MAX_BUFFERED_LEGS_PER_TXN >= MAX_PARTICIPANTS_PER_TXN);
+const _: () = assert!(PARALLEL_COMMIT_STAGING_HEADROOM_MS > 0);
+const _: () = assert!(PARALLEL_COMMIT_LOGICAL_HEADROOM > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DistTxnState {
@@ -164,6 +171,8 @@ pub struct DistTxnCoordinator {
     next_txn_seq: AtomicU64,
     node_salt: u64,
     heartbeat_ttl_ms: u64,
+    parallel_commits: AtomicBool,
+    parallel_commits_total: AtomicU64,
 }
 
 impl DistTxnCoordinator {
@@ -172,12 +181,17 @@ impl DistTxnCoordinator {
         let salt_bytes: [u8; 8] = digest.as_bytes()[..8]
             .try_into()
             .expect("invariant: blake3 digest has 32 bytes");
+        let parallel_commits = parse_parallel_commits_flag(
+            std::env::var(ENV_DIST_TXN_PARALLEL_COMMITS).ok().as_deref(),
+        );
         Self {
             active: Mutex::new(HashMap::new()),
             shadow_single_range_legs: Mutex::new(HashMap::new()),
             next_txn_seq: AtomicU64::new(1),
             node_salt: u64::from_le_bytes(salt_bytes),
             heartbeat_ttl_ms: DEFAULT_TXN_HEARTBEAT_TTL_MS,
+            parallel_commits: AtomicBool::new(parallel_commits),
+            parallel_commits_total: AtomicU64::new(0),
         }
     }
 
@@ -188,6 +202,18 @@ impl DistTxnCoordinator {
 
     pub fn heartbeat_ttl_ms(&self) -> u64 {
         self.heartbeat_ttl_ms
+    }
+
+    pub fn set_parallel_commits(&self, enabled: bool) {
+        self.parallel_commits.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn parallel_commits_enabled(&self) -> bool {
+        self.parallel_commits.load(Ordering::Relaxed)
+    }
+
+    pub fn parallel_commits_count(&self) -> u64 {
+        self.parallel_commits_total.load(Ordering::Relaxed)
     }
 
     pub fn allocate_txn_id(&self, now_ms: u64) -> DistTxnId {
@@ -355,7 +381,33 @@ pub async fn execute_2pc_commit(
     let expires_at_ms = now_ms.saturating_add(coord.dist_txn_coordinator().heartbeat_ttl_ms());
 
     txn.state = DistTxnState::Preparing;
-    persist_pending_anchor(coord, &txn, &anchor, &participants, now_ms, expires_at_ms).await?;
+    let use_parallel_commits =
+        coord.dist_txn_coordinator().parallel_commits_enabled() && participants.len() >= 2;
+    if use_parallel_commits {
+        execute_2pc_parallel_commit(coord, txn, anchor, participants, now_ms, expires_at_ms).await
+    } else {
+        execute_2pc_classic_commit(coord, txn, anchor, participants, now_ms, expires_at_ms).await
+    }
+}
+
+async fn execute_2pc_classic_commit(
+    coord: &LiveClusterCoordinator,
+    mut txn: ActiveDistTxn,
+    anchor: GroupedParticipant,
+    participants: Vec<GroupedParticipant>,
+    now_ms: u64,
+    expires_at_ms: u64,
+) -> Result<DistTxnCommitOutcome, String> {
+    persist_anchor_record(
+        coord,
+        &txn,
+        &anchor,
+        &participants,
+        DistTxnStatus::Pending,
+        now_ms,
+        expires_at_ms,
+    )
+    .await?;
 
     let phase1 =
         run_phase1_parallel_prepare(coord, &txn, &anchor, &participants, expires_at_ms).await;
@@ -402,12 +454,211 @@ pub async fn execute_2pc_commit(
     .await?;
     txn.state = DistTxnState::Committed;
 
-    let (committed_ranges, statements_applied, sql_err) =
-        run_phase2_parallel_commit(coord, txn.txn_id, commit_hlc, &participants).await;
+    let phase2_res = run_phase2_parallel_commit(coord, txn.txn_id, commit_hlc, &participants).await;
+    finalize_2pc_outcome(
+        coord,
+        txn.txn_id,
+        anchor,
+        &participants,
+        commit_hlc,
+        phase2_res,
+    )
+}
+
+async fn execute_2pc_parallel_commit(
+    coord: &LiveClusterCoordinator,
+    mut txn: ActiveDistTxn,
+    anchor: GroupedParticipant,
+    participants: Vec<GroupedParticipant>,
+    now_ms: u64,
+    expires_at_ms: u64,
+) -> Result<DistTxnCommitOutcome, String> {
+    let staging_hlc = compute_provisional_staging_hlc(coord, txn.start_hlc)?;
+
+    let (anchor_res, phase1_res) = tokio::join!(
+        persist_anchor_record(
+            coord,
+            &txn,
+            &anchor,
+            &participants,
+            DistTxnStatus::Staging {
+                commit_hlc: staging_hlc,
+            },
+            now_ms,
+            expires_at_ms,
+        ),
+        run_phase1_parallel_prepare(coord, &txn, &anchor, &participants, expires_at_ms),
+    );
+
+    let max_prepare_hlc = match resolve_parallel_phase1(
+        coord,
+        txn.txn_id,
+        &anchor,
+        &participants,
+        now_ms,
+        anchor_res,
+        phase1_res,
+    )
+    .await
+    {
+        Ok(hlc) => hlc,
+        Err(err) => {
+            txn.state = DistTxnState::Aborted;
+            return Err(err);
+        }
+    };
+
+    let commit_hlc = staging_hlc.max(max_prepare_hlc);
+    if !commit_hlc.is_zero() && coord.hlc().current() < commit_hlc {
+        coord
+            .hlc()
+            .observe(commit_hlc)
+            .map_err(|err| format!("coordinator HLC observe error at commit: {err}"))?;
+    }
+    assert!(
+        commit_hlc >= txn.start_hlc && commit_hlc >= max_prepare_hlc && commit_hlc >= staging_hlc,
+        "invariant: commit_hlc must dominate start_hlc, staging_hlc, and all prepare_hlc values"
+    );
+
+    let phase2_res = complete_parallel_commit_phase2(
+        coord,
+        &mut txn,
+        &anchor,
+        &participants,
+        staging_hlc,
+        commit_hlc,
+        now_ms,
+    )
+    .await?;
+
+    finalize_2pc_outcome(
+        coord,
+        txn.txn_id,
+        anchor,
+        &participants,
+        commit_hlc,
+        phase2_res,
+    )
+}
+
+async fn resolve_parallel_phase1(
+    coord: &LiveClusterCoordinator,
+    txn_id: DistTxnId,
+    anchor: &GroupedParticipant,
+    participants: &[GroupedParticipant],
+    now_ms: u64,
+    anchor_res: Result<(), String>,
+    phase1_res: Result<HlcTimestamp, (String, Vec<(String, u64, String)>)>,
+) -> Result<HlcTimestamp, String> {
+    match (anchor_res, phase1_res) {
+        (Ok(()), Ok(max_prepare_hlc)) => Ok(max_prepare_hlc),
+        (Ok(()), Err((reason, prepared))) => {
+            abort_after_prepare_failure(
+                coord,
+                txn_id,
+                anchor,
+                &prepared,
+                &reason,
+                now_epoch_ms().max(now_ms),
+            )
+            .await;
+            Err(format!("2PC prepare aborted txn {txn_id}: {reason}"))
+        }
+        (Err(anchor_err), Ok(_)) => {
+            let all_prepared: Vec<(String, u64, String)> = participants
+                .iter()
+                .map(|p| (p.collection.clone(), p.range_id, p.owner_id.clone()))
+                .collect();
+            abort_after_prepare_failure(
+                coord,
+                txn_id,
+                anchor,
+                &all_prepared,
+                &anchor_err,
+                now_epoch_ms().max(now_ms),
+            )
+            .await;
+            Err(format!(
+                "2PC staging anchor failed for txn {txn_id}: {anchor_err}"
+            ))
+        }
+        (Err(anchor_err), Err((reason, prepared))) => {
+            let combined = format!("{reason}; staging anchor failed: {anchor_err}");
+            abort_after_prepare_failure(
+                coord,
+                txn_id,
+                anchor,
+                &prepared,
+                &combined,
+                now_epoch_ms().max(now_ms),
+            )
+            .await;
+            Err(format!("2PC prepare aborted txn {txn_id}: {combined}"))
+        }
+    }
+}
+
+async fn complete_parallel_commit_phase2(
+    coord: &LiveClusterCoordinator,
+    txn: &mut ActiveDistTxn,
+    anchor: &GroupedParticipant,
+    participants: &[GroupedParticipant],
+    staging_hlc: HlcTimestamp,
+    commit_hlc: HlcTimestamp,
+    now_ms: u64,
+) -> Result<(Vec<(String, u64)>, usize, Option<String>), String> {
+    if commit_hlc == staging_hlc {
+        coord
+            .dist_txn_coordinator()
+            .parallel_commits_total
+            .fetch_add(1, Ordering::Relaxed);
+        txn.state = DistTxnState::Committed;
+        let (anchor_finalize_res, phase2_res) = tokio::join!(
+            persist_committed_anchor(
+                coord,
+                txn.txn_id,
+                anchor,
+                commit_hlc,
+                now_epoch_ms().max(now_ms),
+            ),
+            run_phase2_parallel_commit(coord, txn.txn_id, commit_hlc, participants),
+        );
+        if let Err(err) = anchor_finalize_res {
+            tracing::warn!(
+                target: "reddb::cluster::dist_txn",
+                txn_id = %txn.txn_id,
+                %commit_hlc,
+                error = %err,
+                "parallel commit Staging -> Committed anchor finalization deferred to recovery"
+            );
+        }
+        return Ok(phase2_res);
+    }
+
+    persist_committed_anchor(
+        coord,
+        txn.txn_id,
+        anchor,
+        commit_hlc,
+        now_epoch_ms().max(now_ms),
+    )
+    .await?;
+    txn.state = DistTxnState::Committed;
+    Ok(run_phase2_parallel_commit(coord, txn.txn_id, commit_hlc, participants).await)
+}
+
+fn finalize_2pc_outcome(
+    coord: &LiveClusterCoordinator,
+    txn_id: DistTxnId,
+    anchor: GroupedParticipant,
+    participants: &[GroupedParticipant],
+    commit_hlc: HlcTimestamp,
+    phase2_res: (Vec<(String, u64)>, usize, Option<String>),
+) -> Result<DistTxnCommitOutcome, String> {
+    let (committed_ranges, statements_applied, sql_err) = phase2_res;
     if let Some(err) = sql_err {
         return Err(format!(
-            "2PC txn {} committed on anchor at {commit_hlc} but SQL apply failed: {err}",
-            txn.txn_id
+            "2PC txn {txn_id} committed on anchor at {commit_hlc} but SQL apply failed: {err}"
         ));
     }
 
@@ -425,7 +676,7 @@ pub async fn execute_2pc_commit(
     );
 
     Ok(DistTxnCommitOutcome {
-        txn_id: txn.txn_id,
+        txn_id,
         anchor_collection: anchor.collection,
         anchor_range_id: anchor.range_id,
         commit_hlc,
@@ -433,6 +684,50 @@ pub async fn execute_2pc_commit(
         statements_applied,
         bookmark,
     })
+}
+
+fn parse_parallel_commits_flag(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(value)
+            if value.eq_ignore_ascii_case("false")
+                || value == "0"
+                || value.eq_ignore_ascii_case("no")
+                || value.eq_ignore_ascii_case("off") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+fn compute_provisional_staging_hlc(
+    coord: &LiveClusterCoordinator,
+    start_hlc: HlcTimestamp,
+) -> Result<HlcTimestamp, String> {
+    let ticked = coord
+        .hlc()
+        .now()
+        .map_err(|err| format!("coordinator HLC error before staging: {err}"))?;
+    let base = start_hlc.max(ticked);
+    let max_headroom_ms = coord.hlc().max_offset_ms() / 10;
+    let headroom_ms = PARALLEL_COMMIT_STAGING_HEADROOM_MS.min(max_headroom_ms);
+    let wall_target_ms = now_epoch_ms().saturating_add(headroom_ms);
+    let staging_hlc = if wall_target_ms > base.physical_ms {
+        HlcTimestamp::new(wall_target_ms, 0)
+    } else if let Some(logical) = base
+        .logical
+        .checked_add(PARALLEL_COMMIT_LOGICAL_HEADROOM)
+        .filter(|&l| l <= PARALLEL_COMMIT_LOGICAL_SAFE_CEILING)
+    {
+        HlcTimestamp::new(base.physical_ms, logical)
+    } else {
+        base
+    };
+    assert!(
+        staging_hlc >= start_hlc && staging_hlc >= ticked,
+        "invariant: provisional staging_hlc must dominate start_hlc and ticked HLC"
+    );
+    Ok(staging_hlc)
 }
 
 fn validate_buffered_leg(leg: &BufferedDistWriteLeg) -> Result<(), String> {
@@ -513,11 +808,12 @@ fn select_anchor_participant<'a>(
         })
 }
 
-async fn persist_pending_anchor(
+async fn persist_anchor_record(
     coord: &LiveClusterCoordinator,
     txn: &ActiveDistTxn,
     anchor: &GroupedParticipant,
     participants: &[GroupedParticipant],
+    status: DistTxnStatus,
     now_ms: u64,
     heartbeat_expires_at_ms: u64,
 ) -> Result<(), String> {
@@ -528,7 +824,7 @@ async fn persist_pending_anchor(
         anchor_range_id: anchor.range_id,
         start_hlc: txn.start_hlc,
         priority: txn.priority,
-        status: DistTxnStatus::Pending,
+        status,
         participants: participants
             .iter()
             .map(|p| ParticipantRange {
@@ -550,7 +846,7 @@ async fn persist_pending_anchor(
     let change_record = coord
         .dist_txn_participant()
         .upsert_anchor_record(record, stamp)
-        .map_err(|err| format!("failed to persist pending anchor record: {err}"))?;
+        .map_err(|err| format!("failed to persist anchor record: {err}"))?;
     if anchor.owner_id == coord.node_id() {
         coord
             .replicate_dist_txn_change_records(
@@ -560,7 +856,7 @@ async fn persist_pending_anchor(
                 vec![change_record],
             )
             .await
-            .map_err(|err| format!("failed to replicate pending anchor record: {err}"))?;
+            .map_err(|err| format!("failed to replicate anchor record: {err}"))?;
     }
     Ok(())
 }
@@ -1853,5 +2149,435 @@ mod tests {
         })
         .await
         .expect("sql blocking task succeeds");
+    }
+
+    async fn spawn_two_node_dist_txn_cluster(
+        secret: &str,
+    ) -> (
+        Arc<LiveClusterCoordinator>,
+        Arc<LiveClusterCoordinator>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind node-2");
+        let endpoint2 = format!("http://{}", listener2.local_addr().expect("addr2"));
+        let endpoint1 = "http://127.0.0.1:1".to_string();
+
+        let rt1 = RedDBRuntime::in_memory().expect("rt1");
+        let mut sup1_cfg = SupervisorConfig::from_failover_profile(
+            "node-1",
+            &endpoint1,
+            vec![SupervisorPeer::data("node-2", &endpoint2)],
+            FailoverProfile::AGGRESSIVE,
+        );
+        sup1_cfg.mode = SupervisorMode::ShardedCluster;
+        sup1_cfg.shared_secret = Some(secret.to_string());
+        sup1_cfg.self_fence_on_quorum_loss = false;
+        let sup1 = SupervisorNode::new_data(rt1, sup1_cfg);
+        let cfg1 = ClusterConfig::new(
+            "dist-txn-pc-2n",
+            "node-1",
+            &endpoint1,
+            "",
+            "",
+            vec![
+                ClusterPeerInfo::data("node-1", &endpoint1, "", ""),
+                ClusterPeerInfo::data("node-2", &endpoint2, "", ""),
+            ],
+        )
+        .with_replication_factor(1)
+        .with_default_commit_policy(CommitPolicy::Local)
+        .with_distributed_txn(true);
+        let coord1 = LiveClusterCoordinator::new(cfg1, Arc::clone(&sup1));
+
+        let rt2 = RedDBRuntime::in_memory().expect("rt2");
+        let mut sup2_cfg = SupervisorConfig::from_failover_profile(
+            "node-2",
+            &endpoint2,
+            vec![SupervisorPeer::data("node-1", &endpoint1)],
+            FailoverProfile::AGGRESSIVE,
+        );
+        sup2_cfg.mode = SupervisorMode::ShardedCluster;
+        sup2_cfg.shared_secret = Some(secret.to_string());
+        sup2_cfg.self_fence_on_quorum_loss = false;
+        let sup2 = SupervisorNode::new_data(rt2, sup2_cfg);
+        let cfg2 = ClusterConfig::new(
+            "dist-txn-pc-2n",
+            "node-2",
+            &endpoint2,
+            "",
+            "",
+            vec![
+                ClusterPeerInfo::data("node-1", &endpoint1, "", ""),
+                ClusterPeerInfo::data("node-2", &endpoint2, "", ""),
+            ],
+        )
+        .with_replication_factor(1)
+        .with_default_commit_policy(CommitPolicy::Local)
+        .with_distributed_txn(true);
+        let coord2 = LiveClusterCoordinator::new(cfg2, Arc::clone(&sup2));
+
+        for coord in [&coord1, &coord2] {
+            install_range(coord, "accounts", 1, 0, 8192, "node-1", 1);
+            install_range(
+                coord,
+                "accounts",
+                2,
+                8192,
+                PRODUCTION_HASH_SLOT_COUNT,
+                "node-2",
+                1,
+            );
+        }
+
+        let server2_sup = Arc::clone(&sup2);
+        let server2_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(GrpcDistTxnService::new(server2_sup).into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener2))
+                .await;
+        });
+        (coord1, coord2, server2_task)
+    }
+
+    #[test]
+    fn dist_txn_parallel_commits_flag_defaults_true_and_parses_env_values() {
+        assert!(parse_parallel_commits_flag(None));
+        assert!(parse_parallel_commits_flag(Some("true")));
+        assert!(parse_parallel_commits_flag(Some("1")));
+        assert!(parse_parallel_commits_flag(Some("yes")));
+        assert!(!parse_parallel_commits_flag(Some("false")));
+        assert!(!parse_parallel_commits_flag(Some("FALSE")));
+        assert!(!parse_parallel_commits_flag(Some("0")));
+        assert!(!parse_parallel_commits_flag(Some("no")));
+        assert!(!parse_parallel_commits_flag(Some(" off ")));
+
+        let coordinator = DistTxnCoordinator::new("node-flag");
+        coordinator.set_parallel_commits(false);
+        assert!(!coordinator.parallel_commits_enabled());
+        coordinator.set_parallel_commits(true);
+        assert!(coordinator.parallel_commits_enabled());
+        assert_eq!(coordinator.parallel_commits_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn dist_txn_2pc_parallel_commit_1rtt_fast_path_commits_and_increments_counter() {
+        let (_rt, coord) = make_single_node_coord("node-1", true);
+        coord.dist_txn_coordinator().set_parallel_commits(true);
+        install_range(&coord, "accounts", 1, 0, 8192, "node-1", 1);
+        install_range(
+            &coord,
+            "accounts",
+            2,
+            8192,
+            PRODUCTION_HASH_SLOT_COUNT,
+            "node-1",
+            1,
+        );
+
+        for conn_id in [21u64, 22u64] {
+            let start_hlc = coord.hlc().now().expect("start hlc");
+            let txn_id = coord
+                .dist_txn_coordinator()
+                .begin_or_upgrade_txn(conn_id, start_hlc);
+            coord
+                .dist_txn_coordinator()
+                .stage_write_leg(
+                    conn_id,
+                    BufferedDistWriteLeg::raw_bytes(
+                        "accounts",
+                        1,
+                        1,
+                        "node-1",
+                        format!("k1-{conn_id}").into_bytes(),
+                        IntentOpKind::Put,
+                        b"v1".to_vec(),
+                    ),
+                )
+                .expect("stage leg 1");
+            coord
+                .dist_txn_coordinator()
+                .stage_write_leg(
+                    conn_id,
+                    BufferedDistWriteLeg::raw_bytes(
+                        "accounts",
+                        2,
+                        1,
+                        "node-1",
+                        format!("k2-{conn_id}").into_bytes(),
+                        IntentOpKind::Put,
+                        b"v2".to_vec(),
+                    ),
+                )
+                .expect("stage leg 2");
+
+            let active = coord
+                .dist_txn_coordinator()
+                .take_active_txn(conn_id)
+                .expect("active txn");
+            let outcome = execute_2pc_commit(&coord, active)
+                .await
+                .expect("1-RTT parallel commit succeeds");
+            assert_eq!(outcome.txn_id, txn_id);
+            assert_eq!(outcome.participants_committed, 2);
+            assert!(outcome.commit_hlc > start_hlc);
+            assert!(outcome.bookmark.is_some());
+            let anchor = coord
+                .dist_txn_participant()
+                .get_anchor_record("accounts", 1, txn_id)
+                .expect("anchor exists");
+            assert_eq!(
+                anchor.status,
+                DistTxnStatus::Committed {
+                    commit_hlc: outcome.commit_hlc,
+                }
+            );
+        }
+        assert_eq!(coord.dist_txn_coordinator().parallel_commits_count(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dist_txn_2pc_parallel_commit_clock_skew_falls_back_to_sync_committed_anchor() {
+        let (coord1, coord2, server2_task) =
+            spawn_two_node_dist_txn_cluster("pc-clock-skew-secret").await;
+        coord1.dist_txn_coordinator().set_parallel_commits(true);
+
+        // Push node-2's HLC +150ms ahead (well above 25ms staging headroom and well within 500ms).
+        let skewed_ts = HlcTimestamp::new(now_epoch_ms().saturating_add(150), 0);
+        coord2
+            .hlc()
+            .observe(skewed_ts)
+            .expect("skew node-2 HLC forward");
+
+        let start_hlc = coord1.hlc().now().expect("start hlc");
+        let txn_id = coord1
+            .dist_txn_coordinator()
+            .begin_or_upgrade_txn(61, start_hlc);
+        coord1
+            .dist_txn_coordinator()
+            .stage_write_leg(
+                61,
+                BufferedDistWriteLeg::raw_bytes(
+                    "accounts",
+                    1,
+                    1,
+                    "node-1",
+                    b"skew-1".to_vec(),
+                    IntentOpKind::Put,
+                    b"-25".to_vec(),
+                ),
+            )
+            .expect("stage local leg");
+        coord1
+            .dist_txn_coordinator()
+            .stage_write_leg(
+                61,
+                BufferedDistWriteLeg::raw_bytes(
+                    "accounts",
+                    2,
+                    1,
+                    "node-2",
+                    b"skew-2".to_vec(),
+                    IntentOpKind::Put,
+                    b"+25".to_vec(),
+                ),
+            )
+            .expect("stage remote leg");
+
+        let active = coord1
+            .dist_txn_coordinator()
+            .take_active_txn(61)
+            .expect("active txn");
+        let outcome = execute_2pc_commit(&coord1, active)
+            .await
+            .expect("clock-skew fallback commits linearly");
+        assert_eq!(outcome.txn_id, txn_id);
+        assert_eq!(outcome.participants_committed, 2);
+        assert!(outcome.commit_hlc > skewed_ts);
+        assert_eq!(coord1.dist_txn_coordinator().parallel_commits_count(), 0);
+        assert_eq!(
+            coord1
+                .dist_txn_participant()
+                .get_anchor_record("accounts", 1, txn_id)
+                .expect("anchor exists")
+                .status,
+            DistTxnStatus::Committed {
+                commit_hlc: outcome.commit_hlc,
+            }
+        );
+        assert!(matches!(
+            coord2
+                .dist_txn_participant()
+                .range_finalized_decision("accounts", 2, txn_id),
+            Some(FinalizedRangeDecision::Committed { commit_hlc, .. })
+                if commit_hlc == outcome.commit_hlc
+        ));
+
+        server2_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dist_txn_2pc_parallel_commit_prepare_failure_aborts_staging_anchor_cleanly() {
+        let (_rt, coord) = make_single_node_coord("node-1", true);
+        coord.dist_txn_coordinator().set_parallel_commits(true);
+        install_range(&coord, "accounts", 1, 0, 8192, "node-1", 2);
+        install_range(
+            &coord,
+            "accounts",
+            2,
+            8192,
+            PRODUCTION_HASH_SLOT_COUNT,
+            "node-1",
+            7,
+        );
+
+        let start_hlc = coord.hlc().now().expect("start hlc");
+        let txn_id = coord
+            .dist_txn_coordinator()
+            .begin_or_upgrade_txn(71, start_hlc);
+        coord
+            .dist_txn_coordinator()
+            .stage_write_leg(
+                71,
+                BufferedDistWriteLeg::raw_bytes(
+                    "accounts",
+                    1,
+                    2,
+                    "node-1",
+                    b"ok".to_vec(),
+                    IntentOpKind::Put,
+                    b"v1".to_vec(),
+                ),
+            )
+            .expect("stage range 1");
+        coord
+            .dist_txn_coordinator()
+            .stage_write_leg(
+                71,
+                BufferedDistWriteLeg::raw_bytes(
+                    "accounts",
+                    2,
+                    6,
+                    "node-1",
+                    b"bad-epoch".to_vec(),
+                    IntentOpKind::Put,
+                    b"v2".to_vec(),
+                ),
+            )
+            .expect("stage stale range 2");
+
+        let active = coord
+            .dist_txn_coordinator()
+            .take_active_txn(71)
+            .expect("active txn");
+        let err = execute_2pc_commit(&coord, active)
+            .await
+            .expect_err("stale epoch must abort parallel commit");
+        assert!(err.contains("EPOCH_MISMATCH"));
+        assert_eq!(coord.dist_txn_coordinator().parallel_commits_count(), 0);
+        assert!(coord
+            .dist_txn_participant()
+            .get_anchor_record("accounts", 1, txn_id)
+            .expect("anchor exists")
+            .status
+            .is_aborted());
+        assert_eq!(
+            coord
+                .dist_txn_participant()
+                .range_active_intent_count("accounts", 1),
+            0
+        );
+        assert_eq!(
+            coord
+                .dist_txn_participant()
+                .range_active_intent_count("accounts", 2),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn dist_txn_2pc_classic_mode_and_single_participant_preserve_2rtt_parity() {
+        let (_rt, coord) = make_single_node_coord("node-1", true);
+        install_range(&coord, "accounts", 1, 0, 8192, "node-1", 1);
+        install_range(
+            &coord,
+            "accounts",
+            2,
+            8192,
+            PRODUCTION_HASH_SLOT_COUNT,
+            "node-1",
+            1,
+        );
+
+        // Classic 2-RTT mode disabled via setter must not increment parallel_commits_count.
+        coord.dist_txn_coordinator().set_parallel_commits(false);
+        let start_classic = coord.hlc().now().expect("start classic");
+        let classic_id = coord
+            .dist_txn_coordinator()
+            .begin_or_upgrade_txn(81, start_classic);
+        for (rid, key) in [(1u64, b"c1".as_slice()), (2u64, b"c2".as_slice())] {
+            coord
+                .dist_txn_coordinator()
+                .stage_write_leg(
+                    81,
+                    BufferedDistWriteLeg::raw_bytes(
+                        "accounts",
+                        rid,
+                        1,
+                        "node-1",
+                        key.to_vec(),
+                        IntentOpKind::Put,
+                        b"classic".to_vec(),
+                    ),
+                )
+                .expect("stage classic leg");
+        }
+        let classic_out = execute_2pc_commit(
+            &coord,
+            coord
+                .dist_txn_coordinator()
+                .take_active_txn(81)
+                .expect("classic txn"),
+        )
+        .await
+        .expect("classic 2PC commits");
+        assert_eq!(classic_out.txn_id, classic_id);
+        assert_eq!(classic_out.participants_committed, 2);
+        assert_eq!(coord.dist_txn_coordinator().parallel_commits_count(), 0);
+
+        // Single-participant transaction also takes classic path even when parallel commits enabled.
+        coord.dist_txn_coordinator().set_parallel_commits(true);
+        let start_single = coord.hlc().now().expect("start single");
+        let single_id = coord
+            .dist_txn_coordinator()
+            .begin_or_upgrade_txn(82, start_single);
+        coord
+            .dist_txn_coordinator()
+            .stage_write_leg(
+                82,
+                BufferedDistWriteLeg::raw_bytes(
+                    "accounts",
+                    1,
+                    1,
+                    "node-1",
+                    b"single".to_vec(),
+                    IntentOpKind::Put,
+                    b"one".to_vec(),
+                ),
+            )
+            .expect("stage single leg");
+        let single_out = execute_2pc_commit(
+            &coord,
+            coord
+                .dist_txn_coordinator()
+                .take_active_txn(82)
+                .expect("single txn"),
+        )
+        .await
+        .expect("single-participant 2PC commits");
+        assert_eq!(single_out.txn_id, single_id);
+        assert_eq!(single_out.participants_committed, 1);
+        assert_eq!(coord.dist_txn_coordinator().parallel_commits_count(), 0);
     }
 }
