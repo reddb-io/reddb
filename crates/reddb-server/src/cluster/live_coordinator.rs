@@ -7131,7 +7131,10 @@ impl LiveClusterCoordinator {
         } else {
             None
         };
-        let first_owner = self.catalog.read().range_count() % member_count;
+        let disk_pressured = self.disk_pressured_peers();
+        let owner_peers = Self::select_initial_owner_peers(&data_peers, &disk_pressured);
+        let owner_count = owner_peers.len();
+        let first_owner = self.catalog.read().range_count() % owner_count;
         let mut wire_ranges = Vec::with_capacity(num_ranges);
         for idx in 0..num_ranges {
             let slot_start =
@@ -7142,8 +7145,8 @@ impl LiveClusterCoordinator {
                 (((idx + 1) as u32 * u32::from(PRODUCTION_HASH_SLOT_COUNT)) / num_ranges as u32)
                     as u16
             };
-            let owner_idx = (first_owner + idx) % member_count;
-            let owner_id = data_peers[owner_idx].node_id.clone();
+            let owner_idx = (first_owner + idx) % owner_count;
+            let owner_id = owner_peers[owner_idx].node_id.clone();
             let replicas = if let (Some(key), Some(views)) = (spread_key, strict_views.as_deref()) {
                 crate::cluster::failure_domain::select_strict_spread_mirrors(
                     &owner_id,
@@ -7159,13 +7162,10 @@ impl LiveClusterCoordinator {
                     ))
                 })?
             } else {
-                let candidates = (1..member_count).map(|offset| {
-                    data_peers[(owner_idx + offset) % member_count]
-                        .node_id
-                        .as_str()
-                });
+                let candidates =
+                    Self::ordered_mirror_candidates(&data_peers, &owner_id, &disk_pressured);
                 let domains = self.failure_domains.read();
-                let chosen = domains.mirrors(&owner_id, candidates, rf - 1);
+                let chosen = domains.mirrors(&owner_id, candidates.into_iter(), rf - 1);
                 if idx == 0
                     && chosen.iter().enumerate().any(|(i, id)| {
                         let prior = std::iter::once(owner_id.as_str())
@@ -8798,7 +8798,10 @@ impl LiveClusterCoordinator {
                     RedDBError::InvalidOperation(format!("cannot place `{collection}`: {err}"))
                 })?;
             }
-            let first_owner = self.catalog.read().range_count() % member_count;
+            let disk_pressured = self.disk_pressured_peers();
+            let owner_peers = Self::select_initial_owner_peers(&data_peers, &disk_pressured);
+            let owner_count = owner_peers.len();
+            let first_owner = self.catalog.read().range_count() % owner_count;
             let pre_owner_by_id: BTreeMap<u64, &str> = target_partition_mappings
                 .iter()
                 .map(|m| (m.range_id, m.owner_id.as_str()))
@@ -8808,11 +8811,11 @@ impl LiveClusterCoordinator {
                 let preferred_owner = pre_owner_by_id
                     .get(&spec.range_id.value())
                     .copied()
-                    .filter(|oid| data_peers.iter().any(|p| p.node_id == *oid));
+                    .filter(|oid| owner_peers.iter().any(|p| p.node_id == *oid));
                 let owner_idx = preferred_owner
-                    .and_then(|oid| data_peers.iter().position(|p| p.node_id == oid))
-                    .unwrap_or((first_owner + idx) % member_count);
-                let owner_id = data_peers[owner_idx].node_id.clone();
+                    .and_then(|oid| owner_peers.iter().position(|p| p.node_id == oid))
+                    .unwrap_or((first_owner + idx) % owner_count);
+                let owner_id = owner_peers[owner_idx].node_id.clone();
                 let mirror_ids = if let Some(key) = spread_key {
                     crate::cluster::failure_domain::select_strict_spread_mirrors(
                         &owner_id,
@@ -8828,14 +8831,11 @@ impl LiveClusterCoordinator {
                         ))
                     })?
                 } else {
-                    let candidates = (1..member_count).map(|offset| {
-                        data_peers[(owner_idx + offset) % member_count]
-                            .node_id
-                            .as_str()
-                    });
+                    let candidates =
+                        Self::ordered_mirror_candidates(&data_peers, &owner_id, &disk_pressured);
                     self.failure_domains
                         .read()
-                        .mirrors(&owner_id, candidates, rf - 1)
+                        .mirrors(&owner_id, candidates.into_iter(), rf - 1)
                 };
                 let owner_ident = node_identity_for_id(&owner_id);
                 let replica_idents: Vec<NodeIdentity> = mirror_ids
@@ -9050,6 +9050,7 @@ impl LiveClusterCoordinator {
         let mut promoted_wire: Vec<WireRangeOwnership> = Vec::with_capacity(owned_ranges.len());
         let mut promoted_logs = Vec::with_capacity(owned_ranges.len());
         let draining = self.draining_peers.read().clone();
+        let disk_pressured = self.disk_pressured_peers();
         for range in owned_ranges {
             let coll_name = range.collection().as_str().to_string();
             let rid = range.range_id().value();
@@ -9125,8 +9126,9 @@ impl LiveClusterCoordinator {
                 }
             };
             let Some(chosen) = plan.eligible_candidates().iter().min_by_key(|id| {
+                let candidate_id = node_id_from_identity(id);
                 (
-                    draining.contains(&node_id_from_identity(id)),
+                    draining.contains(&candidate_id) || disk_pressured.contains(&candidate_id),
                     owner_load.get(*id).copied().unwrap_or(0),
                     *id,
                 )
@@ -10075,10 +10077,12 @@ impl LiveClusterCoordinator {
         let _guard = ResetFlag(&self.reconcile_in_progress);
         self.sync_from_supervisor_log();
         self.check_regional_strict_write_capacity();
+        self.refresh_peer_observations_if_due(Duration::from_secs(2));
         let live_remote = self
             .supervisor
             .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
         let draining = self.draining_peers.read().clone();
+        let disk_pressured = self.disk_pressured_peers();
         let all_data_peers: Vec<ClusterPeerInfo> = self
             .peers
             .read()
@@ -10097,6 +10101,10 @@ impl LiveClusterCoordinator {
             self.managed.reset_stability();
         }
         if !self.repair_slots.start_pass(elapsed_ms, &live_set) || live_data_ids.len() < 2 {
+            return;
+        }
+        if !disk_pressured.is_empty() && self.shed_disk_pressured_owners(&live_set).await > 0 {
+            self.managed.reset_stability();
             return;
         }
         let peer_wms = self.supervisor.peer_range_watermarks();
@@ -10198,7 +10206,11 @@ impl LiveClusterCoordinator {
                 let domains = self.failure_domains.read();
                 let candidate = live_data_ids
                     .iter()
-                    .filter(|id| !draining.contains(*id) && !current_holders.contains(*id))
+                    .filter(|id| {
+                        !draining.contains(*id)
+                            && !disk_pressured.contains(*id)
+                            && !current_holders.contains(*id)
+                    })
                     .filter(|id| match spread_key {
                         Some(key) => {
                             domains.domain_value(id, key).is_some()
@@ -10232,6 +10244,9 @@ impl LiveClusterCoordinator {
             let now = Instant::now();
             for rep in &live_mirrors {
                 let rep_id = node_id_from_identity(rep);
+                if disk_pressured.contains(&rep_id) {
+                    continue;
+                }
                 let reported = if rep_id == self.config.node_id {
                     self.promotion_watermark(&range, &rep_id)
                         .map(|(_, lsn)| lsn)
@@ -12413,11 +12428,16 @@ impl LiveClusterCoordinator {
         let _pass = self.rebalance_pass.lock().await;
         self.sync_from_supervisor_log();
         let draining = self.draining_peers.read().clone();
+        let disk_pressured = self.disk_pressured_peers();
         let data_peers: Vec<String> = self
             .peers
             .read()
             .values()
-            .filter(|p| !p.is_witness && !draining.contains(&p.node_id))
+            .filter(|p| {
+                !p.is_witness
+                    && !draining.contains(&p.node_id)
+                    && !disk_pressured.contains(&p.node_id)
+            })
             .map(|p| p.node_id.clone())
             .collect();
         if data_peers.len() < 2 {
