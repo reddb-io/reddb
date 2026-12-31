@@ -2333,7 +2333,7 @@ fn ops_cluster_backup_inspect(
     server: &RedDBServer,
     req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
-    let Some(backup_dir) = req
+    let Some(raw_backup_dir) = req
         .query
         .get("backup_dir")
         .map(String::as_str)
@@ -2345,8 +2345,26 @@ fn ops_cluster_backup_inspect(
             "query parameter `backup_dir` is required",
         ));
     };
+    let backup_dir = match crate::server::path_segment::percent_decode_path_segment(raw_backup_dir)
+    {
+        Ok(decoded) if !decoded.trim().is_empty() => decoded,
+        Ok(_) => {
+            return Some(json_error_code(
+                400,
+                "invalid_cluster_backup_inspect_query",
+                "query parameter `backup_dir` is required",
+            ));
+        }
+        Err(err) => {
+            return Some(json_error_code(
+                400,
+                "invalid_cluster_backup_inspect_query",
+                format!("invalid percent-encoding in `backup_dir`: {err}"),
+            ));
+        }
+    };
     if let Err(err) =
-        crate::cluster::cluster_backup::validate_backup_dir_path(std::path::Path::new(backup_dir))
+        crate::cluster::cluster_backup::validate_backup_dir_path(std::path::Path::new(&backup_dir))
     {
         return Some(json_error_code(
             400,
@@ -2362,7 +2380,7 @@ fn ops_cluster_backup_inspect(
         ));
     };
     Some(
-        match coord.inspect_cluster_backup_dir(std::path::Path::new(backup_dir)) {
+        match coord.inspect_cluster_backup_dir(std::path::Path::new(&backup_dir)) {
             Ok(outcome) => {
                 let payload = serde_json::json!({
                     "ok": true,
@@ -3911,5 +3929,75 @@ mod admin_cluster_backup_routes_tests {
                 "platform admin passes auth to standalone 503 on POST {path}"
             );
         }
+    }
+
+    #[test]
+    fn cluster_backup_inspect_percent_decodes_query_path_and_rejects_encoded_traversal() {
+        let _backup_root_lock =
+            crate::cluster::cluster_backup::cluster_backup_root_env_lock().blocking_write();
+        let _root = EnvGuard::unset(crate::cluster::cluster_backup::ENV_CLUSTER_BACKUP_ROOT);
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        let server = RedDBServer::new(runtime);
+
+        // Standard URL-encoded path (%2F) decodes cleanly and passes path validation.
+        let mut encoded_ok = BTreeMap::new();
+        encoded_ok.insert(
+            "backup_dir".to_string(),
+            "%2Ftmp%2Fsafe-cluster-backup".to_string(),
+        );
+        let ok_resp = server.route(request(
+            "GET",
+            "/cluster/backup/inspect",
+            encoded_ok,
+            b"",
+            None,
+        ));
+        assert_eq!(ok_resp.status, 503);
+        assert_eq!(
+            parse_json(&ok_resp.body)
+                .get("code")
+                .and_then(serde_json::Value::as_str),
+            Some("cluster_unavailable")
+        );
+
+        // Percent-encoded parent traversal (%2e%2e%2f) is decoded and rejected with 400.
+        let mut encoded_traversal = BTreeMap::new();
+        encoded_traversal.insert(
+            "backup_dir".to_string(),
+            "%2Ftmp%2F%2e%2e%2fescape".to_string(),
+        );
+        let traversal_resp = server.route(request(
+            "GET",
+            "/cluster/backup/inspect",
+            encoded_traversal,
+            b"",
+            None,
+        ));
+        assert_eq!(traversal_resp.status, 400);
+        assert_eq!(
+            parse_json(&traversal_resp.body)
+                .get("code")
+                .and_then(serde_json::Value::as_str),
+            Some("invalid_cluster_backup_path")
+        );
+
+        // Malformed percent escape is rejected with 400.
+        let mut malformed = BTreeMap::new();
+        malformed.insert("backup_dir".to_string(), "%2Ftmp%2Fbad%ZZ".to_string());
+        let malformed_resp = server.route(request(
+            "GET",
+            "/cluster/backup/inspect",
+            malformed,
+            b"",
+            None,
+        ));
+        assert_eq!(malformed_resp.status, 400);
+        assert_eq!(
+            parse_json(&malformed_resp.body)
+                .get("code")
+                .and_then(serde_json::Value::as_str),
+            Some("invalid_cluster_backup_inspect_query")
+        );
     }
 }
