@@ -2783,92 +2783,132 @@ impl RedDBRuntime {
         let store = db.store();
         let idx_store = self.index_store_ref();
         let auto_id = store.config().auto_index_id;
-        let Some((manager, pk_rule, pk_slot, pk_hash_gen, pk_hash_index, target_schema, places)) =
-            (|| {
-                let contract = (!store.context_index().is_collection_enabled(col))
-                    .then(|| db.collection_contract_arc(col))
-                    .flatten()
-                    .filter(|c| {
-                        c.declared_model == CollectionModel::TABLE && c.default_ttl_ms.is_none()
-                    })?;
-                let rules =
-                    reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
-                if rules.len() != 1 || rules[0].columns.len() != 1 {
-                    return None;
-                }
+        enum ParallelBatchMode {
+            SinglePk {
+                pk_rule: reddb_engine::catalog::enforcement::UniquenessRule,
+                pk_slot: usize,
+                pk_hash_index: Arc<crate::storage::unified::hash_index::ShardedHashIndex>,
+                pk_only: bool,
+            },
+            Unconstrained {
+                has_any_index: bool,
+            },
+        }
+        let ddl_epoch = self.ddl_epoch();
+        let hash_gen = idx_store.hash.topology_generation();
+        let Some((manager, mode, schema_epoch, target_schema, places, all_idx)) = (|| {
+            let contract = (!store.context_index().is_collection_enabled(col))
+                .then(|| db.collection_contract_arc(col))
+                .flatten()
+                .filter(|c| {
+                    c.declared_model == CollectionModel::TABLE && c.default_ttl_ms.is_none()
+                })?;
+            let manager = store.get_collection(col)?;
+            if idx_store.needs_auto_id_index_for_schema(col, column_names, auto_id) {
+                return None;
+            }
+            let rules = reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
+            let uniq = idx_store.unique_indexes(col);
+            let all_idx = idx_store.list_indices(col);
+            let mode = if rules.len() == 1 && rules[0].columns.len() == 1 {
                 let pk_rule = rules.into_iter().next()?;
                 let pk_col = &pk_rule.columns[0];
                 let pk_slot = column_names.iter().rposition(|c| c == pk_col)?;
-                let manager = store.get_collection(col)?;
-                let uniq = idx_store.unique_indexes(col);
                 if uniq.len() != 1
                     || uniq[0].columns.len() != 1
                     || !uniq[0].columns[0].eq_ignore_ascii_case(pk_col)
-                    || idx_store.needs_auto_id_index_for_schema(col, column_names, auto_id)
                 {
                     return None;
                 }
-                let pk_hash_gen = idx_store.hash.topology_generation();
                 let pk_hash_index = idx_store
                     .hash
                     .index_handle(col, &uniq[0].hash_lookup_name())?;
-                if manager.column_schema().is_none() {
-                    manager.set_column_schema_if_empty(column_names.as_ref().clone());
-                }
-                let shared = manager.column_schema()?;
-                let places = places_in_shared_columns(&shared, column_names, left_out);
-                let (target_schema, places) = if shared.as_slice() == column_names.as_slice() {
-                    (shared, None)
-                } else if places.is_some() && shared.len() == column_names.len() {
-                    return None;
-                } else if places.is_some() {
-                    (shared, places)
-                } else {
-                    (Arc::clone(column_names), None)
-                };
-                Some((
-                    manager,
+                let pk_only = all_idx.len() == 1 && all_idx[0].is_hash();
+                ParallelBatchMode::SinglePk {
                     pk_rule,
                     pk_slot,
-                    pk_hash_gen,
                     pk_hash_index,
-                    target_schema,
-                    places,
-                ))
-            })()
-        else {
+                    pk_only,
+                }
+            } else if rows.len() > 1
+                && rules.is_empty()
+                && uniq.is_empty()
+                && !idx_store.has_unique_index(col)
+                && !idx_store.has_uuid_columns(col)
+            {
+                ParallelBatchMode::Unconstrained {
+                    has_any_index: !all_idx.is_empty(),
+                }
+            } else {
+                return None;
+            };
+            if manager.column_schema().is_none() {
+                manager.set_column_schema_if_empty(column_names.as_ref().clone());
+            }
+            let schema_epoch = manager.column_schema_epoch();
+            let shared = manager.column_schema()?;
+            let places = places_in_shared_columns(&shared, column_names, left_out);
+            let (target_schema, places) = if shared.as_slice() == column_names.as_slice() {
+                (shared, None)
+            } else if places.is_some() && shared.len() == column_names.len() {
+                return None;
+            } else if places.is_some() {
+                (shared, places)
+            } else {
+                (Arc::clone(column_names), None)
+            };
+            Some((manager, mode, schema_epoch, target_schema, places, all_idx))
+        })() else {
             return Ok(PRes::Fallback(rows));
         };
-        let pk_col = &pk_rule.columns[0];
-        let all_idx = idx_store.list_indices(col);
-        let pk_only = all_idx.len() == 1 && all_idx[0].is_hash();
-        let (schema_epoch, ddl_epoch) = (manager.column_schema_epoch(), self.ddl_epoch());
         let enforcer = self.contract(&db, col);
         enforcer.ensure_model(CollectionModel::TABLE)?;
-        let bad_uuid = |rows: &[Vec<Value>]| {
-            idx_store.has_uuid_columns(col)
-                && rows
-                    .iter()
-                    .filter_map(|r| r.get(pk_slot))
-                    .any(|k| idx_store.bind_column_value(col, pk_col, k).is_some())
-        };
-        if !enforcer.normalize_columnar_rows_in_place(column_names, &mut rows)? || bad_uuid(&rows) {
+        if !enforcer.normalize_columnar_rows_in_place(column_names, &mut rows)? {
             return Ok(PRes::Fallback(rows));
         }
-        let Some((pk_buf, pk_ranges, pk_stripes)) = check_and_pack_parallel_pks(
-            col,
-            &pk_rule.name,
-            pk_col,
-            pk_rule.primary_key,
-            pk_slot,
-            &rows,
-        )?
-        else {
-            return Ok(PRes::Fallback(rows));
+        let pk_packed = match &mode {
+            ParallelBatchMode::SinglePk {
+                pk_rule, pk_slot, ..
+            } => {
+                let pk_col = &pk_rule.columns[0];
+                let bad_uuid = idx_store.has_uuid_columns(col)
+                    && rows
+                        .iter()
+                        .filter_map(|r| r.get(*pk_slot))
+                        .any(|k| idx_store.bind_column_value(col, pk_col, k).is_some());
+                if bad_uuid {
+                    return Ok(PRes::Fallback(rows));
+                }
+                let Some(packed) = check_and_pack_parallel_pks(
+                    col,
+                    &pk_rule.name,
+                    pk_col,
+                    pk_rule.primary_key,
+                    *pk_slot,
+                    &rows,
+                )?
+                else {
+                    return Ok(PRes::Fallback(rows));
+                };
+                Some(packed)
+            }
+            ParallelBatchMode::Unconstrained { .. } => None,
         };
         let n = rows.len();
-        let (extra_schema, extra_slots): (Vec<String>, Vec<usize>) = if pk_only {
+        let skip_extra_indexes = matches!(
+            mode,
+            ParallelBatchMode::SinglePk { pk_only: true, .. }
+                | ParallelBatchMode::Unconstrained {
+                    has_any_index: false
+                }
+        );
+        let (extra_schema, extra_slots): (Vec<String>, Vec<usize>) = if skip_extra_indexes {
             (Vec::new(), Vec::new())
+        } else if all_idx.iter().any(|idx| idx.is_partial()) {
+            (
+                column_names.as_ref().clone(),
+                (0..column_names.len()).collect(),
+            )
         } else {
             let idx_cols = idx_store.indexed_columns_set(col);
             let (s, slots): (Vec<_>, Vec<_>) = column_names
@@ -2886,7 +2926,8 @@ impl RedDBRuntime {
                 (s, slots)
             }
         };
-        let mut extra_rows = Vec::with_capacity(if extra_slots.is_empty() { 0 } else { n });
+        let mut extra_rows: Vec<Vec<Value>> =
+            Vec::with_capacity(if extra_slots.is_empty() { 0 } else { n });
         let ht_ts_idx = hypertable_ts_col_idx(&db, col, column_names);
         let mut ht_ts = Vec::with_capacity(ht_ts_idx.map_or(0, |_| n));
         let growth = estimate_columnar_rows_growth(column_names, &rows).saturating_add(
@@ -2901,7 +2942,39 @@ impl RedDBRuntime {
         let mut eids = store.reserve_entity_ids(n as u64);
         let mut rids = manager.reserve_row_ids(n as u64);
         let base_seq = manager.reserve_sequence_range(n as u64);
-        let writer_xid = self.snapshot_manager().allocate_committed_xid();
+        let needs_wal = store.is_paged() || store.config().embedded_wal_path.is_some();
+        let defer_commit_xid = matches!(mode, ParallelBatchMode::Unconstrained { .. }) && needs_wal;
+        struct UncommittedXidGuard<'a>(
+            &'a crate::storage::transaction::snapshot::SnapshotManager,
+            Option<u64>,
+        );
+        impl UncommittedXidGuard<'_> {
+            fn commit(&mut self) {
+                if let Some(xid) = self.1.take() {
+                    self.0.commit(xid);
+                }
+            }
+            fn rollback(&mut self) {
+                if let Some(xid) = self.1.take() {
+                    self.0.rollback(xid);
+                }
+            }
+            fn disarm(&mut self) {
+                self.1 = None;
+            }
+        }
+        impl Drop for UncommittedXidGuard<'_> {
+            fn drop(&mut self) {
+                self.rollback();
+            }
+        }
+        let snap_mgr = self.snapshot_manager();
+        let (writer_xid, mut xid_guard) = if defer_commit_xid {
+            let xid = snap_mgr.begin_listed_in(col);
+            (xid, Some(UncommittedXidGuard(&snap_mgr, Some(xid))))
+        } else {
+            (snap_mgr.allocate_committed_xid(), None)
+        };
         let table_arc: Arc<str> = Arc::from(col);
         let now = UnifiedEntity::now_unix_secs();
         let bloom = UnifiedEntity::schema_field_bloom(&target_schema);
@@ -2932,7 +3005,6 @@ impl RedDBRuntime {
             entities.push(e);
         }
         let fv = store.format_version();
-        let needs_wal = store.is_paged() || store.config().embedded_wal_path.is_some();
         let (pre_ser, pre_wal) = if !needs_wal {
             (None, None)
         } else if is_primary {
@@ -2952,7 +3024,12 @@ impl RedDBRuntime {
                 .map(|e| UnifiedStore::serialize_entity(e, fv))
                 .collect::<Vec<_>>()
         });
-        let pk_precheck = pk_hash_index.precheck_published_packed(&pk_buf, &pk_ranges);
+        let pk_precheck = match (&mode, &pk_packed) {
+            (ParallelBatchMode::SinglePk { pk_hash_index, .. }, Some((pk_buf, pk_ranges, _))) => {
+                Some(pk_hash_index.precheck_published_packed(pk_buf, pk_ranges))
+            }
+            _ => None,
+        };
         #[cfg(test)]
         if let Some(pause) = crate::runtime::SAVED_KEYS_READ.take() {
             pause();
@@ -2960,24 +3037,87 @@ impl RedDBRuntime {
         if ht_ts_idx.is_some() {
             crate::runtime::chunk_list::list_chunks_of_new_rows(&db, col, &entities);
         }
-        let constraint_lock = row_constraint_lock_for_manager(&manager);
+        let (pk_buf_ranges, pk_stripes) = match pk_packed {
+            Some((buf, ranges, stripes)) => (Some((buf, ranges)), Some(stripes)),
+            None => (None, None),
+        };
+        let mut records = is_primary.then(|| self.statement_records(n)).flatten();
+        let constraint_lock = pk_stripes
+            .as_ref()
+            .map(|_| row_constraint_lock_for_manager(&manager));
+        let rollback_indexes_unlocked = |ids: &[EntityId]| match (&mode, &pk_buf_ranges) {
+            (
+                ParallelBatchMode::SinglePk {
+                    pk_hash_index,
+                    pk_only: true,
+                    ..
+                },
+                Some((pk_buf, pk_ranges)),
+            ) => pk_hash_index.remove_packed_batch(pk_buf, pk_ranges, ids),
+            (
+                ParallelBatchMode::Unconstrained {
+                    has_any_index: false,
+                },
+                _,
+            ) => {}
+            _ => {
+                for (&id, vals) in ids.iter().zip(&extra_rows) {
+                    let fields: Vec<_> = extra_schema
+                        .iter()
+                        .cloned()
+                        .zip(vals.iter().cloned())
+                        .collect();
+                    let _ = idx_store.index_entity_delete(col, id, &fields);
+                }
+            }
+        };
+        let insert_indexes = |ids: &[EntityId]| match (&mode, &pk_buf_ranges) {
+            (
+                ParallelBatchMode::SinglePk {
+                    pk_hash_index,
+                    pk_only: true,
+                    ..
+                },
+                Some((pk_buf, pk_ranges)),
+            ) => pk_hash_index
+                .insert_packed_batch(pk_buf, pk_ranges, ids)
+                .map_err(RedDBError::internal),
+            (
+                ParallelBatchMode::Unconstrained {
+                    has_any_index: false,
+                },
+                _,
+            ) => Ok(()),
+            _ => idx_store
+                .index_entity_insert_columnar_batch(col, ids, &extra_schema, &extra_rows)
+                .map_err(RedDBError::Internal),
+        };
         let (ids, pending_wal, staged_primary) = {
-            let _constraint_guard = constraint_lock.lock_pk_stripes(pk_stripes);
+            let _constraint_guard = match (&constraint_lock, pk_stripes) {
+                (Some(lock), Some(stripes)) => Some(lock.lock_pk_stripes(stripes)),
+                _ => None,
+            };
             let topology_lock = idx_store.collection_topology_lock(col);
             let _topology_guard = topology_lock.read();
             let drifted = self.ddl_epoch() != ddl_epoch
                 || self.needs_constraint_publication(col)
                 || manager.column_schema_epoch() != schema_epoch
-                || idx_store.hash.topology_generation() != pk_hash_gen
+                || idx_store.hash.topology_generation() != hash_gen
                 || idx_store.needs_auto_id_index_for_schema(col, column_names, auto_id)
-                || (is_primary && !self.can_fuse_autocommit_primary_insert());
-            if drifted
-                || pk_hash_index.any_key_present_packed_with_precheck(
-                    &pk_buf,
-                    &pk_ranges,
-                    pk_precheck,
-                )
-            {
+                || (is_primary && !self.can_fuse_autocommit_primary_insert())
+                || matches!(mode, ParallelBatchMode::Unconstrained { .. })
+                    && idx_store.has_unique_index(col);
+            let key_conflict = match (&mode, &pk_buf_ranges, pk_precheck) {
+                (
+                    ParallelBatchMode::SinglePk { pk_hash_index, .. },
+                    Some((pk_buf, pk_ranges)),
+                    Some(precheck),
+                ) => {
+                    pk_hash_index.any_key_present_packed_with_precheck(pk_buf, pk_ranges, precheck)
+                }
+                _ => false,
+            };
+            if drifted || key_conflict {
                 let back = places.map(|p| {
                     (0..column_names.len())
                         .map(|at| p.iter().position(|x| *x == Some(at)))
@@ -3003,7 +3143,12 @@ impl RedDBRuntime {
                 match self.enqueue_autocommit_primary_batch_outbox_with_actions(
                     col, &ids, "row", pb, row_action,
                 ) {
-                    Ok(staged) => (ids, None, Some(staged)),
+                    Ok(staged) => {
+                        if defer_commit_xid {
+                            snap_mgr.note_logged(writer_xid);
+                        }
+                        (ids, None, Some(staged))
+                    }
                     Err(err) => {
                         delete_replayed_entities(&store, col, &ids);
                         return Err(err);
@@ -3013,70 +3158,122 @@ impl RedDBRuntime {
                 let (ids, pending) = store
                     .bulk_insert_preframed_enqueued(col, &manager, entities, pre_wal)
                     .map_err(entity_write_error)?;
+                if defer_commit_xid {
+                    snap_mgr.note_logged(writer_xid);
+                }
                 (ids, pending, None)
             };
-            let idx_res = if pk_only {
-                pk_hash_index
-                    .insert_packed_batch(&pk_buf, &pk_ranges, &ids)
-                    .map_err(RedDBError::internal)
-            } else {
-                idx_store
-                    .index_entity_insert_columnar_batch(col, &ids, &extra_schema, &extra_rows)
-                    .map_err(RedDBError::Internal)
-            };
-            if let Err(err) = idx_res {
-                if let Some((_, staged)) = staged_primary {
-                    self.abort_staged_primary_outbox(staged, "secondary index insert failed");
+            if defer_commit_xid {
+                // Keep rows uncommitted and hold topology_guard across WAL fsync so failed
+                // batches never become visible or leak entries into indexes.
+                let wal_res = if let Some(staged) = staged_primary {
+                    self.complete_staged_primary_outbox_wal_only(staged, |may_replay| {
+                        if may_replay {
+                            if let Some(guard) = xid_guard.as_mut() {
+                                guard.disarm();
+                            }
+                        } else {
+                            snap_mgr.note_undoing(writer_xid);
+                            {
+                                let _pub_guard = store.vault_publication_lock.lock();
+                                delete_replayed_entities(&store, col, &ids);
+                            }
+                            if let Some(guard) = xid_guard.as_mut() {
+                                guard.rollback();
+                            }
+                        }
+                    })
+                    .map(|logged| {
+                        if let Some(r) = &mut records {
+                            r.record_logged(logged);
+                        }
+                    })
+                } else if let Some((pending, fallback)) = pending_wal {
+                    store
+                        .complete_preframed_batch_commit(col, &ids, pending, fallback)
+                        .map_err(|err| {
+                            if store.failed_wave_may_replay() {
+                                if let Some(guard) = xid_guard.as_mut() {
+                                    guard.disarm();
+                                }
+                            } else {
+                                snap_mgr.note_undoing(writer_xid);
+                                if let Some(guard) = xid_guard.as_mut() {
+                                    guard.rollback();
+                                }
+                            }
+                            err!(Internal, "{err:?}")
+                        })
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = wal_res {
+                    drop(_pub);
+                    drop(_topology_guard);
+                    if is_primary {
+                        let _ = self.publish_ready_outboxes_fast();
+                    }
+                    return Err(err);
                 }
-                let _pub_guard = store.vault_publication_lock.lock();
-                delete_replayed_entities(&store, col, &ids);
-                return Err(err);
-            }
-            if let Some(s) = stored {
-                *s = rows_as_stored(&store, col, &ids);
-            }
-            (ids, pending_wal, staged_primary)
-        };
-        let rollback_indexes = |ids: &[EntityId]| {
-            if pk_only {
-                pk_hash_index.remove_packed_batch(&pk_buf, &pk_ranges, ids);
-            } else {
-                for (&id, vals) in ids.iter().zip(&extra_rows) {
-                    let fields: Vec<_> = extra_schema
-                        .iter()
-                        .cloned()
-                        .zip(vals.iter().cloned())
-                        .collect();
-                    let _ = idx_store.index_entity_delete(col, id, &fields);
+                if let Err(err) = insert_indexes(&ids) {
+                    rollback_indexes_unlocked(&ids);
+                    return Err(err);
                 }
-            }
-        };
-        let staged_lsns = if let Some((cdc_lsns, staged)) = staged_primary {
-            self.complete_staged_primary_outbox_with_rollback(staged, || {
-                {
+                if let Some(guard) = xid_guard.as_mut() {
+                    guard.commit();
+                }
+                if let Some(s) = stored {
+                    *s = rows_as_stored(&store, col, &ids);
+                }
+                (ids, None, None)
+            } else {
+                if let Err(err) = insert_indexes(&ids) {
+                    rollback_indexes_unlocked(&ids);
+                    if let Some(staged) = staged_primary {
+                        self.abort_staged_primary_outbox(staged, "secondary index insert failed");
+                    }
                     let _pub_guard = store.vault_publication_lock.lock();
                     delete_replayed_entities(&store, col, &ids);
+                    drop(_pub);
+                    drop(_topology_guard);
+                    if is_primary {
+                        let _ = self.publish_ready_outboxes_fast();
+                    }
+                    return Err(err);
                 }
-                rollback_indexes(&ids);
-            })?;
-            Some(cdc_lsns)
-        } else {
-            if let Some((pending, fallback)) = pending_wal {
-                if let Err(err) =
-                    store.complete_preframed_batch_commit(col, &ids, pending, fallback)
-                {
-                    rollback_indexes(&ids);
-                    bail!(Internal, "{err:?}");
+                if let Some(s) = stored {
+                    *s = rows_as_stored(&store, col, &ids);
                 }
+                (ids, pending_wal, staged_primary)
             }
-            None
         };
+        let rollback_indexes = |ids: &[EntityId]| {
+            let topology_lock = idx_store.collection_topology_lock(col);
+            let _topology_guard = topology_lock.read();
+            rollback_indexes_unlocked(ids);
+        };
+        if let Some(staged) = staged_primary {
+            let logged = self.complete_staged_primary_outbox_wal_only(staged, |may_replay| {
+                if !may_replay {
+                    {
+                        let _pub_guard = store.vault_publication_lock.lock();
+                        delete_replayed_entities(&store, col, &ids);
+                    }
+                    rollback_indexes(&ids);
+                }
+            })?;
+            if let Some(r) = &mut records {
+                r.record_logged(logged);
+            }
+        } else if let Some((pending, fallback)) = pending_wal {
+            if let Err(err) = store.complete_preframed_batch_commit(col, &ids, pending, fallback) {
+                rollback_indexes(&ids);
+                bail!(Internal, "{err:?}");
+            }
+        }
         route_hypertable_timestamps(&db, col, &ht_ts);
         self.invalidate_result_cache();
-        let lsns = match staged_lsns {
-            Some(lsns) => lsns,
-            None => self.cdc_emit_insert_batch_no_cache_invalidate(col, &ids, "row")?,
-        };
+        let lsns = self.announce_new_rows(col, "row", &ids, records)?;
         if !suppress_events {
             self.emit_insert_events_for_collection(col, &ids, &lsns)?;
         }

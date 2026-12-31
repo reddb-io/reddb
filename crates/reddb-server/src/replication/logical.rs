@@ -1459,9 +1459,41 @@ impl LogicalChangeApplier {
             fn data(row: &UnifiedEntity) -> &crate::storage::RowData {
                 row.data.as_row().expect("validated table row")
             }
-            let schema = data(&rows[0]).schema.clone().expect("validated schema");
-            let values = rows.iter().map(|row| data(row).columns.clone()).collect();
-            (schema, values)
+            let full_schema = data(&rows[0]).schema.clone().expect("validated schema");
+            let idx_store = runtime.index_store_ref();
+            let has_partial = idx_store
+                .list_indices(collection)
+                .iter()
+                .any(|idx| idx.is_partial());
+            let projected: Option<(Vec<String>, Vec<usize>)> = (!has_partial)
+                .then(|| idx_store.indexed_columns_set(collection))
+                .filter(|cols| !cols.is_empty())
+                .and_then(|cols| {
+                    let (names, slots): (Vec<_>, Vec<_>) = full_schema
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, name)| cols.contains(*name))
+                        .map(|(slot, name)| (name.clone(), slot))
+                        .unzip();
+                    (names.len() == cols.len() && slots.len() < full_schema.len())
+                        .then_some((names, slots))
+                });
+            match projected {
+                Some((proj_schema, slots)) => {
+                    let values = rows
+                        .iter()
+                        .map(|row| {
+                            let cols = &data(row).columns;
+                            slots.iter().map(|&slot| cols[slot].clone()).collect()
+                        })
+                        .collect();
+                    (Arc::new(proj_schema), values)
+                }
+                None => {
+                    let values = rows.iter().map(|row| data(row).columns.clone()).collect();
+                    (full_schema, values)
+                }
+            }
         });
         let ids = store.bulk_insert(collection, rows)?;
         if let Some((schema, values)) = indexed {
@@ -3758,5 +3790,93 @@ mod tests {
             let result = rt.exec(&format!("SELECT id FROM users WHERE id = {id}"));
             assert_eq!(result.result.records.len(), usize::from(id >= 3));
         }
+    }
+    #[test]
+    fn replica_inserts_with_partial_index_keep_full_schema_on_apply_and_rollback() {
+        use crate::replication::ReplicationConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let options = dev_opts(dir.path().join("partial_replica.rdb"));
+        let seed = RedDBRuntime::with_options(options.clone()).unwrap();
+        seed.exec("CREATE TABLE orders (id INT, status TEXT, note TEXT)");
+        seed.exec("CREATE INDEX orders_hot_id ON orders (id) WHERE status = 'hot'");
+        seed.checkpoint().unwrap();
+        drop(seed);
+        let options = options.with_replication(ReplicationConfig::replica("127.0.0.1:1"));
+        let receiver = RedDBRuntime::with_options(options.clone()).unwrap();
+        let db = receiver.db();
+        let store = db.store();
+        let start = store.next_entity_id_snapshot();
+        let wave: Vec<_> = [(1, "hot"), (2, "cold"), (3, "hot")]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, status))| {
+                let cols = [
+                    ("id", Value::Integer(id)),
+                    ("status", Value::text(status)),
+                    ("note", Value::text("unindexed")),
+                ];
+                let row = row_entity(
+                    "orders",
+                    start + id as u64,
+                    start + id as u64,
+                    100,
+                    id as u64,
+                    &cols,
+                );
+                change_record_from_entity(
+                    i as u64 + 1,
+                    100,
+                    Op::Insert,
+                    "orders",
+                    "row",
+                    &row,
+                    store.format_version(),
+                    None,
+                )
+            })
+            .collect();
+        let applier = LogicalChangeApplier::new(0);
+        let mut publish = |actions| {
+            store
+                .publish_replica_control_with_wal(
+                    &[],
+                    &crate::json!({"last_applied_lsn": 3}),
+                    actions,
+                )
+                .map_err(RedDBError::from)
+        };
+        let indexed_count = |rt: &RedDBRuntime| {
+            let indexes = rt.index_store_ref();
+            let idx = indexes
+                .list_indices("orders")
+                .into_iter()
+                .find(|i| i.name == "orders_hot_id")
+                .unwrap();
+            indexes.entries_indexed(&idx)
+        };
+        store
+            .test_fail_deferred_wal_append
+            .store(true, Ordering::Release);
+        applier
+            .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
+            .expect_err("refuse cursor publication");
+        assert_eq!(applier.metrics.bulk_insert_waves.load(Ordering::Relaxed), 1);
+        assert_eq!(indexed_count(&receiver), Some(0));
+        assert_eq!(
+            applier
+                .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
+                .unwrap(),
+            3
+        );
+        assert_eq!(applier.metrics.bulk_insert_waves.load(Ordering::Relaxed), 2);
+        assert_eq!(indexed_count(&receiver), Some(2));
+        assert_eq!(
+            receiver
+                .exec("SELECT id FROM orders WHERE status = 'hot' AND id = 3")
+                .result
+                .records
+                .len(),
+            1
+        );
     }
 }

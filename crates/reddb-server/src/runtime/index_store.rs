@@ -2383,6 +2383,10 @@ impl CollectionMutationState {
         self.inserting.count.load(Ordering::Acquire) != 0
     }
     #[inline]
+    pub(crate) fn has_pending_updates(&self) -> bool {
+        self.updating.count.load(Ordering::Acquire) != 0
+    }
+    #[inline]
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
@@ -2668,6 +2672,12 @@ impl IndexStore {
             .read()
             .get(collection)
             .is_some_and(|state| state.has_pending_inserts())
+    }
+    pub(crate) fn has_pending_update_publications(&self, collection: &str) -> bool {
+        self.collection_mutations
+            .read()
+            .get(collection)
+            .is_some_and(|state| state.has_pending_updates())
     }
     pub(crate) fn indexed_mutation_generation_for(&self, collection: &str) -> u64 {
         let states = self.collection_mutations.read();

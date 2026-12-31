@@ -15,6 +15,10 @@ thread_local! {
     static HELD: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
 }
 
+pub(crate) fn any_topology_held_by_this_thread() -> bool {
+    HELD.with(|held| !held.borrow().is_empty())
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CollectionTopology(Arc<RwLock<()>>);
 

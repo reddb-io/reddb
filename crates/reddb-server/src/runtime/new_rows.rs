@@ -24,8 +24,8 @@ impl RedDBRuntime {
             self.insertion_records(collection, kind, ids, with_metadata)
         })?;
         match last_lsn {
-            Ok(last_lsn) => {
-                statement.last_lsn = last_lsn;
+            Ok(logged) => {
+                statement.record_logged(logged);
                 Ok((ids, Some(statement)))
             }
             Err(error) => {
@@ -106,7 +106,7 @@ impl RedDBRuntime {
             }
             Ok(records)
         })?;
-        statement.last_lsn = last_lsn?;
+        statement.record_logged(last_lsn?);
         let _storage = store.vault_publication_lock.lock();
         store.confirm_removals_logged_elsewhere(collection, &removed);
         Ok((removed, Some(statement)))

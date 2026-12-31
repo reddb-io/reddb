@@ -1266,6 +1266,7 @@ impl SnapshotManager {
     pub fn note_undoing(&self, xid: Xid) {
         if self.is_active(xid) {
             self.undoing.lock().insert(xid);
+            self.logged.lock().remove(&xid);
         }
     }
     pub fn is_undone(&self, xid: Xid) -> bool {
