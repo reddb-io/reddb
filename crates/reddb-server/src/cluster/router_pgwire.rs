@@ -2733,7 +2733,7 @@ mod tests {
 
         let ddl = client
             .simple_query(
-                "CREATE TABLE pg_geo_orders (id INT PRIMARY KEY, region TEXT, amount INT) \
+                "CREATE TABLE router_geo_orders (id INT PRIMARY KEY, region TEXT, amount INT) \
                  PARTITION BY LIST (region) ( \
                    PARTITION us VALUES ('us-east') WITH (PRIMARY_REGION = 'us-east'), \
                    PARTITION eu VALUES ('eu-west') WITH (PRIMARY_REGION = 'eu-west') \
@@ -2748,19 +2748,19 @@ mod tests {
         assert_eq!(command_tags(&ddl), vec!["CREATE TABLE".to_string()]);
         sups[0].broadcast_heartbeat_once().await;
 
-        let coll_id = CollectionId::new("pg_geo_orders").expect("valid collection id");
+        let coll_id = CollectionId::new("router_geo_orders").expect("valid collection id");
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 coords[1].sync_from_supervisor_log();
                 let b_synced = coords[1].catalog_snapshot().ranges_for(&coll_id).count() == 2;
                 let eu_owner = router
-                    .route_range_for_key("pg_geo_orders", b"eu-west")
+                    .route_range_for_key("router_geo_orders", b"eu-west")
                     .map(|r| r.owner_id);
                 let us_owner = router
-                    .route_range_for_key("pg_geo_orders", b"us-east")
+                    .route_range_for_key("router_geo_orders", b"us-east")
                     .map(|r| r.owner_id);
                 if b_synced
-                    && router.resolve_list_partition("pg_geo_orders", "eu-west")
+                    && router.resolve_list_partition("router_geo_orders", "eu-west")
                         == Some("eu".to_string())
                     && eu_owner.as_deref() == Some(node_b.as_str())
                     && us_owner.as_deref() == Some(node_a.as_str())
@@ -2775,14 +2775,16 @@ mod tests {
 
         let ins = client
             .simple_query(
-                "INSERT INTO pg_geo_orders (id, region, amount) VALUES (1, 'eu-west', 100)",
+                "INSERT INTO router_geo_orders (id, region, amount) VALUES (1, 'eu-west', 100)",
             )
             .await;
         assert_eq!(ready_status(&ins), Some(b'I'));
         assert_eq!(command_tags(&ins), vec!["INSERT 0 1".to_string()]);
 
         let sel_simple = client
-            .simple_query("SELECT id, region, amount FROM pg_geo_orders WHERE region = 'eu-west'")
+            .simple_query(
+                "SELECT id, region, amount FROM router_geo_orders WHERE region = 'eu-west'",
+            )
             .await;
         assert_eq!(ready_status(&sel_simple), Some(b'I'));
         assert_eq!(
@@ -2798,7 +2800,7 @@ mod tests {
             .extended_query(
                 "stmt_eu",
                 "portal_eu",
-                "SELECT id, region, amount FROM pg_geo_orders WHERE region = $1",
+                "SELECT id, region, amount FROM router_geo_orders WHERE region = $1",
                 &[PgOid::Text.as_u32()],
                 &[Some(b"eu-west")],
             )
@@ -2823,7 +2825,7 @@ mod tests {
 
         let tx_ins_us = client
             .simple_query(
-                "INSERT INTO pg_geo_orders (id, region, amount) VALUES (101, 'us-east', 500)",
+                "INSERT INTO router_geo_orders (id, region, amount) VALUES (101, 'us-east', 500)",
             )
             .await;
         assert_eq!(ready_status(&tx_ins_us), Some(b'T'));
@@ -2831,7 +2833,7 @@ mod tests {
 
         let tx_ins_eu = client
             .simple_query(
-                "INSERT INTO pg_geo_orders (id, region, amount) VALUES (102, 'eu-west', 600)",
+                "INSERT INTO router_geo_orders (id, region, amount) VALUES (102, 'eu-west', 600)",
             )
             .await;
         assert_eq!(ready_status(&tx_ins_eu), Some(b'T'));
@@ -2846,7 +2848,7 @@ mod tests {
         assert_eq!(command_tags(&commit_f), vec!["COMMIT".to_string()]);
 
         let verify_us = client
-            .simple_query("SELECT id, amount FROM pg_geo_orders WHERE region = 'us-east'")
+            .simple_query("SELECT id, amount FROM router_geo_orders WHERE region = 'us-east'")
             .await;
         assert_eq!(
             decode_data_rows(&verify_us),
@@ -2854,7 +2856,7 @@ mod tests {
         );
         let verify_eu = client
             .simple_query(
-                "SELECT id, amount FROM pg_geo_orders WHERE region = 'eu-west' ORDER BY id",
+                "SELECT id, amount FROM router_geo_orders WHERE region = 'eu-west' ORDER BY id",
             )
             .await;
         assert_eq!(
@@ -2874,7 +2876,7 @@ mod tests {
             ready_status(
                 &client
                     .simple_query(
-                        "INSERT INTO pg_geo_orders (id, region, amount) VALUES (201, 'us-east', 999)"
+                        "INSERT INTO router_geo_orders (id, region, amount) VALUES (201, 'us-east', 999)"
                     )
                     .await
             ),
@@ -2885,7 +2887,7 @@ mod tests {
         assert_eq!(command_tags(&rb), vec!["ROLLBACK".to_string()]);
 
         let after_rb = client
-            .simple_query("SELECT id FROM pg_geo_orders WHERE region = 'us-east'")
+            .simple_query("SELECT id FROM router_geo_orders WHERE region = 'us-east'")
             .await;
         assert_eq!(decode_data_rows(&after_rb), vec![vec![Some("101".into())]]);
 
@@ -2900,7 +2902,7 @@ mod tests {
             ready_status(
                 &dropped_client
                     .simple_query(
-                        "INSERT INTO pg_geo_orders (id, region, amount) VALUES (301, 'us-east', 888)"
+                        "INSERT INTO router_geo_orders (id, region, amount) VALUES (301, 'us-east', 888)"
                     )
                     .await
             ),
@@ -2921,7 +2923,7 @@ mod tests {
         .expect("dropped client must clean up and decrement active connections");
 
         let after_drop = client
-            .simple_query("SELECT id FROM pg_geo_orders WHERE region = 'us-east'")
+            .simple_query("SELECT id FROM router_geo_orders WHERE region = 'us-east'")
             .await;
         assert_eq!(
             decode_data_rows(&after_drop),
@@ -2931,7 +2933,7 @@ mod tests {
         // Verify no leaked lock/transaction by cleanly inserting id=301 after disconnect rollback.
         let reuse_id = client
             .simple_query(
-                "INSERT INTO pg_geo_orders (id, region, amount) VALUES (301, 'us-east', 889)",
+                "INSERT INTO router_geo_orders (id, region, amount) VALUES (301, 'us-east', 889)",
             )
             .await;
         assert_eq!(ready_status(&reuse_id), Some(b'I'));
