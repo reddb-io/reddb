@@ -1377,3 +1377,143 @@ fn ordered_end_and_expression_selects_produce_uniform_columnar_records_without_o
         Some(&Value::Integer(105))
     );
 }
+
+#[test]
+fn multi_prefix_in_btree_serves_ordered_end_with_ties_nulls_overlay_and_residuals() {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut runtime = open(&directory);
+    run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+    run(
+        &runtime,
+        "CREATE TABLE threads (\
+            id INTEGER, \
+            project_id TEXT, \
+            updated_at INTEGER, \
+            kind TEXT, \
+            payload TEXT\
+        )",
+    );
+    run(
+        &runtime,
+        "CREATE INDEX idx_threads_proj_upd ON threads (project_id, updated_at) USING BTREE",
+    );
+    let projects = ["p-a", "p-b", "p-c", "p-d", "p-e", "p-f"];
+    let mut values = Vec::new();
+    for id in 1..=2_400_i64 {
+        let project = projects[(id as usize) % projects.len()];
+        let kind = if id % 4 == 0 { "keep" } else { "skip" };
+        // Cross-project ties on updated_at.
+        let updated_at = 1_000 + ((id * 13) % 240);
+        values.push(format!(
+            "({id}, '{project}', {updated_at}, '{kind}', 'body-{id}')"
+        ));
+    }
+    for chunk in values.chunks(400) {
+        run(
+            &runtime,
+            &format!(
+                "INSERT INTO threads (id, project_id, updated_at, kind, payload) VALUES {}",
+                chunk.join(", ")
+            ),
+        );
+    }
+    let check_all = |rt: &RedDBRuntime, label: &str| {
+        let cases = [
+            "SELECT id, updated_at AS at, payload FROM threads WHERE project_id IN ('p-a', 'p-b', 'p-c') ORDER BY updated_at DESC LIMIT 20",
+            "SELECT id, updated_at AS at, payload FROM threads WHERE project_id IN ('p-a', 'p-b', 'p-c') ORDER BY updated_at DESC LIMIT 15 OFFSET 8",
+            "SELECT id, updated_at AS at, payload FROM threads WHERE project_id IN ('p-a', 'p-b', 'p-c') ORDER BY updated_at ASC LIMIT 20 OFFSET 5",
+            "SELECT id, updated_at AS at, payload FROM threads WHERE project_id IN ('p-a', 'p-b', 'p-c') AND updated_at < 1200 ORDER BY updated_at DESC LIMIT 12",
+            "SELECT id, updated_at AS at, payload FROM threads WHERE project_id IN ('p-a', 'p-b', 'p-c') AND kind = 'keep' ORDER BY updated_at DESC LIMIT 8",
+            "SELECT id, updated_at AS at, payload FROM threads WHERE (project_id = 'p-a' OR project_id = 'p-b') ORDER BY updated_at DESC LIMIT 12",
+            "SELECT id, updated_at AS at, payload FROM threads WHERE project_id IN ('p-a', 'p-b', 'p-c') ORDER BY updated_at DESC, id ASC LIMIT 16 OFFSET 3",
+        ];
+        for sql in cases {
+            let before = READS.with(Cell::get);
+            let actual = rows(rt, sql);
+            let used = READS.with(Cell::get) != before;
+            OFF.with(|off| off.set(true));
+            let expected = rows(rt, &sql.replace("SELECT id,", "SELECT  id,"));
+            OFF.with(|off| off.set(false));
+            assert_eq!(actual, expected, "{label}: {sql}");
+            assert!(used, "{label}: expected multi-prefix OrderedEnd for {sql}");
+        }
+    };
+    check_all(&runtime, "in-memory");
+    runtime.flush().expect("checkpoint threads");
+    check_all(&runtime, "checkpointed");
+
+    // Uncheckpointed inserts, updates across projects, and deletes.
+    run(
+        &runtime,
+        "INSERT INTO threads (id, project_id, updated_at, kind, payload) VALUES \
+         (9001, 'p-b', 2500, 'keep', 'hot-b'), \
+         (9002, 'p-a', 2500, 'keep', 'hot-a-tie'), \
+         (9003, 'p-c', 2499, 'skip', 'hot-c')",
+    );
+    run(
+        &runtime,
+        "UPDATE threads SET project_id = 'p-a', updated_at = 2498, kind = 'keep' WHERE id = 4",
+    );
+    run(&runtime, "UPDATE threads SET updated_at = 500 WHERE id = 6");
+    run(&runtime, "DELETE FROM threads WHERE id = 12");
+    check_all(&runtime, "overlay-mutated");
+
+    runtime.flush().expect("checkpoint mutated");
+    drop(runtime);
+    runtime = open(&directory);
+    run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+    check_all(&runtime, "reopened");
+
+    // NULLS LAST works when NULLs exist under one of the IN prefixes; NULLS FIRST falls back cleanly.
+    run(
+        &runtime,
+        "INSERT INTO threads (id, project_id, updated_at, kind, payload) VALUES \
+         (9100, 'p-a', NULL, 'keep', 'null-a'), \
+         (9101, 'p-c', NULL, 'keep', 'null-c')",
+    );
+    let nulls_last_sql = "SELECT id, updated_at AS at, payload FROM threads \
+                          WHERE project_id IN ('p-a', 'p-b', 'p-c') \
+                          ORDER BY updated_at DESC NULLS LAST LIMIT 15";
+    let before = READS.with(Cell::get);
+    let actual_nl = rows(&runtime, nulls_last_sql);
+    let used_nl = READS.with(Cell::get) != before;
+    OFF.with(|off| off.set(true));
+    let expected_nl = rows(
+        &runtime,
+        &nulls_last_sql.replace("SELECT id,", "SELECT  id,"),
+    );
+    OFF.with(|off| off.set(false));
+    assert_eq!(actual_nl, expected_nl, "NULLS LAST parity");
+    assert!(used_nl, "expected OrderedEnd for multi-prefix NULLS LAST");
+
+    let nulls_first_sql = "SELECT id, updated_at AS at, payload FROM threads \
+                           WHERE project_id IN ('p-a', 'p-b', 'p-c') \
+                           ORDER BY updated_at DESC NULLS FIRST LIMIT 15";
+    let actual_nf = rows(&runtime, nulls_first_sql);
+    OFF.with(|off| off.set(true));
+    let expected_nf = rows(
+        &runtime,
+        &nulls_first_sql.replace("SELECT id,", "SELECT  id,"),
+    );
+    OFF.with(|off| off.set(false));
+    assert_eq!(actual_nf, expected_nf, "NULLS FIRST parity");
+    assert_eq!(actual_nf[0].1, Some(Value::Null));
+
+    // > 64 IN values falls back cleanly and matches ground truth.
+    let over_64 = (0..65)
+        .map(|i| format!("'p-{i}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let over_64_sql = format!(
+        "SELECT id, updated_at AS at, payload FROM threads \
+         WHERE project_id IN ('p-a', {over_64}) ORDER BY updated_at DESC LIMIT 10"
+    );
+    let before = READS.with(Cell::get);
+    let actual_over = rows(&runtime, &over_64_sql);
+    let used_over = READS.with(Cell::get) != before;
+    OFF.with(|off| off.set(true));
+    let expected_over = rows(&runtime, &over_64_sql.replace("SELECT id,", "SELECT  id,"));
+    OFF.with(|off| off.set(false));
+    assert!(!used_over, "expected > 64 IN prefixes to fall back");
+    assert_eq!(actual_over, expected_over, "> 64 IN fallback parity");
+}
