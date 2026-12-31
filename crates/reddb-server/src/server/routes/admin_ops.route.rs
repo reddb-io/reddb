@@ -93,6 +93,30 @@ const CAPABILITIES_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
     "/v1/capabilities",
     "canonical v1 capabilities path",
 )];
+const CLUSTER_PLACEMENT_POLICY_PUT_ALIASES: &[RouteAlias] = &[
+    RouteAlias::canonical(
+        RouteMethod::Put,
+        "/v1/ops/cluster/placement/policy",
+        "canonical v1 ops cluster placement policy path",
+    ),
+    RouteAlias::compatibility(
+        RouteMethod::Put,
+        "/v1/admin/cluster/placement/policy",
+        "v1 admin cluster placement policy path",
+    ),
+];
+const CLUSTER_PLACEMENT_ADVICE_APPLY_ALIASES: &[RouteAlias] = &[
+    RouteAlias::canonical(
+        RouteMethod::Post,
+        "/v1/ops/cluster/placement/advice/apply",
+        "canonical v1 ops cluster placement advice apply path",
+    ),
+    RouteAlias::compatibility(
+        RouteMethod::Post,
+        "/v1/admin/cluster/placement/advice/apply",
+        "v1 admin cluster placement advice apply path",
+    ),
+];
 
 macro_rules! admin_aliases {
     ($method:expr, $pattern:expr) => {
@@ -254,6 +278,20 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         "/cluster/tiering/policy",
         admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/tiering/policy"),
         admin_cluster_tiering_policy,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.placement.policy.put",
+        RouteMethod::Put,
+        "/cluster/placement/policy",
+        CLUSTER_PLACEMENT_POLICY_PUT_ALIASES,
+        admin_cluster_placement_policy_put,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.placement.advice.apply",
+        RouteMethod::Post,
+        "/cluster/placement/advice/apply",
+        CLUSTER_PLACEMENT_ADVICE_APPLY_ALIASES,
+        admin_cluster_placement_advice_apply,
     ),
     RouteEntry::with_aliases(
         "admin.blob_cache.flush_namespace",
@@ -504,6 +542,13 @@ const OPS_READ_ROUTES: &[RouteEntry] = &[
         "/cluster/placement/advice",
         ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/placement/advice"),
         ops_cluster_placement_advice,
+    ),
+    RouteEntry::with_aliases(
+        "ops.cluster.placement.policy.get",
+        RouteMethod::Get,
+        "/cluster/placement/policy",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/placement/policy"),
+        ops_cluster_placement_policy_get,
     ),
     RouteEntry::with_aliases(
         "ops.deployment.profiles",
@@ -1505,6 +1550,118 @@ fn admin_cluster_recovery_strict(
     )
 }
 
+fn serde_json_http_response<T: serde::Serialize>(
+    status: u16,
+    payload: &T,
+    err_code: &'static str,
+    context: &str,
+) -> HttpResponse {
+    match serde_json::to_vec(payload) {
+        Ok(bytes) => HttpResponse {
+            status,
+            body: bytes.into(),
+            content_type: "application/json",
+            extra_headers: Vec::new(),
+        },
+        Err(err) => json_error_code(
+            500,
+            err_code,
+            format!("failed to serialize {context}: {err}"),
+        ),
+    }
+}
+
+fn admin_cluster_placement_policy_put(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let parsed: crate::cluster::placement_apply::PutPlacementPolicyRequest =
+        match serde_json::from_slice(req.body) {
+            Ok(body) => body,
+            Err(err) => {
+                return Some(json_error_code(
+                    400,
+                    "invalid_placement_policy_request",
+                    format!("invalid JSON body: {err}"),
+                ));
+            }
+        };
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    Some(match coord.put_placement_policy_json(parsed) {
+        Ok(payload) => serde_json_http_response(
+            200,
+            &payload,
+            "placement_policy_serialization_failed",
+            "placement policy response JSON",
+        ),
+        Err(err) => json_error_code(400, "invalid_placement_policy", err.to_string()),
+    })
+}
+
+fn admin_cluster_placement_advice_apply(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let parsed: crate::cluster::placement_apply::PlacementApplyRequest = if req.body.is_empty() {
+        crate::cluster::placement_apply::PlacementApplyRequest::default()
+    } else {
+        match serde_json::from_slice(req.body) {
+            Ok(body) => body,
+            Err(err) => {
+                return Some(json_error_code(
+                    400,
+                    "invalid_placement_apply_request",
+                    format!("invalid JSON body: {err}"),
+                ));
+            }
+        }
+    };
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    Some(match coord.apply_placement_advice_guarded(parsed) {
+        Ok(report) => serde_json_http_response(
+            200,
+            &report,
+            "placement_apply_serialization_failed",
+            "placement apply report JSON",
+        ),
+        Err(crate::cluster::placement_apply::PlacementApplyError::CatalogVersionConflict {
+            expected,
+            actual,
+        }) => {
+            let payload = serde_json::json!({
+                "ok": false,
+                "code": "catalog_version_conflict",
+                "error": format!(
+                    "expected_catalog_version mismatch: expected {expected}, actual {actual}"
+                ),
+                "expected_catalog_version": expected,
+                "actual_catalog_version": actual,
+            });
+            serde_json_http_response(
+                409,
+                &payload,
+                "placement_apply_serialization_failed",
+                "placement apply conflict JSON",
+            )
+        }
+        Err(crate::cluster::placement_apply::PlacementApplyError::InvalidRequest(msg)) => {
+            json_error_code(400, "invalid_placement_apply_request", msg)
+        }
+    })
+}
+
 fn admin_cluster_tiering_policy(
     server: &RedDBServer,
     req: &RouteRequest<'_>,
@@ -1899,22 +2056,60 @@ fn ops_cluster_placement_advice(
         .get("collection")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let payload = coord.build_placement_advice_json(collection_filter, now_ms);
-    match serde_json::to_vec(&payload) {
-        Ok(bytes) => Some(HttpResponse {
-            status: 200,
-            body: bytes.into(),
-            content_type: "application/json",
-            extra_headers: Vec::new(),
-        }),
-        Err(err) => Some(json_error(
-            500,
-            format!("failed to serialize placement advice JSON: {err}"),
-        )),
+    coord.sync_observed_member_storage_bytes();
+    let payload = coord.build_live_placement_advice_json(collection_filter);
+    Some(serde_json_http_response(
+        200,
+        &payload,
+        "placement_advice_serialization_failed",
+        "placement advice JSON",
+    ))
+}
+
+fn ops_cluster_placement_policy_get(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let database = req
+        .query
+        .get("database")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let collection = req
+        .query
+        .get("collection")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let partition = req
+        .query
+        .get("partition")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if partition.is_some() && collection.is_none() {
+        return Some(json_error_code(
+            400,
+            "invalid_placement_policy_query",
+            "query parameter `partition` requires `collection`",
+        ));
     }
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    Some(
+        match coord.get_placement_policies_json(database, collection, partition) {
+            Ok(payload) => serde_json_http_response(
+                200,
+                &payload,
+                "placement_policy_serialization_failed",
+                "placement policy JSON",
+            ),
+            Err(err) => json_error_code(400, "invalid_placement_policy_query", err.to_string()),
+        },
+    )
 }
 
 fn ops_deployment_profiles(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -2488,6 +2683,233 @@ mod admin_cluster_recovery_strict_tests {
                     .status,
                 503,
                 "platform admin must pass auth and reach standalone 503 on {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn placement_policy_and_apply_routes_registered_with_aliases_and_auth() {
+        let catalog = crate::server::discovered_route_catalog();
+
+        let get_policy = catalog
+            .command("ops.cluster.placement.policy.get")
+            .expect("ops.cluster.placement.policy.get must be registered");
+        assert_eq!(get_policy.method, RouteMethod::Get);
+        assert_eq!(get_policy.pattern, "/cluster/placement/policy");
+        assert_eq!(
+            get_policy.auth,
+            RouteAuth::OpsCapability("ops:read:cluster")
+        );
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Get, "/v1/ops/cluster/placement/policy")
+                .as_deref(),
+            Some("/cluster/placement/policy")
+        );
+
+        let put_policy = catalog
+            .command("admin.cluster.placement.policy.put")
+            .expect("admin.cluster.placement.policy.put must be registered");
+        assert_eq!(put_policy.method, RouteMethod::Put);
+        assert_eq!(put_policy.pattern, "/cluster/placement/policy");
+        assert_eq!(put_policy.auth, RouteAuth::PlatformAdmin);
+        assert_eq!(put_policy.surfaces, ADMIN_SURFACES);
+        assert_eq!(put_policy.middlewares, ADMIN_TOKEN_MIDDLEWARE);
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Put, "/v1/ops/cluster/placement/policy")
+                .as_deref(),
+            Some("/cluster/placement/policy")
+        );
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Put, "/v1/admin/cluster/placement/policy")
+                .as_deref(),
+            Some("/cluster/placement/policy")
+        );
+
+        let apply_advice = catalog
+            .command("admin.cluster.placement.advice.apply")
+            .expect("admin.cluster.placement.advice.apply must be registered");
+        assert_eq!(apply_advice.method, RouteMethod::Post);
+        assert_eq!(apply_advice.pattern, "/cluster/placement/advice/apply");
+        assert_eq!(apply_advice.auth, RouteAuth::PlatformAdmin);
+        assert_eq!(apply_advice.surfaces, ADMIN_SURFACES);
+        assert_eq!(apply_advice.middlewares, ADMIN_TOKEN_MIDDLEWARE);
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Post, "/v1/ops/cluster/placement/advice/apply")
+                .as_deref(),
+            Some("/cluster/placement/advice/apply")
+        );
+        assert_eq!(
+            catalog
+                .resolve_alias(
+                    RouteMethod::Post,
+                    "/v1/admin/cluster/placement/advice/apply"
+                )
+                .as_deref(),
+            Some("/cluster/placement/advice/apply")
+        );
+    }
+
+    #[test]
+    fn placement_policy_and_apply_routes_validate_input_and_return_503_standalone() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _token = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let server = standalone_server();
+
+        for path in [
+            "/cluster/placement/policy",
+            "/v1/ops/cluster/placement/policy",
+        ] {
+            let get_resp = server.route(request("GET", path, b"", None));
+            assert_eq!(get_resp.status, 503, "GET {path} standalone");
+            assert_eq!(
+                parse_json(&get_resp.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+
+            let bad_put = server.route(request("PUT", path, b"{bad json", None));
+            assert_eq!(bad_put.status, 400, "PUT {path} invalid JSON");
+            assert_eq!(
+                parse_json(&bad_put.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("invalid_placement_policy_request")
+            );
+
+            let valid_put_body = br#"{"level":"collection","collection":"orders","policy":{"primary_region":"eu-west"}}"#;
+            let standalone_put = server.route(request("PUT", path, valid_put_body, None));
+            assert_eq!(standalone_put.status, 503, "PUT {path} standalone");
+            assert_eq!(
+                parse_json(&standalone_put.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+
+            let delete_resp = server.route(request("DELETE", path, b"", None));
+            assert_eq!(delete_resp.status, 405, "DELETE {path} must return 405");
+        }
+
+        for path in [
+            "/cluster/placement/advice/apply",
+            "/v1/ops/cluster/placement/advice/apply",
+        ] {
+            let bad_apply = server.route(request("POST", path, b"{bad json", None));
+            assert_eq!(bad_apply.status, 400, "POST {path} invalid JSON");
+            assert_eq!(
+                parse_json(&bad_apply.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("invalid_placement_apply_request")
+            );
+
+            let empty_apply = server.route(request("POST", path, b"", None));
+            assert_eq!(empty_apply.status, 503, "POST {path} empty body standalone");
+            assert_eq!(
+                parse_json(&empty_apply.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+
+            let valid_apply = server.route(request(
+                "POST",
+                path,
+                br#"{"collection":"orders","max_moves":2,"dry_run":true}"#,
+                None,
+            ));
+            assert_eq!(valid_apply.status, 503, "POST {path} valid body standalone");
+
+            let get_apply = server.route(request("GET", path, b"", None));
+            assert_eq!(get_apply.status, 405, "GET {path} must return 405");
+        }
+    }
+
+    #[test]
+    fn placement_policy_put_and_apply_require_platform_admin_when_auth_enabled() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _token = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        let store = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        store
+            .create_user("boss", "pw", Role::Admin)
+            .expect("platform admin");
+        store
+            .create_user("reader", "pw", Role::Read)
+            .expect("reader");
+        store
+            .create_user_in_tenant(Some("acme"), "tenant_admin", "pw", Role::Admin)
+            .expect("tenant admin");
+        let boss = store
+            .create_api_key("boss", "k", Role::Admin)
+            .expect("platform admin key")
+            .key;
+        let reader = store
+            .create_api_key("reader", "k", Role::Read)
+            .expect("reader key")
+            .key;
+        let tenant_admin = store
+            .create_api_key_in_tenant(Some("acme"), "tenant_admin", "k", Role::Admin)
+            .expect("tenant admin key")
+            .key;
+        let server = RedDBServer::new(runtime).with_auth(store);
+        let put_body =
+            br#"{"level":"collection","collection":"orders","policy":{"primary_region":"eu-west"}}"#;
+        for (method, path, body) in [
+            ("PUT", "/cluster/placement/policy", put_body.as_slice()),
+            (
+                "PUT",
+                "/v1/ops/cluster/placement/policy",
+                put_body.as_slice(),
+            ),
+            ("POST", "/cluster/placement/advice/apply", b"{}".as_slice()),
+            (
+                "POST",
+                "/v1/ops/cluster/placement/advice/apply",
+                b"{}".as_slice(),
+            ),
+        ] {
+            assert_eq!(
+                server.route(request(method, path, body, None)).status,
+                401,
+                "anonymous caller rejected on {method} {path}"
+            );
+            assert_eq!(
+                server
+                    .route(request(method, path, body, Some(&reader)))
+                    .status,
+                401,
+                "reader rejected on {method} {path}"
+            );
+            assert_eq!(
+                server
+                    .route(request(method, path, body, Some(&tenant_admin)))
+                    .status,
+                403,
+                "tenant admin rejected on {method} {path}"
+            );
+            assert_eq!(
+                server
+                    .route(request(method, path, body, Some(&boss)))
+                    .status,
+                503,
+                "platform admin passes auth to standalone 503 on {method} {path}"
             );
         }
     }

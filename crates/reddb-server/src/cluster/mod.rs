@@ -24,6 +24,7 @@ pub mod ownership_transition;
 pub mod partitioning;
 pub mod placement;
 pub mod placement_advisor;
+pub mod placement_apply;
 pub mod placement_ddl;
 pub mod placement_policy;
 pub mod range_causal_wait;

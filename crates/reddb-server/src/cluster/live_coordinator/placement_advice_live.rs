@@ -1,27 +1,45 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
 
 use super::failure_domains::FailureDomains;
-use super::{node_id_from_identity, ClusterPeerInfo};
+use super::{
+    node_id_from_identity, now_epoch_ms, ClusterPeerInfo, LiveClusterCoordinator,
+    WireRangeOwnership,
+};
 use crate::cluster::demand_telemetry::{
     DemandTelemetryCollector, RttMatrix, DEFAULT_RTT_SAMPLE_MAX_AGE_MS, DEFAULT_WINDOW_DURATION_MS,
-    RTT_OBSERVATION_MODE_PASSIVE,
+    MAX_TRACKED_RANGES, RTT_OBSERVATION_MODE_PASSIVE,
 };
-use crate::cluster::failure_domain::FAILURE_DOMAIN_KEY_REGION;
-use crate::cluster::ownership::{RangeOwnership, ShardOwnershipCatalog};
+use crate::cluster::failure_domain::{MemberLayoutView, FAILURE_DOMAIN_KEY_REGION};
+use crate::cluster::ownership::{
+    CollectionId, RangeId, RangeOwnership, RangeRole, ShardOwnershipCatalog,
+};
 use crate::cluster::placement_advisor::{
-    AdvisorConfig, HardPlacementConstraints, PlacementAdvisor, RangePlacementState,
-    RangePolicyConstraint, RegionCapacityView, RejectedCandidate, ADVICE_MODE_DRY_RUN,
+    AdvisorConfig, AdvisorSimulationReport, HardPlacementConstraints, PlacementAdvisor,
+    RangePlacementState, RangePolicyConstraint, RegionCapacityView, RejectedCandidate,
+    ADVICE_MODE_DRY_RUN,
+};
+use crate::cluster::placement_apply::{
+    apply_put_placement_policy, cooldown_remaining_ms, plan_guarded_apply,
+    render_policy_store_json, sort_action_records, GuardedApplyPlanInputs, MoveHistoryEntry,
+    PlacementApplyActionKind, PlacementApplyActionOutcome, PlacementApplyActionRecord,
+    PlacementApplyError, PlacementApplyReport, PlacementApplyRequest, PlacementPolicyApiError,
+    PlannedGuardedAction, PutPlacementPolicyRequest, RangeMoveHistory,
 };
 use crate::cluster::placement_policy::{EffectivePlacementPolicy, PlacementPolicyStore};
 
 pub const DEFAULT_ASSUMED_MEMBER_CAPACITY_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+const DEFAULT_ESTIMATED_BYTES_PER_ROW: u64 = 256;
+const MAX_TRACKED_MEMBER_STORAGE_ENTRIES: usize = 512;
 
 const DEFAULT_POLICY_DATABASE: &str = "default";
 const ATTRIBUTE_SPLITTABLE: &str = "splittable";
 
 const _: () = assert!(DEFAULT_ASSUMED_MEMBER_CAPACITY_BYTES > 0);
+const _: () = assert!(DEFAULT_ESTIMATED_BYTES_PER_ROW > 0);
+const _: () = assert!(MAX_TRACKED_MEMBER_STORAGE_ENTRIES > 0);
 const _: () = assert!(DEFAULT_RTT_SAMPLE_MAX_AGE_MS > 0);
 const _: () = assert!(DEFAULT_WINDOW_DURATION_MS > 0);
 
@@ -31,6 +49,9 @@ pub type PlacementAdvisorConfig = AdvisorConfig;
 pub struct LivePlacementTelemetryHub {
     rtt_matrix: RwLock<RttMatrix>,
     demand: Mutex<DemandTelemetryCollector>,
+    move_history: Mutex<RangeMoveHistory>,
+    range_sizes_bytes: Mutex<BTreeMap<(String, String), u64>>,
+    member_storage_bytes: Mutex<BTreeMap<String, (u64, u64)>>,
 }
 
 impl LivePlacementTelemetryHub {
@@ -41,7 +62,86 @@ impl LivePlacementTelemetryHub {
                 DEFAULT_WINDOW_DURATION_MS,
                 now_ms,
             )),
+            move_history: Mutex::new(RangeMoveHistory::new()),
+            range_sizes_bytes: Mutex::new(BTreeMap::new()),
+            member_storage_bytes: Mutex::new(BTreeMap::new()),
         }
+    }
+    pub fn record_range_move_success(&self, collection: &str, range_id: u64, now_ms: u64) {
+        let range_key = format_range_id(range_id);
+        self.move_history
+            .lock()
+            .record_success(collection, &range_key, now_ms);
+    }
+    pub fn record_range_move_abort(&self, collection: &str, range_id: u64, now_ms: u64) {
+        let range_key = format_range_id(range_id);
+        self.move_history
+            .lock()
+            .record_abort(collection, &range_key, now_ms);
+    }
+    pub fn range_move_history(&self, collection: &str, range_id: u64) -> MoveHistoryEntry {
+        let range_key = format_range_id(range_id);
+        self.move_history.lock().get(collection, &range_key)
+    }
+    pub fn move_history_snapshot(&self) -> BTreeMap<(String, String), MoveHistoryEntry> {
+        self.move_history.lock().snapshot()
+    }
+    pub fn record_range_size_bytes(&self, collection: &str, range_id: u64, size_bytes: u64) {
+        let collection = collection.trim();
+        if collection.is_empty() {
+            return;
+        }
+        let key = (collection.to_owned(), format_range_id(range_id));
+        let mut sizes = self.range_sizes_bytes.lock();
+        if sizes.len() >= MAX_TRACKED_RANGES && !sizes.contains_key(&key) {
+            if let Some(first_key) = sizes.keys().next().cloned() {
+                sizes.remove(&first_key);
+            }
+        }
+        sizes.insert(key, size_bytes);
+        assert!(
+            sizes.len() <= MAX_TRACKED_RANGES,
+            "invariant: tracked range size table must stay bounded"
+        );
+    }
+    pub fn range_size_bytes_snapshot(&self) -> BTreeMap<(String, String), u64> {
+        self.range_sizes_bytes.lock().clone()
+    }
+    pub fn record_member_volume_bytes(
+        &self,
+        node_id: &str,
+        total_bytes: u64,
+        available_bytes: u64,
+    ) {
+        if total_bytes == 0 {
+            return;
+        }
+        let used_bytes = total_bytes.saturating_sub(available_bytes.min(total_bytes));
+        self.record_member_storage_bytes(node_id, used_bytes, total_bytes);
+    }
+    pub fn record_member_storage_bytes(&self, node_id: &str, used_bytes: u64, capacity_bytes: u64) {
+        let normalized = node_id.strip_prefix("CN=").unwrap_or(node_id).trim();
+        if normalized.is_empty() || capacity_bytes == 0 {
+            return;
+        }
+        let mut storage = self.member_storage_bytes.lock();
+        if storage.len() >= MAX_TRACKED_MEMBER_STORAGE_ENTRIES && !storage.contains_key(normalized)
+        {
+            if let Some(first_key) = storage.keys().next().cloned() {
+                storage.remove(&first_key);
+            }
+        }
+        storage.insert(
+            normalized.to_owned(),
+            (used_bytes.min(capacity_bytes), capacity_bytes),
+        );
+        assert!(
+            storage.len() <= MAX_TRACKED_MEMBER_STORAGE_ENTRIES,
+            "invariant: tracked member storage table must stay bounded"
+        );
+    }
+    pub fn member_storage_bytes_snapshot(&self) -> BTreeMap<String, (u64, u64)> {
+        self.member_storage_bytes.lock().clone()
     }
     pub fn record_passive_peer_rtt(
         &self,
@@ -200,6 +300,57 @@ impl LivePlacementTelemetryHub {
             rejected: simulation.rejected,
             rtt_matrix_json: rtt_snapshot.snapshot_json(now_ms),
         })
+    }
+    pub fn simulate_recommendations(
+        &self,
+        now_ms: u64,
+        collection_filter: Option<&str>,
+        ranges: &[RangePlacementState],
+        members: &[RegionCapacityView],
+        config: Option<PlacementAdvisorConfig>,
+    ) -> AdvisorSimulationReport {
+        let normalized_filter = collection_filter
+            .map(str::trim)
+            .filter(|filter| !filter.is_empty());
+        let mut filtered_ranges: Vec<RangePlacementState> = ranges
+            .iter()
+            .filter(|range| normalized_filter.is_none_or(|filter| range.collection == filter))
+            .cloned()
+            .collect();
+        filtered_ranges.sort_unstable_by(|left, right| {
+            left.collection
+                .cmp(&right.collection)
+                .then_with(|| left.range_id.cmp(&right.range_id))
+        });
+        let demand_snapshot = {
+            let mut collector = self.demand.lock();
+            let _ = collector.roll_window(now_ms);
+            collector.clone()
+        };
+        let rtt_snapshot = {
+            let mut matrix = self.rtt_matrix.write();
+            let _ = matrix.evict_stale(now_ms, DEFAULT_RTT_SAMPLE_MAX_AGE_MS);
+            matrix.clone()
+        };
+        assert!(
+            rtt_snapshot.is_passive_only(),
+            "invariant: live placement RTT matrix must remain passive_only"
+        );
+        let mut effective_config = config.unwrap_or_default();
+        effective_config.auto_apply = false;
+        let advisor = PlacementAdvisor::new(effective_config);
+        let simulation = advisor.simulate(
+            now_ms,
+            &filtered_ranges,
+            members,
+            &demand_snapshot,
+            &rtt_snapshot,
+        );
+        assert!(
+            !simulation.auto_apply_enabled,
+            "invariant: placement advisor simulation must never enable auto_apply"
+        );
+        simulation
     }
     pub fn rtt_snapshot_json(&self, now_ms: u64) -> serde_json::Value {
         let matrix = self.rtt_matrix.read();
@@ -542,13 +693,569 @@ fn policy_constraint_from_effective(
     RangePolicyConstraint::from_hard_constraints(&constraints, splittable)
 }
 
+fn enrich_range_placement_states(
+    states: &mut [RangePlacementState],
+    move_history: &BTreeMap<(String, String), MoveHistoryEntry>,
+    recorded_sizes: &BTreeMap<(String, String), u64>,
+    local_estimated_sizes: &BTreeMap<(String, String), u64>,
+) {
+    for state in states {
+        let key = (state.collection.clone(), state.range_id.clone());
+        if let Some(entry) = move_history.get(&key) {
+            state.last_move_ms = entry.last_move_ms;
+            state.recent_abort_count = entry.recent_abort_count;
+        }
+        let recorded = recorded_sizes.get(&key).copied().unwrap_or(0);
+        let estimated = local_estimated_sizes.get(&key).copied().unwrap_or(0);
+        state.size_bytes = if recorded > 0 { recorded } else { estimated };
+    }
+}
+
+struct LiveAdvisorInputs {
+    catalog: ShardOwnershipCatalog,
+    catalog_version: u64,
+    policy_store: PlacementPolicyStore,
+    ranges: Vec<RangePlacementState>,
+    members: Vec<RegionCapacityView>,
+    healthy_admitted_members: BTreeSet<String>,
+    layout_views: Vec<MemberLayoutView>,
+}
+
+impl LiveClusterCoordinator {
+    pub fn sync_observed_member_storage_bytes(self: &Arc<Self>) {
+        let mut probe = crate::json::Map::new();
+        self.describe_members(&mut probe);
+        if let Some(health_map) = probe
+            .get("member_health")
+            .and_then(crate::json::Value::as_object)
+        {
+            for (peer_id, entry) in health_map {
+                let Some(fields) = entry.as_object() else {
+                    continue;
+                };
+                let total = fields
+                    .get("volume_total_bytes")
+                    .and_then(crate::json::Value::as_u64);
+                let available = fields
+                    .get("volume_available_bytes")
+                    .and_then(crate::json::Value::as_u64);
+                if let (Some(total_bytes), Some(available_bytes)) = (total, available) {
+                    if total_bytes > 0 {
+                        self.placement_telemetry.record_member_volume_bytes(
+                            peer_id,
+                            total_bytes,
+                            available_bytes,
+                        );
+                    }
+                }
+            }
+        }
+        self.sync_local_volume_bytes();
+    }
+
+    pub fn build_live_placement_advice_json(&self, collection: Option<&str>) -> serde_json::Value {
+        self.build_live_placement_advice_json_at(collection, now_epoch_ms())
+    }
+
+    pub fn build_live_placement_advice_json_at(
+        &self,
+        collection: Option<&str>,
+        now_ms: u64,
+    ) -> serde_json::Value {
+        self.sync_from_supervisor_log();
+        self.sync_passive_rtt_from_supervisor(now_ms);
+        let inputs = self.collect_live_advisor_inputs();
+        let payload = self.placement_telemetry.build_advice_json(
+            now_ms,
+            collection,
+            &inputs.ranges,
+            &inputs.members,
+            None,
+        );
+        assert_eq!(
+            payload
+                .get("auto_apply")
+                .and_then(serde_json::Value::as_bool),
+            Some(false),
+            "invariant: live placement advice must always keep auto_apply == false"
+        );
+        payload
+    }
+
+    pub fn get_placement_policies_json(
+        &self,
+        database: Option<&str>,
+        collection: Option<&str>,
+        partition: Option<&str>,
+    ) -> Result<serde_json::Value, PlacementPolicyApiError> {
+        let store = self.placement_policies.read();
+        render_policy_store_json(&store, database, collection, partition)
+    }
+
+    pub fn put_placement_policy_json(
+        &self,
+        request: PutPlacementPolicyRequest,
+    ) -> Result<serde_json::Value, PlacementPolicyApiError> {
+        self.sync_from_supervisor_log();
+        let members = self.member_layout_views();
+        let (applied, policies_snapshot) = {
+            let mut store = self.placement_policies.write();
+            let applied = apply_put_placement_policy(&mut store, &request, &members)?;
+            let snapshot = render_policy_store_json(
+                &store,
+                Some(&applied.database),
+                applied.collection.as_deref(),
+                applied.partition.as_deref(),
+            )?;
+            (applied, snapshot)
+        };
+        Ok(serde_json::json!({
+            "ok": true,
+            "level": applied.level,
+            "database": applied.database,
+            "collection": applied.collection,
+            "partition": applied.partition,
+            "colocate_with": applied.colocate_with,
+            "effective": applied.effective,
+            "legal_plan": applied.legal_plan,
+            "policies": policies_snapshot,
+        }))
+    }
+
+    pub fn apply_placement_advice_guarded(
+        self: &Arc<Self>,
+        request: PlacementApplyRequest,
+    ) -> Result<PlacementApplyReport, PlacementApplyError> {
+        self.apply_placement_advice_guarded_at(request, now_epoch_ms())
+    }
+
+    pub fn apply_placement_advice_guarded_at(
+        self: &Arc<Self>,
+        request: PlacementApplyRequest,
+        now_ms: u64,
+    ) -> Result<PlacementApplyReport, PlacementApplyError> {
+        self.sync_from_supervisor_log();
+        self.sync_passive_rtt_from_supervisor(now_ms);
+        self.sync_observed_member_storage_bytes();
+        let inputs = self.collect_live_advisor_inputs();
+        if let Some(expected) = request.expected_catalog_version {
+            if expected != inputs.catalog_version {
+                return Err(PlacementApplyError::CatalogVersionConflict {
+                    expected,
+                    actual: inputs.catalog_version,
+                });
+            }
+        }
+        let advisor_config = AdvisorConfig::default();
+        let simulation = self.placement_telemetry.simulate_recommendations(
+            now_ms,
+            request.effective_collection(),
+            &inputs.ranges,
+            &inputs.members,
+            Some(advisor_config.clone()),
+        );
+        let live_ranges: BTreeMap<(String, u64), RangePlacementState> = inputs
+            .ranges
+            .iter()
+            .filter_map(|state| {
+                let rid = state.range_id.parse::<u64>().ok()?;
+                Some(((state.collection.clone(), rid), state.clone()))
+            })
+            .collect();
+        let mut logical_partitions: BTreeMap<(String, u64), Option<String>> = BTreeMap::new();
+        let mut range_slot_widths: BTreeMap<(String, u64), u16> = BTreeMap::new();
+        for range in inputs.catalog.entries() {
+            let wire = WireRangeOwnership::from_range(range);
+            let key = (
+                range.collection().as_str().to_owned(),
+                range.range_id().value(),
+            );
+            logical_partitions.insert(key.clone(), range.logical_partition_id().map(str::to_owned));
+            range_slot_widths.insert(key, wire.slot_end.saturating_sub(wire.slot_start));
+        }
+        let live_members: BTreeMap<String, RegionCapacityView> = inputs
+            .members
+            .iter()
+            .map(|member| (member.member_id.clone(), member.clone()))
+            .collect();
+
+        let plan = plan_guarded_apply(&GuardedApplyPlanInputs {
+            now_ms,
+            request: &request,
+            catalog_version: inputs.catalog_version,
+            recommendations: &simulation.recommendations,
+            live_ranges: &live_ranges,
+            logical_partitions: &logical_partitions,
+            range_slot_widths: &range_slot_widths,
+            live_members: &live_members,
+            healthy_admitted_members: &inputs.healthy_admitted_members,
+            policy_store: &inputs.policy_store,
+            database: DEFAULT_POLICY_DATABASE,
+            member_layout_views: &inputs.layout_views,
+            advisor_config: &advisor_config,
+        })?;
+
+        if request.is_dry_run() {
+            return Ok(plan.into_dry_run_report());
+        }
+
+        let advisor = PlacementAdvisor::new(advisor_config);
+        let mut actions: Vec<PlacementApplyActionRecord> = plan.skipped;
+        for candidate in plan.planned {
+            let outcome = self.execute_guarded_candidate(&candidate, now_ms, &advisor);
+            actions.push(candidate.into_record(outcome));
+        }
+        sort_action_records(&mut actions);
+        let final_catalog_version = self
+            .catalog_snapshot()
+            .topology_snapshot()
+            .version()
+            .value();
+        Ok(PlacementApplyReport::from_actions(
+            final_catalog_version,
+            false,
+            actions,
+        ))
+    }
+
+    fn execute_guarded_candidate(
+        self: &Arc<Self>,
+        candidate: &PlannedGuardedAction,
+        now_ms: u64,
+        advisor: &PlacementAdvisor,
+    ) -> PlacementApplyActionOutcome {
+        if let Err(reason) = self.revalidate_candidate_before_execution(candidate, now_ms, advisor)
+        {
+            return PlacementApplyActionOutcome::Skipped { reason };
+        }
+        match candidate.action_kind {
+            PlacementApplyActionKind::MoveWhole => {
+                match self.rebalance_range_online_blocking(
+                    &candidate.collection,
+                    candidate.range_id,
+                    &candidate.to_owner_id,
+                ) {
+                    Ok(_moved) => {
+                        self.placement_telemetry.record_range_move_success(
+                            &candidate.collection,
+                            candidate.range_id,
+                            now_ms,
+                        );
+                        PlacementApplyActionOutcome::Applied
+                    }
+                    Err(err) => {
+                        self.placement_telemetry.record_range_move_abort(
+                            &candidate.collection,
+                            candidate.range_id,
+                            now_ms,
+                        );
+                        PlacementApplyActionOutcome::Failed {
+                            error: err.to_string(),
+                        }
+                    }
+                }
+            }
+            PlacementApplyActionKind::SplitAndMove => {
+                match self.split_range_online_blocking(
+                    &candidate.collection,
+                    candidate.range_id,
+                    Some(&candidate.to_owner_id),
+                ) {
+                    Ok((_retained, moved)) => {
+                        self.placement_telemetry.record_range_move_success(
+                            &candidate.collection,
+                            candidate.range_id,
+                            now_ms,
+                        );
+                        self.placement_telemetry.record_range_move_success(
+                            &candidate.collection,
+                            moved.range_id,
+                            now_ms,
+                        );
+                        PlacementApplyActionOutcome::Applied
+                    }
+                    Err(err) => {
+                        self.placement_telemetry.record_range_move_abort(
+                            &candidate.collection,
+                            candidate.range_id,
+                            now_ms,
+                        );
+                        PlacementApplyActionOutcome::Failed {
+                            error: err.to_string(),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn revalidate_candidate_before_execution(
+        &self,
+        candidate: &PlannedGuardedAction,
+        now_ms: u64,
+        advisor: &PlacementAdvisor,
+    ) -> Result<(), String> {
+        self.sync_from_supervisor_log();
+        let coll_id = CollectionId::new(&candidate.collection)
+            .map_err(|err| format!("invalid collection id: {err}"))?;
+        let live_range = self
+            .catalog
+            .read()
+            .range(&coll_id, RangeId::new(candidate.range_id))
+            .cloned()
+            .ok_or_else(|| "range no longer exists before execution".to_owned())?;
+        let live_owner = node_id_from_identity(live_range.owner());
+        if live_owner != candidate.from_owner_id {
+            return Err(format!(
+                "range owner changed before execution (expected {}, actual {live_owner})",
+                candidate.from_owner_id
+            ));
+        }
+        if live_range.epoch().value() != candidate.source_epoch {
+            return Err(format!(
+                "range epoch changed before execution (expected {}, actual {})",
+                candidate.source_epoch,
+                live_range.epoch().value()
+            ));
+        }
+        if candidate.action_kind == PlacementApplyActionKind::SplitAndMove {
+            let wire = WireRangeOwnership::from_range(&live_range);
+            if wire.slot_end.saturating_sub(wire.slot_start) < 2 {
+                return Err("range has fewer than 2 slots before split execution".to_owned());
+            }
+        }
+        let history = self
+            .placement_telemetry
+            .range_move_history(&candidate.collection, candidate.range_id);
+        if let Some(remaining_ms) = cooldown_remaining_ms(history, now_ms, advisor) {
+            return Err(format!(
+                "range cooldown active before execution ({remaining_ms}ms remaining)"
+            ));
+        }
+        let target_peer = self
+            .peers
+            .read()
+            .get(&candidate.to_owner_id)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "target member `{}` no longer admitted",
+                    candidate.to_owner_id
+                )
+            })?;
+        if target_peer.is_witness || self.is_member_draining(&candidate.to_owner_id) {
+            return Err(format!(
+                "target member `{}` is witness or draining before execution",
+                candidate.to_owner_id
+            ));
+        }
+        let disk_pressured = self.disk_pressured_peers();
+        if disk_pressured.contains(&candidate.to_owner_id) {
+            return Err(format!(
+                "target member `{}` entered disk pressure before execution",
+                candidate.to_owner_id
+            ));
+        }
+        let live_views = self.live_member_layout_views();
+        if !live_views
+            .iter()
+            .any(|v| v.node_id == candidate.to_owner_id && v.is_active_data_member())
+        {
+            return Err(format!(
+                "target member `{}` is not active and healthy before execution",
+                candidate.to_owner_id
+            ));
+        }
+        let storage = self.collect_live_member_storage_bytes(&disk_pressured);
+        let (used_bytes, capacity_bytes) = storage
+            .get(&candidate.to_owner_id)
+            .copied()
+            .unwrap_or((0, DEFAULT_ASSUMED_MEMBER_CAPACITY_BYTES));
+        let cap_view = RegionCapacityView {
+            region: candidate.to_region.clone(),
+            member_id: candidate.to_owner_id.clone(),
+            used_bytes,
+            capacity_bytes,
+            is_active_data: true,
+            is_draining: false,
+        };
+        let cap_max = advisor.config().target_capacity_utilization_permille_max;
+        let projected = cap_view
+            .projected_utilization_permille(candidate.migration_copy_bytes)
+            .unwrap_or(u16::MAX);
+        if projected > cap_max {
+            return Err(format!(
+                "target member `{}` utilization ({projected} permille) exceeds cap ({cap_max})",
+                candidate.to_owner_id
+            ));
+        }
+        let effective = self
+            .placement_policies
+            .read()
+            .resolve_effective_policy(
+                DEFAULT_POLICY_DATABASE,
+                &candidate.collection,
+                live_range.logical_partition_id(),
+            )
+            .map_err(|err| format!("placement policy invalid before execution: {err}"))?;
+        if effective.fixed_home.is_some()
+            || !effective.is_owner_region_permitted(&candidate.to_region)
+        {
+            return Err(format!(
+                "target region `{}` disallowed by placement policy before execution",
+                candidate.to_region
+            ));
+        }
+        Ok(())
+    }
+
+    fn collect_live_advisor_inputs(&self) -> LiveAdvisorInputs {
+        let catalog = self.catalog_snapshot();
+        let catalog_version = catalog.topology_snapshot().version().value();
+        let peers = self.peers.read().clone();
+        let draining_peers = self.draining_peers.read().clone();
+        let failure_domains = self.failure_domains.read().clone();
+        let policy_store = self.placement_policies.read().clone();
+        let disk_pressured = self.disk_pressured_peers();
+        let layout_views = self.live_member_layout_views();
+        let active_ids: BTreeSet<String> = layout_views
+            .iter()
+            .filter(|view| view.is_active)
+            .map(|view| view.node_id.clone())
+            .collect();
+        let healthy_admitted_members: BTreeSet<String> = layout_views
+            .iter()
+            .filter(|view| view.is_active_data_member() && !disk_pressured.contains(&view.node_id))
+            .map(|view| view.node_id.clone())
+            .collect();
+        let storage_bytes = self.collect_live_member_storage_bytes(&disk_pressured);
+
+        let mut ranges = build_range_placement_states(
+            &catalog,
+            &peers,
+            &failure_domains,
+            Some(&policy_store),
+            DEFAULT_POLICY_DATABASE,
+        );
+        let move_history = self.placement_telemetry.move_history_snapshot();
+        let recorded_sizes = self.placement_telemetry.range_size_bytes_snapshot();
+        let local_sizes = self.estimate_local_range_sizes_bytes(&catalog);
+        enrich_range_placement_states(&mut ranges, &move_history, &recorded_sizes, &local_sizes);
+
+        let mut members = build_region_capacity_views(
+            &peers,
+            &draining_peers,
+            &failure_domains,
+            Some(&storage_bytes),
+        );
+        if !active_ids.is_empty() {
+            for member in &mut members {
+                if !active_ids.contains(&member.member_id) {
+                    member.is_active_data = false;
+                }
+            }
+        }
+
+        LiveAdvisorInputs {
+            catalog,
+            catalog_version,
+            policy_store,
+            ranges,
+            members,
+            healthy_admitted_members,
+            layout_views,
+        }
+    }
+
+    fn sync_local_volume_bytes(&self) {
+        if let Ok(runtime) = self.runtime_ref() {
+            if let Some((total_bytes, available_bytes)) = runtime.local_volume_bytes() {
+                if total_bytes > 0 {
+                    self.placement_telemetry.record_member_volume_bytes(
+                        &self.config.node_id,
+                        total_bytes,
+                        available_bytes,
+                    );
+                }
+            }
+        }
+    }
+
+    fn collect_live_member_storage_bytes(
+        &self,
+        disk_pressured: &BTreeSet<String>,
+    ) -> BTreeMap<String, (u64, u64)> {
+        self.sync_local_volume_bytes();
+        let mut storage = self.placement_telemetry.member_storage_bytes_snapshot();
+        for pressured_id in disk_pressured {
+            let capacity = storage
+                .get(pressured_id)
+                .map_or(DEFAULT_ASSUMED_MEMBER_CAPACITY_BYTES, |&(_, cap)| {
+                    cap.max(1)
+                });
+            storage.insert(pressured_id.clone(), (capacity, capacity));
+        }
+        storage
+    }
+
+    fn estimate_local_range_sizes_bytes(
+        &self,
+        catalog: &ShardOwnershipCatalog,
+    ) -> BTreeMap<(String, String), u64> {
+        let Ok(runtime) = self.runtime_ref() else {
+            return BTreeMap::new();
+        };
+        let db = runtime.db();
+        let store = db.store();
+        let mut local_by_collection: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
+        for range in catalog.entries() {
+            if range.role_of(&self.local_identity) == RangeRole::NoCopy {
+                continue;
+            }
+            let wire = WireRangeOwnership::from_range(range);
+            let slot_width = u64::from(wire.slot_end.saturating_sub(wire.slot_start).max(1));
+            local_by_collection
+                .entry(range.collection().as_str().to_owned())
+                .or_default()
+                .push((format_range_id(range.range_id().value()), slot_width));
+        }
+        let mut estimates = BTreeMap::new();
+        for (collection, ranges) in local_by_collection {
+            let Some(manager) = store.get_collection(&collection) else {
+                continue;
+            };
+            let resident_bytes = manager.memory_bytes();
+            let row_count = u64::try_from(manager.count()).unwrap_or(u64::MAX);
+            let collection_bytes = if resident_bytes > 0 {
+                resident_bytes
+            } else {
+                row_count.saturating_mul(DEFAULT_ESTIMATED_BYTES_PER_ROW)
+            };
+            if collection_bytes == 0 {
+                continue;
+            }
+            let total_slots = ranges
+                .iter()
+                .map(|(_, width)| *width)
+                .fold(0_u64, u64::saturating_add)
+                .max(1);
+            for (range_id, width) in ranges {
+                let share = u128::from(collection_bytes)
+                    .saturating_mul(u128::from(width))
+                    .div_ceil(u128::from(total_slots));
+                let range_bytes = u64::try_from(share).unwrap_or(u64::MAX);
+                estimates.insert((collection.clone(), range_id), range_bytes);
+            }
+        }
+        estimates
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cluster::live_coordinator::node_identity_for_id;
-    use crate::cluster::ownership::{
-        CollectionId, PlacementMetadata, RangeBounds, RangeId, ShardKeyMode,
-    };
+    use crate::cluster::ownership::{PlacementMetadata, RangeBounds, ShardKeyMode};
     use crate::cluster::placement_policy::PlacementPolicyLayer;
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -1190,5 +1897,268 @@ mod tests {
         assert_eq!(states[0].range_id, "7");
         assert_eq!(states[0].policy.fixed_home.as_deref(), Some("us-east"));
         assert!(!states[0].policy.splittable);
+    }
+
+    fn make_live_test_coordinator() -> Arc<LiveClusterCoordinator> {
+        let rt = crate::runtime::RedDBRuntime::in_memory()
+            .expect("invariant: in-memory runtime initializes");
+        let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+            "us-1",
+            "http://127.0.0.1:29981",
+            vec![
+                crate::replication::supervisor::SupervisorPeer::data(
+                    "us-1",
+                    "http://127.0.0.1:29981",
+                ),
+                crate::replication::supervisor::SupervisorPeer::data(
+                    "eu-1",
+                    "http://127.0.0.1:29982",
+                ),
+            ],
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+        let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let domains = crate::cluster::failure_domain::FailureDomainMap::parse_cluster_env(
+            "us-1=region=us-east:host=h1;eu-1=region=eu-west:host=h2",
+        )
+        .expect("invariant: test failure domains parse");
+        let peers = vec![
+            ClusterPeerInfo::data("us-1", "127.0.0.1:29981", "127.0.0.1:28981", ""),
+            ClusterPeerInfo::data("eu-1", "127.0.0.1:29982", "127.0.0.1:28982", ""),
+        ];
+        let coord = LiveClusterCoordinator::new(
+            crate::cluster::live_coordinator::ClusterConfig::new(
+                "test-live-advisor-wiring",
+                "us-1",
+                "127.0.0.1:29981",
+                "127.0.0.1:28981",
+                "",
+                peers,
+            )
+            .with_failure_domains(domains),
+            Arc::clone(&sup),
+        );
+        assert!(coord.runtime.set(rt).is_ok());
+        let orders = CollectionId::new("orders").expect("invariant: valid collection id");
+        let range = RangeOwnership::establish(
+            orders,
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            RangeBounds::full(),
+            node_identity_for_id("us-1"),
+            [node_identity_for_id("eu-1")],
+            PlacementMetadata::with_replication_factor(2),
+        );
+        coord
+            .catalog
+            .write()
+            .apply_update(range)
+            .expect("invariant: install test range");
+        coord
+    }
+
+    #[test]
+    fn live_coordinator_advisor_wires_real_policy_volume_bytes_and_move_history() {
+        let coord = make_live_test_coordinator();
+        let hub = coord.placement_telemetry();
+        let base_ms = now_epoch_ms();
+        let t0 = base_ms;
+        let t1 = base_ms.saturating_add(60_000);
+        let t2 = base_ms.saturating_add(120_000);
+        let eval_ms = base_ms.saturating_add(180_000);
+        hub.record_passive_peer_rtt("us-east", "eu-west", 90.0, t0, true);
+        record_dominant_eu_windows(hub, "orders", 1, &[t0, t1, t2]);
+        hub.record_member_volume_bytes("us-1", 100 * GIB, 80 * GIB);
+        hub.record_member_volume_bytes("eu-1", 100 * GIB, 80 * GIB);
+        hub.record_range_size_bytes("orders", 1, 16 * MIB);
+
+        // Baseline: healthy target eu-1 at 20% disk utilization produces recommendation.
+        let baseline = coord.build_live_placement_advice_json_at(Some("orders"), eval_ms);
+        assert_eq!(
+            baseline
+                .get("recommendations")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+
+        // Real range size: huge range (100 GiB copy vs 9 MiB/window WAN) fails payback cap!
+        hub.record_range_size_bytes("orders", 1, 100 * GIB);
+        let huge_range = coord.build_live_placement_advice_json_at(Some("orders"), eval_ms);
+        assert_eq!(
+            huge_range
+                .get("recommendations")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        hub.record_range_size_bytes("orders", 1, 16 * MIB);
+
+        // Real volume bytes: eu-1 at 90% utilization (>85% cap) is rejected fail-closed!
+        hub.record_member_volume_bytes("eu-1", 100 * GIB, 10 * GIB);
+        let overloaded = coord.build_live_placement_advice_json_at(Some("orders"), eval_ms);
+        assert_eq!(
+            overloaded
+                .get("recommendations")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        let overloaded_skipped = overloaded
+            .get("skipped")
+            .and_then(serde_json::Value::as_array)
+            .expect("invariant: skipped array present");
+        assert_eq!(
+            overloaded_skipped[0]
+                .get("reason")
+                .and_then(serde_json::Value::as_str),
+            Some("TargetCapacityExceeded")
+        );
+
+        // Restore eu-1 headroom, then verify real move/abort cooldown history fires!
+        hub.record_member_volume_bytes("eu-1", 100 * GIB, 80 * GIB);
+        hub.record_range_move_abort("orders", 1, eval_ms.saturating_sub(1_000));
+        let cooled = coord.build_live_placement_advice_json_at(Some("orders"), eval_ms);
+        assert_eq!(
+            cooled
+                .get("recommendations")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(
+            cooled
+                .get("suppressed_by_cooldown_count")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+
+        // Real PlacementPolicyStore: pinning orders to us-east blocks eu-west move via PUT API!
+        let put_req: PutPlacementPolicyRequest = serde_json::from_value(serde_json::json!({
+            "level": "collection",
+            "database": "default",
+            "collection": "orders",
+            "policy": {
+                "owner_regions": ["us-east"],
+                "replica_regions": ["us-east", "eu-west"],
+                "fixed_home": "us-east"
+            }
+        }))
+        .expect("valid PUT placement policy request");
+        let put_res = coord
+            .put_placement_policy_json(put_req)
+            .expect("PUT placement policy succeeds against live topology");
+        assert_eq!(
+            put_res.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        let get_res = coord
+            .get_placement_policies_json(Some("default"), Some("orders"), None)
+            .expect("GET placement policies succeeds");
+        assert_eq!(
+            get_res
+                .get("effective")
+                .and_then(|e| e.get("fixed_home"))
+                .and_then(serde_json::Value::as_str),
+            Some("us-east")
+        );
+
+        // Advance well past abort cooldown; policy fixed_home must STILL block recommendation!
+        let after_cooldown = eval_ms.saturating_add(3_600_000);
+        hub.record_passive_peer_rtt("us-east", "eu-west", 90.0, after_cooldown - 180_000, true);
+        record_dominant_eu_windows(
+            hub,
+            "orders",
+            1,
+            &[
+                after_cooldown - 180_000,
+                after_cooldown - 120_000,
+                after_cooldown - 60_000,
+            ],
+        );
+        let policy_blocked =
+            coord.build_live_placement_advice_json_at(Some("orders"), after_cooldown);
+        assert_eq!(
+            policy_blocked
+                .get("recommendations")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(
+            policy_blocked
+                .get("suppressed_by_cooldown_count")
+                .and_then(serde_json::Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            policy_blocked
+                .get("suppressed_by_constraint_count")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn live_coordinator_guarded_apply_dry_run_and_catalog_version_conflict() {
+        let coord = make_live_test_coordinator();
+        let hub = coord.placement_telemetry();
+        let base_ms = now_epoch_ms();
+        let t0 = base_ms;
+        let t1 = base_ms.saturating_add(60_000);
+        let t2 = base_ms.saturating_add(120_000);
+        let eval_ms = base_ms.saturating_add(180_000);
+        hub.record_passive_peer_rtt("us-east", "eu-west", 90.0, t0, true);
+        record_dominant_eu_windows(hub, "orders", 1, &[t0, t1, t2]);
+        hub.record_member_volume_bytes("us-1", 100 * GIB, 80 * GIB);
+        hub.record_member_volume_bytes("eu-1", 100 * GIB, 80 * GIB);
+
+        let actual_version = coord
+            .catalog_snapshot()
+            .topology_snapshot()
+            .version()
+            .value();
+        let conflict_err = coord
+            .apply_placement_advice_guarded_at(
+                PlacementApplyRequest {
+                    expected_catalog_version: Some(actual_version + 99),
+                    dry_run: Some(true),
+                    ..PlacementApplyRequest::default()
+                },
+                eval_ms,
+            )
+            .expect_err("mismatched expected_catalog_version must conflict");
+        assert_eq!(
+            conflict_err,
+            PlacementApplyError::CatalogVersionConflict {
+                expected: actual_version + 99,
+                actual: actual_version,
+            }
+        );
+
+        let dry_report = coord
+            .apply_placement_advice_guarded_at(
+                PlacementApplyRequest {
+                    collection: Some("orders".to_owned()),
+                    max_moves: Some(2),
+                    max_splits: Some(1),
+                    dry_run: Some(true),
+                    expected_catalog_version: Some(actual_version),
+                },
+                eval_ms,
+            )
+            .expect("dry-run apply succeeds");
+        assert!(dry_report.ok);
+        assert!(dry_report.dry_run);
+        assert_eq!(dry_report.catalog_version, actual_version);
+        assert_eq!(dry_report.considered, 1);
+        assert_eq!(dry_report.planned, 1);
+        assert_eq!(dry_report.applied, 0);
+        assert_eq!(
+            hub.range_move_history("orders", 1).last_move_ms,
+            None,
+            "dry-run must not mutate range move history"
+        );
     }
 }
