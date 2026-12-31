@@ -107,7 +107,7 @@ zeroize = "1"
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 reddb-grpc-proto = { workspace = true, optional = true }
 reddb-topology = { workspace = true }
-tokio = { version = "1.53.3", default-features = false, features = ["sync", "time", "macros", "rt"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "net", "io-util"] }
 tokio-stream = { version = "0.1", features = ["net", "sync"], optional = true }
 tonic = { workspace = true, features = ["transport", "codegen", "router", "gzip", "zstd", "tls-ring"], optional = true }
 ureq = { version = "3.3", default-features = false, features = ["rustls"] }
@@ -164,11 +164,6 @@ server = [
     "dep:hyper-util",
     "dep:tar",
     "reddb-topology/x509",
-    "tokio/rt-multi-thread",
-    "tokio/signal",
-    "tokio/fs",
-    "tokio/net",
-    "tokio/io-util",
 ]
 http-tls-pq = ["server", "rustls/aws_lc_rs"]
 backend-s3 = []
