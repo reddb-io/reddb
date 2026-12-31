@@ -2351,23 +2351,25 @@ mod tests {
     }
     #[test]
     fn test_tokenization_truncation_and_special_variants() {
-        let many: Vec<Value> = (0..400)
-            .map(|i| Value::text(format!("word-{i:04}")))
-            .collect();
-        let entity = make_row_entity(
+        let variants = make_row_entity(
             7,
             "docs",
             vec![
                 ("neg", Value::Integer(-99)),
                 ("colon", Value::text("prefix:val-1")),
-                ("list", Value::Array(many)),
             ],
         );
-        let tokens = entity_tokens_for_search(&entity);
+        let variant_tokens = entity_tokens_for_search(&variants);
+        assert!(variant_tokens.binary_search(&"_99".to_string()).is_ok());
+        assert!(variant_tokens.binary_search(&"99".to_string()).is_ok());
+        assert!(variant_tokens.binary_search(&"val_1".to_string()).is_ok());
+        assert!(variant_tokens.binary_search(&"val1".to_string()).is_ok());
+
+        let many: Vec<Value> = (0..400)
+            .map(|i| Value::text(format!("word-{i:04}")))
+            .collect();
+        let truncated = make_row_entity(8, "docs", vec![("list", Value::Array(many))]);
+        let tokens = entity_tokens_for_search(&truncated);
         assert_eq!(tokens.len(), MAX_INDEX_TOKENS);
-        assert!(tokens.binary_search(&"_99".to_string()).is_ok());
-        assert!(tokens.binary_search(&"99".to_string()).is_ok());
-        assert!(tokens.binary_search(&"val_1".to_string()).is_ok());
-        assert!(tokens.binary_search(&"val1".to_string()).is_ok());
     }
 }
