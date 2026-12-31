@@ -348,6 +348,7 @@ impl<'a, 'p> NativeReader<'a, 'p> {
     fn text(&mut self, compressed: bool) -> RdbFileResult<Value> {
         if compressed {
             let (original, compressed_bytes) = self.read_compressed_frame()?;
+            self.reserve_bytes(original)?;
             self.reserve_bytes(original.saturating_add(2 * std::mem::size_of::<usize>()))?;
             return decompress_native_bytes_with(compressed_bytes, original, |decoded| {
                 let text = std::str::from_utf8(decoded).map_err(invalid)?;
@@ -1775,14 +1776,17 @@ mod skip_and_project_tests {
             .value()
             .is_err());
 
-        for sample in [&medium, &compressed_medium] {
+        for (sample, compressed) in [(&medium, false), (&compressed_medium, true)] {
             let Value::Text(text) = sample else {
                 unreachable!("invariant: sample is Value::Text");
             };
             let mut buf = Vec::new();
             write_native_value(&mut buf, sample);
-            let required =
-                std::mem::size_of::<Value>() + text.len() + 2 * std::mem::size_of::<usize>();
+            let expansion = if compressed { text.len() } else { 0 };
+            let required = std::mem::size_of::<Value>()
+                + expansion
+                + text.len()
+                + 2 * std::mem::size_of::<usize>();
             let mut pos = 0usize;
             assert!(matches!(
                 read_native_value_with_budget(&buf, &mut pos, required - 1),

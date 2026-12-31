@@ -428,6 +428,13 @@ fn rql_get_projection_does_not_clone_unreturned_fields() {
         collection: "projected".into(),
         key: "item".into(),
     };
+    let warmup = runtime
+        .execute_kv_command("KV GET projected.item", &command)
+        .expect("invariant: warmup KV GET succeeds");
+    assert_eq!(
+        warmup.result.records[0].get("value"),
+        Some(&Value::text("payload"))
+    );
     let mut baseline = None;
     for extra_values in [0, 128] {
         let mut entity = original.clone();
