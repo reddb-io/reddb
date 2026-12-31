@@ -1368,15 +1368,58 @@ fn handle_sighup_reload(runtime: &RedDBRuntime) {
     tracing::info!(
         target: "reddb::secrets",
         ts_unix_ms = now_ms,
-        "SIGHUP received; secrets will be re-read from *_FILE on next access"
+        "SIGHUP received; secrets will be re-read from *_FILE on next access and registered TLS hooks will reload"
     );
+    let tls_report = crate::server::tls_reload::trigger_global_tls_reload();
+    if tls_report.failed.is_empty() {
+        tracing::info!(
+            target: "reddb::tls_reload",
+            generation = tls_report.generation,
+            reloaded_hooks = tls_report.succeeded.len(),
+            "SIGHUP TLS reload completed"
+        );
+    } else {
+        for (hook, error) in &tls_report.failed {
+            tracing::error!(
+                target: "reddb::tls_reload",
+                generation = tls_report.generation,
+                hook = %hook,
+                error = %error,
+                "SIGHUP TLS reload hook failed; active TLS config preserved"
+            );
+        }
+        tracing::error!(
+            target: "reddb::tls_reload",
+            generation = tls_report.generation,
+            reloaded_hooks = tls_report.succeeded.len(),
+            failed_hooks = tls_report.failed.len(),
+            "SIGHUP TLS reload completed with hook failures"
+        );
+    }
     use crate::runtime::audit_log::{AuditAuthSource, AuditEvent, AuditFieldEscaper, Outcome};
+    let outcome = if tls_report.failed.is_empty() {
+        Outcome::Success
+    } else {
+        Outcome::Error
+    };
     runtime.audit_log().record_event(
         AuditEvent::builder("config/sighup_reload")
             .source(AuditAuthSource::System)
             .resource("secrets")
-            .outcome(Outcome::Success)
+            .outcome(outcome)
             .field(AuditFieldEscaper::field("ts_unix_ms", now_ms))
+            .field(AuditFieldEscaper::field(
+                "tls_reload_generation",
+                tls_report.generation,
+            ))
+            .field(AuditFieldEscaper::field(
+                "tls_reloaded_hooks",
+                tls_report.succeeded.len(),
+            ))
+            .field(AuditFieldEscaper::field(
+                "tls_failed_hooks",
+                tls_report.failed.len(),
+            ))
             .build(),
     );
 }
@@ -4006,5 +4049,25 @@ mod tests {
             Some(reddb_file::remote_database_key("/mnt/efs/reddb/clusters/dev").as_str())
         );
         remove_envs(&["RED_BACKEND", "RED_NFS_PATH"]);
+    }
+    #[test]
+    fn handle_sighup_reload_triggers_registered_tls_hooks_and_unregisters_on_drop() {
+        let runtime = RedDBRuntime::mem();
+        let invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&invocations);
+        let guard = crate::server::tls_reload::register_tls_reload_hook(
+            "service-cli-sighup-test-hook",
+            move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+        let before = invocations.load(Ordering::Relaxed);
+        handle_sighup_reload(&runtime);
+        assert!(invocations.load(Ordering::Relaxed) > before);
+        drop(guard);
+        let after_drop = invocations.load(Ordering::Relaxed);
+        handle_sighup_reload(&runtime);
+        assert_eq!(invocations.load(Ordering::Relaxed), after_drop);
     }
 }

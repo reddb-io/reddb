@@ -156,6 +156,7 @@ pub(crate) use routes::discovered_route_catalog;
 mod routing;
 mod serverless_support;
 pub mod tls;
+pub mod tls_reload;
 mod transport;
 mod transport_surface;
 
