@@ -3474,6 +3474,14 @@ pub struct ClusterPrometheusMetrics {
     pub autonomous_placement_cycles_total: u64,
     pub autonomous_placement_actions_applied_total: u64,
     pub autonomous_placement_circuit_open: bool,
+    pub follower_reads_local_total: u64,
+    pub follower_reads_fallback_total: u64,
+    pub gossip_rounds_total: u64,
+    pub gossip_frames_sent_total: u64,
+    pub gossip_signals_received_total: u64,
+    pub gossip_catalog_sync_triggers_total: u64,
+    pub backups_total: u64,
+    pub restores_total: u64,
 }
 
 pub struct LiveClusterCoordinator {
@@ -3576,6 +3584,8 @@ pub struct LiveClusterCoordinator {
     last_synced_peer_rtt: Mutex<HashMap<String, (Instant, u64)>>,
     hlc: Arc<reddb_engine::hlc::HybridLogicalClock>,
     hlc_safe_time: Arc<crate::cluster::range_causal_wait::HlcSafeTimeTracker>,
+    follower_read_metrics: Arc<crate::cluster::follower_read::FollowerReadMetrics>,
+    gossip_state: Arc<crate::cluster::gossip_loop::GossipAdvisoryState>,
     dist_txn_participant: Arc<dist_txn_participant::DistTxnParticipantEngine>,
     dist_txn_client: Arc<dist_txn_client::DistTxnRpcClient>,
     dist_txn_coordinator: Arc<dist_txn_coordinator::DistTxnCoordinator>,
@@ -3646,6 +3656,11 @@ impl LiveClusterCoordinator {
         );
         let hlc = Arc::new(reddb_engine::hlc::HybridLogicalClock::new());
         let hlc_safe_time = Arc::new(crate::cluster::range_causal_wait::HlcSafeTimeTracker::new());
+        let follower_read_metrics =
+            Arc::new(crate::cluster::follower_read::FollowerReadMetrics::new());
+        let gossip_state = Arc::new(crate::cluster::gossip_loop::GossipAdvisoryState::new(
+            crate::cluster::gossip_loop::GossipLoopConfig::from_env(),
+        ));
         let dist_txn_participant = Arc::new(dist_txn_participant::DistTxnParticipantEngine::new());
         let dist_txn_client = Arc::new(dist_txn_client::DistTxnRpcClient::from_supervisor(
             &supervisor,
@@ -3761,6 +3776,8 @@ impl LiveClusterCoordinator {
             last_synced_peer_rtt: Mutex::new(HashMap::new()),
             hlc,
             hlc_safe_time,
+            follower_read_metrics,
+            gossip_state,
             dist_txn_participant,
             dist_txn_client,
             dist_txn_coordinator,
@@ -3867,6 +3884,8 @@ impl LiveClusterCoordinator {
             reconciler.circuit_breaker_state(),
             crate::cluster::placement_reconciler::CircuitBreakerState::Open { .. }
         );
+        let follower_reads = self.follower_read_metrics.snapshot();
+        let gossip = self.gossip_state.metrics_snapshot();
         ClusterPrometheusMetrics {
             supervisor_term: self.supervisor.current_term(),
             is_leader: self.supervisor.is_control_leader(),
@@ -3890,6 +3909,14 @@ impl LiveClusterCoordinator {
             autonomous_placement_cycles_total: reconciler_telemetry.cycles_total,
             autonomous_placement_actions_applied_total: reconciler_telemetry.actions_applied_total,
             autonomous_placement_circuit_open,
+            follower_reads_local_total: follower_reads.local_mirror_reads_total,
+            follower_reads_fallback_total: follower_reads.owner_fallback_reads_total,
+            gossip_rounds_total: gossip.rounds_total,
+            gossip_frames_sent_total: gossip.frames_sent_total,
+            gossip_signals_received_total: gossip.signals_received_total,
+            gossip_catalog_sync_triggers_total: gossip.catalog_sync_triggers_total,
+            backups_total: self.cluster_backups_total(),
+            restores_total: self.cluster_restores_total(),
         }
     }
     pub fn singleflight_read_metrics(&self) -> (u64, u64) {
@@ -3970,6 +3997,7 @@ impl LiveClusterCoordinator {
                 )?;
             }
         }
+        runtime.db().store().set_hlc_stamping_enabled(true);
         runtime.attach_cluster_coordinator(Arc::clone(self));
         if self.config.enable_distributed_txn {
             let _ = dist_txn_recovery::spawn_dist_txn_recovery_loop_on(
@@ -3980,6 +4008,12 @@ impl LiveClusterCoordinator {
         }
         if self.autonomous_placement_reconciler().config().enabled {
             let _ = placement_advice_live::spawn_autonomous_placement_reconciler_loop_on(
+                &recovery_handle,
+                Arc::downgrade(self),
+            );
+        }
+        if self.gossip_state.config().enabled {
+            let _ = crate::cluster::gossip_loop::spawn_gossip_loop_on(
                 &recovery_handle,
                 Arc::downgrade(self),
             );
@@ -4027,6 +4061,17 @@ impl LiveClusterCoordinator {
     }
     pub fn hlc_safe_time(&self) -> &Arc<crate::cluster::range_causal_wait::HlcSafeTimeTracker> {
         &self.hlc_safe_time
+    }
+    pub fn follower_read_metrics(
+        &self,
+    ) -> &Arc<crate::cluster::follower_read::FollowerReadMetrics> {
+        &self.follower_read_metrics
+    }
+    pub fn gossip_state(&self) -> &Arc<crate::cluster::gossip_loop::GossipAdvisoryState> {
+        &self.gossip_state
+    }
+    pub fn gossip_status_json(&self) -> serde_json::Value {
+        self.gossip_state.status_json(now_epoch_ms())
     }
     pub fn dist_txn_participant(&self) -> &Arc<dist_txn_participant::DistTxnParticipantEngine> {
         &self.dist_txn_participant
@@ -14406,9 +14451,17 @@ impl LiveClusterCoordinator {
                 } else {
                     None
                 };
+                let system_time_expr = (!is_write)
+                    .then(|| {
+                        parsed_expr
+                            .as_ref()
+                            .and_then(crate::cluster::follower_read::extract_system_time_clause)
+                            .copied()
+                    })
+                    .flatten();
                 let mut reroute_to_owner = false;
-                if !is_write && read_pref.uses_mirrors() {
-                    if !local_only {
+                if !is_write && (read_pref.uses_mirrors() || system_time_expr.is_some()) {
+                    if !local_only && read_pref.uses_mirrors() {
                         if let Some(isolation) = self.active_cluster_snapshot_isolation(runtime) {
                             return Err(self.reject_cluster_snapshot_read(
                                 connection_id,
@@ -14435,7 +14488,72 @@ impl LiveClusterCoordinator {
                         .promotion_watermark(&range, &owner_id)
                         .map(|(_, lsn)| lsn)
                         .unwrap_or(0);
-                    if range.role_of(&self.local_identity) == RangeRole::Replica {
+                    if let Some(ref st_expr) = system_time_expr {
+                        if range.role_of(&self.local_identity) == RangeRole::Owner {
+                            e2e_wiring::validate_follower_read_system_time(self, st_expr)?;
+                            reroute_to_owner = true;
+                        } else if range.role_of(&self.local_identity) == RangeRole::Replica {
+                            let local_state = self.mirror_readiness_for_range(
+                                &range,
+                                &self.config.node_id,
+                                owner_applied_lsn,
+                                &reachable_peers,
+                                &peers_map,
+                            );
+                            match e2e_wiring::evaluate_local_mirror_follower_read(
+                                self,
+                                &coll_id,
+                                &range,
+                                &local_state,
+                                st_expr,
+                            )? {
+                                e2e_wiring::LocalMirrorFollowerDecision::ServeLocalMirror => {
+                                    let effective_pref = if read_pref.uses_mirrors() {
+                                        read_pref
+                                    } else {
+                                        ClusterReadPreference::MirrorOnly
+                                    };
+                                    let res = self.execute_local_single_key_mirror(
+                                        &coll_id,
+                                        &shard_key,
+                                        range.range_id(),
+                                        range.epoch(),
+                                        effective_pref,
+                                        sql,
+                                        params,
+                                        parsed_expr,
+                                    )?;
+                                    self.follower_read_metrics.record_local_mirror_read();
+                                    if !local_only {
+                                        self.emit_single_range_trace(
+                                            &coll_id,
+                                            range.range_id().value(),
+                                            self.config.node_id.clone(),
+                                            range.epoch().value(),
+                                            crate::cluster::range_trace::RangeTouchKind::PointRead,
+                                        );
+                                    }
+                                    if incoming_hops == 0 && !local_only {
+                                        self.local_handled_requests_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    return Ok(Some(res));
+                                }
+                                e2e_wiring::LocalMirrorFollowerDecision::FallbackToOwner => {
+                                    self.follower_read_metrics.record_owner_fallback_read();
+                                    if local_only {
+                                        return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                                    }
+                                    reroute_to_owner = true;
+                                }
+                            }
+                        } else {
+                            e2e_wiring::validate_follower_read_system_time(self, st_expr)?;
+                            if !read_pref.uses_mirrors() {
+                                reroute_to_owner = true;
+                            }
+                        }
+                    } else if range.role_of(&self.local_identity) == RangeRole::Replica {
                         let local_state = self.mirror_readiness_for_range(
                             &range,
                             &self.config.node_id,
@@ -14629,6 +14747,7 @@ impl LiveClusterCoordinator {
                 let is_eligible_single_key_read = !is_write
                     && !in_transaction
                     && causal_req.is_none()
+                    && system_time_expr.is_none()
                     && is_coalesceable_read_kind
                     && !reddb_rql::known_functions::may_answer_anew(sql);
                 let build_sf_key = |range_id: u64, epoch: u64| {
@@ -15204,18 +15323,46 @@ impl LiveClusterCoordinator {
                         self.require_complete_local_collection(&collection)?;
                         return Ok(None);
                     }
-                    let res = self.execute_mirror_scatter_read(
+                    let has_system_time = parsed_expr
+                        .as_ref()
+                        .and_then(crate::cluster::follower_read::extract_system_time_clause)
+                        .is_some();
+                    match self.execute_mirror_scatter_read(
                         &coll_id,
                         sql,
                         params,
-                        parsed_expr,
+                        parsed_expr.clone(),
                         is_count_star,
                         has_filter,
                         limit,
                         local_only,
                         read_pref,
-                    )?;
-                    return Ok(Some(res));
+                    ) {
+                        Ok(res) => return Ok(Some(res)),
+                        Err(err)
+                            if has_system_time
+                                && !local_only
+                                && e2e_wiring::is_follower_read_fallback_error(&err) =>
+                        {
+                            self.follower_read_metrics.record_owner_fallback_read();
+                            let _owner_guard = ClusterReadContextGuard::enter(
+                                ClusterReadPreference::OwnerStrong,
+                                true,
+                            );
+                            let res = self.execute_scatter_read(
+                                &coll_id,
+                                sql,
+                                params,
+                                parsed_expr,
+                                is_count_star,
+                                has_filter,
+                                limit,
+                                local_only,
+                            )?;
+                            return Ok(Some(res));
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 if !local_only
                     && crate::runtime::execution_context::current_auth_identity().is_some()
@@ -16437,6 +16584,10 @@ impl LiveClusterCoordinator {
                 highest_range_lsn,
             )?;
             self.record_local_range_committed_lsn(&coll_name, range_id.value(), highest_range_lsn);
+            if let Ok(write_hlc) = self.hlc.now() {
+                self.hlc_safe_time
+                    .advance_range_hlc(&coll_name, range_id.value(), write_hlc);
+            }
         }
         if let Some(op_record) = staged_op_dedup {
             self.op_dedup
@@ -21272,6 +21423,60 @@ impl LiveClusterCoordinator {
         if !self.verify_mirror_cuts_now(coll_id, expected_cuts, read_pref) {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
+        let leg_system_time = parsed_expr
+            .as_ref()
+            .and_then(crate::cluster::follower_read::extract_system_time_clause)
+            .copied();
+        if let Some(ref st_expr) = leg_system_time {
+            let peers_map = self.peers.read().clone();
+            let reachable_peers = self
+                .supervisor
+                .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
+            let ranges: Vec<RangeOwnership> = {
+                let catalog = self.catalog.read();
+                expected_cuts
+                    .iter()
+                    .filter_map(|cut| catalog.range(coll_id, RangeId::new(cut.range_id)).cloned())
+                    .collect()
+            };
+            if ranges.len() != expected_cuts.len() {
+                return Err(RedDBError::Query(format!(
+                    "{}: missing mirror range for `{coll_name}`",
+                    e2e_wiring::FOLLOWER_READ_FALLBACK_PREFIX
+                )));
+            }
+            for range in &ranges {
+                let owner_id = node_id_from_identity(range.owner());
+                let owner_applied_lsn = self
+                    .promotion_watermark(range, &owner_id)
+                    .map(|(_, lsn)| lsn)
+                    .unwrap_or(0);
+                let local_state = self.mirror_readiness_for_range(
+                    range,
+                    &self.config.node_id,
+                    owner_applied_lsn,
+                    &reachable_peers,
+                    &peers_map,
+                );
+                if matches!(
+                    e2e_wiring::evaluate_local_mirror_follower_read(
+                        self,
+                        coll_id,
+                        range,
+                        &local_state,
+                        st_expr,
+                    )?,
+                    e2e_wiring::LocalMirrorFollowerDecision::FallbackToOwner
+                ) {
+                    return Err(RedDBError::Query(format!(
+                        "{}: mirror range `{coll_name}`/{} safe time behind target HLC",
+                        e2e_wiring::FOLLOWER_READ_FALLBACK_PREFIX,
+                        range.range_id().value()
+                    )));
+                }
+            }
+            self.follower_read_metrics.record_local_mirror_read();
+        }
         let mirror_rids: Vec<u64> = expected_cuts.iter().map(|c| c.range_id).collect();
         match self.gate_local_causal_read(coll_name, &mirror_rids, false, None)? {
             LocalCausalGateOutcome::ProceedFresh => {}
@@ -21467,6 +21672,60 @@ impl LiveClusterCoordinator {
         };
         if !self.verify_mirror_cuts_now(coll_id, expected_cuts, read_pref) {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+        }
+        let leg_system_time = parsed_expr
+            .as_ref()
+            .and_then(crate::cluster::follower_read::extract_system_time_clause)
+            .copied();
+        if let Some(ref st_expr) = leg_system_time {
+            let peers_map = self.peers.read().clone();
+            let reachable_peers = self
+                .supervisor
+                .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
+            let ranges: Vec<RangeOwnership> = {
+                let catalog = self.catalog.read();
+                expected_cuts
+                    .iter()
+                    .filter_map(|cut| catalog.range(coll_id, RangeId::new(cut.range_id)).cloned())
+                    .collect()
+            };
+            if ranges.len() != expected_cuts.len() {
+                return Err(RedDBError::Query(format!(
+                    "{}: missing mirror range for `{coll_name}`",
+                    e2e_wiring::FOLLOWER_READ_FALLBACK_PREFIX
+                )));
+            }
+            for range in &ranges {
+                let owner_id = node_id_from_identity(range.owner());
+                let owner_applied_lsn = self
+                    .promotion_watermark(range, &owner_id)
+                    .map(|(_, lsn)| lsn)
+                    .unwrap_or(0);
+                let local_state = self.mirror_readiness_for_range(
+                    range,
+                    &self.config.node_id,
+                    owner_applied_lsn,
+                    &reachable_peers,
+                    &peers_map,
+                );
+                if matches!(
+                    e2e_wiring::evaluate_local_mirror_follower_read(
+                        self,
+                        coll_id,
+                        range,
+                        &local_state,
+                        st_expr,
+                    )?,
+                    e2e_wiring::LocalMirrorFollowerDecision::FallbackToOwner
+                ) {
+                    return Err(RedDBError::Query(format!(
+                        "{}: mirror range `{coll_name}`/{} safe time behind target HLC",
+                        e2e_wiring::FOLLOWER_READ_FALLBACK_PREFIX,
+                        range.range_id().value()
+                    )));
+                }
+            }
+            self.follower_read_metrics.record_local_mirror_read();
         }
         self.check_read_generation(coll_name, generation)?;
         if let Some(tq) = &parsed_tq {
@@ -25163,6 +25422,12 @@ impl LiveClusterCoordinator {
                             state.applied_tail.clear();
                         }
                         self.retain_applied_wal(&ready_batch);
+                        e2e_wiring::advance_range_hlc_from_records(
+                            self,
+                            &req.collection,
+                            req.range_id,
+                            &ready_batch,
+                        );
                         state.remember_applied(ready_batch, &req);
                         state.last_epoch = state.last_epoch.max(req.ownership_epoch);
                         state.last_term = state.last_term.max(max_rec_term);
@@ -25767,6 +26032,12 @@ impl LiveClusterCoordinator {
                                 group.state.applied_tail.clear();
                             }
                             self.retain_applied_wal(&group.ready_batch);
+                            e2e_wiring::advance_range_hlc_from_records(
+                                self,
+                                &group.collection,
+                                group.range_id,
+                                &group.ready_batch,
+                            );
                             group.state.remember_applied_for(
                                 group.ready_batch,
                                 &group.collection,

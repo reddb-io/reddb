@@ -2938,6 +2938,24 @@ impl StatelessRouterNode {
                 "transactions require a connection to a data node".into(),
             )
         );
+        let rewritten_follower_sql = resolve_router_follower_read(sql, statement.as_ref())?;
+        let is_follower_read = rewritten_follower_sql.is_some();
+        let effective_sql = rewritten_follower_sql.as_deref().unwrap_or(sql);
+        let effective_read_preference = if is_follower_read && options.read_preference.is_none() {
+            Some("mirror_bounded")
+        } else {
+            options.read_preference.as_deref()
+        };
+        let effective_max_lag_ms = if is_follower_read {
+            options.max_lag_ms.or(Some(
+                crate::cluster::follower_read::DEFAULT_FOLLOWER_READ_RETENTION_MS,
+            ))
+        } else {
+            options.max_lag_ms
+        };
+        let effective_read_only = read_only || is_follower_read;
+        let effective_allow_primary_fallback = options.allow_primary_fallback
+            || (is_follower_read && options.read_preference.is_none());
         let origin_region = options
             .origin_region
             .as_deref()
@@ -2957,7 +2975,7 @@ impl StatelessRouterNode {
                 .unwrap_or(0)
                 .min(crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS)
         };
-        let resolve = || {
+        let resolve_with_pref = |pref: Option<&str>| {
             let inferred = statement.as_ref().and_then(|expr| {
                 let guard = self.topology.read();
                 routing_key_for_cached(expr, guard.as_ref()?)
@@ -2969,13 +2987,14 @@ impl StatelessRouterNode {
             self.select_target_internal(
                 collection,
                 shard_key,
-                read_only,
-                options.max_lag_ms,
-                options.allow_primary_fallback,
-                options.read_preference.as_deref(),
+                effective_read_only,
+                effective_max_lag_ms,
+                effective_allow_primary_fallback,
+                pref,
                 options.min_bookmark.as_deref(),
             )
         };
+        let resolve = || resolve_with_pref(effective_read_preference);
         let (mut target, is_local_region_mirror) = resolve()?;
         if target.is_mirror {
             self.metrics
@@ -2998,7 +3017,7 @@ impl StatelessRouterNode {
                 .map_err(StatelessRouterError::Unavailable)?;
             let mut client = supervisor_client(channel.clone());
             let req = ClusterForwardRequest {
-                sql: sql.to_string(),
+                sql: effective_sql.to_string(),
                 params_json: params_json.clone(),
                 commit_policy: commit_policy.clone(),
                 hop: 1,
@@ -3013,10 +3032,10 @@ impl StatelessRouterNode {
                     .map(|role| role.as_str().to_owned())
                     .unwrap_or_default(),
                 principal_tenant: caller.tenant.clone(),
-                read_only,
+                read_only: effective_read_only,
                 anonymous_request: caller.role.is_none(),
                 read_preference: target.read_preference.clone(),
-                max_lag_ms: options.max_lag_ms.unwrap_or(0),
+                max_lag_ms: effective_max_lag_ms.unwrap_or(0),
                 client_ip: caller
                     .client_ip
                     .filter(|_| caller.role.is_some())
@@ -3102,6 +3121,21 @@ impl StatelessRouterNode {
                     };
                     self.metrics
                         .moved_retries_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+            if attempt == 0
+                && is_follower_read
+                && target.is_mirror
+                && effective_allow_primary_fallback
+                && (reply.error.contains("SCATTER_UNAVAILABLE")
+                    || reply.error.contains("FOLLOWER_READ_OWNER_FALLBACK"))
+            {
+                if let Ok((owner_target, _)) = resolve_with_pref(Some("owner_strong")) {
+                    target = owner_target;
+                    self.metrics
+                        .owner_routed_requests_total
                         .fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -3809,6 +3843,174 @@ fn topology_reply_to_json(reply: &ClusterTopologyReply) -> JsonValue {
         "peers": peers,
         "ranges": ranges,
     })
+}
+
+fn router_now_epoch_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+fn resolve_router_follower_read(
+    sql: &str,
+    statement: Option<&QueryExpr>,
+) -> Result<Option<String>, StatelessRouterError> {
+    let Some(system_time) =
+        statement.and_then(crate::cluster::follower_read::extract_system_time_clause)
+    else {
+        return Ok(None);
+    };
+    let target_hlc = crate::cluster::follower_read::resolve_system_time_hlc(
+        system_time,
+        router_now_epoch_ms(),
+        crate::cluster::follower_read::DEFAULT_FOLLOWER_READ_RETENTION_MS,
+    )
+    .map_err(|err| StatelessRouterError::InvalidRequest(err.to_string()))?;
+    Ok(Some(rewrite_as_of_system_time_sql(
+        sql,
+        target_hlc.physical_ms,
+    )))
+}
+
+fn is_sql_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn next_sql_word(bytes: &[u8], mut pos: usize) -> Option<(&str, usize, usize)> {
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos >= bytes.len() || !is_sql_ident_byte(bytes[pos]) {
+        return None;
+    }
+    let start = pos;
+    while pos < bytes.len() && is_sql_ident_byte(bytes[pos]) {
+        pos += 1;
+    }
+    let word = std::str::from_utf8(&bytes[start..pos]).ok()?;
+    Some((word, start, pos))
+}
+
+fn scan_system_time_value_end(bytes: &[u8], val_start: usize) -> Option<usize> {
+    if val_start >= bytes.len() {
+        return None;
+    }
+    if bytes[val_start] == b'\'' {
+        let mut p = val_start + 1;
+        while p < bytes.len() {
+            if bytes[p] == b'\'' {
+                p += 1;
+                if p < bytes.len() && bytes[p] == b'\'' {
+                    p += 1;
+                    continue;
+                }
+                break;
+            }
+            p += 1;
+        }
+        return Some(p);
+    }
+    if bytes[val_start].is_ascii_digit() {
+        let mut p = val_start;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        return Some(p);
+    }
+    let (fn_name, _, fn_end) = next_sql_word(bytes, val_start)?;
+    if !fn_name.eq_ignore_ascii_case("follower_read_timestamp") {
+        return None;
+    }
+    let mut p = fn_end;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    if bytes.get(p) != Some(&b'(') {
+        return None;
+    }
+    p += 1;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    (bytes.get(p) == Some(&b')')).then_some(p + 1)
+}
+
+fn match_as_of_system_time_clause(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let (w1, _, end1) = next_sql_word(bytes, start)?;
+    if !w1.eq_ignore_ascii_case("AS") {
+        return None;
+    }
+    let (w2, _, end2) = next_sql_word(bytes, end1)?;
+    let (w3, _, end3) = next_sql_word(bytes, end2)?;
+    let (w4, _, end4) = next_sql_word(bytes, end3)?;
+    if !w2.eq_ignore_ascii_case("OF")
+        || !w3.eq_ignore_ascii_case("SYSTEM")
+        || !w4.eq_ignore_ascii_case("TIME")
+    {
+        return None;
+    }
+    let mut val_start = end4;
+    while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+        val_start += 1;
+    }
+    let val_end = scan_system_time_value_end(bytes, val_start)?;
+    Some((val_start, val_end))
+}
+
+fn rewrite_as_of_system_time_sql(sql: &str, target_ms: u64) -> String {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == quote {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b if is_sql_ident_byte(b) => {
+                let prev_ok = i == 0 || !is_sql_ident_byte(bytes[i - 1]);
+                if prev_ok {
+                    if let Some((val_start, val_end)) = match_as_of_system_time_clause(bytes, i) {
+                        let mut rewritten = String::with_capacity(sql.len().saturating_add(24));
+                        rewritten.push_str(&sql[..val_start]);
+                        rewritten.push_str(&target_ms.to_string());
+                        rewritten.push_str(&sql[val_end..]);
+                        return rewritten;
+                    }
+                }
+                i = next_sql_word(bytes, i).map_or(i + 1, |(_, _, end)| end);
+            }
+            _ => i += 1,
+        }
+    }
+    sql.to_string()
 }
 
 fn decode_forward_reply(
@@ -9195,5 +9397,56 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    #[test]
+    fn router_follower_read_rewrite_and_validation_handles_all_syntax_forms() {
+        let target_ms = 1_700_000_123_456u64;
+        assert_eq!(
+            rewrite_as_of_system_time_sql(
+                "SELECT id, amount FROM orders WHERE region = 'eu-west' AS OF SYSTEM TIME '-2s'",
+                target_ms,
+            ),
+            "SELECT id, amount FROM orders WHERE region = 'eu-west' AS OF SYSTEM TIME 1700000123456"
+        );
+        assert_eq!(
+            rewrite_as_of_system_time_sql(
+                "SELECT * FROM orders AS OF SYSTEM TIME follower_read_timestamp() WHERE region = 'eu-west'",
+                target_ms,
+            ),
+            "SELECT * FROM orders AS OF SYSTEM TIME 1700000123456 WHERE region = 'eu-west'"
+        );
+        // Must ignore quoted literal containing AS OF SYSTEM TIME and rewrite only the real clause.
+        assert_eq!(
+            rewrite_as_of_system_time_sql(
+                "SELECT * FROM orders WHERE note = 'AS OF SYSTEM TIME ''-1s''' AS OF SYSTEM TIME '-5s'",
+                target_ms,
+            ),
+            "SELECT * FROM orders WHERE note = 'AS OF SYSTEM TIME ''-1s''' AS OF SYSTEM TIME 1700000123456"
+        );
+
+        let stale_sql = "SELECT * FROM orders AS OF SYSTEM TIME '-120s'";
+        let stale_stmt = parse_routing_statement(stale_sql, &[]);
+        assert!(matches!(
+            resolve_router_follower_read(stale_sql, stale_stmt.as_ref()),
+            Err(StatelessRouterError::InvalidRequest(_))
+        ));
+
+        let future_sql = "SELECT * FROM orders AS OF SYSTEM TIME 9999999999999";
+        let future_stmt = parse_routing_statement(future_sql, &[]);
+        assert!(matches!(
+            resolve_router_follower_read(future_sql, future_stmt.as_ref()),
+            Err(StatelessRouterError::InvalidRequest(_))
+        ));
+
+        let valid_sql = "SELECT * FROM orders WHERE region = 'eu-west' AS OF SYSTEM TIME '-2s'";
+        let valid_stmt = parse_routing_statement(valid_sql, &[]);
+        let rewritten = resolve_router_follower_read(valid_sql, valid_stmt.as_ref())
+            .expect("valid -2s follower read must resolve")
+            .expect("must return rewritten SQL");
+        assert!(
+            rewritten.contains("AS OF SYSTEM TIME ") && !rewritten.contains("'-2s'"),
+            "expected resolved epoch ms rewrite, got: {rewritten}"
+        );
     }
 }

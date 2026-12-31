@@ -603,6 +603,13 @@ const OPS_READ_ROUTES: &[RouteEntry] = &[
         ops_cluster_backup_inspect,
     ),
     RouteEntry::with_aliases(
+        "ops.cluster.gossip",
+        RouteMethod::Get,
+        "/cluster/gossip",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/gossip"),
+        ops_cluster_gossip,
+    ),
+    RouteEntry::with_aliases(
         "ops.deployment.profiles",
         RouteMethod::Get,
         "/deployment/profiles",
@@ -2305,6 +2312,23 @@ fn ops_cluster_placement_reconciler(
     ))
 }
 
+fn ops_cluster_gossip(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let payload = coord.gossip_status_json();
+    Some(serde_json_http_response(
+        200,
+        &payload,
+        "cluster_gossip_serialization_failed",
+        "cluster advisory gossip status JSON",
+    ))
+}
+
 fn ops_cluster_backup_inspect(
     server: &RedDBServer,
     req: &RouteRequest<'_>,
@@ -2875,6 +2899,116 @@ mod placement_advice_route_tests {
                 allowed_status, 503,
                 "caller with ops:read:cluster on ops:cluster-placement-reconciler must pass auth and hit standalone 503 on {path}"
             );
+            assert_eq!(
+                parse_json(&allowed_body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+        }
+    }
+    #[test]
+    fn cluster_gossip_route_registered_with_canonical_alias_and_ops_read_cluster_auth() {
+        let catalog = crate::server::routes::discovered_route_catalog();
+        let spec = catalog
+            .command("ops.cluster.gossip")
+            .expect("ops.cluster.gossip must be registered in route catalog");
+        assert_eq!(spec.method, RouteMethod::Get);
+        assert_eq!(spec.pattern, "/cluster/gossip");
+        assert_eq!(spec.family, "ops");
+        assert_eq!(spec.audience, RouteAudience::Operator);
+        assert_eq!(spec.auth, RouteAuth::OpsCapability("ops:read:cluster"));
+        assert_eq!(spec.stability, RouteStability::Stable);
+        assert!(
+            spec.middlewares
+                .contains(&RouteMiddleware::OpsPolicy("ops:read:cluster")),
+            "gossip route must enforce OpsPolicy(\"ops:read:cluster\")"
+        );
+        assert!(
+            spec.aliases.iter().any(|alias| {
+                alias.method == RouteMethod::Get && alias.pattern == "/v1/ops/cluster/gossip"
+            }),
+            "canonical /v1/ops/cluster/gossip GET alias must be registered"
+        );
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Get, "/v1/ops/cluster/gossip")
+                .as_deref(),
+            Some("/cluster/gossip")
+        );
+    }
+    #[test]
+    fn cluster_gossip_standalone_returns_503_and_enforces_rbac_resource_name() {
+        let standalone = RedDBServer::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
+        for path in ["/v1/ops/cluster/gossip", "/cluster/gossip"] {
+            let (status, content_type, body) =
+                send(&standalone, "GET", path, BTreeMap::new(), None);
+            assert_eq!(status, 503, "standalone GET {path} must return 503");
+            assert_eq!(content_type, "application/json");
+            let json = parse_json(&body);
+            assert_eq!(json.get("ok"), Some(&serde_json::Value::Bool(false)));
+            assert_eq!(
+                json.get("code").and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+            let (post_status, _, _) = send(&standalone, "POST", path, BTreeMap::new(), None);
+            assert_eq!(post_status, 405, "POST {path} must return 405");
+        }
+
+        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.create_user("no_cap", "pw", Role::Read)
+            .expect("create no_cap user");
+        auth.create_user("gossip_reader", "pw", Role::Read)
+            .expect("create gossip_reader user");
+        let gossip_policy = Policy::from_json_str(
+            r#"{"id":"p_cluster_gossip_read","version":1,"statements":[{"effect":"allow","actions":["ops:read:cluster"],"resources":["ops:cluster-gossip"]}]}"#,
+        )
+        .expect("parse gossip policy");
+        auth.put_policy(gossip_policy)
+            .expect("install gossip policy");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::platform("gossip_reader")),
+            "p_cluster_gossip_read",
+        )
+        .expect("attach gossip policy");
+        auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(Arc::clone(&auth));
+        let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
+        let no_cap_token = auth
+            .authenticate("no_cap", "pw")
+            .expect("login no_cap")
+            .token;
+        let gossip_reader_token = auth
+            .authenticate("gossip_reader", "pw")
+            .expect("login gossip_reader")
+            .token;
+        for path in ["/v1/ops/cluster/gossip", "/cluster/gossip"] {
+            let (anon_status, _, _) = send(&server, "GET", path, BTreeMap::new(), None);
+            assert_eq!(anon_status, 401, "anonymous GET {path} must return 401");
+            let (no_cap_status, _, no_cap_body) =
+                send(&server, "GET", path, BTreeMap::new(), Some(&no_cap_token));
+            assert_eq!(no_cap_status, 403);
+            let deny_json = parse_json(&no_cap_body);
+            assert_eq!(
+                deny_json
+                    .get("resource")
+                    .and_then(|r| r.get("name"))
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster-gossip")
+            );
+            let (allowed_status, _, allowed_body) = send(
+                &server,
+                "GET",
+                path,
+                BTreeMap::new(),
+                Some(&gossip_reader_token),
+            );
+            assert_eq!(allowed_status, 503);
             assert_eq!(
                 parse_json(&allowed_body)
                     .get("code")

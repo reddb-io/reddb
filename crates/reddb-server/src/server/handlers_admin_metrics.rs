@@ -2063,6 +2063,54 @@ fn render_cluster_prometheus_metrics(
             "1 when the autonomous placement reconciler circuit breaker is open, 0 otherwise.",
             u64::from(metrics.autonomous_placement_circuit_open),
         ),
+        (
+            "reddb_cluster_follower_reads_local_total",
+            "counter",
+            "Total AS OF SYSTEM TIME follower reads served locally by a caught-up hot mirror replica.",
+            metrics.follower_reads_local_total,
+        ),
+        (
+            "reddb_cluster_follower_reads_fallback_total",
+            "counter",
+            "Total AS OF SYSTEM TIME follower reads that fell back from a mirror replica to the range owner.",
+            metrics.follower_reads_fallback_total,
+        ),
+        (
+            "reddb_cluster_gossip_rounds_total",
+            "counter",
+            "Total advisory gossip rounds completed by this cluster node.",
+            metrics.gossip_rounds_total,
+        ),
+        (
+            "reddb_cluster_gossip_frames_sent_total",
+            "counter",
+            "Total advisory gossip ExchangeSignals frames sent to peers.",
+            metrics.gossip_frames_sent_total,
+        ),
+        (
+            "reddb_cluster_gossip_signals_received_total",
+            "counter",
+            "Total advisory gossip signal messages ingested from peers.",
+            metrics.gossip_signals_received_total,
+        ),
+        (
+            "reddb_cluster_gossip_catalog_sync_triggers_total",
+            "counter",
+            "Total times an advisory gossip catalog hint triggered an authoritative supervisor log sync.",
+            metrics.gossip_catalog_sync_triggers_total,
+        ),
+        (
+            "reddb_cluster_backups_total",
+            "counter",
+            "Total cluster-wide HLC-consistent backups completed by this node.",
+            metrics.backups_total,
+        ),
+        (
+            "reddb_cluster_restores_total",
+            "counter",
+            "Total cluster-wide HLC-consistent restores completed by this node.",
+            metrics.restores_total,
+        ),
     ];
     for (name, kind, help, value) in scalars {
         let _ = writeln!(body, "# HELP {name} {help}");
@@ -2148,6 +2196,14 @@ mod tests {
             autonomous_placement_cycles_total: 12,
             autonomous_placement_actions_applied_total: 4,
             autonomous_placement_circuit_open: true,
+            follower_reads_local_total: 17,
+            follower_reads_fallback_total: 2,
+            gossip_rounds_total: 25,
+            gossip_frames_sent_total: 48,
+            gossip_signals_received_total: 91,
+            gossip_catalog_sync_triggers_total: 3,
+            backups_total: 6,
+            restores_total: 1,
         };
         let mut body = String::new();
         render_cluster_prometheus_metrics(&mut body, &snapshot);
@@ -2173,6 +2229,14 @@ mod tests {
             "# TYPE reddb_cluster_autonomous_placement_cycles_total counter\nreddb_cluster_autonomous_placement_cycles_total 12\n",
             "# TYPE reddb_cluster_autonomous_placement_actions_applied_total counter\nreddb_cluster_autonomous_placement_actions_applied_total 4\n",
             "# TYPE reddb_cluster_autonomous_placement_circuit_open gauge\nreddb_cluster_autonomous_placement_circuit_open 1\n",
+            "# TYPE reddb_cluster_follower_reads_local_total counter\nreddb_cluster_follower_reads_local_total 17\n",
+            "# TYPE reddb_cluster_follower_reads_fallback_total counter\nreddb_cluster_follower_reads_fallback_total 2\n",
+            "# TYPE reddb_cluster_gossip_rounds_total counter\nreddb_cluster_gossip_rounds_total 25\n",
+            "# TYPE reddb_cluster_gossip_frames_sent_total counter\nreddb_cluster_gossip_frames_sent_total 48\n",
+            "# TYPE reddb_cluster_gossip_signals_received_total counter\nreddb_cluster_gossip_signals_received_total 91\n",
+            "# TYPE reddb_cluster_gossip_catalog_sync_triggers_total counter\nreddb_cluster_gossip_catalog_sync_triggers_total 3\n",
+            "# TYPE reddb_cluster_backups_total counter\nreddb_cluster_backups_total 6\n",
+            "# TYPE reddb_cluster_restores_total counter\nreddb_cluster_restores_total 1\n",
             "reddb_cluster_snapshot_throttle_limit_bytes_per_sec{direction=\"send\"} 134217728\n",
             "reddb_cluster_snapshot_throttle_limit_bytes_per_sec{direction=\"recv\"} 134217728\n",
             "reddb_cluster_snapshot_bytes_total{direction=\"send\"} 8388608\n",
@@ -2202,5 +2266,13 @@ mod tests {
         assert!(!body.contains("reddb_cluster_autonomous_placement_cycles_total"));
         assert!(!body.contains("reddb_cluster_autonomous_placement_actions_applied_total"));
         assert!(!body.contains("reddb_cluster_autonomous_placement_circuit_open"));
+        assert!(!body.contains("reddb_cluster_follower_reads_local_total"));
+        assert!(!body.contains("reddb_cluster_follower_reads_fallback_total"));
+        assert!(!body.contains("reddb_cluster_gossip_rounds_total"));
+        assert!(!body.contains("reddb_cluster_gossip_frames_sent_total"));
+        assert!(!body.contains("reddb_cluster_gossip_signals_received_total"));
+        assert!(!body.contains("reddb_cluster_gossip_catalog_sync_triggers_total"));
+        assert!(!body.contains("reddb_cluster_backups_total"));
+        assert!(!body.contains("reddb_cluster_restores_total"));
     }
 }
