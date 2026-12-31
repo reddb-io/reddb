@@ -558,16 +558,22 @@ pub(crate) fn stored_row_admitted(db: &RedDB, table: &str, entity: &UnifiedEntit
     !any_active_masking() || kept_policy_admits(db, table, entity)
 }
 
-fn kept_policy_admits(db: &RedDB, table: &str, entity: &UnifiedEntity) -> bool {
-    let policy = ACTIVE_MASKING_SCOPE.with(|cell| {
+pub(crate) fn active_row_policy_for_table(table: &str) -> Option<Arc<Filter>> {
+    if !any_active_masking() {
+        return None;
+    }
+    ACTIVE_MASKING_SCOPE.with(|cell| {
         let scope = cell.borrow();
         let policies = scope.as_ref()?.row_policies.read();
         if policies.is_empty() {
             return None;
         }
         policies.get(&canonical_masking_table_key(table)).cloned()
-    });
-    let Some(policy) = policy else {
+    })
+}
+
+fn kept_policy_admits(db: &RedDB, table: &str, entity: &UnifiedEntity) -> bool {
+    let Some(policy) = active_row_policy_for_table(table) else {
         return true;
     };
     let store = db.store();

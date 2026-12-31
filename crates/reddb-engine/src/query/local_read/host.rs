@@ -8,7 +8,7 @@ use crate::{
         runtime::{
             filter::resolve_filter_row_value,
             ordering::{sort_records_by_order_by_with_host, OrderingHost},
-            projection::{project_runtime_record_with_host, ProjectionHost},
+            projection::{project_runtime_records_with_host, ProjectionHost},
             table_plan::TablePlanHost,
         },
         unified::UnifiedRecord,
@@ -205,20 +205,15 @@ impl TablePlanHost for ReadHost<'_> {
         _: &CanonicalLogicalNode,
         records: Vec<UnifiedRecord>,
     ) -> Result<Vec<UnifiedRecord>, Self::Error> {
-        let output = records
-            .iter()
-            .map(|record| {
-                project_runtime_record_with_host(
-                    self,
-                    record,
-                    self.projections,
-                    Some(&self.query.table),
-                    self.query.alias.as_deref(),
-                    false,
-                    false,
-                )
-            })
-            .collect::<Result<_, _>>()?;
+        let output = project_runtime_records_with_host(
+            self,
+            &records,
+            self.projections,
+            Some(&self.query.table),
+            self.query.alias.as_deref(),
+            false,
+            false,
+        )?;
         self.take_error()?;
         Ok(output)
     }

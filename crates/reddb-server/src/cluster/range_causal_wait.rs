@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
+use reddb_engine::hlc::HlcTimestamp;
 use reddb_wire::replication::range_bookmark::{
     decode_bookmark_compat, DecodedBookmark, RangeBookmarkError,
 };
@@ -1181,6 +1182,163 @@ async fn wait_for_watermark_target(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CausalWaitTimeout {
+    pub collection: String,
+    pub range_id: u64,
+    pub required_hlc: HlcTimestamp,
+    pub observed_hlc: Option<HlcTimestamp>,
+    pub timeout: Duration,
+}
+
+impl fmt::Display for CausalWaitTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.observed_hlc {
+            Some(observed) => write!(
+                f,
+                "timed out after {:?} waiting for HLC safe time {} on {}[range {}] \
+                 (observed {})",
+                self.timeout, self.required_hlc, self.collection, self.range_id, observed
+            ),
+            None => write!(
+                f,
+                "timed out after {:?} waiting for HLC safe time {} on {}[range {}] \
+                 (no closed HLC recorded)",
+                self.timeout, self.required_hlc, self.collection, self.range_id
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CausalWaitTimeout {}
+
+pub struct HlcSafeTimeTracker {
+    watermarks: RwLock<BTreeMap<(String, u64), HlcTimestamp>>,
+    notify: tokio::sync::Notify,
+}
+
+impl Default for HlcSafeTimeTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HlcSafeTimeTracker {
+    pub fn new() -> Self {
+        Self {
+            watermarks: RwLock::new(BTreeMap::new()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub fn advance_range_hlc(
+        &self,
+        collection: &str,
+        range_id: u64,
+        ts: HlcTimestamp,
+    ) -> HlcTimestamp {
+        let key = (collection.to_owned(), range_id);
+        let (effective, advanced) = {
+            let mut map = self.watermarks.write();
+            match map.get_mut(&key) {
+                Some(existing) => {
+                    if ts > *existing {
+                        *existing = ts;
+                        (ts, true)
+                    } else {
+                        (*existing, false)
+                    }
+                }
+                None => {
+                    map.insert(key, ts);
+                    (ts, true)
+                }
+            }
+        };
+        if advanced {
+            self.notify.notify_waiters();
+        }
+        effective
+    }
+
+    pub fn range_safe_hlc(&self, collection: &str, range_id: u64) -> Option<HlcTimestamp> {
+        self.watermarks
+            .read()
+            .get(&(collection.to_owned(), range_id))
+            .copied()
+    }
+
+    pub fn global_closed_hlc(&self, ranges: &[(String, u64)]) -> Option<HlcTimestamp> {
+        if ranges.is_empty() {
+            return None;
+        }
+        let map = self.watermarks.read();
+        let mut min_ts: Option<HlcTimestamp> = None;
+        for range in ranges {
+            let ts = *map.get(range)?;
+            min_ts = Some(match min_ts {
+                Some(current) => current.min(ts),
+                None => ts,
+            });
+        }
+        min_ts
+    }
+
+    pub async fn wait_for_min_hlc(
+        &self,
+        collection: &str,
+        range_id: u64,
+        min_hlc: HlcTimestamp,
+        timeout: Duration,
+    ) -> Result<HlcTimestamp, CausalWaitTimeout> {
+        if let Some(current) = self
+            .range_safe_hlc(collection, range_id)
+            .filter(|&ts| ts >= min_hlc)
+        {
+            return Ok(current);
+        }
+        if timeout.is_zero() {
+            return Err(CausalWaitTimeout {
+                collection: collection.to_owned(),
+                range_id,
+                required_hlc: min_hlc,
+                observed_hlc: self.range_safe_hlc(collection, range_id),
+                timeout,
+            });
+        }
+        let wait_fut = async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                if let Some(current) = self
+                    .range_safe_hlc(collection, range_id)
+                    .filter(|&ts| ts >= min_hlc)
+                {
+                    return current;
+                }
+                notified.await;
+            }
+        };
+        match tokio::time::timeout(timeout, wait_fut).await {
+            Ok(observed) => Ok(observed),
+            Err(_) => {
+                let observed = self.range_safe_hlc(collection, range_id);
+                if let Some(current) = observed.filter(|&ts| ts >= min_hlc) {
+                    return Ok(current);
+                }
+                Err(CausalWaitTimeout {
+                    collection: collection.to_owned(),
+                    range_id,
+                    required_hlc: min_hlc,
+                    observed_hlc: observed,
+                    timeout,
+                })
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1756,5 +1914,74 @@ mod tests {
             bad_err,
             CausalReadWaitError::InvalidBookmark(RangeBookmarkError::InvalidPrefix)
         );
+    }
+    #[tokio::test]
+    async fn hlc_safe_time_tracker_immediate_async_wake_timeout_global_min_and_monotonic() {
+        let tracker = Arc::new(HlcSafeTimeTracker::new());
+        assert_eq!(tracker.range_safe_hlc("orders", 1), None);
+        assert_eq!(tracker.global_closed_hlc(&[]), None);
+
+        let t1 = HlcTimestamp::new(1_700_000_000_100, 2);
+        let t2 = HlcTimestamp::new(1_700_000_000_250, 0);
+        let t0 = HlcTimestamp::new(1_700_000_000_050, 9);
+
+        // Monotonic non-regression.
+        assert_eq!(tracker.advance_range_hlc("orders", 1, t1), t1);
+        assert_eq!(tracker.advance_range_hlc("orders", 1, t0), t1);
+        assert_eq!(tracker.range_safe_hlc("orders", 1), Some(t1));
+
+        // Immediate satisfaction (even with zero timeout).
+        let immediate = tracker
+            .wait_for_min_hlc("orders", 1, t1, Duration::ZERO)
+            .await
+            .expect("already satisfied returns immediately");
+        assert_eq!(immediate, t1);
+
+        // Multi-range global_closed_hlc returns None if any range is missing, else minimum.
+        let ranges = vec![("orders".to_owned(), 1), ("orders".to_owned(), 2)];
+        assert_eq!(tracker.global_closed_hlc(&ranges), None);
+        tracker.advance_range_hlc("orders", 2, t2);
+        assert_eq!(tracker.global_closed_hlc(&ranges), Some(t1));
+        tracker.advance_range_hlc("orders", 1, HlcTimestamp::new(1_700_000_000_300, 1));
+        assert_eq!(tracker.global_closed_hlc(&ranges), Some(t2));
+
+        // Async wait wakes promptly when advance_range_hlc reaches target.
+        let target = HlcTimestamp::new(1_700_000_000_500, 4);
+        let bg = Arc::clone(&tracker);
+        let waiter_task = tokio::spawn(async move {
+            bg.wait_for_min_hlc("orders", 2, target, Duration::from_secs(2))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter_task.is_finished());
+        tracker.advance_range_hlc("orders", 2, HlcTimestamp::new(1_700_000_000_400, 0));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!waiter_task.is_finished());
+        let wake_start = Instant::now();
+        tracker.advance_range_hlc("orders", 2, target);
+        let observed = waiter_task
+            .await
+            .expect("waiter task joins")
+            .expect("waiter observes target HLC");
+        assert_eq!(observed, target);
+        assert!(wake_start.elapsed() < Duration::from_millis(500));
+
+        // Timeout returns structured CausalWaitTimeout with observed HLC.
+        let unreachable = HlcTimestamp::new(1_700_000_009_000, 0);
+        let err = tracker
+            .wait_for_min_hlc("orders", 2, unreachable, Duration::from_millis(25))
+            .await
+            .expect_err("unreachable HLC must time out");
+        assert_eq!(
+            err,
+            CausalWaitTimeout {
+                collection: "orders".to_owned(),
+                range_id: 2,
+                required_hlc: unreachable,
+                observed_hlc: Some(target),
+                timeout: Duration::from_millis(25),
+            }
+        );
+        assert!(err.to_string().contains("orders[range 2]"));
     }
 }

@@ -509,6 +509,17 @@ pub struct EntityAux {
     pub cross_refs: Vec<CrossRef>,
     pub branch: Option<BranchVersion>,
     pub explicit_zero_logical_id: bool,
+    pub commit_hlc: Option<crate::hlc::HlcTimestamp>,
+}
+
+impl EntityAux {
+    pub fn is_empty(&self) -> bool {
+        self.embeddings.is_empty()
+            && self.cross_refs.is_empty()
+            && self.branch.is_none()
+            && !self.explicit_zero_logical_id
+            && self.commit_hlc.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -731,6 +742,23 @@ impl UnifiedEntity {
     pub fn clear_branch_version(&mut self) {
         if let Some(aux) = self.aux.as_deref_mut() {
             aux.branch = None;
+        }
+    }
+    #[inline]
+    pub fn commit_hlc(&self) -> Option<crate::hlc::HlcTimestamp> {
+        self.aux.as_deref()?.commit_hlc
+    }
+    #[inline]
+    pub fn set_commit_hlc(&mut self, ts: crate::hlc::HlcTimestamp) {
+        self.aux.get_or_insert_with(Default::default).commit_hlc = Some(ts);
+    }
+    #[inline]
+    pub fn clear_commit_hlc(&mut self) {
+        if let Some(aux) = self.aux.as_deref_mut() {
+            aux.commit_hlc = None;
+            if aux.is_empty() {
+                self.aux = None;
+            }
         }
     }
     pub fn branch_xmax(&self, epoch: u64) -> u64 {
@@ -1202,5 +1230,25 @@ mod tests {
         via_new_named.sequence_id = 10;
         assert_eq!(decoded_named, via_new_named);
         assert_ne!(decoded_named.field_bloom, 0);
+    }
+    #[test]
+    fn entity_aux_commit_hlc_preserves_empty_invariant_and_layout() {
+        let ts = crate::hlc::HlcTimestamp::new(1_700_000_000_000, 7);
+        let mut aux = EntityAux::default();
+        assert!(aux.is_empty());
+        aux.commit_hlc = Some(ts);
+        assert!(!aux.is_empty());
+        aux.commit_hlc = None;
+        assert!(aux.is_empty());
+
+        let mut entity = UnifiedEntity::table_row(EntityId::new(9), "orders", 1, vec![]);
+        assert_eq!(entity.commit_hlc(), None);
+        assert!(!entity.has_aux());
+        entity.set_commit_hlc(ts);
+        assert_eq!(entity.commit_hlc(), Some(ts));
+        assert!(entity.has_aux());
+        entity.clear_commit_hlc();
+        assert_eq!(entity.commit_hlc(), None);
+        assert!(!entity.has_aux());
     }
 }

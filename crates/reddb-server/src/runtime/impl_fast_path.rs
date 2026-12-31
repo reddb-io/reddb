@@ -95,6 +95,7 @@ struct FastUpdateAssignment {
 }
 
 pub(crate) struct FastParamUpdatePlan {
+    runtime_id: u64,
     table: String,
     ddl_epoch: u64,
     pk_col_idx: usize,
@@ -2087,6 +2088,10 @@ impl RedDBRuntime {
         if params.len() != 3 {
             return None;
         }
+        let trimmed = query.trim_start();
+        if trimmed.len() < 24 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT") {
+            return None;
+        }
         if let Err(err) = self.fast_read_preflight()? {
             return Some(Err(err));
         }
@@ -3825,22 +3830,90 @@ impl RedDBRuntime {
         }
         self.execute_fast_param_update_plan(query, &plan, &[literal_val])
     }
-    fn resolve_fast_param_update_plan(&self, sql: &str) -> Option<Arc<FastParamUpdatePlan>> {
-        let epoch = self.ddl_epoch();
-        resolve_plan_cache(
+    fn resolve_fast_param_update_plan_result(
+        &self,
+        sql: &str,
+    ) -> Result<Option<Arc<FastParamUpdatePlan>>, ()> {
+        let (epoch, rt_id) = (self.ddl_epoch(), self.runtime_cache_id());
+        let plan = resolve_plan_cache(
             &self.inner.fast_param_update_cache,
             Some(&TLS_PARAM_UPDATE_PLANS),
-            self.runtime_cache_id(),
+            rt_id,
             epoch,
             sql,
-            || self.compile_fast_param_update_plan(sql, epoch),
-        )
-        .unwrap_or_default()
+            || self.compile_fast_param_update_plan(sql, epoch, rt_id),
+        )?;
+        if let Some(ref cached) = plan {
+            if cached.manager.column_schema_epoch() != cached.schema_epoch {
+                let recompiled = match self.compile_fast_param_update_plan(sql, epoch, rt_id) {
+                    Some(Ok(fresh)) => Some(fresh),
+                    Some(Err(())) => return Err(()),
+                    None => None,
+                };
+                self.inner.fast_param_update_cache.write().insert(
+                    sql.to_string(),
+                    FastPlanCacheEntry {
+                        epoch,
+                        plan: recompiled.clone(),
+                    },
+                );
+                TLS_PARAM_UPDATE_PLANS.with(|c| {
+                    c.borrow_mut()
+                        .insert(rt_id, epoch, sql, recompiled.as_ref());
+                });
+                return Ok(recompiled);
+            }
+        }
+        Ok(plan)
+    }
+    fn resolve_fast_param_update_plan(&self, sql: &str) -> Option<Arc<FastParamUpdatePlan>> {
+        self.resolve_fast_param_update_plan_result(sql)
+            .unwrap_or_default()
+    }
+    #[allow(clippy::result_unit_err)]
+    pub fn resolve_prepared_fast_update_token(
+        &self,
+        sql: &str,
+    ) -> Result<Option<(u64, Arc<dyn std::any::Any + Send + Sync>)>, ()> {
+        let trimmed = sql.trim_start();
+        if trimmed.len() < 16 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"UPDATE") {
+            return Ok(None);
+        }
+        let plan = self.resolve_fast_param_update_plan_result(sql)?;
+        Ok(plan.map(|plan| {
+            let plan_epoch = plan.ddl_epoch;
+            let token: Arc<dyn std::any::Any + Send + Sync> = plan;
+            (plan_epoch, token)
+        }))
+    }
+    pub fn try_execute_prepared_fast_update_token(
+        &self,
+        token: &(dyn std::any::Any + Send + Sync),
+        params: &[Value],
+    ) -> Option<RedDBResult<u64>> {
+        if params.is_empty()
+            || !self.fast_param_update_context_eligible()
+            || super::execution_context::session_read_only_active()
+        {
+            return None;
+        }
+        if let Some(err) = fast_cancelled_err() {
+            return Some(err);
+        }
+        let plan = token.downcast_ref::<FastParamUpdatePlan>()?;
+        if plan.runtime_id != self.runtime_cache_id()
+            || plan.ddl_epoch != self.ddl_epoch()
+            || params.len() != plan.expected_param_count
+        {
+            return None;
+        }
+        self.execute_fast_param_update_plan_count(plan, params)
     }
     fn compile_fast_param_update_plan(
         &self,
         sql: &str,
         ddl_epoch: u64,
+        runtime_id: u64,
     ) -> Option<Result<Arc<FastParamUpdatePlan>, ()>> {
         let statement = reddb_rql::modes::parse_multi(sql).ok()?;
         let QueryExpr::Update(uq) = statement.clone() else {
@@ -4031,6 +4104,7 @@ impl RedDBRuntime {
             });
         }
         Some(Ok(Arc::new(FastParamUpdatePlan {
+            runtime_id,
             table: uq.table,
             ddl_epoch,
             pk_col_idx,
@@ -4054,8 +4128,24 @@ impl RedDBRuntime {
         plan: &FastParamUpdatePlan,
         params: &[Value],
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        match self.execute_fast_param_update_plan_count(plan, params)? {
+            Ok(affected) => Some(Ok(RuntimeQueryResult::dml_result(
+                query.to_string(),
+                affected,
+                "update",
+                "runtime-dml-fast",
+            ))),
+            Err(err) => Some(Err(err)),
+        }
+    }
+    fn execute_fast_param_update_plan_count(
+        &self,
+        plan: &FastParamUpdatePlan,
+        params: &[Value],
+    ) -> Option<RedDBResult<u64>> {
         let _statement_lock = self.try_fast_write_lock()?;
-        if self.ddl_epoch() != plan.ddl_epoch
+        if plan.runtime_id != self.runtime_cache_id()
+            || self.ddl_epoch() != plan.ddl_epoch
             || self.is_rls_enabled(&plan.table)
             || !plan.manager.metadata_expiry_projection_ready()
             || plan.manager.has_any_metadata_expiry_versions()
@@ -4497,12 +4587,7 @@ impl RedDBRuntime {
             .short_ways
             .updates
             .fetch_add(1, Ordering::Relaxed);
-        Some(Ok(RuntimeQueryResult::dml_result(
-            query.to_string(),
-            1,
-            "update",
-            "runtime-dml-fast",
-        )))
+        Some(Ok(1))
     }
     fn log_point_update_with_record(
         &self,
@@ -5056,7 +5141,7 @@ mod tests {
     fn vb(n: i64) -> Value {
         Value::BigInt(n)
     }
-    fn vt(s: impl Into<Arc<str>>) -> Value {
+    fn vt(s: impl AsRef<str> + Into<Arc<str>>) -> Value {
         Value::text(s)
     }
     fn spawn_big<T: Send + 'static>(
@@ -7634,5 +7719,104 @@ mod tests {
             parse_cases += 1;
         }
         assert!(parse_cases >= 640);
+    }
+    #[test]
+    fn prepared_fast_update_token_executes_and_invalidates_on_ddl_tx_and_rls() {
+        let rt = RedDBRuntime::mem();
+        let sql = "UPDATE upd_tok SET val = $1, score = score + $2 WHERE id = $3";
+        // Before the table exists, resolution returns Ok(None) (no table contract yet).
+        assert!(rt
+            .resolve_prepared_fast_update_token(sql)
+            .expect("resolve before create")
+            .is_none());
+
+        rt.exec("CREATE TABLE upd_tok (id BIGINT PRIMARY KEY, val TEXT NOT NULL, score BIGINT NOT NULL)");
+        rt.exec("INSERT INTO upd_tok (id, val, score) VALUES (1, 'v1', 10), (2, 'v2', 20)");
+        let (epoch, token) = rt
+            .resolve_prepared_fast_update_token(sql)
+            .expect("resolve ok")
+            .expect("eligible fast update token");
+        assert_eq!(epoch, rt.ddl_epoch());
+
+        let affected = rt
+            .try_execute_prepared_fast_update_token(token.as_ref(), &[vt("v1-fast"), vb(5), vb(1)])
+            .expect("fast update hit")
+            .expect("fast update ok");
+        assert_eq!(affected, 1);
+        assert_row1(
+            &rt.exec("SELECT val, score FROM upd_tok WHERE id = 1"),
+            &[("val", vt("v1-fast")), ("score", vb(15))],
+        );
+
+        // Missing PK safely falls back (returns None).
+        assert!(rt
+            .try_execute_prepared_fast_update_token(
+                token.as_ref(),
+                &[vt("missing"), vb(1), vb(999)],
+            )
+            .is_none());
+
+        // Inside active transaction, token safely falls back (returns None).
+        rt.exec("BEGIN");
+        assert!(rt
+            .try_execute_prepared_fast_update_token(token.as_ref(), &[vt("in-tx"), vb(1), vb(1)],)
+            .is_none());
+        rt.exec("ROLLBACK");
+
+        // DDL epoch bump invalidates the old token; re-resolving succeeds and hits on matching schema.
+        rt.exec("CREATE TABLE unrelated_ddl (id INTEGER PRIMARY KEY)");
+        assert!(rt
+            .try_execute_prepared_fast_update_token(token.as_ref(), &[vt("stale"), vb(1), vb(1)])
+            .is_none());
+        let (new_epoch, fresh_token) = rt
+            .resolve_prepared_fast_update_token(sql)
+            .expect("re-resolve ok")
+            .expect("eligible after ddl");
+        assert_ne!(new_epoch, epoch);
+        assert_eq!(
+            rt.try_execute_prepared_fast_update_token(
+                fresh_token.as_ref(),
+                &[vt("v2-fast"), vb(7), vb(2)],
+            )
+            .expect("fresh token hit")
+            .expect("fresh token ok"),
+            1
+        );
+        assert_row1(
+            &rt.exec("SELECT val, score FROM upd_tok WHERE id = 2"),
+            &[("val", vt("v2-fast")), ("score", vb(27))],
+        );
+
+        // ALTER TABLE ADD COLUMN invalidates the previous token and preserves backfilled columns via fallback.
+        rt.exec("ALTER TABLE upd_tok ADD COLUMN extra TEXT DEFAULT 'e'");
+        assert!(rt
+            .try_execute_prepared_fast_update_token(
+                fresh_token.as_ref(),
+                &[vt("stale-alter"), vb(1), vb(2)],
+            )
+            .is_none());
+        rt.exec_params(sql, &[vt("v2-alter"), vb(3), vb(2)]);
+        assert_row1(
+            &rt.exec("SELECT val, score, extra FROM upd_tok WHERE id = 2"),
+            &[
+                ("val", vt("v2-alter")),
+                ("score", vb(30)),
+                ("extra", vt("e")),
+            ],
+        );
+
+        // Enabling RLS blocks token execution and re-resolution.
+        rt.exec("CREATE POLICY p_upd ON upd_tok FOR ALL USING (id = 1)");
+        rt.exec("ALTER TABLE upd_tok ENABLE ROW LEVEL SECURITY");
+        assert!(rt
+            .try_execute_prepared_fast_update_token(
+                fresh_token.as_ref(),
+                &[vt("rls"), vb(1), vb(1)],
+            )
+            .is_none());
+        assert!(rt
+            .resolve_prepared_fast_update_token(sql)
+            .expect("resolve under rls")
+            .is_none());
     }
 }

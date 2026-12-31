@@ -1301,3 +1301,79 @@ fn composite_prefix_btree_serves_ordered_end_for_equality_and_is_null_prefixes()
     assert!(used, "expected composite OrderedEnd for IS NULL prefix");
     assert_eq!(actual.len(), 15);
 }
+
+#[test]
+fn ordered_end_and_expression_selects_produce_uniform_columnar_records_without_overflow() {
+    let dir = tempfile::tempdir().expect("invariant: tempdir");
+    let db = fixture(&dir, 512, |id| id);
+
+    let assert_columnar = |records: &[crate::storage::query::unified::UnifiedRecord], sql: &str| {
+        assert!(!records.is_empty(), "expected non-empty result for {sql}");
+        let first_schema = records[0]
+            .columnar_schema()
+            .unwrap_or_else(|| panic!("expected columnar schema for {sql}"));
+        for rec in records {
+            assert!(
+                rec.overflow().is_none(),
+                "expected no overflow allocation for {sql}"
+            );
+            let schema = rec
+                .columnar_schema()
+                .unwrap_or_else(|| panic!("expected columnar schema on every row for {sql}"));
+            assert!(
+                std::sync::Arc::ptr_eq(schema, first_schema),
+                "expected shared Arc columnar schema across rows for {sql}"
+            );
+            assert_eq!(rec.schema_values().len(), schema.len());
+        }
+    };
+
+    let ordered_end_sql = "SELECT id, at AS ts, kind FROM t ORDER BY at DESC LIMIT 12";
+    let before = READS.with(Cell::get);
+    let ordered_res = db
+        .execute_query(ordered_end_sql)
+        .expect("invariant: ordered_end query succeeds");
+    assert_ne!(
+        READS.with(Cell::get),
+        before,
+        "expected OrderedEnd path for {ordered_end_sql}"
+    );
+    assert_eq!(ordered_res.result.records.len(), 12);
+    assert_columnar(&ordered_res.result.records, ordered_end_sql);
+    assert_eq!(
+        ordered_res.result.records[0].get("ts"),
+        Some(&Value::Integer(512))
+    );
+
+    let expr_sql = "SELECT id, at AS ts, id + 1 AS next_id FROM t ORDER BY at DESC LIMIT 12";
+    let expr_res = db
+        .execute_query(expr_sql)
+        .expect("invariant: expression query succeeds");
+    assert_eq!(expr_res.result.records.len(), 12);
+    assert_columnar(&expr_res.result.records, expr_sql);
+    assert_eq!(
+        expr_res.result.records[0].get("next_id"),
+        Some(&Value::Integer(513))
+    );
+
+    for sql in [
+        "SELECT id AS x, at AS x, kind FROM t LIMIT 10",
+        "SELECT id, id * 2 AS doubled FROM t LIMIT 15",
+        "SELECT * FROM t LIMIT 10",
+    ] {
+        let res = db
+            .execute_query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_columnar(&res.result.records, sql);
+    }
+
+    let dup_res = db
+        .execute_query("SELECT id AS x, at + 100 AS x FROM t WHERE id = 5")
+        .expect("invariant: duplicate output alias query succeeds");
+    assert_eq!(dup_res.result.records.len(), 1);
+    assert_columnar(&dup_res.result.records, "duplicate alias query");
+    assert_eq!(
+        dup_res.result.records[0].get("x"),
+        Some(&Value::Integer(105))
+    );
+}

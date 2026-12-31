@@ -579,3 +579,374 @@ test('queryDirect keeps UUID-shaped strings as TEXT for TEXT columns and coerces
     await db.close()
   }
 })
+
+test('sync methods reject with ASYNC_WRITE_IN_FLIGHT while an async write is pending and classify cache stays bounded', async () => {
+  const engine = fakeDirectEngine()
+  const client = new NativeRpcClient(engine)
+  const db = new RedDB(client, { transport: 'embedded' })
+  const stmt = db.prepare('SELECT $1')
+
+  // Un-awaited async write sets writeTail.
+  const pendingWrite = db.query('INSERT INTO items VALUES (1)')
+  assert.throws(
+    () => db.querySync('SELECT 1'),
+    (err) => err instanceof RedDBError && err.code === 'ASYNC_WRITE_IN_FLIGHT',
+  )
+  assert.throws(
+    () => stmt.executeSync(1),
+    (err) => err instanceof RedDBError && err.code === 'ASYNC_WRITE_IN_FLIGHT',
+  )
+  assert.throws(
+    () => stmt.allSync(1),
+    (err) => err instanceof RedDBError && err.code === 'ASYNC_WRITE_IN_FLIGHT',
+  )
+  assert.throws(
+    () => stmt.getSync(1),
+    (err) => err instanceof RedDBError && err.code === 'ASYNC_WRITE_IN_FLIGHT',
+  )
+  assert.throws(
+    () => stmt.runSync(1),
+    (err) => err instanceof RedDBError && err.code === 'ASYNC_WRITE_IN_FLIGHT',
+  )
+  assert.throws(
+    () => db.transactionSync(() => 1),
+    (err) => err instanceof RedDBError && err.code === 'ASYNC_WRITE_IN_FLIGHT',
+  )
+  assert.equal(db.inTransaction, false)
+
+  await pendingWrite
+  // Once awaited, sync calls work again cleanly.
+  assert.equal(db.querySync('SELECT 1').rows[0].ok, true)
+  assert.equal(stmt.getSync(7).ok, true)
+
+  // Bounded classify cache never exceeds 512 entries and skips long SQL (> 2048 chars).
+  for (let i = 0; i < 600; i++) {
+    db.querySync(`SELECT ${i}`)
+  }
+  assert.ok(client.sqlClassifyCache.size <= 512, `expected <= 512, got ${client.sqlClassifyCache.size}`)
+  const longSql = `SELECT '${'x'.repeat(2100)}'`
+  db.querySync(longSql)
+  assert.equal(client.sqlClassifyCache.has(longSql), false)
+
+  stmt.close()
+  await db.close()
+  assert.equal(client.sqlClassifyCache.size, 0)
+})
+
+test('db.transactionSync validates callbacks, commits, rolls back on error, and rejects nested/async', () => {
+  const engine = fakeDirectEngine()
+  const db = new RedDB(new NativeRpcClient(engine), { transport: 'embedded' })
+
+  const out = db.transactionSync((tx) => {
+    tx.querySync('INSERT INTO items VALUES (1)')
+    assert.equal(db.inTransaction, true)
+    assert.throws(
+      () => db.transactionSync(() => 'nested'),
+      (err) => err instanceof RedDBError && err.code === 'NESTED_TX_NOT_SUPPORTED',
+    )
+    assert.throws(
+      () => tx.transactionSync(() => 'nested'),
+      (err) => err instanceof RedDBError && err.code === 'NESTED_TX_NOT_SUPPORTED',
+    )
+    return 42
+  })
+  assert.equal(out, 42)
+  assert.equal(db.inTransaction, false)
+  assert.equal(engine.inTransaction(), false)
+
+  assert.throws(
+    () => db.transactionSync(() => {
+      throw new Error('sync-boom')
+    }),
+    /sync-boom/,
+  )
+  assert.equal(db.inTransaction, false)
+  assert.equal(engine.inTransaction(), false)
+
+  assert.throws(
+    () => db.transactionSync(async () => 123),
+    TypeError,
+  )
+  assert.equal(db.inTransaction, false)
+  assert.equal(engine.inTransaction(), false)
+
+  assert.throws(() => db.transactionSync('not-a-fn'), TypeError)
+
+  const rpcOnlyDb = new RedDB({ call: async () => ({}), close: async () => {} })
+  assert.throws(
+    () => rpcOnlyDb.transactionSync(() => 1),
+    (err) => err instanceof RedDBError && err.code === 'UNSUPPORTED_TRANSPORT',
+  )
+})
+
+test('PreparedStatement all/get/run/raw APIs work end-to-end on native addon without leaking system columns', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    db.querySync(
+      'CREATE TABLE stmt_users (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL, name TEXT NOT NULL, score FLOAT NOT NULL)',
+    )
+    db.querySync('CREATE INDEX idx_stmt_users_org_score ON stmt_users (org_id, score)')
+
+    const insertStmt = db.prepare(
+      'INSERT INTO stmt_users (id, org_id, name, score) VALUES ($1, $2, $3, $4)',
+    )
+    for (let i = 1; i <= 10; i++) {
+      const summary = insertStmt.runSync(i, 7, `User ${i}`, i * 10.5)
+      assert.deepEqual(summary, { changes: 1, affected: 1 })
+    }
+    const asyncIns = await insertStmt.run(11, 7, 'User 11', 115.5)
+    assert.deepEqual(asyncIns, { changes: 1, affected: 1 })
+    insertStmt.close()
+
+    const systemCols = [
+      'rid',
+      'rcollection',
+      'rkind',
+      'rtenant',
+      'rcreated_at',
+      'rupdated_at',
+      'collection',
+      'kind',
+      'tenant',
+      'created_at',
+      'updated_at',
+    ]
+
+    // 1. Explicit SELECT on fast PK lookup: only projected columns, no system columns!
+    const pointStmt = db.prepare('SELECT name, id, score FROM stmt_users WHERE id = $1')
+    const oneRow = pointStmt.getSync(3)
+    assert.deepEqual(oneRow, { name: 'User 3', id: 3, score: 31.5 })
+    for (const sys of systemCols) {
+      assert.equal(Object.hasOwn(oneRow, sys), false, `point getSync leaked ${sys}`)
+    }
+    assert.equal(pointStmt.getSync(999), undefined)
+    assert.equal(await pointStmt.get(999), undefined)
+    assert.deepEqual(await pointStmt.get(4), { name: 'User 4', id: 4, score: 42 })
+    assert.deepEqual(pointStmt.allSync(3), [{ name: 'User 3', id: 3, score: 31.5 }])
+    assert.deepEqual(await pointStmt.all(3), [{ name: 'User 3', id: 3, score: 31.5 }])
+    assert.deepEqual(pointStmt.allSync(999), [])
+
+    // Raw mode preserves exact SQL SELECT column order (name, id, score).
+    assert.equal(pointStmt.raw(), pointStmt)
+    assert.deepEqual(pointStmt.getSync(3), ['User 3', 3, 31.5])
+    assert.deepEqual(await pointStmt.get(4), ['User 4', 4, 42])
+    assert.deepEqual(pointStmt.allSync(3), [['User 3', 3, 31.5]])
+    assert.deepEqual(await pointStmt.all(3), [['User 3', 3, 31.5]])
+    assert.equal(pointStmt.getSync(999), undefined)
+    pointStmt.raw(false)
+    assert.deepEqual(pointStmt.getSync(3), { name: 'User 3', id: 3, score: 31.5 })
+    pointStmt.close()
+
+    // 2. Explicit SELECT on multi-row table scan (non-fast-point path): NO system columns leaked!
+    const scanStmt = db.prepare(
+      'SELECT name, id FROM stmt_users WHERE id <= $1 ORDER BY id ASC',
+    )
+    const scanned = scanStmt.allSync(3)
+    assert.deepEqual(scanned, [
+      { name: 'User 1', id: 1 },
+      { name: 'User 2', id: 2 },
+      { name: 'User 3', id: 3 },
+    ])
+    for (const row of scanned) {
+      assert.deepEqual(Object.keys(row), ['name', 'id'])
+      for (const sys of systemCols) {
+        assert.equal(Object.hasOwn(row, sys), false, `scan allSync leaked ${sys}`)
+      }
+    }
+    const scanFirst = scanStmt.getSync(3)
+    assert.deepEqual(scanFirst, { name: 'User 1', id: 1 })
+    assert.deepEqual(Object.keys(scanFirst), ['name', 'id'])
+    assert.deepEqual(scanStmt.raw().allSync(3), [
+      ['User 1', 1],
+      ['User 2', 2],
+      ['User 3', 3],
+    ])
+    assert.deepEqual(scanStmt.getSync(3), ['User 1', 1])
+    assert.deepEqual(await scanStmt.all(2), [
+      ['User 1', 1],
+      ['User 2', 2],
+    ])
+    scanStmt.close()
+
+    // 3. Explicit selection of a system column (`rid`) includes ONLY `rid` + selected cols.
+    const ridStmt = db.prepare('SELECT id, rid FROM stmt_users WHERE id <= $1 ORDER BY id ASC')
+    const ridRow = ridStmt.getSync(1)
+    assert.equal(ridRow.id, 1)
+    assert.equal(typeof ridRow.rid, 'number')
+    assert.equal(Object.hasOwn(ridRow, 'rcollection'), false)
+    assert.equal(Object.hasOwn(ridRow, 'rkind'), false)
+    ridStmt.close()
+
+    // 4. SELECT * works with allSync / getSync / raw() / executeSync.
+    const starStmt = db.prepare('SELECT * FROM stmt_users WHERE id = $1')
+    const starRow = starStmt.getSync(2)
+    assert.equal(starRow.id, 2)
+    assert.equal(starRow.org_id, 7)
+    assert.equal(starRow.name, 'User 2')
+    assert.equal(starRow.score, 21)
+    const starRaw = starStmt.raw().getSync(2)
+    assert.ok(Array.isArray(starRaw))
+    assert.ok(starRaw.includes('User 2'))
+    starStmt.close()
+
+    // 5. Fast range-limit query (3 params) via prepared statement.
+    const rangeStmt = db.prepare(
+      'SELECT id, name, score FROM stmt_users WHERE org_id = $1 AND score BETWEEN $2 AND $3 ORDER BY score DESC, id ASC LIMIT 3 OFFSET 1',
+    )
+    const rangeRows = rangeStmt.allSync(7, 20.0, 100.0)
+    assert.deepEqual(rangeRows, [
+      { id: 8, name: 'User 8', score: 84 },
+      { id: 7, name: 'User 7', score: 73.5 },
+      { id: 6, name: 'User 6', score: 63 },
+    ])
+    assert.deepEqual(Object.keys(rangeRows[0]), ['id', 'name', 'score'])
+    rangeStmt.close()
+
+    // 6. Fast UPDATE prepared token: hit, missing PK fallback (0 changes), and DDL epoch invalidation.
+    const updStmt = db.prepare('UPDATE stmt_users SET name = $1 WHERE id = $2')
+    assert.deepEqual(updStmt.runSync('Renamed 5', 5), { changes: 1, affected: 1 })
+    assert.deepEqual(await updStmt.run('Renamed 6', 6), { changes: 1, affected: 1 })
+    assert.deepEqual(updStmt.runSync('Ghost', 999), { changes: 0, affected: 0 })
+    assert.equal(db.querySync('SELECT name FROM stmt_users WHERE id = $1', 5).rows[0].name, 'Renamed 5')
+    assert.equal(db.querySync('SELECT name FROM stmt_users WHERE id = $1', 6).rows[0].name, 'Renamed 6')
+
+    db.querySync("ALTER TABLE stmt_users ADD COLUMN tag TEXT DEFAULT 'v1'")
+    assert.deepEqual(updStmt.runSync('After Alter', 5), { changes: 1, affected: 1 })
+    assert.equal(db.querySync('SELECT name FROM stmt_users WHERE id = $1', 5).rows[0].name, 'After Alter')
+    updStmt.close()
+
+    // 7. DELETE via runSync.
+    const delStmt = db.prepare('DELETE FROM stmt_users WHERE id = $1')
+    assert.deepEqual(delStmt.runSync(11), { changes: 1, affected: 1 })
+    assert.deepEqual(delStmt.runSync(11), { changes: 0, affected: 0 })
+    delStmt.close()
+
+    // 8. Closed statement rejects/throws cleanly.
+    assert.throws(() => delStmt.runSync(1), (e) => e instanceof RedDBError && e.code === 'INVALID_ARGUMENT')
+    await assert.rejects(delStmt.run(1), (e) => e instanceof RedDBError && e.code === 'INVALID_ARGUMENT')
+    assert.throws(() => delStmt.raw(true), (e) => e instanceof RedDBError && e.code === 'INVALID_ARGUMENT')
+    assert.equal(delStmt.close(), false)
+  } finally {
+    await db.close()
+  }
+})
+
+test('batched handle scope materializes large row sets (> 256 rows) accurately', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    db.querySync('CREATE TABLE big_rows (id INTEGER PRIMARY KEY, label TEXT NOT NULL)')
+    const ins = db.prepare('INSERT INTO big_rows (id, label) VALUES ($1, $2)')
+    db.transactionSync(() => {
+      for (let i = 1; i <= 600; i++) {
+        ins.runSync(i, `row-${i}`)
+      }
+    })
+    ins.close()
+
+    const sel = db.prepare('SELECT id, label FROM big_rows ORDER BY id ASC')
+    const objects = sel.allSync()
+    assert.equal(objects.length, 600)
+    assert.deepEqual(objects[0], { id: 1, label: 'row-1' })
+    assert.deepEqual(objects[255], { id: 256, label: 'row-256' })
+    assert.deepEqual(objects[256], { id: 257, label: 'row-257' })
+    assert.deepEqual(objects[599], { id: 600, label: 'row-600' })
+    assert.deepEqual(Object.keys(objects[300]), ['id', 'label'])
+
+    const rawRows = sel.raw().allSync()
+    assert.equal(rawRows.length, 600)
+    assert.deepEqual(rawRows[0], [1, 'row-1'])
+    assert.deepEqual(rawRows[599], [600, 'row-600'])
+
+    const envRes = sel.executeSync()
+    assert.equal(envRes.rows.length, 600)
+    assert.equal(envRes.rows[599].label, 'row-600')
+    sel.close()
+  } finally {
+    await db.close()
+  }
+})
+
+test('db.transactionSync commits, rolls back, and preserves txActive state end-to-end on native addon', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    db.querySync('CREATE TABLE sync_tx (id INTEGER PRIMARY KEY, val TEXT NOT NULL)')
+    const ins = db.prepare('INSERT INTO sync_tx (id, val) VALUES ($1, $2)')
+    const upd = db.prepare('UPDATE sync_tx SET val = $1 WHERE id = $2')
+    const sel = db.prepare('SELECT id, val FROM sync_tx ORDER BY id ASC')
+
+    const committed = db.transactionSync((tx) => {
+      ins.runSync(1, 'a')
+      tx.querySync('INSERT INTO sync_tx (id, val) VALUES ($1, $2)', 2, 'b')
+      upd.runSync('a-updated', 1)
+      assert.equal(db.inTransaction, true)
+      assert.equal(db.client.sqlTxActive, true)
+      return sel.allSync().length
+    })
+    assert.equal(committed, 2)
+    assert.equal(db.inTransaction, false)
+    assert.equal(db.client.sqlTxActive, false)
+    assert.deepEqual(sel.allSync(), [
+      { id: 1, val: 'a-updated' },
+      { id: 2, val: 'b' },
+    ])
+
+    // Thrown error rolls back all writes (including prepared statements) and restores tx state.
+    assert.throws(
+      () =>
+        db.transactionSync((tx) => {
+          ins.runSync(3, 'rolled-back')
+          upd.runSync('should-revert', 1)
+          const innerStmt = tx.prepare('INSERT INTO sync_tx (id, val) VALUES ($1, $2)')
+          innerStmt.runSync(4, 'also-rolled-back')
+          innerStmt.close()
+          throw new Error('rollback-me')
+        }),
+      /rollback-me/,
+    )
+    assert.equal(db.inTransaction, false)
+    assert.equal(db.client.sqlTxActive, false)
+    assert.deepEqual(sel.allSync(), [
+      { id: 1, val: 'a-updated' },
+      { id: 2, val: 'b' },
+    ])
+
+    // Nested transactionSync fails without poisoning outer transaction.
+    db.transactionSync((tx) => {
+      ins.runSync(5, 'outer-kept')
+      assert.throws(
+        () => db.transactionSync(() => ins.runSync(6, 'never')),
+        (e) => e instanceof RedDBError && e.code === 'NESTED_TX_NOT_SUPPORTED',
+      )
+      assert.throws(
+        () => tx.transactionSync(() => ins.runSync(7, 'never')),
+        (e) => e instanceof RedDBError && e.code === 'NESTED_TX_NOT_SUPPORTED',
+      )
+    })
+    assert.equal(db.inTransaction, false)
+    assert.equal(db.client.sqlTxActive, false)
+    assert.deepEqual(sel.allSync(), [
+      { id: 1, val: 'a-updated' },
+      { id: 2, val: 'b' },
+      { id: 5, val: 'outer-kept' },
+    ])
+
+    // Sync guard rejects sync call while an async write is in flight on real native addon.
+    const inflight = db.query('INSERT INTO sync_tx (id, val) VALUES ($1, $2)', 8, 'async-row')
+    assert.throws(
+      () => sel.allSync(),
+      (e) => e instanceof RedDBError && e.code === 'ASYNC_WRITE_IN_FLIGHT',
+    )
+    assert.throws(
+      () => db.transactionSync(() => 1),
+      (e) => e instanceof RedDBError && e.code === 'ASYNC_WRITE_IN_FLIGHT',
+    )
+    await inflight
+    assert.equal(sel.allSync().length, 4)
+
+    ins.close()
+    upd.close()
+    sel.close()
+  } finally {
+    await db.close()
+  }
+})

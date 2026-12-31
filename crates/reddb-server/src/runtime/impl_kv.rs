@@ -3682,7 +3682,7 @@ mod tests {
     fn rt() -> RedDBRuntime {
         RedDBRuntime::mem()
     }
-    fn txt(s: impl Into<Arc<str>>) -> Value {
+    fn txt(s: impl AsRef<str> + Into<Arc<str>>) -> Value {
         Value::text(s)
     }
     fn int(n: i64) -> Value {
