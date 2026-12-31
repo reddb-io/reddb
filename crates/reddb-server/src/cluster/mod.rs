@@ -38,6 +38,8 @@ pub mod stateless_router;
 pub mod strict_durability;
 pub mod supervisor;
 pub mod topology;
+#[cfg(not(target_family = "wasm"))]
+pub mod topology_stream;
 pub mod voter_reconfig;
 
 pub use archive_recovery::{
@@ -141,6 +143,7 @@ pub use slot::{
 #[cfg(not(target_family = "wasm"))]
 pub use stateless_router::{
     RoutedPeerTarget, StatelessRouterConfig, StatelessRouterError, StatelessRouterNode,
+    WatchTopologyOutcome,
 };
 pub use supervisor::{
     BlockedFailover, BlockedReason, ClusterSignals, ClusterSupervisor, FailoverPlan,
@@ -151,3 +154,5 @@ pub use topology::{
     ClientTopology, HintOutcome, RefreshOutcome, TopologyAuthority, TopologyRange,
     TopologySnapshot, TopologyUpdate,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use topology_stream::{ListPartitionRoutingTable, TopologyBroadcaster, TopologySnapshotState};
