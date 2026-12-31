@@ -1,4 +1,5 @@
 use super::*;
+use crate::application::bulk_graph::{self, GraphKind};
 use std::collections::BTreeSet;
 
 pub(crate) fn analytics_job_json(job: &crate::PhysicalAnalyticsJob) -> JsonValue {
@@ -203,6 +204,34 @@ pub(crate) fn bulk_create_rows_fast(
     })
 }
 
+pub(crate) fn bulk_create_graph_reply(
+    runtime: &GrpcRuntime,
+    request: JsonBulkCreateRequest,
+    kind: GraphKind,
+) -> Result<BulkEntityReply, Status> {
+    if request.payload_json.is_empty() {
+        return Err(Status::invalid_argument("payload_json cannot be empty"));
+    }
+    let inputs = request.payload_json.into_iter().map(|payload| {
+        kind.parse(&request.collection, &parse_json_payload(&payload)?)
+            .map_err(entity_error_to_status)
+    });
+    let items = bulk_graph::create(
+        &runtime.runtime,
+        inputs,
+        None,
+        entity_error_to_status,
+        entity_reply_from_output,
+    )
+    .map_err(entity_error_to_status)?
+    .map_err(|(_, status)| status)?;
+    Ok(BulkEntityReply {
+        ok: true,
+        count: items.len() as u64,
+        items,
+    })
+}
+
 pub(crate) fn bulk_create_reply(
     runtime: &GrpcRuntime,
     request: JsonBulkCreateRequest,
@@ -344,4 +373,93 @@ pub(crate) fn bulk_insert_binary(
         count: outputs.len() as u64,
         first_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bulk_graph_http_and_grpc_keep_ordered_ids_and_entity_shapes() {
+        let http_runtime = RedDBRuntime::mem();
+        let grpc_runtime = RedDBRuntime::mem();
+        for runtime in [&http_runtime, &grpc_runtime] {
+            runtime.exec("CREATE GRAPH net");
+        }
+        let http = crate::server::RedDBServer::new(http_runtime);
+        let grpc = RedDBGrpcServer::new(grpc_runtime).grpc_runtime();
+        for (kind, payloads) in [
+            (
+                GraphKind::Node,
+                [
+                    r#"{"label":"Host","properties":{"name":"app"}}"#,
+                    r#"{"label":"Host","fields":{"name":"db"}}"#,
+                ],
+            ),
+            (
+                GraphKind::Edge,
+                [
+                    r#"{"label":"connects","from":1,"to":2,"weight":0.5,"properties":{"name":"primary"}}"#,
+                    r#"{"label":"connects","from":2,"to":1,"weight":0.25,"fields":{"name":"secondary"}}"#,
+                ],
+            ),
+        ] {
+            let body = format!(r#"{{"items":[{}]}}"#, payloads.join(","));
+            let response = http.handle_bulk_graph("net", body.as_bytes(), kind);
+            assert_eq!(response.status, 200);
+            let reply: JsonValue = crate::json::from_slice(&response.body).expect("HTTP reply");
+            let request = Request::new(JsonBulkCreateRequest {
+                collection: "net".into(),
+                payload_json: payloads.into_iter().map(str::to_owned).collect(),
+            });
+            let batch = match kind {
+                GraphKind::Node => RedDb::bulk_create_nodes(&grpc, request).await,
+                GraphKind::Edge => RedDb::bulk_create_edges(&grpc, request).await,
+            }
+            .expect("gRPC reply")
+            .into_inner();
+            assert!(batch.ok && batch.count == 2 && batch.items.len() == 2);
+            assert_eq!(reply["ok"].as_bool(), Some(true));
+            assert_eq!(reply["count"].as_u64(), Some(batch.count));
+            let items = reply["items"].as_array().expect("HTTP items");
+            assert_eq!(items.len(), batch.items.len());
+            for ((item, entry), payload) in items.iter().zip(batch.items).zip(payloads) {
+                let compact = parse_json_payload(&entry.entity_json).expect("gRPC entity");
+                assert!(entry.ok && item["ok"].as_bool() == Some(true));
+                assert_eq!(item["id"].as_u64(), Some(entry.id));
+                assert_eq!(item["rid"], item["id"]);
+                assert_eq!(compact["id"], item["id"]);
+                let entity = &item["entity"];
+                assert_eq!(entity["id"], item["id"]);
+                let input = parse_json_payload(payload).expect("input");
+                let properties = input.get("properties").unwrap_or(&input["fields"]);
+                assert_eq!(entity["identity"]["label"], input["label"]);
+                assert_eq!(&entity["data"]["properties"], properties);
+                assert_eq!(entity["data"]["properties"], compact["properties"]);
+                assert_eq!(entity["data"]["weight"], input["weight"]);
+                assert_eq!(compact["weight"], input["weight"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_graph_malformed_middle_json_preserves_grpc_status_and_rolls_back() {
+        let runtime = RedDBRuntime::mem();
+        runtime.exec("CREATE GRAPH net");
+        let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let request = Request::new(JsonBulkCreateRequest {
+            collection: "net".into(),
+            payload_json: vec![
+                r#"{"label":"A"}"#.into(),
+                "{".into(),
+                r#"{"label":"B"}"#.into(),
+            ],
+        });
+        let error = RedDb::bulk_create_nodes(&service, request)
+            .await
+            .expect_err("malformed JSON");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().starts_with("invalid payload_json:"));
+        assert!(runtime.exec("SELECT * FROM net").result.records.is_empty());
+    }
 }

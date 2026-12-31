@@ -5,7 +5,9 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::application::{OperationContext, OperationContextFactory, OperationContextInput};
+use crate::application::{
+    bulk_graph, OperationContext, OperationContextFactory, OperationContextInput,
+};
 use crate::auth::browser_token::{BrowserTokenError, TokenType, VerifiedBrowserCredential};
 use crate::auth::store::AuthStore;
 use crate::auth::Role;
@@ -2837,10 +2839,10 @@ fn insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
             };
             objects.push(o);
         }
-        if crate::rpc_stdio::should_bulk_insert_graph(runtime, collection, &objects) {
+        if bulk_graph::is_graph(runtime, collection, &objects) {
             let inserted = runtime
                 .check_direct_write()
-                .and_then(|()| crate::rpc_stdio::bulk_insert_graph(runtime, collection, &objects));
+                .and_then(|()| bulk_graph::create_flat(runtime, collection, &objects));
             return match inserted {
                 Ok(body) => build_dispatch_reply_frame(
                     cid,
@@ -3481,6 +3483,36 @@ mod tests {
     #[test]
     fn magic_byte_is_0xfe() {
         assert_eq!(REDWIRE_MAGIC, 0xFE);
+    }
+    #[test]
+    fn bulk_graph_redwire_and_stdio_return_the_same_mixed_ids() {
+        let wire = RedDBRuntime::mem();
+        let stdio = Arc::new(RedDBRuntime::mem());
+        for runtime in [&wire, stdio.as_ref()] {
+            create_graph_collection(runtime, "network");
+        }
+        let params = r#"{"collection":"network","payloads":[{"label":"Host","name":"app"},{"label":"Host","fields":{"name":"db"}},{"label":"connects","from":1,"to":2,"weight":0.5,"role":"primary"}]}"#;
+        let body = bulk_json(&wire, 7, params.as_bytes(), MessageKind::BulkOk);
+        let mut session = crate::rpc_stdio::EmbeddedRpcSession::new(stdio);
+        let (reply, _) = session.handle(&format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"bulk_insert","params":{params}}}"#
+        ));
+        let envelope: JsonValue = serde_json::from_str(&reply).expect("stdio reply");
+        assert_eq!(body, envelope["result"]);
+        assert_eq!(body["affected"].as_u64(), Some(3));
+        let ids = body["ids"].as_array().expect("graph IDs");
+        assert_eq!(ids.len(), 3);
+        let fields = [("name", "app"), ("name", "db"), ("role", "primary")];
+        for (id, (field, expected)) in ids.iter().zip(fields) {
+            let id = crate::storage::EntityId::new(id.as_u64().expect("numeric graph ID"));
+            let entity = wire
+                .db()
+                .store()
+                .get("network", id)
+                .expect("stored graph item");
+            let item = crate::presentation::entity_json::compact_entity_json(&entity);
+            assert_eq!(item["properties"][field].as_str(), Some(expected));
+        }
     }
     #[test]
     fn redwire_bulk_insert_graph_rows_returns_ids() {
