@@ -2724,8 +2724,38 @@ impl SegmentManager {
         T: Send,
         F: Fn(&UnifiedEntity) -> Option<T> + Sync,
     {
+        self.try_scan_project_zoned_with_workers(
+            snapshot,
+            zone_preds,
+            time_filter,
+            read_bytes_max,
+            usize::MAX,
+            project,
+        )
+    }
+    pub fn try_scan_project_zoned_with_workers<T, F>(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        zone_preds: &[(&str, ZoneColPred<'_>)],
+        time_filter: Option<SealedTimeFilter<'_>>,
+        read_bytes_max: usize,
+        workers: usize,
+        project: F,
+    ) -> Result<(Vec<T>, SegmentScanStats), StoreError>
+    where
+        T: Send,
+        F: Fn(&UnifiedEntity) -> Option<T> + Sync,
+    {
         if !self.has_backing() {
-            return Ok(self.scan_project_zoned_with_stats(snapshot, zone_preds, project));
+            return Ok(
+                self.project_all_zoned_with_stats(zone_preds, workers, |entity| {
+                    if Self::scan_entity_visible(snapshot, entity) {
+                        project(entity)
+                    } else {
+                        None
+                    }
+                }),
+            );
         }
         let mut projected = Vec::new();
         let stats = self.try_scan_for_each_zoned_with_stats(

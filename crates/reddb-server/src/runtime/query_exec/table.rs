@@ -3864,11 +3864,13 @@ fn execute_runtime_canonical_table_query_inner(
             cancel.check()?;
             let cancel_counter = std::sync::atomic::AtomicU64::new(0);
             let predicate_error = parking_lot::Mutex::new(None);
-            let (matching, scan_stats) = manager.try_scan_project_zoned_with_stats(
+            let lease = super::try_scan_workers(db, manager.sealed_segment_count());
+            let (matching, scan_stats) = manager.try_scan_project_zoned_with_workers(
                 snapshot.as_ref(),
                 &zone_preds,
                 time_filter,
                 usize::MAX,
+                lease.as_ref().map_or(1, |w| w.workers),
                 |entity| {
                     (|| -> RedDBResult<Option<UnifiedRecord>> {
                         if cancel.is_active()

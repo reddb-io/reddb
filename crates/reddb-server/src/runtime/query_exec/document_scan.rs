@@ -67,33 +67,31 @@ static BORROWED_DOC_SCAN_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 #[cfg(test)]
 static RESIDENT_DOC_WORKERS_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 
-#[inline]
-fn resolve_doc_scan_workers(db: &RedDB, manager: &SegmentManager) -> usize {
+#[cfg(not(target_family = "wasm"))]
+fn try_doc_scan_workers(
+    db: &RedDB,
+    manager: &SegmentManager,
+) -> Option<crate::transport::execution_admission::ScanWorkers> {
     #[cfg(test)]
     {
         let forced = RESIDENT_DOC_WORKERS_OVERRIDE.load(AtomicOrdering::Acquire);
         if forced > 0 {
-            return forced;
+            let rt = db.runtime.get()?.upgrade()?;
+            let admission = rt.inner.execution_admission.try_read()?;
+            return admission.try_borrow_scan_workers(forced, forced);
         }
     }
     let row_count = manager.count();
     if !manager.has_backing() {
-        return super::aggregate::resolve_htap_morsel_plan(db, row_count).workers;
+        return super::try_scan_workers(
+            db,
+            super::aggregate::resolve_htap_morsel_plan(db, row_count).workers,
+        );
     }
     if row_count < 2 * RESIDENT_DOC_MORSEL_ROWS {
-        return 1;
+        return None;
     }
-    let capacity = if let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) {
-        if rt.hardware_governor().mode()
-            == crate::utils::hardware_governor::HardwareGreedMode::Yielding
-        {
-            return 1;
-        }
-        rt.auto_tuning_plan().htap_parallel_workers
-    } else {
-        crate::storage::query::batch::default_htap_workers()
-    };
-    (row_count / RESIDENT_DOC_MORSEL_ROWS).min(capacity).max(1)
+    super::try_scan_workers(db, row_count / RESIDENT_DOC_MORSEL_ROWS)
 }
 
 #[cfg(test)]
@@ -1961,19 +1959,7 @@ impl<'a> DocScanCtx<'a> {
                     }
                     (acc, local_m)
                 };
-                let outs = if active >= 2 {
-                    std::thread::scope(|scope| {
-                        let hs: Vec<_> = (1..active).map(|_| scope.spawn(run_worker)).collect();
-                        let mut v = Vec::with_capacity(active);
-                        v.push(run_worker());
-                        for h in hs {
-                            v.push(h.join().expect("resident doc scan worker"));
-                        }
-                        v
-                    })
-                } else {
-                    vec![run_worker()]
-                };
+                let outs = super::run_scan_workers(active, |_| run_worker());
                 let mut total_m = BorrowedDocumentScanMetrics {
                     workers_used: active,
                     ..Default::default()
@@ -1993,8 +1979,9 @@ impl<'a> DocScanCtx<'a> {
         } else if !seg_ids.is_empty() {
             let abort = ParallelAbort::new(cancel);
             let abort_ref = &abort;
-            let (accs, mut metrics, _) = self.manager.scan_fold_parallel_mut(
+            let (accs, mut metrics, _) = self.manager.scan_fold_with_workers(
                 self.snapshot,
+                workers,
                 || {
                     (
                         vec![make_acc()],
@@ -2013,7 +2000,7 @@ impl<'a> DocScanCtx<'a> {
                 },
             );
             if !self.manager.has_backing() {
-                metrics.workers_used = workers.min(seg_ids.len()).max(1);
+                metrics.workers_used = accs.len();
                 return Ok(Some(self.finish_scan(abort.finish()?, metrics, accs)));
             }
         }
@@ -2045,10 +2032,8 @@ impl<'a> DocScanCtx<'a> {
         if budget_active {
             function_budget::charge(0)?;
         }
-        let workers = resolve_doc_scan_workers(self.db, self.manager);
         let can_parallel = !cfg!(target_family = "wasm")
             && !function_budget::stored_function_active()
-            && workers > 1
             && self
                 .snapshot
                 .is_none_or(|c| c.serializable_reader.is_none());
@@ -2147,10 +2132,12 @@ impl<'a> DocScanCtx<'a> {
         if !self.manager.has_backing() {
             #[cfg(not(target_family = "wasm"))]
             if can_parallel && allow_resident_par && !budget_active {
-                if let Some(done) =
-                    self.run_resident_parallel(workers, &cancel, make_acc, eval_resident)?
-                {
-                    return Ok(done);
+                if let Some(lease) = try_doc_scan_workers(self.db, self.manager) {
+                    if let Some(done) =
+                        self.run_resident_parallel(lease.workers, &cancel, make_acc, eval_resident)?
+                    {
+                        return Ok(done);
+                    }
                 }
             }
             if !self.manager.has_backing() {
@@ -2174,7 +2161,10 @@ impl<'a> DocScanCtx<'a> {
             }
         }
         #[cfg(not(target_family = "wasm"))]
-        if can_parallel && allow_paged_par {
+        if let Some(lease) = (can_parallel && allow_paged_par)
+            .then(|| try_doc_scan_workers(self.db, self.manager))
+            .flatten()
+        {
             let abort = ParallelAbort::new(&cancel);
             let abort_ref = &abort;
             let (worker_accs, metrics) = self
@@ -2182,7 +2172,7 @@ impl<'a> DocScanCtx<'a> {
                 .try_scan_borrowed_documents_parallel(
                     self.snapshot,
                     usize::MAX,
-                    workers,
+                    lease.workers,
                     DOC_MORSEL_LEAVES,
                     || (make_acc(), 0u32),
                     |(acc, scanned), cidx, item| {
@@ -3946,6 +3936,41 @@ mod tests {
             mg.leaf_visits, mg.owned_hot_page_clones, mg.workers_used, stock_g_ms / fast_g_ms.max(0.001),
             mn.owned_hot_page_clones, mn.workers_used, stock_n_ms / fast_n_ms.max(0.001), pm.workers_used, pm.owned_hot_page_clones,
         );
+    }
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn document_scans_use_spare_workers_and_match_saturated_serial_scans() {
+        let f = DocFixture::resident_forced("scan_budget_docs");
+        let _workers = WorkersOv::force(4);
+        let gate = f.rt.execution_admission();
+        gate.set_analytics_max_concurrency(2).unwrap();
+        let parent = gate.try_acquire_classified(false).unwrap();
+        let query = "SELECT n FROM scan_budget_docs WHERE n >= 257 ORDER BY n";
+        for segment in 0..3 {
+            for i in 1..=1024 {
+                let id = 1024 * segment + i;
+                f.put(id, &[("n", vi(id as i64))]);
+            }
+            let busy = gate.try_acquire_classified(false).unwrap();
+            let expected = f.query(query);
+            assert_eq!(last_metrics().unwrap().workers_used, 1);
+            assert_eq!(expected.len(), (segment as usize + 1) * 1024 - 256);
+            drop(busy);
+            let before = gate.metrics_snapshot();
+            let actual = f.query(query);
+            let workers = last_metrics().unwrap().workers_used;
+            if segment == 0 {
+                assert_eq!(workers, 2);
+            } else {
+                assert!((1..=2).contains(&workers));
+            }
+            assert_records_eq(&actual, &expected);
+            assert_eq!(gate.active(), 1);
+            assert_eq!(gate.metrics_snapshot(), before);
+            f.mgr().force_seal().unwrap();
+        }
+        drop(parent);
+        assert_eq!(gate.active(), 0);
     }
     #[test]
     fn b42b_resident_document_parity_filters_aggregates_nested_mvcc_and_fallbacks() {

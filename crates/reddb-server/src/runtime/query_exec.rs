@@ -68,6 +68,38 @@ use reddb_engine::query::runtime::aggregation::aggregate_value_to_f64;
 
 pub(crate) use row_stream::{RowBufferArena, RowStream, DEFAULT_HIGH_WATER_MARK};
 
+fn try_scan_workers(
+    db: &RedDB,
+    requested: usize,
+) -> Option<crate::transport::execution_admission::ScanWorkers> {
+    if cfg!(target_family = "wasm") || requested <= 1 {
+        return None;
+    }
+    let rt = db.runtime.get()?.upgrade()?;
+    if rt.hardware_governor().mode() == crate::utils::hardware_governor::HardwareGreedMode::Yielding
+    {
+        return None;
+    }
+    let admission = rt.inner.execution_admission.try_read()?;
+    admission.try_borrow_scan_workers(requested, rt.auto_tuning_plan().htap_parallel_workers)
+}
+
+pub(crate) fn run_scan_workers<T: Send>(workers: usize, run: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if workers == 1 {
+        return vec![run(0)];
+    }
+    std::thread::scope(|scope| {
+        let run = &run;
+        let handles: Vec<_> = (1..workers).map(|i| scope.spawn(move || run(i))).collect();
+        let mut results = Vec::with_capacity(workers);
+        results.push(run(0));
+        for handle in handles {
+            results.push(handle.join().expect("scan worker panicked"));
+        }
+        results
+    })
+}
+
 pub(crate) fn runtime_indexes_queryable(
     table: &str,
     index_store: &super::index_store::IndexStore,
