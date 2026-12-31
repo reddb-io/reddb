@@ -145,6 +145,29 @@ fn replace_indexed_entities(
     Ok(())
 }
 
+fn mirror_event_hlc(
+    store: &UnifiedStore,
+    record_timestamp_ms: u64,
+    predecessor_commit: Option<reddb_engine::hlc::HlcTimestamp>,
+) -> reddb_engine::hlc::HlcTimestamp {
+    let mut ts = if record_timestamp_ms > 0 {
+        let rec_ts = reddb_engine::hlc::HlcTimestamp::new(record_timestamp_ms, 0);
+        store.observe_write_hlc(rec_ts);
+        rec_ts
+    } else {
+        store.next_write_hlc()
+    };
+    if let Some(prev) = predecessor_commit {
+        if ts <= prev {
+            ts = prev.next_logical().unwrap_or_else(|| {
+                reddb_engine::hlc::HlcTimestamp::new(prev.physical_ms.saturating_add(1), 0)
+            });
+            store.observe_write_hlc(ts);
+        }
+    }
+    ts
+}
+
 fn persist_updated(st: &UnifiedStore, c: &str, entities: &[UnifiedEntity]) -> RedDBResult<()> {
     let mgr = st
         .get_collection(c)
@@ -1693,6 +1716,8 @@ impl LogicalChangeApplier {
                     if can_close(tomb.xmax) {
                         note_contested(&tomb);
                         tomb.set_xmax(tx_xid.unwrap_or_else(|| s.allocate_replayed_xid()));
+                        let del_hlc = mirror_event_hlc(&st, rec.timestamp, tomb.commit_hlc());
+                        tomb.set_delete_hlc(del_hlc);
                         persist_updated(&st, c, &[tomb])?;
                     }
                     Ok(true)
@@ -1745,6 +1770,17 @@ impl LogicalChangeApplier {
             Op::Insert | Op::Update => {
                 let mut e = if has_idx { inc.clone() } else { inc.take() }
                     .ok_or_else(|| err_int("replication record missing entity payload"))?;
+                let commit_hlc = match e.commit_hlc() {
+                    Some(ts) => {
+                        st.observe_write_hlc(ts);
+                        ts
+                    }
+                    None => {
+                        let ts = mirror_event_hlc(&st, rec.timestamp, None);
+                        e.set_commit_hlc(ts);
+                        ts
+                    }
+                };
                 if let Some(xid) = tx_xid {
                     let ex = prev.iter().find(|o| o.id == e.id && live_xid(o.xmin));
                     e.set_xmin(ex.map_or(xid, |o| o.xmin));
@@ -1782,6 +1818,18 @@ impl LogicalChangeApplier {
                             }
                             note_contested(v);
                             v.set_xmax(sup_xid);
+                            let sup_hlc = match v.commit_hlc() {
+                                Some(vc) if commit_hlc <= vc => {
+                                    vc.next_logical().unwrap_or_else(|| {
+                                        reddb_engine::hlc::HlcTimestamp::new(
+                                            vc.physical_ms.saturating_add(1),
+                                            0,
+                                        )
+                                    })
+                                }
+                                _ => commit_hlc,
+                            };
+                            v.set_delete_hlc(sup_hlc);
                         }
                         persist_updated(&st, c, &stale)?;
                     }

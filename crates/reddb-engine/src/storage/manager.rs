@@ -2541,7 +2541,10 @@ impl SegmentManager {
     ) -> Option<super::scan_metrics::CountScan> {
         let backing = self.backing.read();
         if snapshot.is_some_and(|ctx| {
-            ctx.serializable_reader.is_some() || ctx.branch.is_some() || !ctx.own_xids.is_empty()
+            ctx.serializable_reader.is_some()
+                || ctx.branch.is_some()
+                || ctx.hlc_read.is_some()
+                || !ctx.own_xids.is_empty()
         }) || backing.is_some()
             || !self.archived.read().is_empty()
             || self.column_schema().is_some_and(|schema| {
@@ -4240,6 +4243,7 @@ mod tests {
             hidden_writers_only: false,
             is_as_of: false,
             serializable_reader: None,
+            hlc_read: None,
         }
     }
     fn snap_ctx(xid: u64, in_prog: &[u64], own: &[u64]) -> SnapshotContext {

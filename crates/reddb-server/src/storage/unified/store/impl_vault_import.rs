@@ -172,16 +172,22 @@ impl<'a> VaultImportReader<'a> {
             self.variable(64)?;
         }
         if format_version >= reddb_file::STORE_VERSION_V14 {
-            match self.byte()? {
-                0 => {}
-                1 => {
+            let aux_flags = self.byte()?;
+            if (aux_flags & !0x07) != 0 {
+                return Err(vault_import_error("invalid branch provenance flag"));
+            }
+            if (aux_flags & 0x01) != 0 {
+                self.variable(64)?;
+                for _ in 0..self.count_variable()? {
                     self.variable(64)?;
-                    for _ in 0..self.count_variable()? {
-                        self.variable(64)?;
-                        self.variable(64)?;
-                    }
+                    self.variable(64)?;
                 }
-                _ => return Err(vault_import_error("invalid branch provenance flag")),
+            }
+            if (aux_flags & 0x02) != 0 {
+                self.take(reddb_engine::hlc::HlcTimestamp::BYTE_LEN)?;
+            }
+            if (aux_flags & 0x04) != 0 {
+                self.take(reddb_engine::hlc::HlcTimestamp::BYTE_LEN)?;
             }
         }
         self.finish()

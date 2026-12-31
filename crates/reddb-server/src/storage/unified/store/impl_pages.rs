@@ -1701,6 +1701,7 @@ impl UnifiedStore {
             checkpoint_compression: Default::default(),
             embedded_commit_session: Default::default(),
             disk_room: Default::default(),
+            write_hlc: reddb_engine::hlc::HybridLogicalClock::new(),
             #[cfg(test)]
             test_fail_deferred_wal_append: Default::default(),
             #[cfg(test)]

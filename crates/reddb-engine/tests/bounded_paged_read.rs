@@ -953,6 +953,7 @@ fn cold_key_projection_keeps_snapshot_history_and_masks_replaced_base_rows() {
         hidden_writers_only: false,
         is_as_of: false,
         serializable_reader: None,
+        hlc_read: None,
     };
     let lookup = |key, snapshot| {
         manager
@@ -1147,6 +1148,7 @@ fn indexed_cold_keys_bound_reads_preserve_versions_and_verify_candidates() {
         hidden_writers_only: false,
         is_as_of: false,
         serializable_reader: None,
+        hlc_read: None,
     };
     assert_eq!(
         manager
@@ -1261,6 +1263,7 @@ fn owned_key_history_freezes_metadata_and_masks_renamed_or_deleted_base_rows() {
         hidden_writers_only: false,
         is_as_of: false,
         serializable_reader: None,
+        hlc_read: None,
     };
     let historical: Vec<_> = manager
         .try_paged_key_entity_cursor("wanted", Some(snapshot))

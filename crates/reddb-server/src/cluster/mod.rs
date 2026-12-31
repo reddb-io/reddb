@@ -8,6 +8,7 @@ pub mod dist_txn;
 pub mod drain;
 pub mod erasure;
 pub use reddb_topology::failure_domain;
+pub mod follower_read;
 pub mod hot_mirror_failover;
 pub use reddb_topology::identity;
 pub mod join;

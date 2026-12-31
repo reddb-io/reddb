@@ -510,6 +510,7 @@ pub struct EntityAux {
     pub branch: Option<BranchVersion>,
     pub explicit_zero_logical_id: bool,
     pub commit_hlc: Option<crate::hlc::HlcTimestamp>,
+    pub delete_hlc: Option<crate::hlc::HlcTimestamp>,
 }
 
 impl EntityAux {
@@ -519,6 +520,7 @@ impl EntityAux {
             && self.branch.is_none()
             && !self.explicit_zero_logical_id
             && self.commit_hlc.is_none()
+            && self.delete_hlc.is_none()
     }
 }
 
@@ -756,6 +758,23 @@ impl UnifiedEntity {
     pub fn clear_commit_hlc(&mut self) {
         if let Some(aux) = self.aux.as_deref_mut() {
             aux.commit_hlc = None;
+            if aux.is_empty() {
+                self.aux = None;
+            }
+        }
+    }
+    #[inline]
+    pub fn delete_hlc(&self) -> Option<crate::hlc::HlcTimestamp> {
+        self.aux.as_deref()?.delete_hlc
+    }
+    #[inline]
+    pub fn set_delete_hlc(&mut self, ts: crate::hlc::HlcTimestamp) {
+        self.aux.get_or_insert_with(Default::default).delete_hlc = Some(ts);
+    }
+    #[inline]
+    pub fn clear_delete_hlc(&mut self) {
+        if let Some(aux) = self.aux.as_deref_mut() {
+            aux.delete_hlc = None;
             if aux.is_empty() {
                 self.aux = None;
             }
@@ -1249,6 +1268,15 @@ mod tests {
         assert!(entity.has_aux());
         entity.clear_commit_hlc();
         assert_eq!(entity.commit_hlc(), None);
+        assert!(!entity.has_aux());
+
+        let del_ts = crate::hlc::HlcTimestamp::new(1_700_000_000_200, 1);
+        assert_eq!(entity.delete_hlc(), None);
+        entity.set_delete_hlc(del_ts);
+        assert_eq!(entity.delete_hlc(), Some(del_ts));
+        assert!(entity.has_aux());
+        entity.clear_delete_hlc();
+        assert_eq!(entity.delete_hlc(), None);
         assert!(!entity.has_aux());
     }
 }

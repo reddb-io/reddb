@@ -20,6 +20,7 @@ fn visible_entities(rt: &RedDBRuntime, collection: &str) -> usize {
         hidden_writers_only: false,
         is_as_of: false,
         serializable_reader: None,
+        hlc_read: None,
     };
     mgr.query_all(move |e| entity_visible_with_context(Some(&ctx), e))
         .len()
@@ -106,6 +107,7 @@ fn cross_model_atomic_rollback() {
                 hidden_writers_only: false,
                 is_as_of: false,
                 serializable_reader: None,
+                hlc_read: None,
             };
             mgr.query_all(move |e| {
                 matches!(e.kind, EntityKind::GraphNode(_))

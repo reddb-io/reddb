@@ -171,6 +171,7 @@ impl RedDBRuntime {
             hidden_writers_only: false,
             is_as_of: false,
             serializable_reader,
+            hlc_read: None,
         })
     }
     pub(crate) fn prepare_pending_vault_writes(

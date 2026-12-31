@@ -1678,6 +1678,9 @@ impl RedDBRuntime {
                     .ok_or_else(|| RedDBError::internal("vcs: invalid commit record"))?;
                 commit_snapshot_from_row(row)
             }
+            AsOfSpec::SystemTime(_) => Err(RedDBError::invalid_op(
+                "AS OF SYSTEM TIME is resolved via HLC snapshot visibility, not VCS commit resolution",
+            )),
         }
     }
     pub fn vcs_set_versioned(&self, collection: &str, enabled: bool) -> RedDBResult<()> {

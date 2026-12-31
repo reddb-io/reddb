@@ -163,6 +163,7 @@ pub(super) fn peek_top_level_as_of_with_table(sql: &str) -> Option<(AsOfSpec, Op
         AsOfClause::Tag(t) => AsOfSpec::Tag(t),
         AsOfClause::TimestampMs(ts) => AsOfSpec::TimestampMs(ts),
         AsOfClause::Snapshot(x) => AsOfSpec::Snapshot(x),
+        AsOfClause::SystemTime(expr) => AsOfSpec::SystemTime(expr),
     };
     let name = (!table.table.is_empty() && table.table != "any").then_some(table.table);
     Some((spec, name))

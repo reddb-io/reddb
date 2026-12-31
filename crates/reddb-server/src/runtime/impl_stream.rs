@@ -1290,6 +1290,7 @@ impl RedDBRuntime {
                 hidden_writers_only: false,
                 is_as_of: false,
                 serializable_reader: None,
+                hlc_read: None,
             },
         })
     }

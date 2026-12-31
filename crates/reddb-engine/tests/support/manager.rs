@@ -52,6 +52,7 @@ fn context(state: &TransactionState, connection: u64, serializable: bool) -> Sna
         hidden_writers_only: false,
         is_as_of: false,
         serializable_reader: serializable.then(|| state.writer_xid(connection).expect("")),
+        hlc_read: None,
     }
 }
 

@@ -11,12 +11,16 @@ pub struct SnapshotContext {
     pub hidden_writers_only: bool,
     pub is_as_of: bool,
     pub serializable_reader: Option<super::snapshot::Xid>,
+    pub hlc_read: Option<super::snapshot::HlcReadSnapshot>,
 }
 
 impl SnapshotContext {
     pub fn index_is_behind(&self, collection: &str) -> bool {
         if !self.requires_index_fallback {
             return false;
+        }
+        if self.hlc_read.is_some() {
+            return true;
         }
         if self.hidden_writers_only {
             return self
@@ -121,6 +125,11 @@ pub fn entity_reserves_unique_key(ctx: &SnapshotContext, entity: &UnifiedEntity)
 }
 
 pub fn entity_visibility_check(ctx: &SnapshotContext, entity: &UnifiedEntity) -> bool {
+    if ctx.is_as_of {
+        if let Some(hlc_snap) = ctx.hlc_read {
+            return entity_hlc_as_of_visible(ctx, entity, hlc_snap);
+        }
+    }
     if (entity.xmax != 0 || entity.branch_version().is_some())
         && ctx.hides_contested_predecessor(entity.id)
     {
@@ -142,6 +151,33 @@ pub fn entity_visibility_check(ctx: &SnapshotContext, entity: &UnifiedEntity) ->
             .deletions
             .iter()
             .any(|&(epoch, xid)| visible_xid(epoch, xid))
+}
+
+#[inline]
+fn entity_hlc_as_of_visible(
+    ctx: &SnapshotContext,
+    entity: &UnifiedEntity,
+    hlc_snap: super::snapshot::HlcReadSnapshot,
+) -> bool {
+    let xmin_committed = entity.xmin == 0
+        || (!ctx.manager.is_aborted(entity.xmin) && ctx.snapshot.sees(entity.xmin, 0));
+    if !xmin_committed {
+        return false;
+    }
+    if !entity.commit_hlc().is_none_or(|c| c <= hlc_snap.read_ts) {
+        return false;
+    }
+    if entity.xmax == 0 {
+        return true;
+    }
+    let xmax_committed = !ctx.manager.is_aborted(entity.xmax) && ctx.snapshot.sees(entity.xmax, 0);
+    if !xmax_committed {
+        return true;
+    }
+    match entity.delete_hlc() {
+        Some(delete_ts) => delete_ts > hlc_snap.read_ts,
+        None => false,
+    }
 }
 
 pub fn entity_hlc_visibility_check(
@@ -313,6 +349,7 @@ mod branch_tests {
             hidden_writers_only: false,
             is_as_of: false,
             serializable_reader: None,
+            hlc_read: None,
         }
     }
     #[test]
@@ -386,6 +423,7 @@ mod hlc_read_tests {
             hidden_writers_only: false,
             is_as_of: false,
             serializable_reader: None,
+            hlc_read: None,
         }
     }
 
@@ -476,5 +514,94 @@ mod hlc_read_tests {
             entity_hlc_visibility_check(&ctx, &decoded, Some(&hlc_snap)),
             HlcVisibilityOutcome::Uncertain { version_ts }
         );
+    }
+
+    #[test]
+    fn as_of_system_time_hlc_visibility_tracks_commit_and_delete_intervals_without_vanishing_rows()
+    {
+        let manager = Arc::new(SnapshotManager::new());
+        let x1 = manager.begin();
+        manager.commit(x1);
+        let x2 = manager.begin();
+        manager.commit(x2);
+        let x_aborted = manager.begin();
+        manager.rollback(x_aborted);
+        let x_in_progress = manager.begin();
+
+        let snap = manager.fresh_read_snapshot();
+        let make_ctx = |target_ms: u64| SnapshotContext {
+            branch: None,
+            snapshot: snap.clone(),
+            manager: Arc::clone(&manager),
+            own_xids: HashSet::new(),
+            requires_index_fallback: true,
+            hidden_writers_only: false,
+            is_as_of: true,
+            serializable_reader: None,
+            hlc_read: Some(HlcReadSnapshot::closed(HlcTimestamp::new(target_ms, 0))),
+        };
+
+        // v1 created at t=100, superseded by v2 at t=200.
+        let mut v1 = UnifiedEntity::table_row(EntityId::new(1), "accounts", 1, vec![]);
+        v1.set_xmin(x1);
+        v1.set_xmax(x2);
+        v1.set_commit_hlc(HlcTimestamp::new(100, 0));
+        v1.set_delete_hlc(HlcTimestamp::new(200, 0));
+
+        let mut v2 = UnifiedEntity::table_row(EntityId::new(2), "accounts", 1, vec![]);
+        v2.set_logical_id(EntityId::new(1));
+        v2.set_xmin(x2);
+        v2.set_xmax(0);
+        v2.set_commit_hlc(HlcTimestamp::new(200, 0));
+
+        // Before v1 creation (t=50): neither version is visible.
+        let at_50 = make_ctx(50);
+        assert!(!entity_visibility_check(&at_50, &v1));
+        assert!(!entity_visibility_check(&at_50, &v2));
+
+        // Between v1 and v2 (t=150): ONLY v1 is visible (no vanishing row).
+        let at_150 = make_ctx(150);
+        assert!(entity_visibility_check(&at_150, &v1));
+        assert!(!entity_visibility_check(&at_150, &v2));
+
+        // Exact transition boundary (t=200): half-open [100, 200) hides v1 and exposes v2.
+        let at_200 = make_ctx(200);
+        assert!(!entity_visibility_check(&at_200, &v1));
+        assert!(entity_visibility_check(&at_200, &v2));
+
+        // After v2 creation (t=250): ONLY v2 is visible.
+        let at_250 = make_ctx(250);
+        assert!(!entity_visibility_check(&at_250, &v1));
+        assert!(entity_visibility_check(&at_250, &v2));
+
+        // Aborted or in-progress writers remain invisible even if their commit_hlc <= target.
+        let mut aborted_row = UnifiedEntity::table_row(EntityId::new(3), "accounts", 3, vec![]);
+        aborted_row.set_xmin(x_aborted);
+        aborted_row.set_commit_hlc(HlcTimestamp::new(100, 0));
+        assert!(!entity_visibility_check(&at_250, &aborted_row));
+
+        let mut pending_row = UnifiedEntity::table_row(EntityId::new(4), "accounts", 4, vec![]);
+        pending_row.set_xmin(x_in_progress);
+        pending_row.set_commit_hlc(HlcTimestamp::new(100, 0));
+        assert!(!entity_visibility_check(&at_250, &pending_row));
+
+        // Aborted or in-progress deletions do NOT hide a committed row even if delete_hlc <= target.
+        let mut deleted_by_aborted = v2.clone();
+        deleted_by_aborted.set_xmax(x_aborted);
+        deleted_by_aborted.set_delete_hlc(HlcTimestamp::new(210, 0));
+        assert!(entity_visibility_check(&at_250, &deleted_by_aborted));
+
+        let mut deleted_by_pending = v2.clone();
+        deleted_by_pending.set_xmax(x_in_progress);
+        deleted_by_pending.set_delete_hlc(HlcTimestamp::new(210, 0));
+        assert!(entity_visibility_check(&at_250, &deleted_by_pending));
+
+        // Legacy committed row with commit_hlc == None is visible; legacy committed xmax with
+        // delete_hlc == None falls back to hidden.
+        let mut legacy = UnifiedEntity::table_row(EntityId::new(5), "accounts", 5, vec![]);
+        legacy.set_xmin(x1);
+        assert!(entity_visibility_check(&at_150, &legacy));
+        legacy.set_xmax(x2);
+        assert!(!entity_visibility_check(&at_150, &legacy));
     }
 }
