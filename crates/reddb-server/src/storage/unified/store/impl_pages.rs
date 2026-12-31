@@ -1655,6 +1655,7 @@ impl UnifiedStore {
         db_path: Option<PathBuf>,
         commit: Option<Arc<StoreCommitCoordinator>>,
     ) -> Self {
+        resident.context_index.set_lazy_field_index(true);
         Self {
             config,
             resident,

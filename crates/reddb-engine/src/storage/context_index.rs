@@ -1,14 +1,19 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use super::entity::{EntityData, EntityId, EntityKind, UnifiedEntity};
-use super::tokenization::{push_text_tokens, push_value_tokens, MAX_INDEX_TOKENS};
+use super::tokenization::{
+    push_text_tokens, push_text_tokens_into, push_u64_id_tokens_into, push_value_tokens,
+    push_value_tokens_into, TokenSink, MAX_INDEX_TOKENS,
+};
 use reddb_types::Value;
 
 const MAX_FIELD_INDEX_PAIRS: usize = 1024;
+const PARALLEL_PREPARE_THRESHOLD: usize = 64;
 const BM25_K1: f32 = 1.2;
 const BM25_B: f32 = 0.75;
 
@@ -52,6 +57,7 @@ struct EntityKeys {
     collection_id: CollectionId,
     token_keys: Vec<String>,
     field_value_keys: Vec<(String, String)>,
+    fields_indexed: bool,
 }
 
 impl EntityKeys {
@@ -71,6 +77,7 @@ struct ReverseIndex {
     entries: HashMap<u64, EntityKeys>,
     total_doc_tokens: u64,
     collection_seen_counts: HashMap<CollectionId, usize>,
+    unindexed_field_counts: HashMap<CollectionId, usize>,
 }
 
 impl ReverseIndex {
@@ -82,12 +89,22 @@ impl ReverseIndex {
     ) -> Option<EntityKeys> {
         let added_tokens = keys.doc_len_u64();
         let collection_id = keys.collection_id;
+        let fields_indexed = keys.fields_indexed;
         let previous = self.entries.insert(entity_id, keys);
         if let Some(prev) = &previous {
             self.subtract_tokens(prev.doc_len_u64());
+            if !prev.fields_indexed {
+                self.decrement_unindexed_fields(prev.collection_id);
+            }
         } else if count_as_new {
             *self
                 .collection_seen_counts
+                .entry(collection_id)
+                .or_insert(0) += 1;
+        }
+        if !fields_indexed {
+            *self
+                .unindexed_field_counts
                 .entry(collection_id)
                 .or_insert(0) += 1;
         }
@@ -100,7 +117,48 @@ impl ReverseIndex {
     fn remove(&mut self, entity_id: u64) -> Option<EntityKeys> {
         let removed = self.entries.remove(&entity_id)?;
         self.subtract_tokens(removed.doc_len_u64());
+        if !removed.fields_indexed {
+            self.decrement_unindexed_fields(removed.collection_id);
+        }
         Some(removed)
+    }
+    fn attach_field_values(
+        &mut self,
+        entity_id: u64,
+        expected_collection_id: CollectionId,
+        field_value_keys: Vec<(String, String)>,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(&entity_id) else {
+            return false;
+        };
+        if entry.collection_id != expected_collection_id || entry.fields_indexed {
+            return false;
+        }
+        assert!(
+            entry.field_value_keys.is_empty(),
+            "invariant: unindexed entity must have empty field_value_keys"
+        );
+        entry.field_value_keys = field_value_keys;
+        entry.fields_indexed = true;
+        self.decrement_unindexed_fields(expected_collection_id);
+        true
+    }
+    fn unindexed_field_count(&self, collection_id: CollectionId) -> usize {
+        self.unindexed_field_counts
+            .get(&collection_id)
+            .copied()
+            .unwrap_or(0)
+    }
+    fn decrement_unindexed_fields(&mut self, collection_id: CollectionId) {
+        let count = self
+            .unindexed_field_counts
+            .get_mut(&collection_id)
+            .expect("invariant: unindexed_field_counts entry missing");
+        assert!(*count > 0, "invariant: unindexed_field_counts underflow");
+        *count -= 1;
+        if *count == 0 {
+            self.unindexed_field_counts.remove(&collection_id);
+        }
     }
     fn subtract_tokens(&mut self, doc_len: u64) {
         assert!(
@@ -114,6 +172,7 @@ impl ReverseIndex {
         self.entries.clear();
         self.total_doc_tokens = 0;
         self.collection_seen_counts.clear();
+        self.unindexed_field_counts.clear();
     }
 }
 
@@ -121,6 +180,9 @@ impl ReverseIndex {
 struct CollectionRegistry {
     enabled: HashSet<String>,
     hydrated: HashSet<String>,
+    fields_hydrated: HashSet<String>,
+    fields_active: HashSet<CollectionId>,
+    fields: HashMap<String, Arc<[String]>>,
     name_to_id: HashMap<String, CollectionId>,
     id_to_name: Vec<String>,
 }
@@ -235,8 +297,15 @@ type FieldPostingBuckets = Vec<(CollectionId, Vec<EntityId>)>;
 
 struct PreparedEntity {
     entity_id: u64,
+    source_index: usize,
     keys: EntityKeys,
     doc_len: u32,
+}
+
+enum CollectionConfigAction {
+    None,
+    ResetSeenCount(Option<CollectionId>),
+    PurgeCollection(CollectionId),
 }
 
 pub struct ContextIndex {
@@ -248,10 +317,17 @@ pub struct ContextIndex {
     hydration_lock: Mutex<()>,
     has_enabled: AtomicBool,
     has_indexed: AtomicBool,
+    lazy_field_index: AtomicBool,
 }
 
 impl ContextIndex {
     pub fn new() -> Self {
+        Self::new_with_field_mode(false)
+    }
+    pub fn with_lazy_field_index() -> Self {
+        Self::new_with_field_mode(true)
+    }
+    fn new_with_field_mode(lazy_field_index: bool) -> Self {
         Self {
             tokens: RwLock::new(BTreeMap::new()),
             field_values: RwLock::new(BTreeMap::new()),
@@ -261,30 +337,108 @@ impl ContextIndex {
             hydration_lock: Mutex::new(()),
             has_enabled: AtomicBool::new(false),
             has_indexed: AtomicBool::new(false),
+            lazy_field_index: AtomicBool::new(lazy_field_index),
         }
     }
+    pub fn set_lazy_field_index(&self, lazy: bool) {
+        self.lazy_field_index.store(lazy, Ordering::Release);
+    }
     pub fn set_collection_enabled(&self, collection: &str, enabled: bool) {
-        let reset_id = {
+        self.configure_collection(collection, enabled, &[]);
+    }
+    pub fn configure_collection(&self, collection: &str, enabled: bool, fields: &[String]) {
+        let normalized_fields: Vec<String> = fields
+            .iter()
+            .map(|field| field.trim())
+            .filter(|field| !field.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let new_fields: Option<Arc<[String]>> =
+            (!normalized_fields.is_empty()).then(|| Arc::from(normalized_fields));
+        let action = {
             let mut registry = self.collections.write();
-            let reset_id = if enabled {
-                registry.enabled.insert(collection.to_string());
-                None
+            let action = if enabled {
+                let collection_id = registry.intern(collection);
+                let was_enabled = !registry.enabled.insert(collection.to_string());
+                let prev_fields = registry.fields.get(collection).cloned();
+                let fields_changed = was_enabled && prev_fields.as_deref() != new_fields.as_deref();
+                match new_fields {
+                    Some(selected) => {
+                        registry.fields.insert(collection.to_string(), selected);
+                    }
+                    None => {
+                        registry.fields.remove(collection);
+                    }
+                }
+                if fields_changed {
+                    registry.hydrated.remove(collection);
+                    registry.fields_hydrated.remove(collection);
+                    registry.fields_active.remove(&collection_id);
+                    CollectionConfigAction::PurgeCollection(collection_id)
+                } else {
+                    CollectionConfigAction::None
+                }
             } else {
                 registry.enabled.remove(collection);
                 registry.hydrated.remove(collection);
-                registry.id_of(collection)
+                registry.fields_hydrated.remove(collection);
+                registry.fields.remove(collection);
+                let reset_id = registry.id_of(collection);
+                if let Some(collection_id) = reset_id {
+                    registry.fields_active.remove(&collection_id);
+                }
+                CollectionConfigAction::ResetSeenCount(reset_id)
             };
             self.has_enabled
                 .store(!registry.enabled.is_empty(), Ordering::Release);
-            reset_id
+            action
         };
-        if let Some(collection_id) = reset_id {
-            let _write_guard = self.write_lock.lock();
-            self.reverse
-                .write()
-                .collection_seen_counts
-                .remove(&collection_id);
+        match action {
+            CollectionConfigAction::None => {}
+            CollectionConfigAction::ResetSeenCount(Some(collection_id)) => {
+                let _write_guard = self.write_lock.lock();
+                self.reverse
+                    .write()
+                    .collection_seen_counts
+                    .remove(&collection_id);
+            }
+            CollectionConfigAction::ResetSeenCount(None) => {}
+            CollectionConfigAction::PurgeCollection(collection_id) => {
+                let _write_guard = self.write_lock.lock();
+                self.purge_collection_entries_locked(collection_id);
+            }
         }
+    }
+    fn purge_collection_entries_locked(&self, collection_id: CollectionId) {
+        let mut token_index = self.tokens.write();
+        let mut field_index = self.field_values.write();
+        let mut reverse = self.reverse.write();
+        let entity_ids: Vec<u64> = reverse
+            .entries
+            .iter()
+            .filter_map(|(&entity_id, keys)| {
+                (keys.collection_id == collection_id).then_some(entity_id)
+            })
+            .collect();
+        for entity_id_raw in entity_ids {
+            if let Some(keys) = reverse.remove(entity_id_raw) {
+                let entity_id = EntityId::new(entity_id_raw);
+                for key in &keys.token_keys {
+                    remove_token_posting(&mut token_index, key, collection_id, entity_id);
+                }
+                for key in &keys.field_value_keys {
+                    remove_field_posting(&mut field_index, key, collection_id, entity_id);
+                }
+            }
+        }
+        reverse.collection_seen_counts.remove(&collection_id);
+        reverse.unindexed_field_counts.remove(&collection_id);
+        if reverse.entries.is_empty() {
+            self.has_indexed.store(false, Ordering::Release);
+        }
+    }
+    pub fn collection_fields(&self, collection: &str) -> Option<Arc<[String]>> {
+        self.collections.read().fields.get(collection).cloned()
     }
     #[inline]
     pub fn is_collection_enabled(&self, collection: &str) -> bool {
@@ -304,6 +458,69 @@ impl ContextIndex {
         let mut registry = self.collections.write();
         if registry.enabled.contains(collection) {
             registry.hydrated.insert(collection.to_string());
+        }
+    }
+    #[inline]
+    pub fn is_collection_fields_hydrated(&self, collection: &str) -> bool {
+        if !self.has_enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        let registry = self.collections.read();
+        if !self.lazy_field_index.load(Ordering::Acquire) {
+            return registry.hydrated.contains(collection);
+        }
+        registry.fields_hydrated.contains(collection)
+    }
+    pub fn collections_needing_field_hydration(&self) -> Vec<String> {
+        if !self.has_enabled.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let registry = self.collections.read();
+        let eager = !self.lazy_field_index.load(Ordering::Acquire);
+        registry
+            .enabled
+            .iter()
+            .filter(|collection| {
+                if eager {
+                    !registry.hydrated.contains(*collection)
+                } else {
+                    !registry.fields_hydrated.contains(*collection)
+                }
+            })
+            .cloned()
+            .collect()
+    }
+    pub fn activate_collection_field_index(&self, collection: &str) {
+        let _write_guard = self.write_lock.lock();
+        let mut registry = self.collections.write();
+        if registry.enabled.contains(collection) {
+            let collection_id = registry
+                .id_of(collection)
+                .expect("invariant: enabled collection must be interned");
+            registry.fields_active.insert(collection_id);
+        }
+    }
+    pub fn collection_unindexed_field_count(&self, collection: &str) -> usize {
+        let Some(collection_id) = self.collections.read().id_of(collection) else {
+            return 0;
+        };
+        self.reverse.read().unindexed_field_count(collection_id)
+    }
+    pub fn mark_collection_fields_hydrated(&self, collection: &str) -> bool {
+        let _write_guard = self.write_lock.lock();
+        let Some(collection_id) = self.collections.read().id_of(collection) else {
+            return false;
+        };
+        if self.reverse.read().unindexed_field_count(collection_id) != 0 {
+            return false;
+        }
+        let mut registry = self.collections.write();
+        if registry.enabled.contains(collection) {
+            registry.fields_active.insert(collection_id);
+            registry.fields_hydrated.insert(collection.to_string());
+            true
+        } else {
+            false
         }
     }
     pub fn collection_seen_count(&self, collection: &str) -> usize {
@@ -333,35 +550,97 @@ impl ContextIndex {
         field_values.clear();
         reverse.clear();
         collections.hydrated.clear();
+        collections.fields_hydrated.clear();
+        collections.fields_active.clear();
         self.has_indexed.store(false, Ordering::Release);
     }
-    pub fn index_entity(&self, collection: &str, entity: &UnifiedEntity) {
-        if !self.is_collection_enabled(collection) {
-            return;
+    fn collection_index_params(
+        &self,
+        collection: &str,
+    ) -> Option<(CollectionId, Option<Arc<[String]>>, bool)> {
+        if !self.has_enabled.load(Ordering::Acquire) {
+            return None;
         }
-        self.index_entities(collection, std::iter::once(entity));
+        let registry = self.collections.read();
+        if !registry.enabled.contains(collection) {
+            return None;
+        }
+        let collection_id = registry
+            .id_of(collection)
+            .expect("invariant: enabled collection must be interned");
+        let fields_filter = registry.fields.get(collection).cloned();
+        let include_fields = !self.lazy_field_index.load(Ordering::Acquire)
+            || registry.fields_active.contains(&collection_id);
+        Some((collection_id, fields_filter, include_fields))
+    }
+    #[inline]
+    fn is_field_index_active_id(&self, collection_id: CollectionId) -> bool {
+        !self.lazy_field_index.load(Ordering::Acquire)
+            || self
+                .collections
+                .read()
+                .fields_active
+                .contains(&collection_id)
+    }
+    pub fn index_entity(&self, collection: &str, entity: &UnifiedEntity) {
+        let Some((collection_id, fields_filter, include_fields)) =
+            self.collection_index_params(collection)
+        else {
+            return;
+        };
+        let prepared = vec![prepare_single_entity(
+            collection_id,
+            0,
+            entity,
+            fields_filter.as_deref(),
+            include_fields,
+        )];
+        self.apply_prepared_entities(
+            collection_id,
+            prepared,
+            &[entity],
+            fields_filter.as_deref(),
+            include_fields,
+            false,
+        );
     }
     pub fn index_entities<'a, I>(&self, collection: &str, entities: I)
     where
         I: IntoIterator<Item = &'a UnifiedEntity>,
     {
-        if !self.is_collection_enabled(collection) {
+        let Some((collection_id, fields_filter, include_fields)) =
+            self.collection_index_params(collection)
+        else {
+            return;
+        };
+        let batch: Vec<&'a UnifiedEntity> = entities.into_iter().collect();
+        if batch.is_empty() {
             return;
         }
-        let collection_id = self.collections.write().intern(collection);
-        let prepared = prepare_entities(collection_id, entities);
-        if prepared.is_empty() {
-            return;
-        }
-        self.apply_prepared_entities(collection_id, prepared, false);
+        let prepared = prepare_entities_slice(
+            collection_id,
+            &batch,
+            fields_filter.as_deref(),
+            include_fields,
+        );
+        self.apply_prepared_entities(
+            collection_id,
+            prepared,
+            &batch,
+            fields_filter.as_deref(),
+            include_fields,
+            false,
+        );
     }
     pub fn index_entities_if_absent<'a, I>(&self, collection: &str, entities: I)
     where
         I: IntoIterator<Item = &'a UnifiedEntity>,
     {
-        if !self.is_collection_enabled(collection) {
+        let Some((collection_id, fields_filter, include_fields)) =
+            self.collection_index_params(collection)
+        else {
             return;
-        }
+        };
         let absent: Vec<&'a UnifiedEntity> = {
             let reverse = self.reverse.read();
             entities
@@ -372,22 +651,156 @@ impl ContextIndex {
         if absent.is_empty() {
             return;
         }
-        let collection_id = self.collections.write().intern(collection);
-        let prepared = prepare_entities(collection_id, absent);
-        if prepared.is_empty() {
+        let prepared = prepare_entities_slice(
+            collection_id,
+            &absent,
+            fields_filter.as_deref(),
+            include_fields,
+        );
+        self.apply_prepared_entities(
+            collection_id,
+            prepared,
+            &absent,
+            fields_filter.as_deref(),
+            include_fields,
+            true,
+        );
+    }
+    pub fn hydrate_field_values_for_existing<'a, I>(&self, collection: &str, entities: I)
+    where
+        I: IntoIterator<Item = &'a UnifiedEntity>,
+    {
+        let Some((collection_id, fields_filter, _)) = self.collection_index_params(collection)
+        else {
+            return;
+        };
+        let missing_fields: Vec<&'a UnifiedEntity> = {
+            let reverse = self.reverse.read();
+            entities
+                .into_iter()
+                .filter(|entity| {
+                    reverse.entries.get(&entity.id.raw()).is_some_and(|keys| {
+                        keys.collection_id == collection_id && !keys.fields_indexed
+                    })
+                })
+                .collect()
+        };
+        if missing_fields.is_empty() {
             return;
         }
-        self.apply_prepared_entities(collection_id, prepared, true);
+        let prepared_fields = prepare_field_pairs_slice(&missing_fields, fields_filter.as_deref());
+        self.apply_prepared_field_pairs(collection_id, prepared_fields);
+    }
+    pub fn hydrate_entities_full<'a, I>(&self, collection: &str, entities: I)
+    where
+        I: IntoIterator<Item = &'a UnifiedEntity>,
+    {
+        let Some((collection_id, fields_filter, _)) = self.collection_index_params(collection)
+        else {
+            return;
+        };
+        let mut absent: Vec<&'a UnifiedEntity> = Vec::new();
+        let mut missing_fields: Vec<&'a UnifiedEntity> = Vec::new();
+        {
+            let reverse = self.reverse.read();
+            for entity in entities {
+                match reverse.entries.get(&entity.id.raw()) {
+                    None => absent.push(entity),
+                    Some(keys) if keys.collection_id == collection_id && !keys.fields_indexed => {
+                        missing_fields.push(entity);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if !absent.is_empty() {
+            let prepared =
+                prepare_entities_slice(collection_id, &absent, fields_filter.as_deref(), true);
+            self.apply_prepared_entities(
+                collection_id,
+                prepared,
+                &absent,
+                fields_filter.as_deref(),
+                true,
+                true,
+            );
+        }
+        if !missing_fields.is_empty() {
+            let prepared_fields =
+                prepare_field_pairs_slice(&missing_fields, fields_filter.as_deref());
+            self.apply_prepared_field_pairs(collection_id, prepared_fields);
+        }
+    }
+    fn apply_prepared_field_pairs(
+        &self,
+        collection_id: CollectionId,
+        prepared_fields: Vec<(u64, Vec<(String, String)>)>,
+    ) {
+        if prepared_fields.is_empty() {
+            return;
+        }
+        let _write_guard = self.write_lock.lock();
+        let needs_field_lock = prepared_fields.iter().any(|(_, pairs)| !pairs.is_empty());
+        let mut field_index = needs_field_lock.then(|| self.field_values.write());
+        let mut reverse = self.reverse.write();
+        for (entity_id_raw, pairs) in prepared_fields {
+            let still_pending = reverse
+                .entries
+                .get(&entity_id_raw)
+                .is_some_and(|keys| keys.collection_id == collection_id && !keys.fields_indexed);
+            if !still_pending {
+                continue;
+            }
+            if let Some(field_index) = field_index.as_deref_mut() {
+                let entity_id = EntityId::new(entity_id_raw);
+                for key in &pairs {
+                    insert_field_posting(field_index, key, collection_id, entity_id);
+                }
+            }
+            let attached = reverse.attach_field_values(entity_id_raw, collection_id, pairs);
+            assert!(
+                attached,
+                "invariant: validated pending field hydration entry must attach"
+            );
+        }
     }
     fn apply_prepared_entities(
         &self,
         collection_id: CollectionId,
         mut prepared: Vec<PreparedEntity>,
+        source_entities: &[&UnifiedEntity],
+        fields_filter: Option<&[String]>,
+        prepared_with_fields: bool,
         skip_if_present: bool,
     ) {
         let _write_guard = self.write_lock.lock();
+        if !prepared_with_fields && self.is_field_index_active_id(collection_id) {
+            for item in &mut prepared {
+                let entity = source_entities[item.source_index];
+                assert_eq!(
+                    entity.id.raw(),
+                    item.entity_id,
+                    "invariant: prepared source entity id mismatch"
+                );
+                item.keys.field_value_keys =
+                    extract_field_lookup_pairs_for_fields(entity, fields_filter);
+                item.keys.fields_indexed = true;
+            }
+        }
+        let needs_field_lock = prepared
+            .iter()
+            .any(|item| !item.keys.field_value_keys.is_empty())
+            || (!skip_if_present && {
+                let reverse = self.reverse.read();
+                prepared.iter().any(|item| {
+                    reverse
+                        .entries
+                        .get(&item.entity_id)
+                        .is_some_and(|keys| !keys.field_value_keys.is_empty())
+                })
+            });
         let mut token_index = self.tokens.write();
-        let mut field_index = self.field_values.write();
+        let mut field_index = needs_field_lock.then(|| self.field_values.write());
         let mut reverse = self.reverse.write();
         let previous_keys: Vec<(u64, EntityKeys)> = if skip_if_present {
             prepared.retain(|item| !reverse.entries.contains_key(&item.entity_id));
@@ -416,8 +829,15 @@ impl ContextIndex {
             for key in &keys.token_keys {
                 remove_token_posting(&mut token_index, key, keys.collection_id, entity_id);
             }
-            for key in &keys.field_value_keys {
-                remove_field_posting(&mut field_index, key, keys.collection_id, entity_id);
+            if let Some(field_index) = field_index.as_deref_mut() {
+                for key in &keys.field_value_keys {
+                    remove_field_posting(field_index, key, keys.collection_id, entity_id);
+                }
+            } else {
+                assert!(
+                    keys.field_value_keys.is_empty(),
+                    "invariant: field_values write lock required when removing field postings"
+                );
             }
         }
         for item in prepared {
@@ -430,8 +850,15 @@ impl ContextIndex {
             for token in &item.keys.token_keys {
                 insert_token_posting(&mut token_index, token, collection_id, posting);
             }
-            for key in &item.keys.field_value_keys {
-                insert_field_posting(&mut field_index, key, collection_id, entity_id);
+            if let Some(field_index) = field_index.as_deref_mut() {
+                for key in &item.keys.field_value_keys {
+                    insert_field_posting(field_index, key, collection_id, entity_id);
+                }
+            } else {
+                assert!(
+                    item.keys.field_value_keys.is_empty(),
+                    "invariant: field_values write lock required when inserting field postings"
+                );
             }
             let count_as_new = !replaced_same_collection.contains(&item.entity_id);
             let _ = reverse.insert(item.entity_id, item.keys, count_as_new);
@@ -448,8 +875,14 @@ impl ContextIndex {
             return;
         }
         let _write_guard = self.write_lock.lock();
+        let needs_field_lock = self
+            .reverse
+            .read()
+            .entries
+            .get(&entity_id.raw())
+            .is_some_and(|keys| !keys.field_value_keys.is_empty());
         let mut token_index = self.tokens.write();
-        let mut field_index = self.field_values.write();
+        let mut field_index = needs_field_lock.then(|| self.field_values.write());
         let mut reverse = self.reverse.write();
         let Some(keys) = reverse.remove(entity_id.raw()) else {
             return;
@@ -460,8 +893,15 @@ impl ContextIndex {
         for key in &keys.token_keys {
             remove_token_posting(&mut token_index, key, keys.collection_id, entity_id);
         }
-        for key in &keys.field_value_keys {
-            remove_field_posting(&mut field_index, key, keys.collection_id, entity_id);
+        if let Some(field_index) = field_index.as_deref_mut() {
+            for key in &keys.field_value_keys {
+                remove_field_posting(field_index, key, keys.collection_id, entity_id);
+            }
+        } else {
+            assert!(
+                keys.field_value_keys.is_empty(),
+                "invariant: field_values write lock required when removing entity field postings"
+            );
         }
     }
     pub fn search(
@@ -829,47 +1269,159 @@ fn bm25_single_token_candidates(
     }
 }
 
-fn prepare_entities<'a, I>(collection_id: CollectionId, entities: I) -> Vec<PreparedEntity>
-where
-    I: IntoIterator<Item = &'a UnifiedEntity>,
-{
-    let mut prepared: Vec<PreparedEntity> = entities
-        .into_iter()
-        .map(|entity| {
-            let token_keys = extract_entity_tokens(entity);
-            let field_value_keys = extract_field_lookup_pairs(entity);
-            let keys = EntityKeys {
-                collection_id,
-                token_keys,
-                field_value_keys,
-            };
-            let doc_len = keys.doc_len_u32();
-            PreparedEntity {
-                entity_id: entity.id.raw(),
-                keys,
-                doc_len,
-            }
-        })
-        .collect();
-    if prepared.len() > 1 {
-        let mut last_index_by_id: HashMap<u64, usize> = HashMap::with_capacity(prepared.len());
-        let mut has_duplicates = false;
-        for (idx, item) in prepared.iter().enumerate() {
-            if last_index_by_id.insert(item.entity_id, idx).is_some() {
-                has_duplicates = true;
+// Cold hydration back-of-the-envelope: 20k rows in 1,024-row batches with Rayon parallel
+// extraction + skipped field_values (~1,024 pairs/row) + single-pass scratch normalization
+// reduces hydration work by ~3-5x on CPU and eliminates the unused field_values BTreeMap RAM.
+fn prepare_single_entity(
+    collection_id: CollectionId,
+    source_index: usize,
+    entity: &UnifiedEntity,
+    fields_filter: Option<&[String]>,
+    include_fields: bool,
+) -> PreparedEntity {
+    let token_keys = extract_entity_tokens_for_fields(entity, fields_filter);
+    let field_value_keys = if include_fields {
+        extract_field_lookup_pairs_for_fields(entity, fields_filter)
+    } else {
+        Vec::new()
+    };
+    let keys = EntityKeys {
+        collection_id,
+        token_keys,
+        field_value_keys,
+        fields_indexed: include_fields,
+    };
+    let doc_len = keys.doc_len_u32();
+    PreparedEntity {
+        entity_id: entity.id.raw(),
+        source_index,
+        keys,
+        doc_len,
+    }
+}
+
+fn prepare_entities_slice(
+    collection_id: CollectionId,
+    entities: &[&UnifiedEntity],
+    fields_filter: Option<&[String]>,
+    include_fields: bool,
+) -> Vec<PreparedEntity> {
+    let mut prepared: Vec<PreparedEntity> = {
+        #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+        {
+            if entities.len() >= PARALLEL_PREPARE_THRESHOLD {
+                use rayon::prelude::*;
+                entities
+                    .par_iter()
+                    .enumerate()
+                    .map(|(idx, entity)| {
+                        prepare_single_entity(
+                            collection_id,
+                            idx,
+                            entity,
+                            fields_filter,
+                            include_fields,
+                        )
+                    })
+                    .collect()
+            } else {
+                entities
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, entity)| {
+                        prepare_single_entity(
+                            collection_id,
+                            idx,
+                            entity,
+                            fields_filter,
+                            include_fields,
+                        )
+                    })
+                    .collect()
             }
         }
-        if has_duplicates {
-            let mut deduped = Vec::with_capacity(last_index_by_id.len());
-            for (idx, item) in prepared.into_iter().enumerate() {
-                if last_index_by_id.get(&item.entity_id) == Some(&idx) {
-                    deduped.push(item);
-                }
+        #[cfg(not(all(feature = "full", not(target_arch = "wasm32"))))]
+        {
+            entities
+                .iter()
+                .enumerate()
+                .map(|(idx, entity)| {
+                    prepare_single_entity(collection_id, idx, entity, fields_filter, include_fields)
+                })
+                .collect()
+        }
+    };
+    dedup_by_last_entity_id(&mut prepared, |item| item.entity_id);
+    prepared
+}
+
+fn prepare_field_pairs_slice(
+    entities: &[&UnifiedEntity],
+    fields_filter: Option<&[String]>,
+) -> Vec<(u64, Vec<(String, String)>)> {
+    let mut prepared: Vec<(u64, Vec<(String, String)>)> = {
+        #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+        {
+            if entities.len() >= PARALLEL_PREPARE_THRESHOLD {
+                use rayon::prelude::*;
+                entities
+                    .par_iter()
+                    .map(|entity| {
+                        (
+                            entity.id.raw(),
+                            extract_field_lookup_pairs_for_fields(entity, fields_filter),
+                        )
+                    })
+                    .collect()
+            } else {
+                entities
+                    .iter()
+                    .map(|entity| {
+                        (
+                            entity.id.raw(),
+                            extract_field_lookup_pairs_for_fields(entity, fields_filter),
+                        )
+                    })
+                    .collect()
             }
-            prepared = deduped;
+        }
+        #[cfg(not(all(feature = "full", not(target_arch = "wasm32"))))]
+        {
+            entities
+                .iter()
+                .map(|entity| {
+                    (
+                        entity.id.raw(),
+                        extract_field_lookup_pairs_for_fields(entity, fields_filter),
+                    )
+                })
+                .collect()
+        }
+    };
+    dedup_by_last_entity_id(&mut prepared, |(entity_id, _)| *entity_id);
+    prepared
+}
+
+fn dedup_by_last_entity_id<T>(items: &mut Vec<T>, entity_id_of: impl Fn(&T) -> u64) {
+    if items.len() <= 1 {
+        return;
+    }
+    let mut last_index_by_id: HashMap<u64, usize> = HashMap::with_capacity(items.len());
+    let mut has_duplicates = false;
+    for (idx, item) in items.iter().enumerate() {
+        if last_index_by_id.insert(entity_id_of(item), idx).is_some() {
+            has_duplicates = true;
         }
     }
-    prepared
+    if has_duplicates {
+        let mut deduped = Vec::with_capacity(last_index_by_id.len());
+        for (idx, item) in std::mem::take(items).into_iter().enumerate() {
+            if last_index_by_id.get(&entity_id_of(&item)) == Some(&idx) {
+                deduped.push(item);
+            }
+        }
+        *items = deduped;
+    }
 }
 
 fn remove_token_posting(
@@ -977,50 +1529,143 @@ pub fn entity_tokens_for_search(entity: &UnifiedEntity) -> Vec<String> {
     tokens
 }
 
-fn flush_entity_tokens(
-    scratch: &mut BTreeSet<String>,
-    seen: &mut HashSet<String>,
-    ordered: &mut Vec<String>,
-) {
-    for token in std::mem::take(scratch) {
-        if ordered.len() >= MAX_INDEX_TOKENS {
+struct EntityTokenCollector {
+    seen: HashSet<String>,
+    scratch: Vec<String>,
+    buf: String,
+}
+
+impl EntityTokenCollector {
+    fn new() -> Self {
+        Self {
+            seen: HashSet::with_capacity(32),
+            scratch: Vec::with_capacity(16),
+            buf: String::with_capacity(64),
+        }
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.seen.len() >= MAX_INDEX_TOKENS
+    }
+
+    fn flush(&mut self) {
+        if self.scratch.is_empty() {
             return;
         }
-        if seen.insert(token.clone()) {
-            ordered.push(token);
+        if self.seen.len().saturating_add(self.scratch.len()) <= MAX_INDEX_TOKENS {
+            for token in self.scratch.drain(..) {
+                self.seen.insert(token);
+            }
+            return;
         }
+        self.scratch.sort_unstable();
+        self.scratch.dedup();
+        for token in self.scratch.drain(..) {
+            if self.seen.len() >= MAX_INDEX_TOKENS {
+                break;
+            }
+            self.seen.insert(token);
+        }
+    }
+
+    fn finish(self) -> Vec<String> {
+        self.seen.into_iter().collect()
     }
 }
 
+impl TokenSink for EntityTokenCollector {
+    #[inline]
+    fn scratch_buf(&mut self) -> &mut String {
+        &mut self.buf
+    }
+
+    #[inline]
+    fn commit_scratch(&mut self) {
+        if !self.buf.is_empty() && !self.seen.contains(self.buf.as_str()) {
+            self.scratch.push(self.buf.as_str().to_owned());
+        }
+    }
+
+    #[inline]
+    fn is_at_limit(&mut self) -> bool {
+        if self.seen.len() >= MAX_INDEX_TOKENS {
+            return true;
+        }
+        if self.scratch.len() < MAX_INDEX_TOKENS {
+            return false;
+        }
+        self.scratch.sort_unstable();
+        self.scratch.dedup();
+        self.scratch.len() >= MAX_INDEX_TOKENS
+    }
+}
+
+fn lookup_named_field_entry<'a>(
+    map: &'a HashMap<String, Value>,
+    field: &str,
+) -> Option<(&'a str, &'a Value)> {
+    if let Some((key, value)) = map.get_key_value(field) {
+        return Some((key.as_str(), value));
+    }
+    map.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(field))
+        .map(|(key, value)| (key.as_str(), value))
+}
+
+fn lookup_schema_field_entry<'a>(
+    schema: &'a [String],
+    columns: &'a [Value],
+    field: &str,
+) -> Option<(&'a str, &'a Value)> {
+    let idx = schema
+        .iter()
+        .position(|column| column == field)
+        .or_else(|| {
+            schema
+                .iter()
+                .position(|column| column.eq_ignore_ascii_case(field))
+        })?;
+    let value = columns.get(idx)?;
+    Some((schema[idx].as_str(), value))
+}
+
 fn extract_entity_tokens(entity: &UnifiedEntity) -> Vec<String> {
-    let mut ordered: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut scratch: BTreeSet<String> = BTreeSet::new();
-    push_text_tokens(&mut scratch, &entity.id.raw().to_string(), false);
-    push_text_tokens(&mut scratch, &entity.id.to_string(), false);
-    push_text_tokens(&mut scratch, entity.kind.collection(), false);
-    push_text_tokens(&mut scratch, entity.kind.storage_type(), false);
-    flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
+    extract_entity_tokens_for_fields(entity, None)
+}
+
+fn extract_entity_tokens_for_fields(
+    entity: &UnifiedEntity,
+    fields_filter: Option<&[String]>,
+) -> Vec<String> {
+    let mut collector = EntityTokenCollector::new();
+    if let Some(selected_fields) = fields_filter {
+        extract_selected_field_tokens(&mut collector, entity, selected_fields);
+        return collector.finish();
+    }
+    push_u64_id_tokens_into(&mut collector, entity.id.raw());
+    push_text_tokens_into(&mut collector, entity.kind.collection(), false);
+    push_text_tokens_into(&mut collector, entity.kind.storage_type(), false);
+    collector.flush();
     match &entity.kind {
         EntityKind::TableRow { row_id, .. } => {
-            push_text_tokens(&mut scratch, &row_id.to_string(), false);
-            push_text_tokens(&mut scratch, &format!("e{row_id}"), false);
-            flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
+            push_u64_id_tokens_into(&mut collector, *row_id);
+            collector.flush();
         }
         EntityKind::GraphNode(ref node) => {
-            push_text_tokens(&mut scratch, &node.label, false);
-            push_text_tokens(&mut scratch, &node.node_type, false);
-            flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
+            push_text_tokens_into(&mut collector, &node.label, false);
+            push_text_tokens_into(&mut collector, &node.node_type, false);
+            collector.flush();
         }
         EntityKind::GraphEdge(ref edge) => {
-            push_text_tokens(&mut scratch, &edge.label, false);
-            push_text_tokens(&mut scratch, &edge.from_node, false);
-            push_text_tokens(&mut scratch, &edge.to_node, false);
-            flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
+            push_text_tokens_into(&mut collector, &edge.label, false);
+            push_text_tokens_into(&mut collector, &edge.from_node, false);
+            push_text_tokens_into(&mut collector, &edge.to_node, false);
+            collector.flush();
         }
         EntityKind::Vector { collection } => {
-            push_text_tokens(&mut scratch, collection, false);
-            flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
+            push_text_tokens_into(&mut collector, collection, false);
+            collector.flush();
         }
         EntityKind::TimeSeriesPoint(_) | EntityKind::QueueMessage { .. } => {}
     }
@@ -1028,123 +1673,225 @@ fn extract_entity_tokens(entity: &UnifiedEntity) -> Vec<String> {
         EntityData::Row(row) => {
             if let Some(named) = row.named.as_ref() {
                 for (key, value) in named.iter() {
-                    if ordered.len() >= MAX_INDEX_TOKENS {
+                    if collector.is_full() {
                         break;
                     }
-                    push_text_tokens(&mut scratch, key, false);
-                    push_value_tokens(&mut scratch, value);
-                    flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
+                    push_text_tokens_into(&mut collector, key, false);
+                    push_value_tokens_into(&mut collector, value);
+                    collector.flush();
                 }
             } else {
                 for value in &row.columns {
-                    if ordered.len() >= MAX_INDEX_TOKENS {
+                    if collector.is_full() {
                         break;
                     }
-                    push_value_tokens(&mut scratch, value);
-                    flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
+                    push_value_tokens_into(&mut collector, value);
+                    collector.flush();
                 }
             }
         }
         EntityData::Node(node) => {
             for (key, value) in &node.properties {
-                if ordered.len() >= MAX_INDEX_TOKENS {
+                if collector.is_full() {
                     break;
                 }
-                push_text_tokens(&mut scratch, key, false);
-                push_value_tokens(&mut scratch, value);
-                flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
+                push_text_tokens_into(&mut collector, key, false);
+                push_value_tokens_into(&mut collector, value);
+                collector.flush();
             }
         }
         EntityData::Edge(edge) => {
-            push_text_tokens(&mut scratch, &edge.weight.to_string(), false);
-            flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
+            push_text_tokens_into(&mut collector, &edge.weight.to_string(), false);
+            collector.flush();
             for (key, value) in &edge.properties {
-                if ordered.len() >= MAX_INDEX_TOKENS {
+                if collector.is_full() {
                     break;
                 }
-                push_text_tokens(&mut scratch, key, false);
-                push_value_tokens(&mut scratch, value);
-                flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
+                push_text_tokens_into(&mut collector, key, false);
+                push_value_tokens_into(&mut collector, value);
+                collector.flush();
             }
         }
         EntityData::Vector(vector) => {
             if let Some(content) = vector.content.as_ref() {
-                push_text_tokens(&mut scratch, content, true);
-                flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
+                push_text_tokens_into(&mut collector, content, true);
+                collector.flush();
             }
         }
         EntityData::TimeSeries(_) | EntityData::QueueMessage(_) => {}
     }
     for xref in entity.cross_refs() {
-        if ordered.len() >= MAX_INDEX_TOKENS {
+        if collector.is_full() {
             break;
         }
-        push_text_tokens(&mut scratch, &xref.target.raw().to_string(), false);
-        push_text_tokens(&mut scratch, &xref.target.to_string(), false);
-        push_text_tokens(&mut scratch, &xref.target_collection, false);
-        push_text_tokens(&mut scratch, &format!("{:?}", xref.ref_type), false);
-        flush_entity_tokens(&mut scratch, &mut seen, &mut ordered);
+        push_u64_id_tokens_into(&mut collector, xref.target.raw());
+        push_text_tokens_into(&mut collector, &xref.target_collection, false);
+        push_text_tokens_into(&mut collector, &format!("{:?}", xref.ref_type), false);
+        collector.flush();
     }
-    ordered
+    collector.finish()
 }
 
-fn extract_field_lookup_pairs(entity: &UnifiedEntity) -> Vec<(String, String)> {
-    let mut pairs = BTreeSet::new();
-    fn push_field_value_pairs(pairs: &mut BTreeSet<(String, String)>, field: &str, value: &Value) {
-        if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
-            return;
-        }
-        let mut field_tokens = BTreeSet::new();
-        push_text_tokens(&mut field_tokens, field, false);
-        let mut value_tokens = BTreeSet::new();
-        push_value_tokens(&mut value_tokens, value);
-        for field_token in &field_tokens {
-            for value_token in &value_tokens {
-                if field_token.is_empty() || value_token.is_empty() {
-                    continue;
-                }
-                pairs.insert((field_token.clone(), value_token.clone()));
-                if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
-                    return;
-                }
-            }
-        }
-    }
+fn extract_selected_field_tokens(
+    collector: &mut EntityTokenCollector,
+    entity: &UnifiedEntity,
+    selected_fields: &[String],
+) {
     match &entity.data {
         EntityData::Row(row) => {
             if let Some(named) = row.named.as_ref() {
-                for (field, value) in named.iter() {
-                    push_field_value_pairs(&mut pairs, field, value);
-                    if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
+                for field in selected_fields {
+                    if collector.is_full() {
                         break;
+                    }
+                    if let Some((_, value)) = lookup_named_field_entry(named, field) {
+                        push_value_tokens_into(collector, value);
+                        collector.flush();
+                    }
+                }
+            } else if let Some(schema) = row.schema.as_ref() {
+                for field in selected_fields {
+                    if collector.is_full() {
+                        break;
+                    }
+                    if let Some((_, value)) = lookup_schema_field_entry(schema, &row.columns, field)
+                    {
+                        push_value_tokens_into(collector, value);
+                        collector.flush();
                     }
                 }
             }
         }
         EntityData::Node(node) => {
-            for (field, value) in &node.properties {
-                push_field_value_pairs(&mut pairs, field, value);
-                if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
+            for field in selected_fields {
+                if collector.is_full() {
                     break;
+                }
+                if let Some((_, value)) = lookup_named_field_entry(&node.properties, field) {
+                    push_value_tokens_into(collector, value);
+                    collector.flush();
                 }
             }
         }
         EntityData::Edge(edge) => {
-            for (field, value) in &edge.properties {
-                push_field_value_pairs(&mut pairs, field, value);
+            for field in selected_fields {
+                if collector.is_full() {
+                    break;
+                }
+                if let Some((_, value)) = lookup_named_field_entry(&edge.properties, field) {
+                    push_value_tokens_into(collector, value);
+                    collector.flush();
+                }
+            }
+        }
+        EntityData::Vector(vector) => {
+            if selected_fields
+                .iter()
+                .any(|field| field.eq_ignore_ascii_case("content"))
+            {
+                if let Some(content) = vector.content.as_ref() {
+                    push_text_tokens_into(collector, content, true);
+                    collector.flush();
+                }
+            }
+        }
+        EntityData::TimeSeries(_) | EntityData::QueueMessage(_) => {}
+    }
+}
+
+fn push_field_value_pairs(pairs: &mut BTreeSet<(String, String)>, field: &str, value: &Value) {
+    if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
+        return;
+    }
+    let mut field_tokens = BTreeSet::new();
+    push_text_tokens(&mut field_tokens, field, false);
+    let mut value_tokens = BTreeSet::new();
+    push_value_tokens(&mut value_tokens, value);
+    for field_token in &field_tokens {
+        for value_token in &value_tokens {
+            if field_token.is_empty() || value_token.is_empty() {
+                continue;
+            }
+            pairs.insert((field_token.clone(), value_token.clone()));
+            if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
+                return;
+            }
+        }
+    }
+}
+
+fn push_map_field_pairs(
+    pairs: &mut BTreeSet<(String, String)>,
+    map: &HashMap<String, Value>,
+    fields_filter: Option<&[String]>,
+) {
+    if let Some(selected_fields) = fields_filter {
+        for field in selected_fields {
+            if let Some((actual_key, value)) = lookup_named_field_entry(map, field) {
+                push_field_value_pairs(pairs, actual_key, value);
                 if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
                     break;
                 }
             }
         }
+    } else {
+        for (field, value) in map {
+            push_field_value_pairs(pairs, field, value);
+            if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
+                break;
+            }
+        }
+    }
+}
+
+fn extract_field_lookup_pairs_for_fields(
+    entity: &UnifiedEntity,
+    fields_filter: Option<&[String]>,
+) -> Vec<(String, String)> {
+    let mut pairs = BTreeSet::new();
+    match &entity.data {
+        EntityData::Row(row) => {
+            if let Some(named) = row.named.as_ref() {
+                push_map_field_pairs(&mut pairs, named, fields_filter);
+            } else if let Some(schema) = row.schema.as_ref() {
+                if let Some(selected_fields) = fields_filter {
+                    for field in selected_fields {
+                        if let Some((actual_key, value)) =
+                            lookup_schema_field_entry(schema, &row.columns, field)
+                        {
+                            push_field_value_pairs(&mut pairs, actual_key, value);
+                            if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (field, value) in schema.iter().zip(&row.columns) {
+                        push_field_value_pairs(&mut pairs, field, value);
+                        if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        EntityData::Node(node) => push_map_field_pairs(&mut pairs, &node.properties, fields_filter),
+        EntityData::Edge(edge) => push_map_field_pairs(&mut pairs, &edge.properties, fields_filter),
         EntityData::Vector(vector) => {
-            if let Some(content) = vector.content.as_ref() {
-                let mut value_tokens = BTreeSet::new();
-                push_text_tokens(&mut value_tokens, content, true);
-                for token in value_tokens {
-                    pairs.insert(("content".to_string(), token));
-                    if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
-                        break;
+            let content_selected = fields_filter.is_none_or(|selected_fields| {
+                selected_fields
+                    .iter()
+                    .any(|field| field.eq_ignore_ascii_case("content"))
+            });
+            if content_selected {
+                if let Some(content) = vector.content.as_ref() {
+                    let mut value_tokens = BTreeSet::new();
+                    push_text_tokens(&mut value_tokens, content, true);
+                    for token in value_tokens {
+                        pairs.insert(("content".to_string(), token));
+                        if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
+                            break;
+                        }
                     }
                 }
             }
@@ -1368,5 +2115,259 @@ mod tests {
         assert_eq!(index.search_bm25("fresh", 10, None).len(), 1);
         assert_eq!(index.search_bm25("hydrated", 10, None).len(), 1);
         assert_eq!(index.stats().indexed_entities, 2);
+    }
+    fn make_columnar_row_entity(
+        id: u64,
+        table: &str,
+        schema: &Arc<Vec<String>>,
+        columns: Vec<Value>,
+    ) -> UnifiedEntity {
+        UnifiedEntity::new(
+            EntityId::new(id),
+            EntityKind::TableRow {
+                table: Arc::from(table),
+                row_id: id,
+            },
+            EntityData::Row(RowData {
+                columns,
+                named: None,
+                schema: Some(Arc::clone(schema)),
+            }),
+        )
+    }
+    #[test]
+    fn test_configured_fields_only_indexes_selected_fields() {
+        let index = ContextIndex::new();
+        index.configure_collection("restricted_named", true, &["col1".to_string()]);
+        index.configure_collection("restricted_col", true, &["col1".to_string()]);
+        index.configure_collection("all_fields", true, &[]);
+
+        let named_entity = make_row_entity(
+            1,
+            "restricted_named",
+            vec![
+                ("col1", Value::text("alpha_selected")),
+                ("col2", Value::text("beta_hidden")),
+            ],
+        );
+        let schema = Arc::new(vec![
+            "id".to_string(),
+            "col1".to_string(),
+            "col2".to_string(),
+        ]);
+        let columnar_entity = make_columnar_row_entity(
+            2,
+            "restricted_col",
+            &schema,
+            vec![
+                Value::Integer(2),
+                Value::text("gamma_selected"),
+                Value::text("delta_hidden"),
+            ],
+        );
+        let all_entity = make_columnar_row_entity(
+            3,
+            "all_fields",
+            &schema,
+            vec![
+                Value::Integer(3),
+                Value::text("epsilon_col1"),
+                Value::text("zeta_col2"),
+            ],
+        );
+
+        index.index_entity("restricted_named", &named_entity);
+        index.index_entity("restricted_col", &columnar_entity);
+        index.index_entity("all_fields", &all_entity);
+
+        assert_eq!(index.search_bm25("alpha_selected", 10, None).len(), 1);
+        assert!(index.search_bm25("beta_hidden", 10, None).is_empty());
+        assert!(index.search("restricted_named", 10, None).is_empty());
+        assert_eq!(
+            index
+                .search_field("col1", "alpha_selected", true, 10, None)
+                .len(),
+            1
+        );
+        assert!(index
+            .search_field("col2", "beta_hidden", true, 10, None)
+            .is_empty());
+
+        assert_eq!(index.search_bm25("gamma_selected", 10, None).len(), 1);
+        assert!(index.search_bm25("delta_hidden", 10, None).is_empty());
+        assert_eq!(
+            index
+                .search_field("col1", "gamma_selected", true, 10, None)
+                .len(),
+            1
+        );
+        assert!(index
+            .search_field("col2", "delta_hidden", true, 10, None)
+            .is_empty());
+
+        assert_eq!(index.search_bm25("epsilon_col1", 10, None).len(), 1);
+        assert_eq!(index.search_bm25("zeta_col2", 10, None).len(), 1);
+        assert_eq!(
+            index
+                .search_field("col2", "zeta_col2", true, 10, None)
+                .len(),
+            1
+        );
+    }
+    #[test]
+    fn test_lazy_field_index_skips_fields_and_hydrates_on_demand() {
+        let index = ContextIndex::with_lazy_field_index();
+        index.set_collection_enabled("customers", true);
+        let schema = Arc::new(vec!["name".to_string(), "cpf".to_string()]);
+        let e1 = make_columnar_row_entity(
+            1,
+            "customers",
+            &schema,
+            vec![Value::text("Alice"), Value::text("000.000.000-01")],
+        );
+        let e2 = make_columnar_row_entity(
+            2,
+            "customers",
+            &schema,
+            vec![Value::text("Bob"), Value::text("000.000.000-02")],
+        );
+        index.index_entities("customers", [&e1, &e2]);
+        index.mark_collection_hydrated("customers");
+
+        assert_eq!(index.stats().indexed_entities, 2);
+        assert_eq!(index.stats().field_value_count, 0);
+        assert!(!index.is_collection_fields_hydrated("customers"));
+        assert_eq!(index.collection_unindexed_field_count("customers"), 2);
+        assert_eq!(index.search_bm25("alice", 10, None).len(), 1);
+        assert!(index
+            .search_field("cpf", "000.000.000-01", true, 10, None)
+            .is_empty());
+
+        index.activate_collection_field_index("customers");
+        index.hydrate_field_values_for_existing("customers", [&e1, &e2]);
+        assert!(index.mark_collection_fields_hydrated("customers"));
+        assert!(index.is_collection_fields_hydrated("customers"));
+        assert_eq!(index.collection_unindexed_field_count("customers"), 0);
+        assert!(index.stats().field_value_count > 0);
+        assert_eq!(
+            index.search_field("cpf", "000.000.000-01", true, 10, None)[0].entity_id,
+            EntityId::new(1)
+        );
+        assert_eq!(
+            index.search_field("cpf", "000.000.000-02", true, 10, None)[0].entity_id,
+            EntityId::new(2)
+        );
+
+        let e1_updated = make_columnar_row_entity(
+            1,
+            "customers",
+            &schema,
+            vec![Value::text("Alice"), Value::text("999.999.999-99")],
+        );
+        index.index_entity("customers", &e1_updated);
+        assert!(index
+            .search_field("cpf", "000.000.000-01", true, 10, None)
+            .is_empty());
+        assert_eq!(
+            index.search_field("cpf", "999.999.999-99", true, 10, None)[0].entity_id,
+            EntityId::new(1)
+        );
+
+        index.remove_entity(EntityId::new(2));
+        assert!(index
+            .search_field("cpf", "000.000.000-02", true, 10, None)
+            .is_empty());
+
+        index.clear();
+        assert_eq!(index.stats().field_value_count, 0);
+        assert!(!index.is_collection_fields_hydrated("customers"));
+        assert_eq!(index.collection_unindexed_field_count("customers"), 0);
+    }
+    #[test]
+    fn test_parallel_prepare_matches_single_entity_indexing() {
+        let sequential = ContextIndex::new();
+        let parallel = ContextIndex::new();
+        sequential.set_collection_enabled("docs", true);
+        parallel.set_collection_enabled("docs", true);
+
+        let mut entities: Vec<UnifiedEntity> = (1..=320u64)
+            .map(|id| {
+                let extra = " token".repeat(usize::try_from(id % 7).expect("invariant: mod 7"));
+                make_row_entity(
+                    id,
+                    "docs",
+                    vec![
+                        ("title", Value::text(format!("Item-{id}: RedDB Engine"))),
+                        (
+                            "body",
+                            Value::text(format!("rust search query{extra} id-{id}")),
+                        ),
+                        (
+                            "score",
+                            Value::Integer(-i64::try_from(id).expect("invariant: small id")),
+                        ),
+                    ],
+                )
+            })
+            .collect();
+        // Include duplicate entity ID to verify last-wins deduplication parity in parallel path.
+        entities.push(make_row_entity(
+            42,
+            "docs",
+            vec![
+                ("title", Value::text("Replacement-42: RedDB Engine")),
+                ("body", Value::text("replacement payload unique_marker_42")),
+            ],
+        ));
+
+        for entity in &entities {
+            sequential.index_entity("docs", entity);
+        }
+        parallel.index_entities("docs", entities.iter());
+
+        let seq_stats = sequential.stats();
+        let par_stats = parallel.stats();
+        assert_eq!(par_stats.indexed_entities, seq_stats.indexed_entities);
+        assert_eq!(par_stats.token_count, seq_stats.token_count);
+        assert_eq!(par_stats.field_value_count, seq_stats.field_value_count);
+        assert_eq!(par_stats.total_postings, seq_stats.total_postings);
+        assert_eq!(parallel.total_doc_tokens(), sequential.total_doc_tokens());
+
+        for query in ["reddb", "rust search", "unique_marker_42", "item-42"] {
+            let seq_hits = sequential.search_bm25(query, 50, None);
+            let par_hits = parallel.search_bm25(query, 50, None);
+            assert_eq!(par_hits.len(), seq_hits.len(), "query={query}");
+            for (got, expected) in par_hits.iter().zip(seq_hits.iter()) {
+                assert_eq!(got.entity_id, expected.entity_id, "query={query}");
+                assert!((got.score - expected.score).abs() < 1e-6, "query={query}");
+            }
+        }
+        let seq_field =
+            sequential.search_field("title", "Replacement-42: RedDB Engine", true, 10, None);
+        let par_field =
+            parallel.search_field("title", "Replacement-42: RedDB Engine", true, 10, None);
+        assert_eq!(par_field.len(), seq_field.len());
+        assert_eq!(par_field[0].entity_id, EntityId::new(42));
+    }
+    #[test]
+    fn test_tokenization_truncation_and_special_variants() {
+        let many: Vec<Value> = (0..400)
+            .map(|i| Value::text(format!("word-{i:04}")))
+            .collect();
+        let entity = make_row_entity(
+            7,
+            "docs",
+            vec![
+                ("neg", Value::Integer(-99)),
+                ("colon", Value::text("prefix:val-1")),
+                ("list", Value::Array(many)),
+            ],
+        );
+        let tokens = entity_tokens_for_search(&entity);
+        assert_eq!(tokens.len(), MAX_INDEX_TOKENS);
+        assert!(tokens.binary_search(&"_99".to_string()).is_ok());
+        assert!(tokens.binary_search(&"99".to_string()).is_ok());
+        assert!(tokens.binary_search(&"val_1".to_string()).is_ok());
+        assert!(tokens.binary_search(&"val1".to_string()).is_ok());
     }
 }

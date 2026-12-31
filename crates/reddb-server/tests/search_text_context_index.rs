@@ -532,3 +532,213 @@ fn search_text_non_context_index_fuzzy_and_punctuation_fallback() {
         .expect("");
     assert_eq!(entity_ids_from_result(&punct).len(), 1);
 }
+
+#[test]
+fn context_index_fields_only_indexes_declared_columns_before_and_after_reopen() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db_path = directory.path().join("context_index_fields.rdb");
+    {
+        let runtime = open_paged(&db_path);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        run(
+            &runtime,
+            "CREATE TABLE restricted (id INT PRIMARY KEY, col1 TEXT, col2 TEXT) \
+             WITH CONTEXT INDEX ON (col1)",
+        );
+        run(
+            &runtime,
+            "CREATE TABLE all_fields (id INT PRIMARY KEY, col1 TEXT, col2 TEXT) \
+             WITH (context_index = true)",
+        );
+        run(
+            &runtime,
+            "INSERT INTO restricted (id, col1, col2) VALUES \
+             (1, 'alpha_indexed', 'omega_unindexed'), \
+             (2, 'gamma_indexed', 'delta_unindexed')",
+        );
+        run(
+            &runtime,
+            "INSERT INTO all_fields (id, col1, col2) VALUES \
+             (1, 'alpha_indexed', 'omega_indexed')",
+        );
+
+        let restricted_hit = runtime
+            .execute_query("SEARCH TEXT 'alpha_indexed' COLLECTION restricted LIMIT 10")
+            .expect("restricted col1 hit");
+        assert_eq!(entity_ids_from_result(&restricted_hit).len(), 1);
+        let restricted_miss = runtime
+            .execute_query("SEARCH TEXT 'omega_unindexed' COLLECTION restricted LIMIT 10")
+            .expect("restricted col2 miss");
+        assert!(restricted_miss.result.records.is_empty());
+
+        let all_col1 = runtime
+            .execute_query("SEARCH TEXT 'alpha_indexed' COLLECTION all_fields LIMIT 10")
+            .expect("all_fields col1 hit");
+        let all_col2 = runtime
+            .execute_query("SEARCH TEXT 'omega_indexed' COLLECTION all_fields LIMIT 10")
+            .expect("all_fields col2 hit");
+        assert_eq!(entity_ids_from_result(&all_col1).len(), 1);
+        assert_eq!(entity_ids_from_result(&all_col2).len(), 1);
+        runtime.checkpoint().expect("checkpoint");
+    }
+
+    let reopened = open_paged(&db_path);
+    run(&reopened, "SET CONFIG runtime.result_cache.enabled = false");
+    let ctx = reopened.db().store();
+    assert_eq!(
+        ctx.context_index()
+            .collection_fields("restricted")
+            .as_deref(),
+        Some(&["col1".to_string()][..])
+    );
+    assert!(ctx
+        .context_index()
+        .collection_fields("all_fields")
+        .is_none());
+
+    let restricted_hit = reopened
+        .execute_query("SEARCH TEXT 'alpha_indexed' COLLECTION restricted LIMIT 10")
+        .expect("reopened restricted col1 hit");
+    assert_eq!(entity_ids_from_result(&restricted_hit).len(), 1);
+    let restricted_miss = reopened
+        .execute_query("SEARCH TEXT 'omega_unindexed' COLLECTION restricted LIMIT 10")
+        .expect("reopened restricted col2 miss");
+    assert!(restricted_miss.result.records.is_empty());
+
+    let all_col2 = reopened
+        .execute_query("SEARCH TEXT 'omega_indexed' COLLECTION all_fields LIMIT 10")
+        .expect("reopened all_fields col2 hit");
+    assert_eq!(entity_ids_from_result(&all_col2).len(), 1);
+}
+
+#[test]
+fn search_text_skips_field_values_and_search_field_lazily_hydrates_with_dml_parity() {
+    use reddb_server::application::SearchContextInput;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db_path = directory.path().join("lazy_field_hydration.rdb");
+    {
+        let runtime = open_paged(&db_path);
+        run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        run(
+            &runtime,
+            "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT, cpf TEXT) \
+             WITH (context_index = true)",
+        );
+        run(
+            &runtime,
+            "INSERT INTO customers (id, name, cpf) VALUES \
+             (1, 'Alice Smith', '111.222.333-44'), \
+             (2, 'Bob Jones', '555.666.777-88'), \
+             (3, 'Carol White', '999.000.111-22')",
+        );
+        runtime.checkpoint().expect("checkpoint");
+    }
+
+    let reopened = open_paged(&db_path);
+    run(&reopened, "SET CONFIG runtime.result_cache.enabled = false");
+
+    // 1. SEARCH TEXT cold hydration builds tokens only and skips field_values.
+    let text_res = reopened
+        .execute_query("SEARCH TEXT 'Alice' COLLECTION customers LIMIT 10")
+        .expect("cold search text");
+    assert_eq!(entity_ids_from_result(&text_res).len(), 1);
+    let store = reopened.db().store();
+    let index = store.context_index();
+    assert!(index.is_collection_hydrated("customers"));
+    assert!(!index.is_collection_fields_hydrated("customers"));
+    assert_eq!(index.stats().field_value_count, 0);
+
+    // 2. First search_context with field lazily hydrates field_values and returns exact match.
+    let field_ctx = reopened
+        .search_context(SearchContextInput {
+            query: "111.222.333-44".to_string(),
+            field: Some("cpf".to_string()),
+            collections: Some(vec!["customers".to_string()]),
+            global_scan: Some(false),
+            follow_cross_refs: Some(false),
+            expand_graph: Some(false),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .expect("lazy search_context field");
+    assert_eq!(field_ctx.tables.len(), 1);
+    assert!(index.is_collection_fields_hydrated("customers"));
+    assert!(index.stats().field_value_count > 0);
+
+    // 3. Subsequent search_index also hits hydrated field_values directly.
+    let idx_res = reopened
+        .search_index(
+            "cpf".to_string(),
+            "555.666.777-88".to_string(),
+            true,
+            Some(vec!["customers".to_string()]),
+            None,
+            None,
+            Some(10),
+        )
+        .expect("search_index");
+    assert_eq!(idx_res.matches.len(), 1);
+
+    // 4. Live UPDATE and DELETE keep field_values in exact parity.
+    run(
+        &reopened,
+        "UPDATE customers SET cpf = '777.888.999-00' WHERE id = 1",
+    );
+    run(&reopened, "DELETE FROM customers WHERE id = 2");
+
+    let old_cpf = reopened
+        .search_context(SearchContextInput {
+            query: "111.222.333-44".to_string(),
+            field: Some("cpf".to_string()),
+            collections: Some(vec!["customers".to_string()]),
+            global_scan: Some(false),
+            follow_cross_refs: Some(false),
+            expand_graph: Some(false),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .expect("old cpf after update");
+    assert!(old_cpf.tables.is_empty());
+
+    let new_cpf = reopened
+        .search_context(SearchContextInput {
+            query: "777.888.999-00".to_string(),
+            field: Some("cpf".to_string()),
+            collections: Some(vec!["customers".to_string()]),
+            global_scan: Some(false),
+            follow_cross_refs: Some(false),
+            expand_graph: Some(false),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .expect("new cpf after update");
+    assert_eq!(new_cpf.tables.len(), 1);
+
+    let deleted_cpf = reopened
+        .search_context(SearchContextInput {
+            query: "555.666.777-88".to_string(),
+            field: Some("cpf".to_string()),
+            collections: Some(vec!["customers".to_string()]),
+            global_scan: Some(false),
+            follow_cross_refs: Some(false),
+            expand_graph: Some(false),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .expect("deleted cpf");
+    assert!(deleted_cpf.tables.is_empty());
+
+    let surviving_cpf = reopened
+        .search_context(SearchContextInput {
+            query: "999.000.111-22".to_string(),
+            field: Some("cpf".to_string()),
+            collections: Some(vec!["customers".to_string()]),
+            global_scan: Some(false),
+            follow_cross_refs: Some(false),
+            expand_graph: Some(false),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .expect("surviving cpf");
+    assert_eq!(surviving_cpf.tables.len(), 1);
+}
