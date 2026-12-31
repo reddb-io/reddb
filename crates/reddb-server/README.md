@@ -46,7 +46,6 @@ Top-level modules (full list in `src/lib.rs`):
 - [Connection strings][conn-strings]
 - [RedWire protocol][redwire]
 - [Disk format](../../docs/legacy/engine/file-format.md)
-- [Workspace migration guide](../../docs/migration/workspace-split.md)
 
 [redwire]: ../../docs/legacy/clients/sdk-compatibility.md#native-binary-wire-redwire
 [conn-strings]: ../../docs/legacy/clients/connection-strings.md

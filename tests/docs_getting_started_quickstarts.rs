@@ -111,13 +111,31 @@ fn every_model_has_a_runnable_quickstart() {
 }
 
 #[test]
-fn every_quickstart_is_reachable_from_the_sidebar() {
-    let sidebar = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("docs/legacy")
-        .join("_sidebar.md");
-    let contents = fs::read_to_string(&sidebar).expect("");
+fn every_quickstart_is_linked_from_the_index() {
+    let index = fs::read_to_string(getting_started_dir().join("quickstarts.md")).unwrap();
     for file in QUICKSTARTS {
-        let link = format!("/getting-started/{file}");
-        assert!(contents.contains(&link));
+        assert!(index.contains(&format!("]({file})")), "{file}");
     }
+}
+
+#[test]
+fn partial_index_guide_returns_only_the_active_member() {
+    let guide = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/pages/collections/tables.html"),
+    )
+    .unwrap();
+    let (_, section) = guide.split_once(r#"id="partial-index""#).unwrap();
+    let (_, block) = section
+        .split_once(r#"<code class="language-sql">"#)
+        .unwrap();
+    let (sql, _) = block.split_once("</code>").unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
+    let queries = statements(sql);
+    let (select, setup) = queries.split_last().unwrap();
+    for stmt in setup {
+        rt.execute_query(stmt).unwrap();
+    }
+    let rows = rt.execute_query(select).unwrap().result.records;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("id"), Some(&reddb_types::Value::Integer(2)));
 }

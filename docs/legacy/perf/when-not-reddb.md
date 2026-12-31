@@ -36,7 +36,7 @@ not single-thread CPU.
 **Closure issue.** [#157 — WAL lock-free append coordinator](https://github.com/reddb-io/reddb/issues/157)
 (now shipped on `main`; re-bench expected to compress this gap
 toward 5–10× of Mongo, full closure tracked in
-[`docs/perf/roadmap.md`](roadmap.md) item 2).
+[`docs/perf/roadmap.md`](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/roadmap.md) item 2).
 
 **Reproducing.**
 

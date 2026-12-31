@@ -53,7 +53,7 @@ slow queries with `RED_SLOW_QUERY_THRESHOLD_MS`, and backups as described in
 The environment test harness does two things:
 
 - shell/control-plane checks against the HTTP endpoints
-- ignored Rust integration tests in `tests/integration_external_env.rs`
+- ignored Rust integration tests in `tests/grouped/ai_local_vector/integration_external_env.rs`
 
 If you want to keep a stack running and only re-run the Rust suite:
 

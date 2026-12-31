@@ -68,7 +68,7 @@ format change.
 
 The public native entity seam includes document fields and node properties;
 this coverage does not establish edge index backfill or universal model parity.
-Strong shared guarantees support the [multimodel program](multimodel-building-block-program.md),
+Strong shared guarantees support the [multimodel program](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/architecture/multimodel-building-block-program.md),
 but complete public workflows and equivalent competitive measurements are
 still required before claiming superiority over SurrealDB.
 

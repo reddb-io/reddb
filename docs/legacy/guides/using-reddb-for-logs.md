@@ -416,7 +416,7 @@ Use RedDB when:
 **Don't** use RedDB when:
 
 * you need multi-TB/day distributed ingest right now (wait for the
-  distributed roadmap — see [`distributed-roadmap.md`](../architecture/distributed-roadmap.md)),
+  distributed roadmap — see [`distributed-roadmap.md`](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/architecture/distributed-roadmap.md)),
 * your primary workload is fuzzy text search on enormous corpora
   (Elasticsearch is still the sharper tool there today).
 
@@ -466,7 +466,7 @@ Core primitives this guide uses:
 * [Continuous aggregates](../data-models/continuous-aggregates.md) — incremental MVs.
 * [Append-only tables](../data-models/append-only-tables.md) — declarative immutability.
 * [Columnar execution + codecs](../engine/columnar-execution.md) — compression.
-* [Competitive positioning](../architecture/competitive-positioning.md) — full TS/CH comparison.
+* [Competitive positioning](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/architecture/competitive-positioning.md) — full TS/CH comparison.
 * `reddb::storage::timeseries::LogPipeline` — the Rust helper shown in §3.
 
 Questions / gaps / benchmarks to add? Open an issue tagged `logs`.

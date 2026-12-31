@@ -1,18 +1,18 @@
 # KV benchmark suite
 
-The [fixed-window rate limiter comparison](../../docs/legacy/perf/kv-rate-limit-46k-2026-12-02.md)
+The [fixed-window rate limiter comparison](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/kv-rate-limit-46k-2026-12-02.md)
 measures RedDB and Redis with 46,000 requests across 256 tokens and one shared token.
-The [latency profile](../../docs/legacy/perf/kv-rate-limit-phases-2026-12-02.md) matches each
+The [latency profile](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/kv-rate-limit-phases-2026-12-02.md) matches each
 increment to HTTP admission, key-lock and WAL timings and counts Redis AOF syncs.
-The [durable counter experiment](../../docs/legacy/perf/kv-durability-modes-2026-12-02.md)
+The [durable counter experiment](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/kv-durability-modes-2026-12-02.md)
 compares strict and grouped WAL, ordered increments on a hot key, and crash recovery.
-The [native per-key queue comparison](../../docs/legacy/perf/kv-native-key-queue-2026-12-02.md)
+The [native per-key queue comparison](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/kv-native-key-queue-2026-12-02.md)
 adds a single-client control and compares RedDB before and after the Rust change with durable Redis.
 
-For signed counters, see the [INCR and DECR comparison](../../docs/legacy/perf/kv-counter-rmw-2026-12-01.md)
+For signed counters, see the [INCR and DECR comparison](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/kv-counter-rmw-2026-12-01.md)
 and its [native Rust benchmark](../../examples/kv_counter_bench.rs).
 
-The [SDK counter benchmark](../../docs/legacy/perf/sdk-kv-incr-2026-12-01.md) compares
+The [SDK counter benchmark](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/sdk-kv-incr-2026-12-01.md) compares
 `kv.incr` with direct `KV INCR` over stdio and HTTP, including per-user and
 shared counters with TTL.
 
@@ -54,18 +54,15 @@ REDIS_PORT=6379 \
 bench/kv/run.sh
 ```
 
-The single-sample result JSON is written to `bench/results/kv-latest.json`
-unless `KV_BENCH_OUT` is set. The release gate runs three samples against
-fresh RedDB files, preserves every raw result, and aggregates their medians and
-coefficient of variation with `aggregate.py`.
+A single run writes to `bench/results/kv-latest.json` unless you set `KV_BENCH_OUT`.
+Git ignores the default output.
 
 ## Regression gate
 
-```bash
-bench/kv/check-regression.py \
-  bench/results/kv-release-baseline.json \
-  bench/results/kv-latest.json
-```
+With Docker running and port 5000 free, run `make bench-kv` from the repository root.
+The gate starts Redis and takes three samples against fresh RedDB files. It keeps the
+raw results under `target/`, aggregates the samples with `aggregate.py` and compares
+the aggregate with `bench/results/kv-release-baseline.json`.
 
 The default gate compares per-sample RedDB/Redis ratios and fails when median
 normalized p99 regresses by more than 20%, normalized throughput regresses by

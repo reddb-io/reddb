@@ -22,7 +22,7 @@ glibc (median of 12 paired blocks per architecture):
 All 72 restarts kept the expected rows. TLS, authentication, replication and
 large datasets were not measured. [This run](https://github.com/reddb-io/reddb/actions/runs/51144503614)
 used the method described in the
-[v1.61.1 comparison](../bench/results/server-libc-1.61.1/README.md), which
+[v1.61.1 comparison](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/bench/results/server-libc-1.61.1/README.md), which
 favored glibc by a wider margin. Repeat it with
 `gh workflow run ci.yml -f server_libc=true`.
 

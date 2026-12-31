@@ -682,7 +682,7 @@ open?`, `what is the p95 of cpu.usage in the last hour?`), use SQL &mdash; the
 engine is deterministic, RLS-aware, and cheaper. Reserve `ASK` for
 "summarise / explain / correlate" prompts that need to weave grounded rows
 into natural language. The conformance test
-[`tests/e2e_ask_search_conformance.rs`](https://github.com/reddb-io/reddb/blob/main/tests/e2e_ask_search_conformance.rs)
+[`tests/grouped/ai_search/e2e_ask_search_conformance.rs`](https://github.com/reddb-io/reddb/blob/main/tests/e2e_ask_search_conformance.rs)
 pins this boundary against a mock provider in CI so future changes cannot
 silently hand calculations off to the LLM.
 

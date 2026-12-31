@@ -38,7 +38,7 @@ RedDB exposes multiple kinds of "structure", and they are not all the same thing
 ```
 
 Most non-trivial workloads combine two or three of these on the same
-data; see [Competitive Positioning](/architecture/competitive-positioning.md)
+data; see [Competitive Positioning](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/architecture/competitive-positioning.md)
 for why that's the RedDB advantage.
 
 The most important naming rule is this: a `collection` is the named logical container, while the 8 core collection models (`table`, `document`, `kv`, `graph`, `vector`, `time_series`, `queue`, and `stream`) and their model-scoped profiles (`ledger`, `config`, `vault`, `tree`, `metrics`) define the contract layered on top. `BlobCache` and `red.sketches` are Layer 4 auxiliary engine services, not `CollectionModel`s. RedDB does not use a hierarchy where a collection contains multiple tables and documents as separate child objects, and `CollectionModel::Mixed` is retired.

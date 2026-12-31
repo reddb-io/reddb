@@ -4,7 +4,7 @@ Capturing a flamegraph of the `red` server with `perf record` requires
 two host-level kernel sysctls to be relaxed. Modern Ubuntu / Pop!_OS
 ship with both at their most restrictive defaults, which is why the
 P5 punch-list item in
-[`insert_sequential-2026-05-05.md`](insert_sequential-2026-05-05.md)
+[`insert_sequential-2026-05-05.md`](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/insert_sequential-2026-05-05.md)
 could not produce a live profile.
 
 This doc is the operator-side companion for the `make perf-bench`

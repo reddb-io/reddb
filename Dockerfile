@@ -67,7 +67,6 @@ ENV REDDB_AUTH=true
 ENV REDDB_REQUIRE_AUTH=true
 ENV RUST_MIN_STACK=8388608
 
-# Perf-parity config overlay — see docs/legacy/engine/perf-bench.md.
 # RedDB self-heals the Tier A keys (durability.mode, concurrency.*,
 # storage.wal.*, storage.bgwriter.*, storage.btree.lehman_yao) on
 # first boot, so the image ships "opinionated by default" with no

@@ -28,4 +28,4 @@ Out of scope for this slice:
 - full transaction write-set overlay;
 - changing public SQL syntax.
 
-Conformance coverage lives in `tests/e2e_mvcc_read_resolver_conformance.rs`. It checks that table scan, indexed read, logical lookup, DML target selection, and AS OF table reads agree through the resolver-backed paths.
+Conformance coverage lives in `tests/grouped/mvcc_transactions/e2e_mvcc_read_resolver_conformance.rs`. It checks that table scan, indexed read, logical lookup, DML target selection, and AS OF table reads agree through the resolver-backed paths.

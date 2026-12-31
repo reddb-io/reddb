@@ -342,10 +342,10 @@ Scope: compare the `red-ui` pages (`query`, `collections`, `cluster`,
 - `docs/legacy/deployment/server.md`
 - `docs/legacy/deployment/embedded.md`
 - `docs/legacy/deployment/replication.md`
-- `tests/e2e_red_collections_acceptance.rs`
-- `tests/e2e_issue_535_red_queues_virtual_table.rs`
-- `tests/e2e_red_schema.rs`
-- `tests/e2e_metrics_collection_contract.rs`
+- `tests/grouped/schema_query_core/e2e_red_collections_acceptance.rs`
+- `tests/grouped/docs_kv_queue/e2e_issue_535_red_queues_virtual_table.rs`
+- `tests/grouped/schema_query_core/e2e_red_schema.rs`
+- `tests/grouped/timeseries_metrics/e2e_metrics_collection_contract.rs`
 - `crates/reddb-server/src/server/routing.rs`
 - `crates/reddb-server/src/server/handlers_ops.rs`
 - `crates/reddb-server/src/server/handlers_auth.rs`

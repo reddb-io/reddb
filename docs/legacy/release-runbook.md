@@ -187,39 +187,7 @@ Canonical images:
 Docker Hub mirroring is intentionally disabled until a `reddb-io` Docker Hub
 namespace exists and the project explicitly chooses to mirror there.
 
-## Deprecating legacy npm packages
-
-Some packages were published under names that pre-date the `@reddb-io/*`
-migration. After 1.0.0 ships, mark them deprecated so new users land on
-the canonical packages.
-
-`scripts/release/deprecate-legacy-npm.sh` deprecates the legacy `reddb-cli` package,
-pointing users at `@reddb-io/cli`. It is **operator-triggered only** — not
-wired into `release.yml`, because a CI-driven deprecate-on-every-release
-loop is too easy to misfire.
-
-Run once, after `@reddb-io/cli` 1.0.0 has been published:
-
-```bash
-# logged in as a maintainer of `reddb-cli`
-bash scripts/release/deprecate-legacy-npm.sh
-```
-
-The script is idempotent — re-running just rewrites the same deprecation
-message.
-
-To undeprecate:
-
-```bash
-npm deprecate reddb-cli@"<all-versions>" ""
-```
-
-### Out of scope
-
-- The unscoped `reddb` name on npm is owned by an unrelated upstream
-  package. We can not deprecate it.
-- `drivers/python-asyncio` and `charts/reddb` follow independent version
-  policies and are not touched by the lock-step bump or this runbook.
+The asynchronous Python driver and Helm chart follow their own release schedules.
 
 ## Publish state across registries
 

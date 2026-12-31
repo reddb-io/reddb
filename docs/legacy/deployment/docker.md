@@ -445,7 +445,7 @@ make test-env PROFILE=serverless
 That test harness combines:
 
 - shell checks for health/readiness/control-plane endpoints
-- Rust integration tests from `tests/integration_external_env.rs`
+- Rust integration tests from `tests/grouped/ai_local_vector/integration_external_env.rs`
 
 To keep an environment up and iterate on the Rust tests only:
 

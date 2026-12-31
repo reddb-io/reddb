@@ -225,6 +225,6 @@ profiles.
 - [`.rdb` File Format](file-format.md) — the shipped single-file page format.
 - [Cluster Sharding](../architecture/cluster-sharding.md) — range ownership,
   hash slots, and cross-range operations.
-- [Distributed Roadmap](../architecture/distributed-roadmap.md) — what is landed
+- [Distributed Roadmap](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/architecture/distributed-roadmap.md) — what is landed
   versus planned across the distributed stack.
 - [Replication](../deployment/replication.md) — primary-replica runtime today.

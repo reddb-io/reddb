@@ -283,7 +283,6 @@ every PR to catch accidental engine re-linkage.
 
 - [Connection strings][conn-strings]
 - [RedWire protocol][redwire]
-- [Workspace migration guide](../../docs/migration/workspace-split.md)
 
 [redwire]: ../../docs/legacy/clients/sdk-compatibility.md#native-binary-wire-redwire
 [conn-strings]: ../../docs/legacy/clients/connection-strings.md

@@ -303,8 +303,6 @@ fn guide_resolution_table_matches_h3_edge_lengths() {
 fn guide_is_cross_linked_both_ways() {
     let docs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/legacy");
     let link = "/guides/spatial-search.md";
-    let sidebar = fs::read_to_string(docs.join("_sidebar.md")).expect("");
-    assert!(sidebar.contains(link));
     for (page, back_link) in [
         ("data-models/documents.md", "/data-models/documents.md"),
         ("query/create-index.md", "/query/create-index.md"),

@@ -13,6 +13,34 @@ let result = db.query("SELECT code FROM airports").await?;
 assert_eq!(result.rows.len(), 1);
 db.close().await?;</code></pre>
 <p>For a persistent application, open a URI such as <code>file:///var/lib/planner/airports.rdb</code>. Create the parent directory first. Create the schema once; subsequent launches open the existing database.</p>
+<h2 id="node-prepared">Reuse a statement in Node.js</h2>
+<p>Install <code>@reddb-io/sdk</code> and run this example as an ES module with the native Node addon. Prepare the insert once and bind a new pair of values on each call. The two writes commit together when the callback returns. Throw an error inside the callback to roll both back.</p>
+<pre><code class="language-javascript">import { connect } from '@reddb-io/sdk'
+
+const db = await connect('memory://')
+try {
+  db.querySync('CREATE TABLE airports (id INTEGER PRIMARY KEY, code TEXT)')
+  const add = db.prepare('INSERT INTO airports (id, code) VALUES ($1, $2)')
+  try {
+    db.transactionSync(() =&gt; {
+      add.runSync(1, 'LIS')
+      add.runSync(2, 'FCO')
+    })
+  } finally {
+    add.close()
+  }
+
+  const find = db.prepare('SELECT code FROM airports WHERE id = $1')
+  try {
+    console.log(find.getSync(2))
+  } finally {
+    find.close()
+  }
+} finally {
+  await db.close()
+}</code></pre>
+<p><code>getSync(2)</code> returns <code>{ code: 'FCO' }</code>. A missing row returns <code>undefined</code>. Use <code>allSync</code> for multiple rows or <code>raw()</code> to read arrays in column order.</p>
+<aside data-note="info" title="Check the transport"><p>Prepared statements and synchronous queries require the in-process addon. If the SDK starts a local binary over standard input and output, use <code>await db.query(...)</code> and <code>await db.transaction(...)</code>. Use an asynchronous transaction whenever the callback needs to await work.</p></aside>
 <h2 id="microcontroller">Embedded on a microcontroller</h2>
 <p>Use the <a href="{{page:nano-esp32}}">Arduino Nano ESP32 installer</a> to run a recovery test on a dedicated board. The database lives in the board’s flash.</p>
 <h2 id="browser">Embedded in a browser</h2>

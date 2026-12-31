@@ -59,6 +59,27 @@ INSERT INTO sales (cents) VALUES (1200), (950), (400);</code></pre>
 <p>Eight clients that sent 500 rows in each <code>INSERT</code> stored 10 million rows at about 108,000 rows per second, on a server with 2 processor cores. Random keys, such as UUID v4, change pages all over the index, so a large load with them is slower.</p>
 <p><strong>This holds for new tables and new indexes.</strong> A table that exists keeps the index of its primary key as it is. To get the faster load, create a new table and copy the rows into it.</p>
 
+<h2 id="partial-index">Keep email addresses unique for active members</h2>
+<p>Use a partial unique index when a rule applies to only some rows. Here an email address can appear in the history of deleted accounts, but only one active member can use it. A row belongs to the index while <code>deleted_at IS NULL</code>.</p>
+<pre><code class="language-sql">CREATE TABLE members (
+  id INTEGER PRIMARY KEY,
+  email TEXT NOT NULL,
+  deleted_at INTEGER
+);
+
+CREATE UNIQUE INDEX active_email
+ON members (email)
+WHERE deleted_at IS NULL;
+
+INSERT INTO members (id, email, deleted_at)
+VALUES (1, 'ana@example.org', 100),
+       (2, 'ana@example.org', NULL);
+
+SELECT id FROM members
+WHERE email = 'ana@example.org'
+  AND deleted_at IS NULL;</code></pre>
+<p>The query returns member <strong>2</strong>. Restoring member 1 by setting <code>deleted_at</code> to <code>NULL</code> would violate the index. Release the address on member 2 first. When adding this index to an existing table, resolve duplicate active addresses before creating it.</p>
+
 <h2 id="quoted-names">Column names that are SQL words</h2>
 <p>Some column names are also SQL words, such as <code>path</code>, <code>level</code>, <code>key</code>, <code>data</code> or <code>group</code>. <strong>Write such a column name in double quotes everywhere, in <code>CREATE TABLE</code> and in every <code>INSERT</code>.</strong></p>
 <pre><code class="language-sql">CREATE TABLE files (id INT PRIMARY KEY, "path" TEXT, "level" INT);

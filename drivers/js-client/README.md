@@ -96,7 +96,7 @@ and base64 strings. The request owns its encoded bytes before `query()` yields;
 later mutations of caller-owned views do not change the sent request. The
 transport drops input-view references before waiting for the network. HTTP/gRPC
 keep the same JSON-compatible parameter envelopes. See the measured
-[encoding results](../../docs/legacy/perf/client-codecs-2026-10-23.md).
+[encoding results](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/client-codecs-2026-10-23.md).
 
 ## Transactions
 

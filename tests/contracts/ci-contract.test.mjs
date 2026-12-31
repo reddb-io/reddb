@@ -252,4 +252,10 @@ test("curated modules exist and test files have one harness owner", () => {
     assert(targets.has(target), `unknown target ${target}`);
     assert(modules.get(target).has(module), `missing ${module} in ${target}`);
   }
+  const external = read("scripts/test-environment.sh").match(
+    /--test (\w+) integration_external_env:: -- --ignored\b/,
+  );
+  assert(external, "test-env must select the ignored external environment suite");
+  assert(modules.get(external[1])?.has("integration_external_env"),
+    `missing integration_external_env in ${external[1]}`);
 });
