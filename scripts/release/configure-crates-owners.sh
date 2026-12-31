@@ -12,6 +12,7 @@ CRATES=(
   reddb-io-grpc-proto
   reddb-io-rql
   reddb-io-server
+  reddb-io-topology
   reddb-io-types
   reddb-io-wire
 )

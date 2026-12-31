@@ -1,13 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use reddb_wire::routing::{hash_shard_key_to_slot, HASH_SLOT_COUNT};
 use serde::{Deserialize, Serialize};
 
-use super::ownership::{RangeBound, RangeBounds, RangeBoundsError};
-use super::placement_policy::EffectivePlacementPolicy;
-use super::range_trace::{QueryRangeTrace, RangeTouch, RangeTouchKind};
-use super::slot::PRODUCTION_HASH_SLOT_COUNT;
+use crate::ownership::{RangeBound, RangeBounds, RangeBoundsError};
+use crate::placement_policy::EffectivePlacementPolicy;
+use crate::range_trace::{QueryRangeTrace, RangeTouch, RangeTouchKind};
+use crate::slot::{hash_shard_key_to_slot, PRODUCTION_HASH_SLOT_COUNT};
 
 pub const DEFAULT_LIST_GROUP: &str = "__default__";
 
@@ -22,7 +21,6 @@ const NULL_PARTITION_TAG: u8 = 0x00;
 const NON_NULL_RANGE_TAG: u8 = 0x01;
 const NON_NULL_RANGE_END_TAG: u8 = 0x02;
 
-const _: () = assert!(HASH_SLOT_COUNT == PRODUCTION_HASH_SLOT_COUNT);
 const _: () = assert!(PRODUCTION_HASH_SLOT_COUNT == 16_384);
 const _: () = assert!(MAX_PARTITION_LEVELS == 3);
 const _: () = assert!(LEG_CUT_V2_VERSION == 2);
@@ -963,7 +961,7 @@ pub fn classify_time_window(
 }
 
 pub fn hash_key_to_slot(key: &[u8]) -> u16 {
-    let slot = hash_shard_key_to_slot(key);
+    let slot = hash_shard_key_to_slot(key).value();
     assert!(slot < PRODUCTION_HASH_SLOT_COUNT);
     slot
 }
@@ -1166,6 +1164,11 @@ impl PartitionCatalog {
     }
     pub fn collection_spec(&self, collection: &str) -> Option<&PartitionSpec> {
         self.collections.get(collection).map(|entry| &entry.spec)
+    }
+    pub fn collection_specs(&self) -> impl Iterator<Item = (&str, &PartitionSpec)> {
+        self.collections
+            .iter()
+            .map(|(collection, entry)| (collection.as_str(), &entry.spec))
     }
     pub fn collection_ranges(&self, collection: &str) -> Option<&[PartitionRangeMapping]> {
         self.collections
@@ -2537,10 +2540,10 @@ fn spec_hash_axis(spec: &PartitionSpec) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::placement_policy::{
+    use crate::placement_policy::{
         resolve_effective_policy, DurabilityFloor, PlacementPolicyLayer,
     };
-    use reddb_wire::routing::HASH_SLOT_GOLDEN_VECTORS;
+    use crate::slot::HASH_SLOT_GOLDEN_VECTORS;
     const HOUR_NS: i64 = 3_600_000_000_000;
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct MetricRow {
@@ -3650,5 +3653,36 @@ mod tests {
         assert!(single_pruned
             .trace
             .touches_exact_ranges(&[1_004, 1_005, 1_006, 1_007]));
+    }
+    #[test]
+    fn collection_specs_iterates_registered_collections_in_sorted_order() {
+        let mut catalog = PartitionCatalog::multi_collection();
+        let spec_a = PartitionSpec::Hash {
+            column: "id".to_owned(),
+            bucket_count: 2,
+        };
+        let spec_b = PartitionSpec::Hash {
+            column: "tenant".to_owned(),
+            bucket_count: 1,
+        };
+        let bindings_b = uniform_slot_bindings(1, 10, &["node-1".to_owned()], 1).expect("");
+        let ranges_b: Vec<PartitionRangeMapping> = bindings_b
+            .iter()
+            .map(|b| PartitionRangeMapping::for_hash_binding(b).expect(""))
+            .collect();
+        catalog
+            .register_collection("zeta", spec_b.clone(), ranges_b)
+            .expect("");
+        let bindings_a =
+            uniform_slot_bindings(2, 11, &["node-1".to_owned(), "node-2".to_owned()], 1).expect("");
+        let ranges_a: Vec<PartitionRangeMapping> = bindings_a
+            .iter()
+            .map(|b| PartitionRangeMapping::for_hash_binding(b).expect(""))
+            .collect();
+        catalog
+            .register_collection("alpha", spec_a.clone(), ranges_a)
+            .expect("");
+        let listed: Vec<(&str, &PartitionSpec)> = catalog.collection_specs().collect();
+        assert_eq!(listed, vec![("alpha", &spec_a), ("zeta", &spec_b)]);
     }
 }

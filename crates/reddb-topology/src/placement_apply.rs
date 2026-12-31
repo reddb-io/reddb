@@ -4,13 +4,13 @@ use std::fmt;
 use reddb_rql::ast::PlacementOptionsSpec;
 use serde::{Deserialize, Serialize};
 
-use super::failure_domain::MemberLayoutView;
-use super::placement_advisor::{
+use crate::failure_domain::MemberLayoutView;
+use crate::placement_advisor::{
     AdvisorAction, AdvisorConfig, AdvisorRecommendation, PlacementAdvisor, RangePlacementState,
     RegionCapacityView, DEFAULT_TARGET_CAPACITY_UTILIZATION_PERMILLE_MAX,
 };
-use super::placement_ddl::{compile_placement_spec, PlacementDdlError};
-use super::placement_policy::{
+use crate::placement_ddl::{compile_placement_spec, PlacementDdlError};
+use crate::placement_policy::{
     resolve_effective_policy, validate_policy_against_topology, DurabilityFloor,
     EffectivePlacementPolicy, LegalPlacementPlan, PlacementPolicyLayer, PlacementPolicyStore,
     PolicyLevel, PolicyViolation, POLICY_STORE_SCHEMA_VERSION,
@@ -1163,8 +1163,8 @@ fn normalize_database_name(database: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::failure_domain::FailureDomainMap;
-    use crate::cluster::placement_advisor::{RangePolicyConstraint, SimulatedMoveImpact};
+    use crate::failure_domain::FailureDomainMap;
+    use crate::placement_advisor::{RangePolicyConstraint, SimulatedMoveImpact};
 
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;

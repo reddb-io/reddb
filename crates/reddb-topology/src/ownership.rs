@@ -3,13 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::identity::NodeIdentity;
-use super::slot::hash_shard_key_to_range_key;
+use crate::identity::NodeIdentity;
+use crate::slot::hash_shard_key_to_range_key;
 
-pub(super) fn cmp_range_ownership_by_bounds(
-    left: &RangeOwnership,
-    right: &RangeOwnership,
-) -> Ordering {
+pub fn cmp_range_ownership_by_bounds(left: &RangeOwnership, right: &RangeOwnership) -> Ordering {
     let left_key = left.range_bounds().unwrap_or_else(|| left.bounds());
     let right_key = right.range_bounds().unwrap_or_else(|| right.bounds());
     left_key
@@ -18,7 +15,7 @@ pub(super) fn cmp_range_ownership_by_bounds(
         .then_with(|| left.range_id().cmp(&right.range_id()))
 }
 
-pub(super) fn cmp_range_ownership_ref_by_bounds(
+pub fn cmp_range_ownership_ref_by_bounds(
     left: &&RangeOwnership,
     right: &&RangeOwnership,
 ) -> Ordering {
@@ -1454,11 +1451,11 @@ mod tests {
         )
     }
     fn single_hash_slot_bounds(key: &[u8]) -> RangeBounds {
-        let slot = super::super::slot::hash_shard_key_to_slot(key);
+        let slot = crate::slot::hash_shard_key_to_slot(key);
         let lower = RangeBound::key(slot.range_key());
         let upper = match slot.value().checked_add(1) {
-            Some(next) if next < super::super::slot::PRODUCTION_HASH_SLOT_COUNT => {
-                RangeBound::key(super::super::slot::HashSlot::new(next).unwrap().range_key())
+            Some(next) if next < crate::slot::PRODUCTION_HASH_SLOT_COUNT => {
+                RangeBound::key(crate::slot::HashSlot::new(next).unwrap().range_key())
             }
             _ => RangeBound::Max,
         };
@@ -2450,54 +2447,8 @@ mod tests {
         assert!(matches!(err, RangeWriteReject::NoRange { .. }));
     }
     #[test]
-    fn internal_apply_path_stays_privileged_for_a_public_write_replica() {
-        use crate::replication::cdc::{ChangeOperation, ChangeRecord, RangeAuthority};
-        let mut catalog = ShardOwnershipCatalog::new();
-        let orders = collection("orders");
-        catalog
-            .apply_update(range_with(
-                &orders,
-                7,
-                RangeBounds::full(),
-                "CN=node-a",
-                &["CN=node-b"],
-            ))
-            .unwrap();
-        assert!(matches!(
-            catalog
-                .admit_public_write(
-                    &ident("CN=node-b"),
-                    &orders,
-                    b"k",
-                    OwnershipEpoch::initial()
-                )
-                .unwrap_err(),
-            RangeWriteReject::NotOwner {
-                role: RangeRole::Replica,
-                ..
-            }
-        ));
-        let record = ChangeRecord {
-            term: 1,
-            lsn: 1,
-            operation: ChangeOperation::Insert,
-            collection: orders.as_str().to_string(),
-            entity_id: 1,
-            entity_kind: "row".to_string(),
-            entity_bytes: Some(vec![1]),
-            ..Default::default()
-        }
-        .with_range_authority(7, OwnershipEpoch::initial().value());
-        let fence = RangeAuthority {
-            range_id: 7,
-            min_term: 1,
-            min_ownership_epoch: OwnershipEpoch::initial().value(),
-        };
-        assert!(fence.admit(&record).is_ok());
-    }
-    #[test]
     fn binary_search_hash_routing_matches_linear_scan_across_1024_ranges_and_splits() {
-        use super::super::slot::{HashSlot, PRODUCTION_HASH_SLOT_COUNT};
+        use crate::slot::{HashSlot, PRODUCTION_HASH_SLOT_COUNT};
         let mut catalog = ShardOwnershipCatalog::new();
         let orders = collection("orders");
         let events = collection("events");

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::identity::NodeIdentity;
+use crate::identity::NodeIdentity;
 
 pub const RESILIENT_DATA_MEMBER_BASELINE: usize = 3;
 

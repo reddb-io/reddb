@@ -3,7 +3,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::failure_domain::{
+use crate::failure_domain::{
     select_strict_spread_mirrors, validate_collection_placement, LayoutRejection, MemberLayoutView,
     SpreadLevel,
 };
@@ -1381,7 +1381,7 @@ fn order_owner_candidates<'a>(
             .copied()
             .filter(|m| m.failure_domains.region() == Some(fixed))
             .collect();
-        pinned.sort_unstable_by(super::failure_domain::cmp_member_layout_by_node_id);
+        pinned.sort_unstable_by(crate::failure_domain::cmp_member_layout_by_node_id);
         return pinned;
     }
     let mut region_order: Vec<&str> = Vec::with_capacity(eligible_owner_regions.len());
@@ -1409,7 +1409,7 @@ fn order_owner_candidates<'a>(
             .copied()
             .filter(|m| m.failure_domains.region() == Some(region))
             .collect();
-        group.sort_unstable_by(super::failure_domain::cmp_member_layout_by_node_id);
+        group.sort_unstable_by(crate::failure_domain::cmp_member_layout_by_node_id);
         ordered.extend(group);
     }
     let mut unlabeled: Vec<&'a MemberLayoutView> = owner_pool
@@ -1417,7 +1417,7 @@ fn order_owner_candidates<'a>(
         .copied()
         .filter(|m| m.failure_domains.region().is_none())
         .collect();
-    unlabeled.sort_unstable_by(super::failure_domain::cmp_member_layout_by_node_id);
+    unlabeled.sort_unstable_by(crate::failure_domain::cmp_member_layout_by_node_id);
     ordered.extend(unlabeled);
     ordered
 }
@@ -1506,7 +1506,7 @@ fn select_multi_region_mirrors<'a>(
         .copied()
         .filter(|m| m.node_id != owner.node_id)
         .collect();
-    candidates.sort_unstable_by(super::failure_domain::cmp_member_layout_by_node_id);
+    candidates.sort_unstable_by(crate::failure_domain::cmp_member_layout_by_node_id);
     let mut chosen_ids: BTreeSet<&str> = BTreeSet::from([owner.node_id.as_str()]);
     let mut used_regions: BTreeSet<&str> = owner.failure_domains.region().into_iter().collect();
     let mut used_spread: BTreeSet<&str> = spread_key
@@ -1731,7 +1731,7 @@ fn join_regions(regions: &BTreeSet<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::failure_domain::FailureDomainMap;
+    use crate::failure_domain::FailureDomainMap;
     fn regions(list: &[&str]) -> BTreeSet<String> {
         list.iter().map(|r| (*r).to_owned()).collect()
     }

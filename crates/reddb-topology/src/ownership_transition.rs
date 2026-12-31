@@ -1,5 +1,5 @@
-use super::identity::NodeIdentity;
-use super::ownership::{
+use crate::identity::NodeIdentity;
+use crate::ownership::{
     CatalogError, CatalogVersion, CollectionId, OwnershipEpoch, RangeId, RangeOwnership, RangeRole,
     ShardOwnershipCatalog,
 };
@@ -568,7 +568,7 @@ impl std::error::Error for TransitionError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::ownership::{
+    use crate::ownership::{
         OwnershipEpoch, PlacementMetadata, RangeBounds, RangeRole, RangeWriteReject, ShardKeyMode,
     };
     fn collection(name: &str) -> CollectionId {

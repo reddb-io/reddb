@@ -11,6 +11,7 @@ members = [
     "crates/reddb-mcu",
     "crates/reddb-rql",
     "crates/reddb-server",
+    "crates/reddb-topology",
     "crates/reddb-types",
     "crates/reddb-wire",
     "crates/reddb-wasm",
@@ -38,6 +39,7 @@ reddb-file = { package = "reddb-io-file", version = "1.0", path = "crates/reddb-
 reddb-grpc-proto = { package = "reddb-io-grpc-proto", version = "1.0", path = "crates/reddb-grpc-proto" }
 reddb-rql = { package = "reddb-io-rql", version = "1.0", path = "crates/reddb-rql" }
 reddb-server = { package = "reddb-io-server", version = "1.0", path = "crates/reddb-server" }
+reddb-topology = { package = "reddb-io-topology", version = "1.0", path = "crates/reddb-topology" }
 reddb-types = { package = "reddb-io-types", version = "1.0", path = "crates/reddb-types" }
 reddb-wire = { package = "reddb-io-wire", version = "1.0", path = "crates/reddb-wire" }
 

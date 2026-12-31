@@ -2138,6 +2138,7 @@ dependencies = [
  "reddb-io-file",
  "reddb-io-grpc-proto",
  "reddb-io-rql",
+ "reddb-io-topology",
  "reddb-io-types",
  "reddb-io-wire",
  "regex",
@@ -2164,6 +2165,18 @@ dependencies = [
  "x509-parser",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "reddb-io-topology"
+version = "1.65.0"
+dependencies = [
+ "blake3",
+ "reddb-io-rql",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "x509-parser",
 ]
 
 [[package]]

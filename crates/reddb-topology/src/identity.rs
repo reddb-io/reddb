@@ -1,5 +1,5 @@
-#[cfg(not(target_family = "wasm"))]
-use rustls::pki_types::CertificateDer;
+#[cfg(all(feature = "x509", not(target_family = "wasm")))]
+use rustls_pki_types::CertificateDer;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeIdentity(String);
@@ -30,7 +30,7 @@ impl NodeIdentity {
         crate::bail_if!(subject.is_empty(), NodeIdentityError::EmptySubject);
         Ok(Self(subject.to_string()))
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "x509", not(target_family = "wasm")))]
     pub fn from_peer_certificate_der(cert: &CertificateDer<'_>) -> Result<Self, NodeIdentityError> {
         let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
             .map_err(|err| NodeIdentityError::CertificateParse(format!("{err:?}")))?;

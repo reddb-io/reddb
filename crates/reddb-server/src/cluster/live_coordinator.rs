@@ -25979,14 +25979,21 @@ impl LiveClusterCoordinator {
         reason: RedirectReason,
     ) -> MovedRedirect {
         let slot = Some(u64::from(hash_shard_key_to_slot(shard_key).value()));
-        let mut moved = hint.to_moved_redirect(slot, reason);
         let owner_id = node_id_from_identity(hint.owner());
-        if let Some(peer) = self.peer_info(&owner_id) {
-            moved.owner_addr = peer.preferred_client_addr();
+        let owner_addr = if let Some(peer) = self.peer_info(&owner_id) {
+            peer.preferred_client_addr()
         } else {
-            moved.owner_addr = owner_id;
+            owner_id
+        };
+        MovedRedirect {
+            slot,
+            collection: hint.collection().as_str().to_string(),
+            range_id: hint.range_id().value(),
+            owner_addr,
+            ownership_epoch: hint.epoch().value(),
+            catalog_version: hint.version().value(),
+            reason: reason.code().to_string(),
         }
-        moved
     }
     fn range_write_lock(&self, collection: &str, range_id: u64) -> Arc<Mutex<RangeWriteState>> {
         if let Some(lock) = self

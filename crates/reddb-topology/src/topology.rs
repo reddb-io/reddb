@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 
-use super::identity::NodeIdentity;
-use super::ownership::{
+use crate::identity::NodeIdentity;
+use crate::ownership::{
     CatalogVersion, CollectionGroupId, CollectionId, OwnershipEpoch, PlacementAuthorityId,
     RangeBounds, RangeId, RangeOwnership, ReplicaRole, ShardKeyMode, ShardOwnershipCatalog,
 };
-use super::routing::RoutingHint;
-use super::slot::hash_shard_key_to_range_key;
-use crate::replication::{ReceivedSignal, SignalPlaneMessage};
+use crate::routing::RoutingHint;
+use crate::slot::hash_shard_key_to_range_key;
+
+pub trait CatalogVersionSignal {
+    fn catalog_version_hint(&self) -> Option<u64>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopologyAuthority {
@@ -318,16 +321,16 @@ impl ClientTopology {
             }
         }
     }
-    pub fn refresh_on_newer_catalog_signal(
+    pub fn refresh_on_newer_catalog_signal<S: CatalogVersionSignal>(
         &mut self,
-        signals: impl IntoIterator<Item = ReceivedSignal>,
+        signals: impl IntoIterator<Item = S>,
         mut refresh: impl FnMut() -> TopologySnapshot,
     ) -> Option<RefreshOutcome> {
         for signal in signals {
-            let SignalPlaneMessage::CatalogVersionHint(hint) = signal.message else {
+            let Some(version) = signal.catalog_version_hint() else {
                 continue;
             };
-            if hint.ownership_catalog_version > self.version.value() {
+            if version > self.version.value() {
                 return Some(self.apply_refresh(refresh()));
             }
         }
@@ -338,8 +341,8 @@ impl ClientTopology {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::ownership::{PlacementMetadata, RangeBound, ShardKeyMode};
-    use crate::cluster::routing::{RequestOperation, RouteDecision, RoutedRequest, RoutingPolicy};
+    use crate::ownership::{PlacementMetadata, RangeBound, ShardKeyMode};
+    use crate::routing::{RequestOperation, RouteDecision, RoutedRequest, RoutingPolicy};
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
@@ -375,11 +378,11 @@ mod tests {
         )
     }
     fn single_hash_slot_bounds(key: &[u8]) -> RangeBounds {
-        let slot = super::super::slot::hash_shard_key_to_slot(key);
+        let slot = crate::slot::hash_shard_key_to_slot(key);
         let lower = RangeBound::key(slot.range_key());
         let upper = match slot.value().checked_add(1) {
-            Some(next) if next < super::super::slot::PRODUCTION_HASH_SLOT_COUNT => {
-                RangeBound::key(super::super::slot::HashSlot::new(next).unwrap().range_key())
+            Some(next) if next < crate::slot::PRODUCTION_HASH_SLOT_COUNT => {
+                RangeBound::key(crate::slot::HashSlot::new(next).unwrap().range_key())
             }
             _ => RangeBound::Max,
         };
@@ -824,5 +827,37 @@ mod tests {
             RefreshOutcome::Ignored
         );
         assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-c"));
+    }
+    #[test]
+    fn refresh_on_newer_catalog_signal_refreshes_only_for_higher_versions() {
+        struct StubSignal(Option<u64>);
+        impl CatalogVersionSignal for StubSignal {
+            fn catalog_version_hint(&self) -> Option<u64> {
+                self.0
+            }
+        }
+        let orders = collection("orders");
+        let mut catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
+        let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
+        let mut refreshes = 0usize;
+        assert_eq!(
+            client.refresh_on_newer_catalog_signal([StubSignal(None), StubSignal(Some(1))], || {
+                refreshes += 1;
+                catalog.topology_snapshot()
+            }),
+            None
+        );
+        assert_eq!(refreshes, 0);
+        let r1 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
+        catalog
+            .apply_update(r1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
+            .unwrap();
+        let outcome = client.refresh_on_newer_catalog_signal([StubSignal(Some(2))], || {
+            refreshes += 1;
+            catalog.topology_snapshot()
+        });
+        assert_eq!(outcome, Some(RefreshOutcome::Applied { ranges_changed: 1 }));
+        assert_eq!(refreshes, 1);
+        assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
     }
 }
