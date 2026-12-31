@@ -106,14 +106,6 @@ zeroize = "1"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 reddb-grpc-proto = { workspace = true }
-# Browser credential layer — hybrid token (issue #936, PRD #930).
-# `auth::browser_token` mints + verifies the short-lived HS256 access
-# JWT and the refresh JWT with this vetted library (RedDB is both issuer
-# and verifier, so the symmetric HS256 path is sufficient — the
-# asymmetric RS256/JWKS machinery of `auth::oauth` exists to trust a
-# *foreign* IdP). AWS-LC avoids RustCrypto's affected crypto-bigint
-# dependency (RUSTSEC-2026-0387); OAuth tests use the same backend.
-jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "net", "io-util"] }
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
 tonic = { workspace = true, features = ["transport", "codegen", "router", "gzip", "zstd", "tls-ring"] }
@@ -230,9 +222,6 @@ harness = false
 [dev-dependencies]
 # Criterion benchmark harness for blob_cache_bench (#190).
 criterion = { version = "0.8", features = ["html_reports"] }
-# OAuth-JWT end-to-end smoke uses `jsonwebtoken` to mint + decode RS256
-# tokens; it is now a normal dependency (see `[dependencies]`, used by
-# `auth::browser_token`) so it no longer needs a dev-dependency entry.
 # Parser hardening harness (issue #87): property tests via proptest,
 # pinned error-message snapshots via insta. The `filters` feature
 # (issue #98) lets the shared secret redactor mask secret-shaped
