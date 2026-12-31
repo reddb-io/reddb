@@ -135,6 +135,54 @@ impl OpenEngine {
         let handle = state.get_fresh(&self.runtime, &self.prepared)?;
         self.execute_handle(&handle, params, shape)
     }
+    fn execute_prepared_batch(
+        &self,
+        handle: &PreparedHandle,
+        rows: Vec<Vec<Value>>,
+    ) -> Result<u64> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        self.with_sql_tx_connection(|| {
+            if self.rpc_tx_active.load(Ordering::Acquire) {
+                return Err(reddb_error(
+                    "INVALID_ARGUMENT",
+                    "runManySync cannot join an RPC transaction",
+                ));
+            }
+            let nested = self.runtime.connection_in_transaction(self.sql_tx_conn_id);
+            let control = |sql| {
+                self.runtime
+                    .execute_query(sql)
+                    .map(drop)
+                    .map_err(direct::map_runtime_error)
+            };
+            let (begin, commit, rollback) = if nested {
+                (
+                    "SAVEPOINT reddb_node_batch",
+                    "RELEASE SAVEPOINT reddb_node_batch",
+                    "ROLLBACK TO SAVEPOINT reddb_node_batch",
+                )
+            } else {
+                ("BEGIN", "COMMIT", "ROLLBACK")
+            };
+            control(begin)?;
+            let result =
+                direct::execute_prepared_batch(&self.runtime, &self.prepared, handle, rows)
+                    .and_then(|count| control(commit).map(|()| count));
+            result.map_err(|error| {
+                let cleanup =
+                    control(rollback).and_then(|()| if nested { control(commit) } else { Ok(()) });
+                if let Err(rollback_error) = cleanup {
+                    return reddb_error(
+                        "QUERY_ERROR",
+                        format!("{error}; batch rollback failed: {rollback_error}"),
+                    );
+                }
+                error
+            })
+        })
+    }
     fn prepare(&self, sql: &str) -> Result<u32> {
         self.prepared_table
             .prepare(&self.runtime, &self.prepared, sql)
@@ -154,7 +202,7 @@ impl OpenEngine {
         let execute =
             |tx| execute_prepared_handle(&self.runtime, &self.prepared, handle, params, tx);
         if !handle.flags.session_scoped && !self.tx_active() {
-            return execute(PreparedTransaction::None);
+            return execute(PreparedTransaction::Autocommit(shape));
         }
         self.with_sql_tx_connection(|| {
             let tx = if self.rpc_tx_active.load(Ordering::Acquire) {
@@ -162,7 +210,7 @@ impl OpenEngine {
             } else if self.sql_tx_active() {
                 PreparedTransaction::Sql(shape)
             } else {
-                PreparedTransaction::None
+                PreparedTransaction::Autocommit(shape)
             };
             execute(tx)
         })
@@ -557,6 +605,15 @@ impl NativeStatement {
     ) -> Result<Unknown<'env>> {
         self.run_sync_with_shape(env.raw(), params, ResultShape::RunSummary)
     }
+    #[napi(ts_return_type = "unknown")]
+    pub fn run_many_sync<'env>(&self, env: &'env Env, rows: Unknown<'_>) -> Result<Unknown<'env>> {
+        let engine = self.slot.get_open()?;
+        let handle = self.state.get_fresh(&engine.runtime, &engine.prepared)?;
+        let rows = direct::decode_js_batch(env.raw(), rows, &engine.runtime, &handle)?;
+        let handle = self.state.get_fresh(&engine.runtime, &engine.prepared)?;
+        let count = engine.execute_prepared_batch(&handle, rows)?;
+        direct::build_run_summary(env.raw(), count)
+    }
     #[napi]
     pub fn raw(&self, enabled: Option<bool>) -> Result<bool> {
         if self.state.is_closed() {
@@ -604,10 +661,26 @@ impl NativeStatement {
         params: Option<Unknown<'_>>,
         shape: ResultShape,
     ) -> Result<Unknown<'env>> {
-        let outcome = with_sync_params(env, params, |values| {
-            self.slot.execute_prepared_state(&self.state, values, shape)
-        })?;
-        outcome_to_napi_with_shape(env, outcome, shape)
+        with_sync_params(env, params, |values| {
+            let engine = self.slot.get_open()?;
+            let handle = self.state.get_fresh(&engine.runtime, &engine.prepared)?;
+            if matches!(shape, ResultShape::GetRaw | ResultShape::GetObject)
+                && !handle.flags.session_scoped
+                && !engine.tx_active()
+            {
+                if let Some(row) = direct::try_sync_point_get(
+                    env,
+                    &engine.runtime,
+                    &handle,
+                    values,
+                    shape == ResultShape::GetRaw,
+                )? {
+                    return Ok(row);
+                }
+            }
+            let outcome = engine.execute_handle(&handle, values, shape)?;
+            outcome_to_napi_with_shape(env, outcome, shape)
+        })
     }
 }
 

@@ -32,6 +32,9 @@ const FAST_IN_LITERAL_MAX: usize = 256;
 const FAST_RANGE_LIMIT_MAX_WINDOW: usize = 4096;
 const FAST_DOC_MAX_ROOTS: usize = 16;
 
+#[path = "prepared_page.rs"]
+mod prepared_page;
+
 pub(crate) struct FastPlanCacheEntry<P> {
     epoch: u64,
     plan: Option<Arc<P>>,
@@ -225,6 +228,7 @@ pub(crate) struct FastParamInsertPlan {
     row_count: usize,
     cells: Vec<FastInsertCell>,
     expected_param_count: usize,
+    identity_row: bool,
     pub(crate) suppress_events: bool,
     pub(crate) single_pk_stripe: Option<SinglePkStripePlan>,
     pub(crate) table_lock: TableLockReason,
@@ -2442,6 +2446,32 @@ impl RedDBRuntime {
             rows,
             plan.is_document(),
         )))
+    }
+    #[doc(hidden)]
+    pub fn try_execute_prepared_fast_get_token<'a>(
+        &self,
+        token: &'a (dyn std::any::Any + Send + Sync),
+        param: &Value,
+    ) -> Option<RedDBResult<(&'a [Arc<str>], Option<Vec<Value>>)>> {
+        let plan = token.downcast_ref::<FastPointLookupPlan>()?;
+        if !plan.is_unique_index
+            || plan.is_document()
+            || plan.runtime_id != self.runtime_cache_id()
+            || plan.ddl_epoch != self.ddl_epoch()
+        {
+            return None;
+        }
+        if let Err(err) = self.fast_indexed_read_preflight()? {
+            return Some(Err(err));
+        }
+        let mut row = None;
+        let (matches, _) = self.execute_fast_point_lookup_core(
+            plan,
+            param,
+            plan.out_col_names.len(),
+            |_, _, values| row = Some(values),
+        )?;
+        Some(Ok((&plan.out_col_names, matches.first().and(row))))
     }
     fn is_fast_select_table_blocked(&self, table: &str, check_masking: bool) -> bool {
         self.inner.views.read().contains_key(table)
@@ -4817,7 +4847,9 @@ impl RedDBRuntime {
             return None;
         }
         let plan = self.resolve_fast_param_insert_plan(query)?;
-        match self.execute_fast_param_insert_plan_count(&plan, params)? {
+        match self
+            .execute_fast_param_insert_plan_count(&plan, &mut std::borrow::Cow::Borrowed(params))?
+        {
             Ok(inserted) => Some(Ok(RuntimeQueryResult::dml_result(
                 query.to_string(),
                 inserted,
@@ -4845,6 +4877,14 @@ impl RedDBRuntime {
         token: &(dyn std::any::Any + Send + Sync),
         params: &[Value],
     ) -> Option<RedDBResult<u64>> {
+        self.try_execute_prepared_fast_insert_binds(token, &mut std::borrow::Cow::Borrowed(params))
+    }
+    #[doc(hidden)]
+    pub fn try_execute_prepared_fast_insert_binds(
+        &self,
+        token: &(dyn std::any::Any + Send + Sync),
+        params: &mut std::borrow::Cow<'_, [Value]>,
+    ) -> Option<RedDBResult<u64>> {
         if params.is_empty() || !self.fast_param_insert_context_eligible() {
             return None;
         }
@@ -4854,7 +4894,7 @@ impl RedDBRuntime {
     fn execute_fast_param_insert_plan_count(
         &self,
         plan: &FastParamInsertPlan,
-        params: &[Value],
+        params: &mut std::borrow::Cow<'_, [Value]>,
     ) -> Option<RedDBResult<u64>> {
         let _statement_lock = self.try_fast_write_lock()?;
         if plan.runtime_id != self.runtime_cache_id() || plan.ddl_epoch != self.ddl_epoch() {
@@ -4906,7 +4946,9 @@ impl RedDBRuntime {
         let _table_lock = InsertTableLock::because(plan.table_lock);
         let mut single_row = None;
         let mut batch_rows = Vec::new();
-        if plan.row_count == 1 {
+        if plan.identity_row {
+            single_row = Some(std::mem::take(params).into_owned());
+        } else if plan.row_count == 1 {
             single_row = Some(eval_row(&plan.cells)?);
         } else {
             let col_count = plan.given_columns.len();
@@ -5124,6 +5166,11 @@ impl RedDBRuntime {
             }
         }
         let expected_param_count = max_param_idx?.checked_add(1)?;
+        let identity_row = row_count == 1
+            && cells
+                .iter()
+                .enumerate()
+                .all(|(index, cell)| matches!(cell, FastInsertCell::Param(slot) if *slot == index));
         let plan = match self.plain_insert_plan(
             &insert.table,
             &insert.columns,
@@ -5139,6 +5186,7 @@ impl RedDBRuntime {
             Arc::new(FastParamInsertPlan {
                 cells,
                 expected_param_count,
+                identity_row,
                 statement: Some(statement),
                 ..plan
             })
@@ -5267,6 +5315,7 @@ impl RedDBRuntime {
             row_count: rows,
             cells: Vec::new(),
             expected_param_count: 0,
+            identity_row: false,
             suppress_events,
             single_pk_stripe,
             table_lock,
@@ -7662,6 +7711,31 @@ mod tests {
         rt.exec("ROLLBACK");
     }
     #[test]
+    fn prepared_insert_moves_an_owned_identity_row_only_after_the_plan_matches() {
+        let rt = RedDBRuntime::mem();
+        rt.exec("CREATE TABLE owned_rows (id INTEGER PRIMARY KEY, val TEXT)");
+        let (_, token) = rt
+            .resolve_prepared_fast_insert_token("INSERT INTO owned_rows (id, val) VALUES ($1, $2)")
+            .unwrap();
+        let mut row = std::borrow::Cow::Owned(vec![vi(1), vt("first")]);
+        rt.exec("BEGIN");
+        assert_eq!(
+            rt.try_execute_prepared_fast_insert_binds(token.as_ref(), &mut row)
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        assert!(row.is_empty());
+        rt.exec("COMMIT");
+        assert_col(&rt.exec("SELECT val FROM owned_rows"), "val", &vt("first"));
+        rt.exec("ALTER TABLE owned_rows ADD COLUMN extra INTEGER");
+        let mut next = std::borrow::Cow::Owned(vec![vi(2), vt("second")]);
+        assert!(rt
+            .try_execute_prepared_fast_insert_binds(token.as_ref(), &mut next)
+            .is_none());
+        assert_eq!(next.as_ref(), &[vi(2), vt("second")]);
+    }
+    #[test]
     fn b72a_txn_prepared_insert_schema_change_invalidation_negative_control() {
         let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE drift (id INTEGER PRIMARY KEY, val TEXT NOT NULL)");
@@ -7698,6 +7772,44 @@ mod tests {
         rt.exec("COMMIT");
         assert_row1(&rt.exec("SELECT id, val FROM drift"), &[("val", vi(42))]);
     }
+    #[test]
+    fn prepared_fast_get_returns_only_unique_rows_and_declines_stale_tokens() {
+        let rt = RedDBRuntime::mem();
+        rt.exec("CREATE TABLE get_rows (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)");
+        rt.exec("CREATE INDEX by_grp ON get_rows (grp) USING HASH");
+        rt.exec("INSERT INTO get_rows (id, grp, val) VALUES (1, 7, 'one'), (2, 7, 'two')");
+        let resolve = |sql| {
+            rt.resolve_prepared_fast_select_token(sql)
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        let unique = resolve("SELECT val AS label, id FROM get_rows WHERE id = $1 LIMIT 1");
+        let get = |id| rt.try_execute_prepared_fast_get_token(unique.as_ref(), &vi(id));
+        let (columns, row) = get(2).unwrap().unwrap();
+        assert_eq!(&*columns[0], "label");
+        assert_eq!(&*columns[1], "id");
+        assert_eq!(row, Some(vec![vt("two"), vi(2)]));
+        assert_eq!(get(3).unwrap().unwrap().1, None);
+        let multi = resolve("SELECT id FROM get_rows WHERE grp = $1");
+        assert!(rt
+            .try_execute_prepared_fast_get_token(multi.as_ref(), &vi(7))
+            .is_none());
+        assert_eq!(
+            rt.try_execute_prepared_fast_select_token(multi.as_ref(), &[vi(7)])
+                .unwrap()
+                .unwrap()
+                .1
+                .len(),
+            2
+        );
+        assert!(RedDBRuntime::mem()
+            .try_execute_prepared_fast_get_token(unique.as_ref(), &vi(2))
+            .is_none());
+        rt.exec("ALTER TABLE get_rows ADD COLUMN n INTEGER DEFAULT 0");
+        assert!(get(2).is_none());
+    }
+
     #[test]
     fn b80a_document_fast_point_lookup_and_token_guards() {
         let rt = RedDBRuntime::mem();

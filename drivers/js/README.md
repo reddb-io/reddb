@@ -132,6 +132,41 @@ await db.close()
 For the SQL/RQL grammar that `db.query()` accepts, see
 [`docs/legacy/reference/sql-1-0-x.md`](../../docs/legacy/reference/sql-1-0-x.md).
 
+## Synchronous prepared batches
+
+With the in-process addon, `runManySync(rows)` executes a single prepared
+`INSERT`, `UPDATE` or `DELETE` once per positional parameter array in order.
+It crosses the native boundary once and returns the total number of affected
+rows. An empty array returns `{ changes: 0, affected: 0 }`.
+
+```js
+db.querySync('CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER)')
+const put = db.prepare('INSERT INTO scores (id, score) VALUES ($1, $2)')
+try {
+  const result = put.runManySync([[1, 20], [2, 30]])
+  console.log(result.changes) // 2
+  db.transactionSync(() => {
+    put.runManySync([[3, 40], [4, 50]])
+    put.runSync(5, 60)
+  })
+} finally {
+  put.close()
+}
+```
+
+The addon validates and decodes the whole batch before writing. A standalone
+batch runs in one transaction. Inside an existing SQL transaction it uses a
+savepoint. The first execution error, including a duplicate key, rolls back
+the batch and throws synchronously. Catching that error inside the transaction
+keeps earlier writes intact. Letting it escape `transactionSync` rolls back the
+outer transaction too.
+
+Each call accepts up to 65,536 parameter arrays, 1,048,576 parameters in total,
+and 64 MiB of decoded text, decimal text, binary, JSON and vector data. A
+configured lower engine batch limit also applies. For larger inputs, split
+the rows across calls inside `transactionSync` to commit them together.
+Older addons without batch support throw `UNSUPPORTED_TRANSPORT`.
+
 ## Transactions
 
 This driver supports **both** transaction forms from the SDK Helper Spec

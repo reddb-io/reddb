@@ -118,19 +118,23 @@ fn every_quickstart_is_linked_from_the_index() {
     }
 }
 
-#[test]
-fn partial_index_guide_returns_only_the_active_member() {
-    let guide = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/pages/collections/tables.html"),
-    )
-    .unwrap();
-    let (_, section) = guide.split_once(r#"id="partial-index""#).unwrap();
+fn guide_sql_block(rel_path: &str, section_id: &str) -> Vec<String> {
+    let guide = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path))
+        .unwrap_or_else(|err| panic!("{rel_path}: {err}"));
+    let (_, section) = guide
+        .split_once(&format!(r#"id="{section_id}""#))
+        .unwrap_or_else(|| panic!("{rel_path}: missing #{section_id}"));
     let (_, block) = section
         .split_once(r#"<code class="language-sql">"#)
-        .unwrap();
+        .unwrap_or_else(|| panic!("{rel_path}#{section_id}: missing SQL block"));
     let (sql, _) = block.split_once("</code>").unwrap();
+    statements(sql)
+}
+
+#[test]
+fn partial_index_guide_returns_only_the_active_member() {
     let rt = RedDBRuntime::in_memory().unwrap();
-    let queries = statements(sql);
+    let queries = guide_sql_block("docs/pages/collections/tables.html", "partial-index");
     let (select, setup) = queries.split_last().unwrap();
     for stmt in setup {
         rt.execute_query(stmt).unwrap();
@@ -138,4 +142,49 @@ fn partial_index_guide_returns_only_the_active_member() {
     let rows = rt.execute_query(select).unwrap().result.records;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("id"), Some(&reddb_types::Value::Integer(2)));
+}
+
+#[test]
+fn full_text_search_guide_returns_matching_note() {
+    let rt = RedDBRuntime::in_memory().unwrap();
+    let queries = guide_sql_block("docs/pages/collections/tables.html", "full-text-search");
+    let (search, setup) = queries.split_last().unwrap();
+    for stmt in setup {
+        rt.execute_query(stmt).unwrap();
+    }
+    let rows = rt.execute_query(search).unwrap().result.records;
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(
+        rows[0].get("entity_id"),
+        Some(reddb_types::Value::UnsignedInteger(_))
+    ));
+    assert!(matches!(
+        rows[0].get("score"),
+        Some(reddb_types::Value::Float(score)) if *score > 0.0
+    ));
+}
+
+#[test]
+fn read_only_transaction_guide_reads_and_commits() {
+    struct ConnectionGuard;
+    impl Drop for ConnectionGuard {
+        fn drop(&mut self) {
+            clear_current_connection_id();
+        }
+    }
+    set_current_connection_id(42);
+    let _guard = ConnectionGuard;
+    let rt = RedDBRuntime::in_memory().unwrap();
+    let queries = guide_sql_block("docs/pages/transactions.html", "read-only");
+    let mut selected_remaining = None;
+    for stmt in &queries {
+        let res = rt
+            .execute_query(stmt)
+            .unwrap_or_else(|err| panic!("{stmt}: {err:?}"));
+        if stmt.starts_with("SELECT") {
+            assert_eq!(res.result.records.len(), 1);
+            selected_remaining = res.result.records[0].get("remaining").cloned();
+        }
+    }
+    assert_eq!(selected_remaining, Some(reddb_types::Value::Integer(12)));
 }

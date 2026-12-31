@@ -9,6 +9,8 @@ pub mod drain;
 pub mod erasure;
 pub use reddb_topology::failure_domain;
 pub mod follower_read;
+#[cfg(not(target_family = "wasm"))]
+pub mod gossip_loop;
 pub mod hot_mirror_failover;
 pub use reddb_topology::identity;
 pub mod join;

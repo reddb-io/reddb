@@ -11,7 +11,7 @@ thread_local! {
     pub(super) static LAST_PAGE: std::cell::Cell<Option<(bool, usize)>> = const { std::cell::Cell::new(None) };
 }
 
-fn integer(value: &Value) -> Option<i64> {
+pub(in crate::runtime) fn integer(value: &Value) -> Option<i64> {
     match value {
         Value::Integer(n) | Value::BigInt(n) => Some(*n),
         Value::UnsignedInteger(n) => i64::try_from(*n).ok(),
@@ -19,7 +19,7 @@ fn integer(value: &Value) -> Option<i64> {
     }
 }
 
-fn dense_candidates(
+pub(in crate::runtime) fn dense_candidates(
     indexes: &IndexStore,
     table: &str,
     column: &str,

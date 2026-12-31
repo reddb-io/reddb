@@ -1,9 +1,9 @@
 use std::any::Any;
 use std::collections::HashMap;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use napi::bindgen_prelude::{Error, JsValue, Result, Status, Unknown};
 use napi::{check_status, sys, ValueType};
@@ -19,6 +19,10 @@ use reddb_types::Value;
 const PLAN_CACHE_CAPACITY: usize = 256;
 
 const HANDLE_SCOPE_BATCH_SIZE: usize = 256;
+
+const BATCH_ROWS_MAX: usize = 65_536;
+const BATCH_PARAMS_MAX: usize = 1_048_576;
+const BATCH_PAYLOAD_BYTES_MAX: usize = 64 * 1024 * 1024;
 
 const JSON_BRIDGE_MAX_DEPTH: usize = 128;
 
@@ -235,14 +239,18 @@ pub(crate) enum ResultShape {
     RunSummary,
 }
 
+type PointKeys = OnceLock<Box<[Option<CString>]>>;
+
 #[derive(Clone)]
 pub(crate) enum FastSelectSlot {
     NotSelect,
     Unresolved,
     Ineligible,
+    Page(Arc<dyn Any + Send + Sync>),
     Compiled {
         epoch: u64,
         token: Arc<dyn Any + Send + Sync>,
+        keys: PointKeys,
     },
 }
 
@@ -285,6 +293,7 @@ pub(crate) fn resolve_fast_select_slot(
         Ok(Some((plan_epoch, token))) if plan_epoch == ddl_epoch => FastSelectSlot::Compiled {
             epoch: plan_epoch,
             token,
+            keys: OnceLock::new(),
         },
         Ok(Some(_)) | Err(()) => FastSelectSlot::Unresolved,
         Ok(None) => {
@@ -294,6 +303,20 @@ pub(crate) fn resolve_fast_select_slot(
                 FastSelectSlot::Unresolved
             }
         }
+    }
+}
+
+fn resolve_prepared_select_slot(
+    runtime: &RedDBRuntime,
+    sql: &str,
+    flags: SqlFlags,
+    epoch: u64,
+) -> FastSelectSlot {
+    match resolve_fast_select_slot(runtime, sql, flags, epoch) {
+        FastSelectSlot::Ineligible => runtime
+            .resolve_prepared_fast_page_token(sql, epoch)
+            .map_or(FastSelectSlot::Ineligible, FastSelectSlot::Page),
+        other => other,
     }
 }
 
@@ -365,7 +388,7 @@ impl CachedPlanEntry {
     }
     pub(crate) fn fast_select_token(&self) -> Option<&(dyn Any + Send + Sync)> {
         match &self.fast_select {
-            FastSelectSlot::Compiled { epoch, token } if *epoch == self.ddl_epoch => {
+            FastSelectSlot::Compiled { epoch, token, .. } if *epoch == self.ddl_epoch => {
                 Some(token.as_ref())
             }
             _ => None,
@@ -454,6 +477,7 @@ fn evict_lru_entry(entries: &mut HashMap<Arc<str>, Arc<CachedPlanEntry>>) {
 pub(crate) struct PreparedHandle {
     pub(crate) sql: String,
     pub(crate) flags: SqlFlags,
+    pub(crate) is_batch_dml: bool,
     pub(crate) prepared_id: PreparedId,
     pub(crate) parameter_count: usize,
     pub(crate) ddl_epoch: u64,
@@ -469,15 +493,17 @@ fn prepare_handle(
 ) -> Result<Arc<PreparedHandle>> {
     let flags = analyze_sql(sql);
     let prepared = registry.prepare(runtime, sql).map_err(map_runtime_error)?;
+    let is_batch_dml = !flags.session_scoped && registry.is_table_dml(prepared.id);
     let ddl_epoch = registry
         .ddl_epoch(prepared.id)
         .unwrap_or_else(|| runtime.ddl_epoch());
-    let fast_select = resolve_fast_select_slot(runtime, sql, flags, ddl_epoch);
+    let fast_select = resolve_prepared_select_slot(runtime, sql, flags, ddl_epoch);
     let fast_insert = resolve_fast_insert_slot(runtime, sql, flags, ddl_epoch);
     let fast_update = resolve_fast_update_slot(runtime, sql, flags, ddl_epoch);
     Ok(Arc::new(PreparedHandle {
         sql: sql.to_string(),
         flags,
+        is_batch_dml,
         prepared_id: prepared.id,
         parameter_count: prepared.parameter_count,
         ddl_epoch,
@@ -508,12 +534,15 @@ fn refresh_prepared_handle(
             existing.ddl_epoch,
         )
     };
-    let fast_select = resolve_fast_select_slot(runtime, &existing.sql, existing.flags, new_epoch);
+    let is_batch_dml = !existing.flags.session_scoped && registry.is_table_dml(new_prepared_id);
+    let fast_select =
+        resolve_prepared_select_slot(runtime, &existing.sql, existing.flags, new_epoch);
     let fast_insert = resolve_fast_insert_slot(runtime, &existing.sql, existing.flags, new_epoch);
     let fast_update = resolve_fast_update_slot(runtime, &existing.sql, existing.flags, new_epoch);
     Ok(Arc::new(PreparedHandle {
         sql: existing.sql.clone(),
         flags: existing.flags,
+        is_batch_dml,
         prepared_id: new_prepared_id,
         parameter_count: new_param_count,
         ddl_epoch: new_epoch,
@@ -771,9 +800,31 @@ pub(crate) fn execute_with_cached_plan(
 
 #[derive(PartialEq, Eq)]
 pub(crate) enum PreparedTransaction {
-    None,
+    Autocommit(ResultShape),
     Sql(ResultShape),
     Rpc,
+}
+
+pub(crate) fn try_sync_point_get<'env>(
+    env: sys::napi_env,
+    runtime: &RedDBRuntime,
+    handle: &PreparedHandle,
+    params: &[Value],
+    raw: bool,
+) -> Result<Option<Unknown<'env>>> {
+    let (FastSelectSlot::Compiled { epoch, token, keys }, [param]) = (&handle.fast_select, params)
+    else {
+        return Ok(None);
+    };
+    if *epoch != handle.ddl_epoch || handle.parameter_count != 1 {
+        return Ok(None);
+    }
+    let Some(result) = runtime.try_execute_prepared_fast_get_token(token.as_ref(), param) else {
+        return Ok(None);
+    };
+    let (columns, row) = result.map_err(map_runtime_error)?;
+    let value = build_fast_select_first_row(env, columns, row.as_deref(), raw, Some(keys))?;
+    Ok(Some(unsafe { Unknown::from_raw_unchecked(env, value) }))
 }
 
 pub(crate) fn execute_prepared_handle(
@@ -797,7 +848,7 @@ pub(crate) fn execute_prepared_handle(
                 }
             }
         }
-        if tx == PreparedTransaction::None {
+        if matches!(tx, PreparedTransaction::Autocommit(_)) {
             if let FastUpdateSlot::Compiled { epoch, token } = &handle.fast_update {
                 if *epoch == handle.ddl_epoch {
                     if let Some(result) =
@@ -813,11 +864,27 @@ pub(crate) fn execute_prepared_handle(
             }
         }
     }
+    if let (
+        PreparedTransaction::Autocommit(
+            ResultShape::AllObjects
+            | ResultShape::AllRaw
+            | ResultShape::GetObject
+            | ResultShape::GetRaw,
+        ),
+        FastSelectSlot::Page(token),
+        [param],
+    ) = (&tx, &handle.fast_select, params)
+    {
+        if let Some(result) = runtime.try_execute_prepared_fast_page_token(token.as_ref(), param) {
+            let (columns, rows) = result.map_err(map_runtime_error)?;
+            return Ok(DirectQueryOutcome::FastSelect { columns, rows });
+        }
+    }
     if params.len() == 1 {
-        if let FastSelectSlot::Compiled { epoch, token } = &handle.fast_select {
+        if let FastSelectSlot::Compiled { epoch, token, .. } = &handle.fast_select {
             if *epoch == handle.ddl_epoch {
                 let result = match tx {
-                    PreparedTransaction::None => {
+                    PreparedTransaction::Autocommit(_) => {
                         runtime.try_execute_prepared_fast_select_token(token.as_ref(), params)
                     }
                     PreparedTransaction::Sql(ResultShape::GetRaw | ResultShape::GetObject) => {
@@ -848,6 +915,39 @@ pub(crate) fn execute_prepared_handle(
     Ok(DirectQueryOutcome::Direct(Box::new(result)))
 }
 
+pub(crate) fn execute_prepared_batch(
+    runtime: &RedDBRuntime,
+    registry: &PreparedRegistry,
+    handle: &PreparedHandle,
+    rows: Vec<Vec<Value>>,
+) -> Result<u64> {
+    let insert = match &handle.fast_insert {
+        FastInsertSlot::Compiled { epoch, token } if *epoch == handle.ddl_epoch => {
+            Some(token.as_ref())
+        }
+        _ => None,
+    };
+    let mut affected = 0u64;
+    for row in rows {
+        let mut params = std::borrow::Cow::Owned(row);
+        let fast = insert
+            .and_then(|token| runtime.try_execute_prepared_fast_insert_binds(token, &mut params));
+        let count = match fast {
+            Some(result) => result.map_err(map_runtime_error)?,
+            None => {
+                runtime
+                    .execute_prepared_direct(registry, handle.prepared_id, &params)
+                    .map_err(map_runtime_error)?
+                    .affected_rows
+            }
+        };
+        affected = affected
+            .checked_add(count)
+            .ok_or_else(|| reddb_error("QUERY_ERROR", "batch affected row count overflow"))?;
+    }
+    Ok(affected)
+}
+
 fn js_param_array(
     env: sys::napi_env,
     params: Option<Unknown<'_>>,
@@ -860,6 +960,11 @@ fn js_param_array(
     if matches!(value_type, ValueType::Undefined | ValueType::Null) {
         return Ok(None);
     }
+    let count = param_array_len(env, raw)?;
+    Ok((count != 0).then_some((raw, count)))
+}
+
+fn param_array_len(env: sys::napi_env, raw: sys::napi_value) -> Result<u32> {
     let mut is_array = false;
     check_status!(unsafe { sys::napi_is_array(env, raw, &mut is_array) })?;
     if !is_array {
@@ -867,7 +972,93 @@ fn js_param_array(
     }
     let mut count: u32 = 0;
     check_status!(unsafe { sys::napi_get_array_length(env, raw, &mut count) })?;
-    Ok((count != 0).then_some((raw, count)))
+    Ok(count)
+}
+
+#[inline]
+fn batch_payload_limit_error() -> Error {
+    reddb_error("INVALID_PARAMS", "batch payload exceeds 64 MiB")
+}
+
+#[inline]
+fn charge_batch_budget(budget: &mut Option<&mut usize>, bytes: usize) -> Result<()> {
+    if let Some(remaining) = budget.as_deref_mut() {
+        *remaining = remaining
+            .checked_sub(bytes)
+            .ok_or_else(batch_payload_limit_error)?;
+    }
+    Ok(())
+}
+
+fn value_payload_bytes(value: &Value) -> usize {
+    match value {
+        Value::Text(s) => s.len(),
+        Value::DecimalText(s) => s.len(),
+        Value::Blob(b) | Value::Json(b) => b.len(),
+        Value::Vector(v) => std::mem::size_of_val(v.as_slice()),
+        _ => 0,
+    }
+}
+
+pub(crate) fn decode_js_batch(
+    env: sys::napi_env,
+    rows: Unknown<'_>,
+    runtime: &RedDBRuntime,
+    handle: &PreparedHandle,
+) -> Result<Vec<Vec<Value>>> {
+    if !handle.is_batch_dml {
+        return Err(reddb_error(
+            "INVALID_ARGUMENT",
+            "runManySync requires a single INSERT, UPDATE or DELETE",
+        ));
+    }
+    let raw = rows.raw();
+    let count = param_array_len(env, raw)?;
+    let row_count = usize::try_from(count).expect("invariant: u32 fits in usize");
+    if row_count > BATCH_ROWS_MAX
+        || row_count.saturating_mul(handle.parameter_count) > BATCH_PARAMS_MAX
+    {
+        return Err(reddb_error(
+            "INVALID_PARAMS",
+            "batch exceeds row or parameter limit",
+        ));
+    }
+    runtime
+        .check_batch_size(row_count)
+        .map_err(map_runtime_error)?;
+    let mut decoded = Vec::with_capacity(row_count);
+    let mut remaining = BATCH_PAYLOAD_BYTES_MAX;
+    let scope_size = u32::try_from(HANDLE_SCOPE_BATCH_SIZE).expect("bounded handle scope size");
+    for start in (0..count).step_by(HANDLE_SCOPE_BATCH_SIZE) {
+        let _scope = HandleScopeGuard::open(env)?;
+        let mut proto = None;
+        for index in start..count.min(start + scope_size) {
+            let mut row = ptr::null_mut();
+            check_status!(unsafe { sys::napi_get_element(env, raw, index, &mut row) })?;
+            let width = param_array_len(env, row)?;
+            if usize::try_from(width).expect("invariant: u32 fits in usize")
+                != handle.parameter_count
+            {
+                return Err(reddb_error(
+                    "INVALID_PARAMS",
+                    format!(
+                        "batch row {index} expects {} parameter(s), got {width}",
+                        handle.parameter_count
+                    ),
+                ));
+            }
+            let mut params = Vec::with_capacity(handle.parameter_count);
+            for column in 0..width {
+                let mut elem = ptr::null_mut();
+                check_status!(unsafe { sys::napi_get_element(env, row, column, &mut elem) })?;
+                let mut budget = Some(&mut remaining);
+                let value = decode_single_param(env, elem, &mut proto, &mut budget)?;
+                params.push(value);
+            }
+            decoded.push(params);
+        }
+    }
+    Ok(decoded)
 }
 
 pub(crate) fn decode_js_params(
@@ -890,7 +1081,7 @@ pub(crate) fn with_sync_params<T>(
         Some((raw, 1)) => {
             let mut elem = ptr::null_mut();
             check_status!(unsafe { sys::napi_get_element(env, raw, 0, &mut elem) })?;
-            run(&[decode_single_param(env, elem, &mut None)?])
+            run(&[decode_single_param(env, elem, &mut None, &mut None)?])
         }
         Some((raw, count)) => run(&decode_param_array(env, raw, count)?),
     }
@@ -903,7 +1094,12 @@ fn decode_param_array(env: sys::napi_env, raw: sys::napi_value, count: u32) -> R
     for index in 0..count {
         let mut elem = ptr::null_mut();
         check_status!(unsafe { sys::napi_get_element(env, raw, index, &mut elem) })?;
-        out.push(decode_single_param(env, elem, &mut object_proto_cache)?);
+        out.push(decode_single_param(
+            env,
+            elem,
+            &mut object_proto_cache,
+            &mut None,
+        )?);
     }
     Ok(out)
 }
@@ -912,14 +1108,15 @@ fn decode_single_param(
     env: sys::napi_env,
     val: sys::napi_value,
     object_proto_cache: &mut Option<sys::napi_value>,
+    budget: &mut Option<&mut usize>,
 ) -> Result<Value> {
     match napi_typeof(env, val)? {
         ValueType::Undefined | ValueType::Null => Ok(Value::Null),
         ValueType::Boolean => Ok(Value::Boolean(napi_get_bool(env, val)?)),
         ValueType::Number => Ok(decode_js_number(napi_get_f64(env, val)?)),
         ValueType::BigInt => decode_js_bigint(env, val),
-        ValueType::String => decode_text_param(env, val),
-        ValueType::Object => decode_js_object_param(env, val, object_proto_cache),
+        ValueType::String => decode_text_param(env, val, budget),
+        ValueType::Object => decode_js_object_param(env, val, object_proto_cache, budget),
         other => Err(reddb_error(
             "UNSUPPORTED_PARAM",
             format!(
@@ -969,16 +1166,17 @@ fn decode_js_object_param(
     env: sys::napi_env,
     val: sys::napi_value,
     object_proto_cache: &mut Option<sys::napi_value>,
+    budget: &mut Option<&mut usize>,
 ) -> Result<Value> {
     let mut is_typedarray = false;
     check_status!(unsafe { sys::napi_is_typedarray(env, val, &mut is_typedarray) })?;
     if is_typedarray {
-        return decode_typedarray_param(env, val);
+        return decode_typedarray_param(env, val, budget);
     }
     let mut is_array = false;
     check_status!(unsafe { sys::napi_is_array(env, val, &mut is_array) })?;
     if is_array {
-        return decode_number_array_param(env, val);
+        return decode_number_array_param(env, val, budget);
     }
     let mut is_date = false;
     check_status!(unsafe { sys::napi_is_date(env, val, &mut is_date) })?;
@@ -1007,13 +1205,21 @@ fn decode_js_object_param(
             "cannot encode query parameter of type object",
         ));
     }
-    let json_obj = js_plain_object_to_json(env, val, object_proto_cache, 0)?;
+    let mut scratch_limit = budget.as_deref().map(|remaining| (*remaining).max(128));
+    let mut scratch_budget = scratch_limit.as_mut();
+    let json_obj = js_plain_object_to_json(env, val, object_proto_cache, 0, &mut scratch_budget)?;
     let param = ParamValue::decode_json(&json_obj)
         .map_err(|message| reddb_error("INVALID_PARAMS", message))?;
-    Ok(Value::from(param))
+    let value = Value::from(param);
+    charge_batch_budget(budget, value_payload_bytes(&value))?;
+    Ok(value)
 }
 
-fn decode_typedarray_param(env: sys::napi_env, val: sys::napi_value) -> Result<Value> {
+fn decode_typedarray_param(
+    env: sys::napi_env,
+    val: sys::napi_value,
+    budget: &mut Option<&mut usize>,
+) -> Result<Value> {
     let mut array_type: sys::napi_typedarray_type = 0;
     let mut length: usize = 0;
     let mut data = ptr::null_mut();
@@ -1035,6 +1241,7 @@ fn decode_typedarray_param(env: sys::napi_env, val: sys::napi_value) -> Result<V
             if length == 0 {
                 return Ok(Value::Blob(Vec::new()));
             }
+            charge_batch_budget(budget, length)?;
             assert!(
                 !data.is_null(),
                 "invariant: non-empty Uint8Array has non-null backing pointer"
@@ -1046,13 +1253,14 @@ fn decode_typedarray_param(env: sys::napi_env, val: sys::napi_value) -> Result<V
             if length == 0 {
                 return Ok(Value::Vector(Vec::new()));
             }
+            let byte_len = length
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(batch_payload_limit_error)?;
+            charge_batch_budget(budget, byte_len)?;
             assert!(
                 !data.is_null(),
                 "invariant: non-empty Float32Array has non-null backing pointer"
             );
-            let byte_len = length
-                .checked_mul(std::mem::size_of::<f32>())
-                .expect("invariant: Float32Array byte length does not overflow");
             let mut out = vec![0.0f32; length];
             unsafe {
                 ptr::copy_nonoverlapping(
@@ -1067,6 +1275,10 @@ fn decode_typedarray_param(env: sys::napi_env, val: sys::napi_value) -> Result<V
             if length == 0 {
                 return Ok(Value::Vector(Vec::new()));
             }
+            let byte_len = length
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(batch_payload_limit_error)?;
+            charge_batch_budget(budget, byte_len)?;
             assert!(
                 !data.is_null(),
                 "invariant: non-empty Float64Array has non-null backing pointer"
@@ -1087,10 +1299,18 @@ fn decode_typedarray_param(env: sys::napi_env, val: sys::napi_value) -> Result<V
     }
 }
 
-fn decode_number_array_param(env: sys::napi_env, val: sys::napi_value) -> Result<Value> {
+fn decode_number_array_param(
+    env: sys::napi_env,
+    val: sys::napi_value,
+    budget: &mut Option<&mut usize>,
+) -> Result<Value> {
     let mut len: u32 = 0;
     check_status!(unsafe { sys::napi_get_array_length(env, val, &mut len) })?;
     let len_usize = usize::try_from(len).expect("invariant: u32 fits in usize");
+    let byte_len = len_usize
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(batch_payload_limit_error)?;
+    charge_batch_budget(budget, byte_len)?;
     let mut out = Vec::with_capacity(len_usize);
     for index in 0..len {
         let mut elem = ptr::null_mut();
@@ -1141,6 +1361,7 @@ fn js_value_to_json(
     val: sys::napi_value,
     object_proto_cache: &mut Option<sys::napi_value>,
     depth: usize,
+    budget: &mut Option<&mut usize>,
 ) -> Result<JsonValue> {
     if depth >= JSON_BRIDGE_MAX_DEPTH {
         return Err(reddb_error(
@@ -1149,9 +1370,16 @@ fn js_value_to_json(
         ));
     }
     match napi_typeof(env, val)? {
-        ValueType::Undefined | ValueType::Null => Ok(JsonValue::Null),
-        ValueType::Boolean => Ok(JsonValue::Bool(napi_get_bool(env, val)?)),
+        ValueType::Undefined | ValueType::Null => {
+            charge_batch_budget(budget, 4)?;
+            Ok(JsonValue::Null)
+        }
+        ValueType::Boolean => {
+            charge_batch_budget(budget, 4)?;
+            Ok(JsonValue::Bool(napi_get_bool(env, val)?))
+        }
         ValueType::Number => {
+            charge_batch_budget(budget, 1)?;
             let n = napi_get_f64(env, val)?;
             if !n.is_finite() {
                 Ok(JsonValue::Null)
@@ -1162,14 +1390,21 @@ fn js_value_to_json(
                 Ok(JsonValue::Number(n))
             }
         }
-        ValueType::BigInt => match decode_js_bigint(env, val)? {
-            Value::Integer(n) => Ok(single_key_json("$int", JsonValue::String(n.to_string()))),
-            Value::UnsignedInteger(n) => {
-                Ok(single_key_json("$uint", JsonValue::String(n.to_string())))
+        ValueType::BigInt => {
+            charge_batch_budget(budget, 1)?;
+            match decode_js_bigint(env, val)? {
+                Value::Integer(n) => Ok(single_key_json("$int", JsonValue::String(n.to_string()))),
+                Value::UnsignedInteger(n) => {
+                    Ok(single_key_json("$uint", JsonValue::String(n.to_string())))
+                }
+                _ => unreachable!(
+                    "invariant: decode_js_bigint only produces Integer/UnsignedInteger"
+                ),
             }
-            _ => unreachable!("invariant: decode_js_bigint only produces Integer/UnsignedInteger"),
-        },
-        ValueType::String => Ok(JsonValue::String(napi_get_string(env, val)?)),
+        }
+        ValueType::String => Ok(JsonValue::String(napi_get_string_bounded(
+            env, val, budget,
+        )?)),
         ValueType::Object => {
             let mut is_array = false;
             check_status!(unsafe { sys::napi_is_array(env, val, &mut is_array) })?;
@@ -1177,15 +1412,22 @@ fn js_value_to_json(
                 let mut len: u32 = 0;
                 check_status!(unsafe { sys::napi_get_array_length(env, val, &mut len) })?;
                 let len_usize = usize::try_from(len).expect("invariant: u32 fits in usize");
-                let mut items = Vec::with_capacity(len_usize);
+                charge_batch_budget(budget, len_usize.saturating_add(2))?;
+                let mut items = Vec::with_capacity(len_usize.min(4096));
                 for index in 0..len {
                     let mut elem = ptr::null_mut();
                     check_status!(unsafe { sys::napi_get_element(env, val, index, &mut elem) })?;
-                    items.push(js_value_to_json(env, elem, object_proto_cache, depth + 1)?);
+                    items.push(js_value_to_json(
+                        env,
+                        elem,
+                        object_proto_cache,
+                        depth + 1,
+                        budget,
+                    )?);
                 }
                 return Ok(JsonValue::Array(items));
             }
-            js_plain_object_to_json(env, val, object_proto_cache, depth + 1)
+            js_plain_object_to_json(env, val, object_proto_cache, depth + 1, budget)
         }
         other => Err(reddb_error(
             "UNSUPPORTED_PARAM",
@@ -1202,6 +1444,7 @@ fn js_plain_object_to_json(
     obj: sys::napi_value,
     object_proto_cache: &mut Option<sys::napi_value>,
     depth: usize,
+    budget: &mut Option<&mut usize>,
 ) -> Result<JsonValue> {
     if depth >= JSON_BRIDGE_MAX_DEPTH {
         return Err(reddb_error(
@@ -1222,11 +1465,12 @@ fn js_plain_object_to_json(
     })?;
     let mut key_count: u32 = 0;
     check_status!(unsafe { sys::napi_get_array_length(env, keys_array, &mut key_count) })?;
+    charge_batch_budget(budget, 2)?;
     let mut map = JsonMap::new();
     for index in 0..key_count {
         let mut js_key = ptr::null_mut();
         check_status!(unsafe { sys::napi_get_element(env, keys_array, index, &mut js_key) })?;
-        let key_str = napi_get_string(env, js_key)?;
+        let key_str = napi_get_string_bounded(env, js_key, budget)?;
         if key_str == "$number" || key_str == "$decimalText" {
             return Err(reddb_error(
                 "UNSUPPORTED_EXACT_NUMBER",
@@ -1242,7 +1486,7 @@ fn js_plain_object_to_json(
         ) {
             continue;
         }
-        let converted = js_value_to_json(env, prop_val, object_proto_cache, depth + 1)?;
+        let converted = js_value_to_json(env, prop_val, object_proto_cache, depth + 1, budget)?;
         map.insert(key_str, converted);
     }
     Ok(JsonValue::Object(map))
@@ -1331,7 +1575,7 @@ pub(crate) fn outcome_to_napi_with_shape<'env>(
                 DirectQueryOutcome::Direct(qr) => qr.affected_rows,
                 DirectQueryOutcome::FastSelect { .. } => 0,
             };
-            build_run_summary(env, affected_rows)?
+            return build_run_summary(env, affected_rows);
         }
         ResultShape::AllObjects => match outcome {
             DirectQueryOutcome::FastSelect { columns, rows } => {
@@ -1347,30 +1591,33 @@ pub(crate) fn outcome_to_napi_with_shape<'env>(
             DirectQueryOutcome::FastDml { .. } => create_array(env, 0)?,
             DirectQueryOutcome::Direct(qr) => build_runtime_rows(env, &qr, true)?,
         },
-        ResultShape::GetObject => match outcome {
-            DirectQueryOutcome::FastSelect { columns, rows } => {
-                build_fast_select_first_row(env, &columns, &rows, false)?
+        ResultShape::GetObject | ResultShape::GetRaw => {
+            let raw = shape == ResultShape::GetRaw;
+            match outcome {
+                DirectQueryOutcome::FastSelect { columns, rows } => build_fast_select_first_row(
+                    env,
+                    &columns,
+                    rows.first().map(Vec::as_slice),
+                    raw,
+                    None,
+                )?,
+                DirectQueryOutcome::FastDml { .. } => create_undefined(env)?,
+                DirectQueryOutcome::Direct(qr) => build_runtime_first_row(env, &qr, raw)?,
             }
-            DirectQueryOutcome::FastDml { .. } => create_undefined(env)?,
-            DirectQueryOutcome::Direct(qr) => build_runtime_first_row(env, &qr, false)?,
-        },
-        ResultShape::GetRaw => match outcome {
-            DirectQueryOutcome::FastSelect { columns, rows } => {
-                build_fast_select_first_row(env, &columns, &rows, true)?
-            }
-            DirectQueryOutcome::FastDml { .. } => create_undefined(env)?,
-            DirectQueryOutcome::Direct(qr) => build_runtime_first_row(env, &qr, true)?,
-        },
+        }
     };
     Ok(unsafe { Unknown::from_raw_unchecked(env, raw) })
 }
 
-fn build_run_summary(env: sys::napi_env, affected_rows: u64) -> Result<sys::napi_value> {
+pub(crate) fn build_run_summary<'env>(
+    env: sys::napi_env,
+    affected_rows: u64,
+) -> Result<Unknown<'env>> {
     let summary = create_object(env)?;
     let js_count = count_to_js_number(env, affected_rows)?;
     set_c_named_property(env, summary, KEY_CHANGES, js_count)?;
     set_c_named_property(env, summary, KEY_AFFECTED, js_count)?;
-    Ok(summary)
+    Ok(unsafe { Unknown::from_raw_unchecked(env, summary) })
 }
 
 fn build_empty_result(
@@ -1447,10 +1694,11 @@ fn build_fast_select_rows(
 fn build_fast_select_first_row(
     env: sys::napi_env,
     columns: &[Arc<str>],
-    rows: &[Vec<Value>],
+    row: Option<&[Value]>,
     raw: bool,
+    keys: Option<&PointKeys>,
 ) -> Result<sys::napi_value> {
-    let Some(row_values) = rows.first() else {
+    let Some(row_values) = row else {
         return create_undefined(env);
     };
     if raw {
@@ -1463,9 +1711,21 @@ fn build_fast_select_first_row(
         Ok(row_arr)
     } else {
         let row_obj = create_object(env)?;
+        let keys = keys.map(|cache| {
+            cache.get_or_init(|| {
+                columns
+                    .iter()
+                    .map(|name| CString::new(name.as_bytes()).ok())
+                    .collect()
+            })
+        });
         for (col_idx, col_name) in columns.iter().enumerate() {
             let value = row_values.get(col_idx).unwrap_or(&Value::Null);
             let js_val = value_to_napi(env, value)?;
+            if let Some(name) = keys.and_then(|names| names[col_idx].as_deref()) {
+                set_c_named_property(env, row_obj, name, js_val)?;
+                continue;
+            }
             let mut name = [0u8; 64];
             if col_name.len() < name.len() && !col_name.as_bytes().contains(&0) {
                 name[..col_name.len()].copy_from_slice(col_name.as_bytes());
@@ -2044,25 +2304,35 @@ fn napi_get_f64(env: sys::napi_env, val: sys::napi_value) -> Result<f64> {
     Ok(out)
 }
 
-fn decode_text_param(env: sys::napi_env, val: sys::napi_value) -> Result<Value> {
+fn decode_text_param(
+    env: sys::napi_env,
+    val: sys::napi_value,
+    budget: &mut Option<&mut usize>,
+) -> Result<Value> {
     let mut buf = [0u8; 64];
     let mut copied = 0;
     check_status!(unsafe {
         sys::napi_get_value_string_utf8(env, val, buf.as_mut_ptr().cast(), buf.len(), &mut copied)
     })?;
     if buf.len() - 1 - copied < char::MAX.len_utf8() {
-        return Ok(Value::text(napi_get_string(env, val)?));
+        return Ok(Value::text(napi_get_string_bounded(env, val, budget)?));
     }
+    charge_batch_budget(budget, copied)?;
     let text = std::str::from_utf8(&buf[..copied])
         .map_err(|err| reddb_error("INVALID_PARAMS", format!("invalid UTF-8 string: {err}")))?;
     Ok(Value::text_str(text))
 }
 
-fn napi_get_string(env: sys::napi_env, val: sys::napi_value) -> Result<String> {
+fn napi_get_string_bounded(
+    env: sys::napi_env,
+    val: sys::napi_value,
+    budget: &mut Option<&mut usize>,
+) -> Result<String> {
     let mut byte_len: usize = 0;
     check_status!(unsafe {
         sys::napi_get_value_string_utf8(env, val, ptr::null_mut(), 0, &mut byte_len)
     })?;
+    charge_batch_budget(budget, byte_len)?;
     if byte_len == 0 {
         return Ok(String::new());
     }
