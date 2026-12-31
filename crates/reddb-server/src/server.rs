@@ -1089,6 +1089,31 @@ mod shared_execution_budget_tests {
     }
 
     #[test]
+    fn transaction_and_pre_auth_permits_prevent_execution_budget_resize() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        let http = RedDBServer::new(runtime.clone()).with_http_execution_workers(1);
+        let transaction = runtime
+            .execution_admission()
+            .transaction_gate()
+            .try_acquire()
+            .unwrap();
+        let http = http.with_http_execution_workers(2);
+        assert_eq!(runtime.execution_admission().active_max(), 1);
+        drop(transaction);
+
+        let login = runtime
+            .execution_admission()
+            .pre_auth()
+            .try_acquire()
+            .unwrap();
+        let http = http.with_http_execution_workers(2);
+        assert_eq!(runtime.execution_admission().active_max(), 1);
+        drop(login);
+        let http = http.with_http_execution_workers(2);
+        assert_eq!(http.execution_admission().active_max(), 2);
+    }
+
+    #[test]
     fn a_single_builder_can_resize_until_the_budget_is_shared() {
         let runtime = RedDBRuntime::in_memory().unwrap();
         let http = RedDBServer::new(runtime.clone())

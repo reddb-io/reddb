@@ -43,14 +43,22 @@ impl Coordination {
         }
     }
     pub(super) fn validate_peers(&self, node_id: &str) -> Result<(), String> {
+        let usable = |id: &str, address: &str| {
+            id != node_id
+                && address.parse::<http::Uri>().is_ok_and(|uri| {
+                    matches!(uri.scheme_str(), Some("http" | "https"))
+                        && uri.host().is_some_and(|host| !host.is_empty())
+                        && !uri.path().starts_with("//")
+                })
+        };
         let remote = match self {
             Self::Local => return Ok(()),
-            Self::Supervisor(peers) => peers.iter().any(|p| p.id != node_id),
-            Self::Cluster { peers, .. } => peers.iter().any(|p| p.node_id != node_id),
+            Self::Supervisor(peers) => peers.iter().any(|p| usable(&p.id, &p.addr)),
+            Self::Cluster { peers, .. } => peers.iter().any(|p| usable(&p.node_id, &p.grpc_addr)),
         };
         if !remote {
             return Err(format!(
-                "{} coordination requires at least one remote peer",
+                "{} coordination requires at least one remote peer with a gRPC address",
                 self.name()
             ));
         }

@@ -88,20 +88,11 @@ impl StatelessRouterConfig {
                     .filter(|v| !v.trim().is_empty())
             })
             .unwrap_or_else(|| default_node_id.to_string());
-        let peers_raw = std::env::var("REDDB_CLUSTER_PEERS")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("REDDB_SUPERVISOR_PEERS")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
-            .unwrap_or_default();
-        let seed_peers = if peers_raw.trim().is_empty() {
-            Vec::new()
-        } else {
-            parse_cluster_peers(&peers_raw)?
+        let peers_raw = match crate::utils::secret_from_env("REDDB_CLUSTER_PEERS")? {
+            Some(raw) => Some(raw),
+            None => crate::utils::secret_from_env("REDDB_SUPERVISOR_PEERS")?,
         };
+        let seed_peers = parse_cluster_peers(peers_raw.as_deref().unwrap_or_default())?;
         let shared_secret = std::env::var("REDDB_SUPERVISOR_SHARED_SECRET")
             .ok()
             .map(|s| s.trim().to_string())

@@ -872,8 +872,7 @@ fn build_witness_supervisor_config(
 > {
     let profile = RedDBOptions::default().replication.failover_profile;
     let managed = std::env::var("REDDB_CLUSTER_VOTERS").is_ok_and(|v| !v.trim().is_empty());
-    let has_cluster_peers =
-        std::env::var("REDDB_CLUSTER_PEERS").is_ok_and(|v| !v.trim().is_empty());
+    let has_cluster_peers = crate::utils::secret_from_env("REDDB_CLUSTER_PEERS")?.is_some();
     if managed || has_cluster_peers {
         let Some(mut cluster_cfg) =
             crate::cluster::ClusterConfig::from_env(default_node_id, advertise_addr, "", "")?
@@ -1433,6 +1432,8 @@ mod tests {
     #[test]
     fn startup_coordination_follows_topology_and_peer_configuration() {
         if crate::ran_with_test_env(&[
+            ("REDDB_NODE_ID", "n2"),
+            ("REDDB_SUPERVISOR_SHARED_SECRET", "test-peer-settings"),
             ("REDDB_CLUSTER_VOTERS", ""),
             ("REDDB_CLUSTER_PEERS", ""),
             ("REDDB_CLUSTER_PEERS_FILE", ""),
@@ -1469,9 +1470,31 @@ mod tests {
         unsafe { std::env::set_var("REDDB_CLUSTER_PEERS_FILE", &path) };
         let inferred = Coordination::resolve(local).unwrap();
         assert!(matches!(inferred, Coordination::Cluster { .. }));
+        let router = crate::cluster::StatelessRouterConfig::from_env(
+            "n2",
+            "127.0.0.1:5000".into(),
+            "127.0.0.1:5050".into(),
+        )
+        .expect("router seed from file");
+        assert_eq!(router.seed_peers[0].node_id, "n1");
+        let (witness, _) = build_witness_supervisor_config("n2", "http://n2:55055")
+            .expect("witness peer from file");
+        assert!(witness.remote_peers().iter().any(|peer| peer.id == "n1"));
         std::fs::remove_file(&path).unwrap();
         assert!(inferred.validate_peers("n2").is_ok());
         assert!(Coordination::resolve(local).is_err());
+    }
+    #[test]
+    fn startup_coordination_needs_a_remote_address() {
+        let cluster = Coordination::Cluster {
+            peers: crate::cluster::parse_cluster_peers("n1=http://n1:55055,n2=").unwrap(),
+            managed: false,
+        };
+        let supervisor = Coordination::Supervisor(
+            crate::replication::supervisor::parse_supervisor_peers("n2=red://n2:5050").unwrap(),
+        );
+        assert!(cluster.validate_peers("n1").is_err());
+        assert!(supervisor.validate_peers("n1").is_err());
     }
     #[test]
     fn startup_coordination_requires_grpc_only_for_peers() {

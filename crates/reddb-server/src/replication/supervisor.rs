@@ -180,9 +180,7 @@ impl SupervisorConfig {
         profile: FailoverProfile,
         require_for_witness: bool,
     ) -> Result<Option<Self>, String> {
-        let peers_raw = std::env::var("REDDB_SUPERVISOR_PEERS")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
+        let peers_raw = crate::utils::secret_from_env("REDDB_SUPERVISOR_PEERS")?;
         let peers = match peers_raw {
             Some(raw) => parse_supervisor_peers(&raw)?,
             None if require_for_witness => Vec::new(),

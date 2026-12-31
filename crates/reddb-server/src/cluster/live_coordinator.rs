@@ -1685,15 +1685,11 @@ impl ClusterConfig {
         let topology_cluster = std::env::var("REDDB_TOPOLOGY")
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("cluster"));
-        let peers_raw = std::env::var("REDDB_CLUSTER_PEERS")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
-        let sup_peers_raw = std::env::var("REDDB_SUPERVISOR_PEERS")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
+        let peers_raw = crate::utils::secret_from_env("REDDB_CLUSTER_PEERS")?;
         if !topology_cluster && peers_raw.is_none() {
             return Ok(None);
         }
+        let sup_peers_raw = crate::utils::secret_from_env("REDDB_SUPERVISOR_PEERS")?;
         let peers = Self::parse_peers(peers_raw.as_deref(), sup_peers_raw.as_deref())?;
         Self::from_env_with_peers(
             peers,
