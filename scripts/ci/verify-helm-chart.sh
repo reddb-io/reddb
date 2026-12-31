@@ -49,6 +49,18 @@ helm lint "${CHART}" -f "${CHART}/ci/primary-replica-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/serverless-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml" --set router.enabled=true --set router.autoscaling.enabled=true
+helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml" --set cluster.witness.enabled=true
+helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml" \
+  --set router.enabled=true \
+  --set metrics.serviceMonitor.enabled=true \
+  --set monitoring.prometheusRule.enabled=true \
+  --set monitoring.grafanaDashboard.enabled=true
+helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml" \
+  --set router.enabled=true \
+  --set router.region=us-east-1 \
+  --set grpc.tls.enabled=true \
+  --set grpc.tls.secretName=reddb-grpc-tls \
+  --set grpc.tls.clientCa.secretName=reddb-grpc-ca
 helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" >"${TMP}/standalone.yaml"
 helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" \
   --set primary.persistence.existingClaim=restored.data >"${TMP}/existing-claim.yaml"
@@ -92,6 +104,40 @@ helm template smoke "${CHART}" --namespace reddb-test \
   --set 'primary.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].operator=In' \
   --set 'primary.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values[0]=db' \
   --set 'replica.allowedHostnames={worker-03,worker-06,worker-07}' >"${TMP}/primary-replica-pinned.yaml"
+helm template smoke "${CHART}" --namespace reddb-test \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set cluster.replicaCount=2 \
+  --set cluster.replicationFactor=2 \
+  --set cluster.region=us-east-1 \
+  --set 'cluster.zones={us-east-1a,us-east-1b}' \
+  --set 'cluster.voters={smoke-reddb-cluster-0,smoke-reddb-cluster-1}' \
+  --set cluster.witness.enabled=true \
+  --set cluster.witness.replicas=1 \
+  --set cluster.witness.zone=us-east-1c \
+  --set cluster.witness.pdb.enabled=true >"${TMP}/cluster-witness.yaml"
+helm template smoke "${CHART}" --namespace reddb-test \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set cluster.replicaCount=2 \
+  --set cluster.replicationFactor=2 \
+  --set cluster.witness.enabled=true \
+  --set cluster.witness.replicas=1 \
+  --set grpc.tls.enabled=true \
+  --set grpc.tls.secretName=reddb-grpc-tls \
+  --set grpc.tls.clientCa.secretName=reddb-grpc-ca >"${TMP}/cluster-witness-tls.yaml"
+helm template smoke "${CHART}" --namespace reddb-test \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set router.enabled=true \
+  --set metrics.serviceMonitor.enabled=true \
+  --set monitoring.prometheusRule.enabled=true \
+  --set monitoring.prometheusRule.additionalLabels.release=kube-prometheus-stack \
+  --set monitoring.grafanaDashboard.enabled=true >"${TMP}/cluster-monitoring.yaml"
+helm template smoke "${CHART}" --namespace reddb-test \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set router.enabled=true \
+  --set router.region=us-east-1 \
+  --set grpc.tls.enabled=true \
+  --set grpc.tls.secretName=reddb-grpc-tls \
+  --set grpc.tls.clientCa.secretName=reddb-grpc-ca >"${TMP}/cluster-router-tls.yaml"
 assert_grep 'value: "embedded"' "${TMP}/standalone.yaml"
 assert_grep 'value: "primary-replica-production-ha"' "${TMP}/primary-replica.yaml"
 assert_grep 'name: smoke-reddb-replica' "${TMP}/primary-replica.yaml"
@@ -263,6 +309,41 @@ assert_template_fails 'internal gRPC/replication services must never be exposed 
   --set 'ingress.hosts[0].paths[0].path=/' \
   --set 'ingress.hosts[0].paths[0].backend=grpc'
 assert_not_grep 'app.kubernetes.io/component: router' "${TMP}/cluster.yaml"
+assert_not_grep 'app.kubernetes.io/component: witness' "${TMP}/cluster.yaml"
+assert_grep 'name: smoke-reddb-witness$' "${TMP}/cluster-witness.yaml"
+assert_grep 'name: smoke-reddb-witness-headless$' "${TMP}/cluster-witness.yaml"
+assert_grep '^ +- --role$' "${TMP}/cluster-witness.yaml"
+assert_grep '^ +- witness$' "${TMP}/cluster-witness.yaml"
+assert_grep 'smoke-reddb-witness-0=http://smoke-reddb-witness-0\.smoke-reddb-witness-headless\.reddb-test\.svc\.cluster\.local:55055\|witness' "${TMP}/cluster-witness.yaml"
+assert_grep 'value: "smoke-reddb-cluster-0,smoke-reddb-cluster-1,smoke-reddb-witness-0"' "${TMP}/cluster-witness.yaml"
+assert_grep 'smoke-reddb-witness-0=region=us-east-1,zone=us-east-1c' "${TMP}/cluster-witness.yaml"
+assert_grep 'smoke-reddb-witness-0=https://smoke-reddb-witness-0\.smoke-reddb-witness-headless\.reddb-test\.svc\.cluster\.local:55555\|witness' "${TMP}/cluster-witness-tls.yaml"
+assert_template_fails 'cluster.witness.enabled=true is only supported in mode=cluster' \
+  "${VAULT[@]}" --set mode=standalone --set cluster.witness.enabled=true
+assert_template_fails 'odd count of at least 3 voters' \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set cluster.witness.enabled=true \
+  --set 'cluster.voters={smoke-reddb-cluster-0,smoke-reddb-cluster-1,smoke-reddb-cluster-2}'
+assert_grep 'kind: PrometheusRule' "${TMP}/cluster-monitoring.yaml"
+assert_grep 'alert: RedDBClusterLeaseLost' "${TMP}/cluster-monitoring.yaml"
+assert_grep 'alert: RedDBClusterNodeNotAdmitted' "${TMP}/cluster-monitoring.yaml"
+assert_grep 'alert: RedDBClusterDegradedRanges$' "${TMP}/cluster-monitoring.yaml"
+assert_grep 'alert: RedDBRouterInventoryMismatch' "${TMP}/cluster-monitoring.yaml"
+assert_grep 'alert: RedDBClusterSnapshotThrottleSustained' "${TMP}/cluster-monitoring.yaml"
+assert_grep 'alert: RedDBReplicaApplyHalted' "${TMP}/cluster-monitoring.yaml"
+assert_grep 'name: smoke-reddb-grafana-dashboard' "${TMP}/cluster-monitoring.yaml"
+assert_grep 'grafana_dashboard: "1"' "${TMP}/cluster-monitoring.yaml"
+assert_grep 'reddb-cluster-overview.json:' "${TMP}/cluster-monitoring.yaml"
+assert_grep 'kind: ServiceMonitor' "${TMP}/cluster-monitoring.yaml"
+assert_grep 'name: smoke-reddb-router' "${TMP}/cluster-monitoring.yaml"
+assert_grep 'name: REDDB_ROUTER_REGION' "${TMP}/cluster-router-tls.yaml"
+assert_grep 'value: "us-east-1"' "${TMP}/cluster-router-tls.yaml"
+assert_grep 'name: REDDB_GRPC_TLS_CERT' "${TMP}/cluster-router-tls.yaml"
+assert_grep 'name: REDDB_GRPC_TLS_KEY' "${TMP}/cluster-router-tls.yaml"
+assert_grep 'name: REDDB_GRPC_TLS_CLIENT_CA' "${TMP}/cluster-router-tls.yaml"
+assert_grep 'mountPath: /etc/reddb/grpc-tls$' "${TMP}/cluster-router-tls.yaml"
+assert_grep 'mountPath: /etc/reddb/grpc-tls-client-ca$' "${TMP}/cluster-router-tls.yaml"
+assert_grep 'prometheus.io/scrape: "true"' "${TMP}/cluster-router-tls.yaml"
 assert_grep 'kind: Deployment' "${TMP}/cluster-router.yaml"
 assert_grep 'kind: HorizontalPodAutoscaler' "${TMP}/cluster-router.yaml"
 assert_grep 'name: smoke-reddb-router' "${TMP}/cluster-router.yaml"
@@ -368,6 +449,11 @@ for candidate in python3 python; do
   fi
 done
 if [ -n "${PYTHON_BIN}" ]; then
+  "${PYTHON_BIN}" -m json.tool "${CHART}/dashboards/reddb-cluster-overview.json" >/dev/null
+elif command -v jq >/dev/null 2>&1; then
+  jq empty "${CHART}/dashboards/reddb-cluster-overview.json"
+fi
+if [ -n "${PYTHON_BIN}" ]; then
   "${PYTHON_BIN}" - "${TMP}" "${CHART}" "${K8S_EXAMPLES}" <<'PY'
 import json
 import pathlib
@@ -450,6 +536,7 @@ def check_k8s_docs(label: str, path: pathlib.Path, require_anti_affinity: bool =
         assert any(k == expect_kind for k, _, _ in workloads), f"{label}: expected workload kind {expect_kind}"
 
     for kind, name, spec in workloads:
+        comp = (spec.get("template", {}).get("metadata", {}).get("labels") or {}).get("app.kubernetes.io/component")
         pod_spec = spec.get("template", {}).get("spec", {}) or {}
         if require_anti_affinity:
             anti = (pod_spec.get("affinity") or {}).get("podAntiAffinity") or {}
@@ -459,9 +546,14 @@ def check_k8s_docs(label: str, path: pathlib.Path, require_anti_affinity: bool =
         assert containers, f"{label}: {kind}/{name} has no containers"
         main = containers[0]
         readiness = main.get("readinessProbe") or {}
-        assert (readiness.get("httpGet") or {}).get("path") == "/health/ready", (
-            f"{label}: {kind}/{name} readinessProbe must use httpGet /health/ready"
-        )
+        if comp == "witness":
+            assert (readiness.get("tcpSocket") or {}).get("port") in ("grpc", "grpc-tls"), (
+                f"{label}: {kind}/{name} witness readinessProbe must use tcpSocket on grpc/grpc-tls"
+            )
+        else:
+            assert (readiness.get("httpGet") or {}).get("path") == "/health/ready", (
+                f"{label}: {kind}/{name} readinessProbe must use httpGet /health/ready"
+            )
         if require_supervisor_secret:
             env = main.get("env") or []
             sup = [e for e in env if e.get("name") == "REDDB_SUPERVISOR_SHARED_SECRET"]
@@ -564,6 +656,113 @@ grpc_rules = [r for r in cluster_np[0]["spec"]["ingress"] if any(p.get("port") =
 assert grpc_rules and any((p.get("podSelector") or {}).get("matchLabels", {}).get("app.kubernetes.io/component") == "router" for p in grpc_rules[0].get("from", [])), (
     f"cluster NetworkPolicy must allow router pods on 55055: {grpc_rules}"
 )
+
+# Validate cluster witness tier (`cluster.witness.enabled=true`)
+check_k8s_docs("helm:cluster-witness", tmp_dir / "cluster-witness.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True, expect_kind="StatefulSet")
+witness_docs = [d for d in yaml.safe_load_all((tmp_dir / "cluster-witness.yaml").read_text(encoding="utf-8")) if d]
+witness_sts = next(d for d in witness_docs if d.get("kind") == "StatefulSet" and d["metadata"]["name"] == "smoke-reddb-witness")
+assert witness_sts["spec"]["replicas"] == 1
+assert witness_sts["spec"]["serviceName"] == "smoke-reddb-witness-headless"
+witness_claim, = witness_sts["spec"]["volumeClaimTemplates"]
+assert witness_claim["spec"]["resources"]["requests"]["storage"] == "1Gi"
+witness_container = witness_sts["spec"]["template"]["spec"]["containers"][0]
+assert witness_container["args"][:3] == ["server", "--role", "witness"], witness_container["args"]
+assert witness_container["securityContext"]["runAsNonRoot"] is True
+assert witness_container["securityContext"]["readOnlyRootFilesystem"] is True
+assert witness_container["securityContext"]["allowPrivilegeEscalation"] is False
+witness_env = {e["name"]: e.get("value") for e in witness_container["env"]}
+assert "|witness" in (witness_env.get("REDDB_CLUSTER_PEERS") or ""), witness_env.get("REDDB_CLUSTER_PEERS")
+assert witness_env.get("REDDB_CLUSTER_VOTERS") == "smoke-reddb-cluster-0,smoke-reddb-cluster-1,smoke-reddb-witness-0", witness_env.get("REDDB_CLUSTER_VOTERS")
+assert "smoke-reddb-witness-0=region=us-east-1,zone=us-east-1c" in (witness_env.get("REDDB_CLUSTER_FAILURE_DOMAINS") or "")
+witness_pdb = [d for d in witness_docs if d.get("kind") == "PodDisruptionBudget" and d["metadata"]["name"] == "smoke-reddb-witness"]
+assert witness_pdb, "missing PodDisruptionBudget/smoke-reddb-witness"
+witness_np = next(d for d in witness_docs if d.get("kind") == "NetworkPolicy" and d["metadata"]["name"] == "smoke-reddb-witness")
+witness_np_from = {p["podSelector"]["matchLabels"]["app.kubernetes.io/component"] for p in witness_np["spec"]["ingress"][0]["from"]}
+assert witness_np_from == {"cluster", "witness"}, witness_np_from
+cluster_witness_np = next(d for d in witness_docs if d.get("kind") == "NetworkPolicy" and d["metadata"]["name"] == "smoke-reddb-cluster")
+cluster_witness_grpc = [r for r in cluster_witness_np["spec"]["ingress"] if any(p.get("port") == 55055 for p in r.get("ports", []))]
+assert any((p.get("podSelector") or {}).get("matchLabels", {}).get("app.kubernetes.io/component") == "witness" for p in cluster_witness_grpc[0]["from"]), cluster_witness_grpc
+
+# Validate witness gRPC TLS mounts
+witness_tls_docs = [d for d in yaml.safe_load_all((tmp_dir / "cluster-witness-tls.yaml").read_text(encoding="utf-8")) if d]
+witness_tls_sts = next(d for d in witness_tls_docs if d.get("kind") == "StatefulSet" and d["metadata"]["name"] == "smoke-reddb-witness")
+witness_tls_pod = witness_tls_sts["spec"]["template"]["spec"]
+witness_tls_c = witness_tls_pod["containers"][0]
+assert {v["name"] for v in witness_tls_pod["volumes"]}.issuperset({"grpc-tls", "grpc-tls-client-ca"})
+assert {m["name"] for m in witness_tls_c["volumeMounts"]}.issuperset({"grpc-tls", "grpc-tls-client-ca"})
+
+# Validate PrometheusRule, Grafana Dashboard ConfigMap, and Router ServiceMonitor
+mon_docs = [d for d in yaml.safe_load_all((tmp_dir / "cluster-monitoring.yaml").read_text(encoding="utf-8")) if d]
+prom_rules = [d for d in mon_docs if d.get("kind") == "PrometheusRule"]
+assert len(prom_rules) == 1, f"expected 1 PrometheusRule, got {len(prom_rules)}"
+prom_rule = prom_rules[0]
+assert prom_rule["apiVersion"] == "monitoring.coreos.com/v1"
+assert prom_rule["metadata"]["labels"].get("release") == "kube-prometheus-stack"
+rules = prom_rule["spec"]["groups"][0]["rules"]
+alert_names = {r["alert"] for r in rules if "alert" in r}
+required_alerts = {
+    "RedDBClusterLeaseLost",
+    "RedDBClusterNodeNotAdmitted",
+    "RedDBClusterDegradedRanges",
+    "RedDBClusterDegradedRangesCritical",
+    "RedDBRouterInventoryMismatch",
+    "RedDBClusterSnapshotThrottleSustained",
+    "RedDBReplicaApplyHalted",
+}
+assert required_alerts.issubset(alert_names), f"missing alerts: {required_alerts - alert_names}"
+for r in rules:
+    assert r.get("expr") and r.get("for") and r.get("labels", {}).get("severity"), f"incomplete alert rule: {r}"
+    assert r.get("annotations", {}).get("summary") and r.get("annotations", {}).get("description"), f"missing annotations: {r}"
+
+dash_cm = next(d for d in mon_docs if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "smoke-reddb-grafana-dashboard")
+assert dash_cm["metadata"]["labels"].get("grafana_dashboard") == "1"
+assert dash_cm["metadata"]["annotations"].get("grafana_folder") == "RedDB"
+dash_json = json.loads(dash_cm["data"]["reddb-cluster-overview.json"])
+assert dash_json.get("uid") == "reddb-cluster-overview"
+assert dash_json.get("title") == "RedDB Cluster Overview"
+panel_titles = [p.get("title", "") for p in dash_json.get("panels", [])]
+assert len(panel_titles) >= 6, f"expected cluster overview panels, got {panel_titles}"
+dash_exprs = " ".join(t.get("expr", "") for p in dash_json["panels"] for t in p.get("targets", []))
+for metric in (
+    "reddb_cluster_lease_valid",
+    "reddb_cluster_term",
+    "reddb_cluster_admitted",
+    "reddb_cluster_degraded_ranges",
+    "reddb_cluster_control_commit_index",
+    "reddb_cluster_local_handled_total",
+    "reddb_cluster_forwarded_requests_total",
+    "reddb_router_mirror_local_region_total",
+    "reddb_cluster_snapshot_throttle_wait_ms_total",
+    "reddb_cluster_snapshot_apply_in_flight",
+    "reddb_router_inventory_mismatch_total",
+):
+    assert metric in dash_exprs, f"Grafana dashboard missing metric {metric}"
+
+service_monitors = [d for d in mon_docs if d.get("kind") == "ServiceMonitor"]
+assert {sm["metadata"]["name"] for sm in service_monitors} == {"smoke-reddb", "smoke-reddb-router"}, service_monitors
+for sm in service_monitors:
+    assert sm["spec"]["selector"]["matchLabels"].get("reddb.io/service-role") == "client"
+    assert sm["spec"]["endpoints"][0]["port"] == "http"
+    assert sm["spec"]["endpoints"][0]["path"] == "/metrics"
+
+# Validate router.region + grpc.tls + Prometheus scrape annotations on router Deployment
+check_k8s_docs("helm:cluster-router-tls", tmp_dir / "cluster-router-tls.yaml", require_anti_affinity=False, require_pdb=True, require_supervisor_secret=True, expect_kind="Deployment")
+rtls_docs = [d for d in yaml.safe_load_all((tmp_dir / "cluster-router-tls.yaml").read_text(encoding="utf-8")) if d]
+rtls_dep = next(d for d in rtls_docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == "smoke-reddb-router")
+rtls_pod = rtls_dep["spec"]["template"]["spec"]
+rtls_ann = rtls_dep["spec"]["template"]["metadata"]["annotations"]
+assert rtls_ann.get("prometheus.io/scrape") == "true"
+assert rtls_ann.get("prometheus.io/port") == "5000"
+assert rtls_ann.get("prometheus.io/path") == "/metrics"
+rtls_c = rtls_pod["containers"][0]
+rtls_env = {e["name"]: e.get("value") for e in rtls_c["env"]}
+assert rtls_env.get("REDDB_ROUTER_REGION") == "us-east-1"
+assert rtls_env.get("REDDB_GRPC_TLS_CERT") == "/etc/reddb/grpc-tls/tls.crt"
+assert rtls_env.get("REDDB_GRPC_TLS_KEY") == "/etc/reddb/grpc-tls/tls.key"
+assert rtls_env.get("REDDB_GRPC_TLS_CLIENT_CA") == "/etc/reddb/grpc-tls-client-ca/ca.crt"
+assert "https://" in (rtls_env.get("REDDB_CLUSTER_PEERS") or "")
+assert {v["name"] for v in rtls_pod["volumes"]}.issuperset({"grpc-tls", "grpc-tls-client-ca"})
+assert {m["name"] for m in rtls_c["volumeMounts"]}.issuperset({"grpc-tls", "grpc-tls-client-ca"})
 
 # Validate composable placement.allowedHostnames / affinity.nodeAffinity + required podAntiAffinity (`B-110b`)
 def check_composable_affinity(label: str, path: pathlib.Path, expected_exprs_by_component: dict[str, tuple[str, list[str]]]):

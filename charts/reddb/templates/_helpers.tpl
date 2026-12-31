@@ -68,6 +68,14 @@ Component-specific names.
 {{- printf "%s-headless" (include "reddb.cluster.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "reddb.witness.fullname" -}}
+{{- printf "%s-witness" (include "reddb.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "reddb.witness.headless" -}}
+{{- printf "%s-headless" (include "reddb.witness.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- define "reddb.router.fullname" -}}
 {{- printf "%s-router" (include "reddb.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
@@ -85,6 +93,11 @@ app.kubernetes.io/component: replica
 {{- define "reddb.cluster.selectorLabels" -}}
 {{ include "reddb.selectorLabels" . }}
 app.kubernetes.io/component: cluster
+{{- end -}}
+
+{{- define "reddb.witness.selectorLabels" -}}
+{{ include "reddb.selectorLabels" . }}
+app.kubernetes.io/component: witness
 {{- end -}}
 
 {{- define "reddb.router.selectorLabels" -}}
@@ -109,6 +122,12 @@ Image reference.
 {{- define "reddb.image" -}}
 {{- $tag := default .Chart.AppVersion .Values.image.tag -}}
 {{- printf "%s:%s" .Values.image.repository $tag -}}
+{{- end -}}
+
+{{- define "reddb.witness.image" -}}
+{{- $repo := default .Values.image.repository (dig "witness" "image" "repository" "" .Values.cluster) -}}
+{{- $tag := default (default .Chart.AppVersion .Values.image.tag) (dig "witness" "image" "tag" "" .Values.cluster) -}}
+{{- printf "%s:%s" $repo $tag -}}
 {{- end -}}
 
 {{/*
@@ -304,6 +323,20 @@ Validate the deployment mode and fail-closed security contracts.
 {{- if and .Values.auth.enabled (not (include "reddb.vaultKeyConfigured" .)) -}}
 {{- fail "auth.enabled=true (the default) needs a key for the vault that stores the credentials: set auth.vaultPassphrase.existingSecret, or pass REDDB_VAULT_PASSPHRASE or REDDB_BOOTSTRAP_CERT_OUT through config.extraEnv. Set auth.enabled=false only if anonymous full access is acceptable. See charts/reddb/README.md (Quick Start)." -}}
 {{- end -}}
+{{- if and .Values.cluster.witness .Values.cluster.witness.enabled -}}
+{{- if ne .Values.mode "cluster" -}}
+{{- fail (printf "cluster.witness.enabled=true is only supported in mode=cluster (got %q)" .Values.mode) -}}
+{{- end -}}
+{{- if lt (int .Values.cluster.witness.replicas) 1 -}}
+{{- fail (printf "cluster.witness.replicas must be at least 1 when cluster.witness.enabled=true (got %d)" (int .Values.cluster.witness.replicas)) -}}
+{{- end -}}
+{{- if eq (toString .Values.cluster.witness.persistence.enabled) "true" -}}
+{{- $wsize := toString .Values.cluster.witness.persistence.size -}}
+{{- if not (and (regexMatch "^[+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([EPTGMK]i|[EPTGMkmun]|[eE][+-]?[0-9]+)?$" $wsize) (regexMatch "^[+0.]*[1-9]" $wsize)) -}}
+{{- fail "cluster.witness.persistence.size must be a positive storage quantity, for example 1Gi" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.router.enabled -}}
 {{- if ne .Values.mode "cluster" -}}
 {{- fail (printf "router.enabled=true is only supported in mode=cluster (got %q)" .Values.mode) -}}
@@ -380,17 +413,23 @@ Validate the deployment mode and fail-closed security contracts.
 {{- if gt $rf $replicas -}}
 {{- fail (printf "cluster.replicationFactor (%d) cannot exceed cluster.replicaCount (%d)" $rf $replicas) -}}
 {{- end -}}
+{{- $witnessReplicas := 0 -}}
+{{- if and .Values.cluster.witness .Values.cluster.witness.enabled -}}
+{{- $witnessReplicas = int .Values.cluster.witness.replicas -}}
+{{- end -}}
+{{- $totalMembers := int (add $replicas $witnessReplicas) -}}
 {{- $voters := default (list) .Values.cluster.voters -}}
 {{- if gt (len $voters) 0 -}}
 {{- $uniqueVoters := uniq $voters -}}
 {{- if ne (len $uniqueVoters) (len $voters) -}}
 {{- fail "cluster.voters must contain distinct member IDs" -}}
 {{- end -}}
-{{- if or (lt (len $voters) 3) (eq (int (mod (len $voters) 2)) 0) -}}
-{{- fail (printf "cluster.voters must have an odd count of at least 3 voters (got %d)" (len $voters)) -}}
+{{- $effectiveVoters := splitList "," (include "reddb.clusterVoters" .) -}}
+{{- if or (lt (len $effectiveVoters) 3) (eq (int (mod (len $effectiveVoters) 2)) 0) -}}
+{{- fail (printf "cluster.voters must have an odd count of at least 3 voters (got %d)" (len $effectiveVoters)) -}}
 {{- end -}}
-{{- if gt (len $voters) $replicas -}}
-{{- fail (printf "cluster.voters count (%d) cannot exceed cluster.replicaCount (%d)" (len $voters) $replicas) -}}
+{{- if gt (len $effectiveVoters) $totalMembers -}}
+{{- fail (printf "cluster.voters count (%d) cannot exceed total cluster member count (%d)" (len $effectiveVoters) $totalMembers) -}}
 {{- end -}}
 {{- end -}}
 {{- $spreadPreset := default "none" .Values.cluster.topologySpreadPreset -}}
@@ -678,7 +717,7 @@ operational-directory
 {{- end -}}
 
 {{/*
-Cluster peer list in `node_id=http(s)://<pod>.<headless>.<ns>.svc.cluster.local:<grpcPort>`
+Cluster peer list in `node_id=http(s)://<pod>.<headless>.<ns>.svc.cluster.local:<grpcPort>[|witness]`
 format understood by both `parse_cluster_peers` and `parse_supervisor_peers`.
 */}}
 {{- define "reddb.clusterPeers" -}}
@@ -690,12 +729,46 @@ format understood by both `parse_cluster_peers` and `parse_supervisor_peers`.
 {{- $headless := include "reddb.cluster.headless" . -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $scheme := ternary "https" "http" .Values.grpc.tls.enabled -}}
-{{- $port := ternary .Values.cluster.service.grpcTlsPort .Values.cluster.service.grpcPort .Values.grpc.tls.enabled -}}
+{{- $port := ternary (.Values.cluster.service.grpcTlsPort | default 55555) .Values.cluster.service.grpcPort .Values.grpc.tls.enabled -}}
 {{- range $i := until (int .Values.cluster.replicaCount) -}}
 {{- $pod := printf "%s-%d" $fullname $i -}}
 {{- $peers = append $peers (printf "%s=%s://%s.%s.%s.svc.cluster.local:%v" $pod $scheme $pod $headless $namespace $port) -}}
 {{- end -}}
+{{- if and .Values.cluster.witness .Values.cluster.witness.enabled -}}
+{{- $wname := include "reddb.witness.fullname" . -}}
+{{- $wheadless := include "reddb.witness.headless" . -}}
+{{- range $i := until (int .Values.cluster.witness.replicas) -}}
+{{- $wpod := printf "%s-%d" $wname $i -}}
+{{- $peers = append $peers (printf "%s=%s://%s.%s.%s.svc.cluster.local:%v|witness" $wpod $scheme $wpod $wheadless $namespace $port) -}}
+{{- end -}}
+{{- end -}}
 {{- join "," $peers -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Effective control-plane voter list emitted as REDDB_CLUSTER_VOTERS when explicit
+`cluster.voters` is configured. When `cluster.witness.enabled` is true, witness
+pod IDs are automatically appended (without duplicates) because managed clusters
+require every witness peer to be a control voter.
+*/}}
+{{- define "reddb.clusterVoters" -}}
+{{- $voters := default (list) .Values.cluster.voters -}}
+{{- if gt (len $voters) 0 -}}
+{{- $effective := list -}}
+{{- range $v := $voters -}}
+{{- $effective = append $effective $v -}}
+{{- end -}}
+{{- if and .Values.cluster.witness .Values.cluster.witness.enabled -}}
+{{- $wname := include "reddb.witness.fullname" . -}}
+{{- range $i := until (int .Values.cluster.witness.replicas) -}}
+{{- $wpod := printf "%s-%d" $wname $i -}}
+{{- if not (has $wpod $effective) -}}
+{{- $effective = append $effective $wpod -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $effective -}}
 {{- end -}}
 {{- end -}}
 
@@ -706,9 +779,9 @@ format understood by both `parse_cluster_peers` and `parse_supervisor_peers`.
 {{- else -}}
 {{- $zones := default (list) .Values.cluster.zones -}}
 {{- $region := trim (default "" .Values.cluster.region) -}}
+{{- $entries := list -}}
 {{- if gt (len $zones) 0 -}}
 {{- $fullname := include "reddb.cluster.fullname" . -}}
-{{- $entries := list -}}
 {{- range $i := until (int .Values.cluster.replicaCount) -}}
 {{- $pod := printf "%s-%d" $fullname $i -}}
 {{- $zone := index $zones (int (mod $i (len $zones))) -}}
@@ -718,6 +791,35 @@ format understood by both `parse_cluster_peers` and `parse_supervisor_peers`.
 {{- $entries = append $entries (printf "%s=zone=%s" $pod $zone) -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+{{- if and .Values.cluster.witness .Values.cluster.witness.enabled -}}
+{{- $wname := include "reddb.witness.fullname" . -}}
+{{- $wfd := trim (default "" .Values.cluster.witness.failureDomain) -}}
+{{- $wzone := trim (default "" .Values.cluster.witness.zone) -}}
+{{- if or $wfd $wzone (gt (len $zones) 0) -}}
+{{- $dataCount := int .Values.cluster.replicaCount -}}
+{{- range $i := until (int .Values.cluster.witness.replicas) -}}
+{{- $wpod := printf "%s-%d" $wname $i -}}
+{{- if $wfd -}}
+{{- $entries = append $entries (printf "%s=%s" $wpod $wfd) -}}
+{{- else if $wzone -}}
+{{- if $region -}}
+{{- $entries = append $entries (printf "%s=region=%s,zone=%s" $wpod $region $wzone) -}}
+{{- else -}}
+{{- $entries = append $entries (printf "%s=zone=%s" $wpod $wzone) -}}
+{{- end -}}
+{{- else -}}
+{{- $zone := index $zones (int (mod (add $dataCount $i) (len $zones))) -}}
+{{- if $region -}}
+{{- $entries = append $entries (printf "%s=region=%s,zone=%s" $wpod $region $zone) -}}
+{{- else -}}
+{{- $entries = append $entries (printf "%s=zone=%s" $wpod $zone) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if gt (len $entries) 0 -}}
 {{- join ";" $entries -}}
 {{- end -}}
 {{- end -}}
@@ -775,9 +877,10 @@ format understood by both `parse_cluster_peers` and `parse_supervisor_peers`.
 - name: REDDB_CLUSTER_FAILURE_DOMAINS
   value: {{ $clusterFailureDomains | quote }}
 {{- end }}
-{{- with .Values.cluster.voters }}
+{{- $clusterVoters := include "reddb.clusterVoters" . }}
+{{- if $clusterVoters }}
 - name: REDDB_CLUSTER_VOTERS
-  value: {{ join "," . | quote }}
+  value: {{ $clusterVoters | quote }}
 {{- end }}
 - name: REDDB_GRPC_ADVERTISE_ADDR
   value: {{ printf "%s://$(POD_NAME).%s.%s.svc.cluster.local:%v" $grpcScheme $headless $namespace $grpcPort | quote }}
@@ -1146,6 +1249,28 @@ podAntiAffinity:
       labelSelector:
         matchLabels:
           {{- include "reddb.cluster.selectorLabels" . | nindent 10 }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{- define "reddb.witness.defaultAffinity" -}}
+{{- if ne .Values.cluster.witness.podAntiAffinityPreset "none" }}
+{{- if eq .Values.cluster.witness.podAntiAffinityPreset "soft" }}
+podAntiAffinity:
+  preferredDuringSchedulingIgnoredDuringExecution:
+    - weight: 100
+      podAffinityTerm:
+        topologyKey: kubernetes.io/hostname
+        labelSelector:
+          matchLabels:
+            {{- include "reddb.selectorLabels" . | nindent 12 }}
+{{- else }}
+podAntiAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    - topologyKey: kubernetes.io/hostname
+      labelSelector:
+        matchLabels:
+          {{- include "reddb.selectorLabels" . | nindent 10 }}
 {{- end }}
 {{- end }}
 {{- end -}}

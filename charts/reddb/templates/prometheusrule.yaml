@@ -1,0 +1,130 @@
+{{- if .Values.monitoring.prometheusRule.enabled -}}
+{{- $t := .Values.monitoring.prometheusRule.thresholds -}}
+{{- $ns := .Release.Namespace -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "reddb.fullname" . }}
+  namespace: {{ default .Release.Namespace .Values.monitoring.prometheusRule.namespace }}
+  labels:
+    {{- include "reddb.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: {{ include "reddb.fullname" . }}.rules
+      rules:
+        - alert: RedDBClusterLeaseLost
+          expr: |
+            reddb_cluster_lease_valid{namespace="{{ $ns }}"} == 0
+          for: {{ $t.leaseLostFor }}
+          labels:
+            severity: critical
+            component: cluster
+          annotations:
+            summary: 'RedDB cluster lease lost on {{ "{{ $labels.pod }}" }}'
+            description: 'RedDB node {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} has had no valid cluster quorum lease for more than {{ $t.leaseLostFor }}. Local mutations and range leadership are fenced until lease renewal succeeds.'
+
+        - alert: RedDBClusterNodeNotAdmitted
+          expr: |
+            reddb_cluster_admitted{namespace="{{ $ns }}"} == 0
+          for: {{ $t.nodeNotAdmittedFor }}
+          labels:
+            severity: critical
+            component: cluster
+          annotations:
+            summary: 'RedDB cluster node {{ "{{ $labels.pod }}" }} not admitted'
+            description: 'RedDB node {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} has not been admitted to the cluster inventory for more than {{ $t.nodeNotAdmittedFor }}. Check supervisor quorum, inventory digest, and peer connectivity.'
+
+        - alert: RedDBClusterDegradedRanges
+          expr: |
+            reddb_cluster_degraded_ranges{namespace="{{ $ns }}"} > 0
+          for: {{ $t.degradedRangesWarningFor }}
+          labels:
+            severity: warning
+            component: cluster
+          annotations:
+            summary: 'RedDB cluster has degraded ranges on {{ "{{ $labels.pod }}" }}'
+            description: 'RedDB node {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} reports {{ "{{ $value }}" }} degraded (under-replicated) range(s) for more than {{ $t.degradedRangesWarningFor }}.'
+
+        - alert: RedDBClusterDegradedRangesCritical
+          expr: |
+            reddb_cluster_degraded_ranges{namespace="{{ $ns }}"} >= {{ $t.degradedRangesCriticalCount }}
+          for: {{ $t.degradedRangesCriticalFor }}
+          labels:
+            severity: critical
+            component: cluster
+          annotations:
+            summary: 'RedDB cluster ranges remain degraded on {{ "{{ $labels.pod }}" }}'
+            description: 'RedDB node {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} has reported at least {{ $t.degradedRangesCriticalCount }} degraded range(s) (current: {{ "{{ $value }}" }}) for more than {{ $t.degradedRangesCriticalFor }}.'
+
+        - alert: RedDBRouterInventoryMismatch
+          expr: |
+            increase(reddb_router_inventory_mismatch_total{namespace="{{ $ns }}"}[5m]) > 0
+          for: {{ $t.routerInventoryMismatchFor }}
+          labels:
+            severity: critical
+            component: router
+          annotations:
+            summary: 'RedDB router inventory mismatch on {{ "{{ $labels.pod }}" }}'
+            description: 'Stateless router {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} observed {{ "{{ $value }}" }} cluster inventory digest mismatch(es) over the last 5m. Verify REDDB_CLUSTER_PEERS, REDDB_CLUSTER_VOTERS, and REDDB_CLUSTER_INVENTORY_ID across data and router pods.'
+
+        - alert: RedDBClusterSnapshotThrottleSustained
+          expr: |
+            rate(reddb_cluster_snapshot_throttle_wait_ms_total{namespace="{{ $ns }}"}[5m]) > {{ $t.snapshotThrottleWaitMsPerSec }}
+          for: {{ $t.snapshotThrottleFor }}
+          labels:
+            severity: warning
+            component: cluster
+          annotations:
+            summary: 'RedDB snapshot bandwidth throttling sustained on {{ "{{ $labels.pod }}" }}'
+            description: 'RedDB node {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} is waiting {{ "{{ printf \"%.1f\" $value }}" }} ms/s on range snapshot bandwidth throttling for more than {{ $t.snapshotThrottleFor }}. Range catch-up or rebalance may be delayed.'
+
+        - alert: RedDBReplicaApplyHalted
+          expr: |
+            reddb_replica_apply_health{namespace="{{ $ns }}",state=~"divergence|stalled_gap|stale_term_fenced|authority_divergence|apply_error|cursor_error|reclone_required|rebootstrap_required|rejoin_primary_behind"} == 1
+          for: {{ $t.replicaApplyHaltedFor }}
+          labels:
+            severity: critical
+            component: replication
+          annotations:
+            summary: 'RedDB replica WAL apply halted ({{ "{{ $labels.state }}" }}) on {{ "{{ $labels.pod }}" }}'
+            description: 'RedDB replica {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} entered halted apply state {{ "{{ $labels.state }}" }} for more than {{ $t.replicaApplyHaltedFor }}. Manual intervention or rebootstrap may be required.'
+
+        - alert: RedDBReplicaHighLag
+          expr: |
+            reddb_replica_lag_seconds{namespace="{{ $ns }}"} > {{ $t.replicaLagSecondsWarning }}
+          for: {{ $t.replicaLagSecondsFor }}
+          labels:
+            severity: warning
+            component: replication
+          annotations:
+            summary: 'RedDB replica {{ "{{ $labels.replica_id }}" }} replication lag high'
+            description: 'RedDB replica {{ "{{ $labels.replica_id }}" }} in namespace {{ $ns }} has wall-clock replication lag of {{ "{{ printf \"%.1f\" $value }}" }}s (threshold {{ $t.replicaLagSecondsWarning }}s) for more than {{ $t.replicaLagSecondsFor }}.'
+
+        - alert: RedDBWalArchiveLagHigh
+          expr: |
+            reddb_wal_archive_lag_records{namespace="{{ $ns }}"} > {{ $t.walArchiveLagRecordsWarning }}
+          for: {{ $t.walArchiveLagFor }}
+          labels:
+            severity: warning
+            component: storage
+          annotations:
+            summary: 'RedDB WAL archive lag high on {{ "{{ $labels.pod }}" }}'
+            description: 'RedDB pod {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} has {{ "{{ $value }}" }} unarchived WAL records (threshold {{ $t.walArchiveLagRecordsWarning }}) for more than {{ $t.walArchiveLagFor }}.'
+
+        - alert: RedDBVolumeSpaceLow
+          expr: |
+            (reddb_volume_available_bytes{namespace="{{ $ns }}"} / clamp_min(reddb_volume_total_bytes{namespace="{{ $ns }}"}, 1)) < {{ $t.volumeLowAvailableRatioWarning }} and reddb_volume_total_bytes{namespace="{{ $ns }}"} > 0
+          for: {{ $t.volumeLowAvailableFor }}
+          labels:
+            severity: warning
+            component: storage
+          annotations:
+            summary: 'RedDB data volume free space low on {{ "{{ $labels.pod }}" }}'
+            description: 'RedDB pod {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} has free space ratio below {{ $t.volumeLowAvailableRatioWarning }} (current: {{ "{{ printf \"%.2f\" $value }}" }}) for more than {{ $t.volumeLowAvailableFor }}.'
+        {{- with .Values.monitoring.prometheusRule.additionalRules }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}

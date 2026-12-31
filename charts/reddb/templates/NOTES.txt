@@ -26,6 +26,11 @@ Cluster client Service ({{ .Values.cluster.replicaCount }} pod(s), RF={{ .Values
 
 Private internal cluster gRPC (headless Service, NEVER exposed to clients):
   {{ include "reddb.cluster.headless" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.cluster.service.grpcPort }}
+{{- if .Values.cluster.witness.enabled }}
+
+Private internal witness voter gRPC ({{ .Values.cluster.witness.replicas }} witness pod(s), no data plane):
+  {{ include "reddb.witness.headless" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ ternary (.Values.cluster.service.grpcTlsPort | default 55555) .Values.cluster.service.grpcPort .Values.grpc.tls.enabled }}
+{{- end }}
 {{- end }}
 {{- else }}
 Primary (writer) client Service:

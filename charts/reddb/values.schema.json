@@ -393,7 +393,57 @@
         "topologySpreadConstraints": { "type": "array" },
         "priorityClassName": { "type": "string" },
         "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
-        "updateStrategy": { "type": "object" }
+        "updateStrategy": { "type": "object" },
+        "witness": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "replicas": { "type": "integer", "minimum": 1 },
+            "image": {
+              "type": "object",
+              "properties": {
+                "repository": { "type": "string" },
+                "tag": { "type": "string" },
+                "pullPolicy": { "type": "string", "enum": ["", "Always", "IfNotPresent", "Never"] }
+              }
+            },
+            "resources": { "type": "object" },
+            "persistence": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "storageClass": { "type": "string" },
+                "accessModes": { "type": "array", "items": { "type": "string" } },
+                "size": { "type": "string" },
+                "annotations": { "type": "object" }
+              }
+            },
+            "failureDomain": { "type": "string" },
+            "zone": { "type": "string" },
+            "podAnnotations": { "type": "object" },
+            "nodeSelector": { "type": "object" },
+            "tolerations": { "type": "array" },
+            "allowedHostnames": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "nodeAffinity": { "type": "object" },
+            "podAntiAffinityPreset": { "type": "string", "enum": ["hard", "soft", "none"] },
+            "affinity": { "type": "object" },
+            "topologySpreadConstraints": { "type": "array" },
+            "priorityClassName": { "type": "string" },
+            "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
+            "updateStrategy": { "type": "object" },
+            "pdb": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "minAvailable": { "type": ["integer", "string"] },
+                "maxUnavailable": { "type": ["integer", "string"] }
+              }
+            }
+          }
+        }
       }
     },
     "router": {
@@ -424,6 +474,8 @@
         },
         "topologyPollMs": { "type": "integer", "minimum": 100 },
         "rpcTimeoutMs": { "type": "integer", "minimum": 100 },
+        "region": { "type": "string" },
+        "podAnnotations": { "type": "object" },
         "nodeSelector": { "type": "object" },
         "tolerations": { "type": "array" },
         "allowedHostnames": {
@@ -463,6 +515,53 @@
       }
     },
     "ingress": { "type": "object" },
-    "metrics": { "type": "object" }
+    "metrics": { "type": "object" },
+    "monitoring": {
+      "type": "object",
+      "properties": {
+        "prometheusRule": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string" },
+            "additionalLabels": { "type": "object" },
+            "thresholds": {
+              "type": "object",
+              "properties": {
+                "leaseLostFor": { "type": "string" },
+                "nodeNotAdmittedFor": { "type": "string" },
+                "degradedRangesWarningFor": { "type": "string" },
+                "degradedRangesCriticalFor": { "type": "string" },
+                "degradedRangesCriticalCount": { "type": "integer", "minimum": 1 },
+                "routerInventoryMismatchFor": { "type": "string" },
+                "snapshotThrottleWaitMsPerSec": { "type": "number", "minimum": 0 },
+                "snapshotThrottleFor": { "type": "string" },
+                "replicaApplyHaltedFor": { "type": "string" },
+                "replicaLagSecondsWarning": { "type": "number", "minimum": 0 },
+                "replicaLagSecondsFor": { "type": "string" },
+                "walArchiveLagRecordsWarning": { "type": "integer", "minimum": 0 },
+                "walArchiveLagFor": { "type": "string" },
+                "volumeLowAvailableRatioWarning": { "type": "number", "minimum": 0, "maximum": 1 },
+                "volumeLowAvailableFor": { "type": "string" }
+              }
+            },
+            "additionalRules": { "type": "array" }
+          }
+        },
+        "grafanaDashboard": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string" },
+            "label": { "type": "string", "minLength": 1 },
+            "labelValue": { "type": "string" },
+            "folderAnnotation": { "type": "string" },
+            "folder": { "type": "string" },
+            "additionalLabels": { "type": "object" },
+            "annotations": { "type": "object" }
+          }
+        }
+      }
+    }
   }
 }

@@ -1,0 +1,301 @@
+{{- include "reddb.validateMode" . -}}
+{{- if and (eq .Values.mode "cluster") .Values.cluster.witness.enabled -}}
+{{- $grpcScheme := ternary "https" "http" .Values.grpc.tls.enabled -}}
+{{- $grpcPort := ternary (.Values.cluster.service.grpcTlsPort | default 55555) .Values.cluster.service.grpcPort .Values.grpc.tls.enabled -}}
+{{- $grpcPortName := ternary "grpc-tls" "grpc" .Values.grpc.tls.enabled -}}
+{{- $witnessHeadless := include "reddb.witness.headless" . -}}
+{{- $witnessAnnotations := merge (deepCopy (default (dict) .Values.cluster.witness.podAnnotations)) (deepCopy (default (dict) .Values.podAnnotations)) -}}
+# Private Headless Witness Service — internal cluster/supervisor gRPC voter port ONLY.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $witnessHeadless }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "reddb.labels" . | nindent 4 }}
+    app.kubernetes.io/component: witness
+    reddb.io/service-role: internal-cluster
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: {{ $grpcPortName }}
+      port: {{ $grpcPort }}
+      targetPort: {{ $grpcPortName }}
+      protocol: TCP
+      appProtocol: grpc
+  selector:
+    {{- include "reddb.witness.selectorLabels" . | nindent 4 }}
+---
+# Cluster Witness StatefulSet (`red server --role witness`).
+# Participates in supervisor/control-plane voting with zero data plane and no client listeners.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "reddb.witness.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "reddb.labels" . | nindent 4 }}
+    app.kubernetes.io/component: witness
+spec:
+  serviceName: {{ $witnessHeadless }}
+  replicas: {{ .Values.cluster.witness.replicas }}
+  podManagementPolicy: Parallel
+  updateStrategy:
+    {{- toYaml .Values.cluster.witness.updateStrategy | nindent 4 }}
+  selector:
+    matchLabels:
+      {{- include "reddb.witness.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "reddb.witness.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/supervisor-name: {{ include "reddb.supervisorSecretName" . | sha256sum }}
+        {{- with $witnessAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "reddb.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.cluster.witness.terminationGracePeriodSeconds }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.cluster.witness.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.cluster.witness.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.cluster.witness.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- $witnessAffinity := include "reddb.composeAffinity" (dict "root" . "roleValues" .Values.cluster.witness "defaultAntiAffinity" (include "reddb.witness.defaultAffinity" .)) }}
+      {{- if $witnessAffinity }}
+      affinity:
+        {{- $witnessAffinity | nindent 8 }}
+      {{- end }}
+      {{- with .Values.cluster.witness.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: reddb-witness
+          image: {{ include "reddb.witness.image" . }}
+          imagePullPolicy: {{ default .Values.image.pullPolicy .Values.cluster.witness.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - server
+            - --role
+            - witness
+            - --path
+            - /data/witness
+            - --grpc-bind
+            - 0.0.0.0:{{ $grpcPort }}
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.config.logLevel | quote }}
+            - name: REDDB_TOPOLOGY
+              value: {{ .Values.mode | quote }}
+            - name: REDDB_NODE_ROLE
+              value: "witness"
+            - name: REDDB_DATA_PATH
+              value: /data/witness
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: RED_CLUSTER_HA_INTENT
+              value: "declared"
+            - name: REDDB_CLUSTER_ID
+              value: {{ include "reddb.fullname" . | quote }}
+            - name: REDDB_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: REDDB_CLUSTER_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: REDDB_CLUSTER_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: REDDB_CLUSTER_HEADLESS_SERVICE
+              value: {{ $witnessHeadless | quote }}
+            - name: REDDB_CLUSTER_REPLICATION_FACTOR
+              value: {{ .Values.cluster.replicationFactor | quote }}
+            {{- with .Values.cluster.rangesPerCollection }}
+            - name: REDDB_CLUSTER_RANGES_PER_COLLECTION
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.cluster.commitPolicy }}
+            - name: REDDB_CLUSTER_COMMIT_POLICY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.cluster.routingPolicy }}
+            - name: REDDB_CLUSTER_ROUTING_POLICY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.cluster.failoverMs }}
+            - name: REDDB_CLUSTER_FAILOVER_MS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.cluster.spreadKey }}
+            - name: REDDB_CLUSTER_SPREAD_KEY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- $clusterFailureDomains := include "reddb.clusterFailureDomains" . }}
+            {{- if $clusterFailureDomains }}
+            - name: REDDB_CLUSTER_FAILURE_DOMAINS
+              value: {{ $clusterFailureDomains | quote }}
+            {{- end }}
+            {{- $clusterVoters := include "reddb.clusterVoters" . }}
+            {{- if $clusterVoters }}
+            - name: REDDB_CLUSTER_VOTERS
+              value: {{ $clusterVoters | quote }}
+            {{- end }}
+            - name: REDDB_GRPC_BIND_ADDR
+              value: 0.0.0.0:{{ $grpcPort }}
+            - name: REDDB_GRPC_ADVERTISE_ADDR
+              value: {{ printf "%s://$(POD_NAME).%s.%s.svc.cluster.local:%v" $grpcScheme $witnessHeadless .Release.Namespace $grpcPort | quote }}
+            - name: REDDB_CLUSTER_PEERS
+              value: {{ include "reddb.clusterPeers" . | quote }}
+            - name: REDDB_SUPERVISOR_PEERS
+              value: {{ include "reddb.clusterPeers" . | quote }}
+            {{- include "reddb.supervisorSecretEnv" . | nindent 12 }}
+            {{- include "reddb.anonymousEnv" . | nindent 12 }}
+            {{- if .Values.grpc.tls.enabled }}
+            - name: REDDB_GRPC_TLS_BIND
+              value: {{ .Values.grpc.tls.bindAddr | quote }}
+            - name: REDDB_GRPC_TLS_CERT
+              value: {{ printf "%s/%s" .Values.grpc.tls.mountPath .Values.grpc.tls.certKey | quote }}
+            - name: REDDB_GRPC_TLS_KEY
+              value: {{ printf "%s/%s" .Values.grpc.tls.mountPath .Values.grpc.tls.keyKey | quote }}
+            {{- if .Values.grpc.tls.clientCa.secretName }}
+            - name: REDDB_GRPC_TLS_CLIENT_CA
+              value: {{ printf "%s/%s" .Values.grpc.tls.clientCa.mountPath .Values.grpc.tls.clientCa.key | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.config.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- include "reddb.extraEnvFrom" . | nindent 10 }}
+          ports:
+            - name: {{ $grpcPortName }}
+              containerPort: {{ $grpcPort }}
+              protocol: TCP
+          startupProbe:
+            tcpSocket:
+              port: {{ $grpcPortName }}
+            periodSeconds: 5
+            failureThreshold: 60
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: {{ $grpcPortName }}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 5
+          readinessProbe:
+            tcpSocket:
+              port: {{ $grpcPortName }}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.cluster.witness.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.grpc.tls.enabled }}
+            - name: grpc-tls
+              mountPath: {{ .Values.grpc.tls.mountPath }}
+              readOnly: true
+            {{- if .Values.grpc.tls.clientCa.secretName }}
+            - name: grpc-tls-client-ca
+              mountPath: {{ .Values.grpc.tls.clientCa.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- end }}
+            {{- include "reddb.extraSecretVolumeMounts" . | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if not .Values.cluster.witness.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.grpc.tls.enabled }}
+        - name: grpc-tls
+          secret:
+            secretName: {{ required "grpc.tls.secretName is required when grpc.tls.enabled" .Values.grpc.tls.secretName }}
+            defaultMode: 0o400
+        {{- if .Values.grpc.tls.clientCa.secretName }}
+        - name: grpc-tls-client-ca
+          secret:
+            secretName: {{ .Values.grpc.tls.clientCa.secretName }}
+            defaultMode: 0o444
+        {{- end }}
+        {{- end }}
+        {{- include "reddb.extraSecretVolumes" . | nindent 8 }}
+  {{- if .Values.cluster.witness.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "reddb.witness.selectorLabels" . | nindent 10 }}
+        {{- with .Values.cluster.witness.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.cluster.witness.persistence.accessModes | nindent 10 }}
+        resources:
+          requests:
+            storage: {{ .Values.cluster.witness.persistence.size | quote }}
+        {{- if .Values.cluster.witness.persistence.storageClass }}
+        storageClassName: {{ .Values.cluster.witness.persistence.storageClass | quote }}
+        {{- end }}
+  {{- end }}
+{{- if .Values.cluster.witness.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "reddb.witness.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "reddb.labels" . | nindent 4 }}
+    app.kubernetes.io/component: witness
+spec:
+  {{- if ne (toString .Values.cluster.witness.pdb.minAvailable) "" }}
+  minAvailable: {{ .Values.cluster.witness.pdb.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ default 1 .Values.cluster.witness.pdb.maxUnavailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "reddb.witness.selectorLabels" . | nindent 6 }}
+{{- end }}
+{{- end }}

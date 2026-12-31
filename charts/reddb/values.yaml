@@ -522,6 +522,64 @@ cluster:
   updateStrategy:
     type: RollingUpdate
 
+  # ---------------------------------------------------------------------------
+  # Optional cluster witness tier (`red server --role witness`)
+  #   - Disabled by default (`cluster.witness.enabled: false`).
+  #   - Provides a lightweight quorum tie-breaker voter (no data plane, no
+  #     client HTTP/RedWire listeners) for even-sized data topologies such as
+  #     2 data + 1 witness across 3 failure domains.
+  #   - Automatically appended to REDDB_CLUSTER_PEERS / REDDB_SUPERVISOR_PEERS
+  #     with the `|witness` suffix and to REDDB_CLUSTER_VOTERS when explicit
+  #     voters are configured.
+  # ---------------------------------------------------------------------------
+  witness:
+    enabled: false
+    replicas: 1
+    # Optional image override; empty fields inherit the top-level `image.*`.
+    image:
+      repository: ""
+      tag: ""
+      pullPolicy: ""
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+    persistence:
+      # Small persistent volume for witness Raft vote/term state (`/data/witness`).
+      enabled: true
+      storageClass: ""
+      accessModes: ["ReadWriteOnce"]
+      size: 1Gi
+      annotations: {}
+    # Optional explicit failure-domain spec for witness pods (e.g. "region=us-east-1,zone=us-east-1c").
+    # Takes precedence over `cluster.witness.zone` when auto-generating REDDB_CLUSTER_FAILURE_DOMAINS.
+    failureDomain: ""
+    # Optional availability zone for witness pods (combined with `cluster.region` if set).
+    zone: ""
+    podAnnotations: {}
+    nodeSelector: {}
+    tolerations: []
+    # Optional per-role hostname allowlist (overrides placement.allowedHostnames when non-empty).
+    allowedHostnames: []
+    # Optional explicit nodeAffinity block — composes with default required podAntiAffinity.
+    nodeAffinity: {}
+    # Avoid co-locating witness pods with data pods by default ("hard" | "soft" | "none").
+    podAntiAffinityPreset: hard
+    affinity: {}
+    topologySpreadConstraints: []
+    priorityClassName: ""
+    terminationGracePeriodSeconds: 60
+    updateStrategy:
+      type: RollingUpdate
+    pdb:
+      # Optional PodDisruptionBudget for witness pods (disabled by default for replicas=1).
+      enabled: false
+      minAvailable: ""
+      maxUnavailable: 1
+
 # -----------------------------------------------------------------------------
 # Optional stateless router tier (`red server --role router`, zero PVC)
 #   - Disabled by default (`router.enabled: false`).
@@ -558,6 +616,10 @@ router:
 
   topologyPollMs: 2000
   rpcTimeoutMs: 10000
+  # Optional local region affinity hint for regional read-mirror routing (REDDB_ROUTER_REGION).
+  region: ""
+  # Optional extra pod annotations merged onto router pods (alongside prometheus.io/* defaults).
+  podAnnotations: {}
 
   nodeSelector: {}
   tolerations: []
@@ -660,3 +722,45 @@ metrics:
     labels: {}
     relabelings: []
     metricRelabelings: []
+
+# -----------------------------------------------------------------------------
+# Production Observability — PrometheusRule Alerts & Grafana Dashboard
+# -----------------------------------------------------------------------------
+monitoring:
+  # PrometheusRule CRD targeting RedDB cluster, router, replica, WAL, and volume metrics
+  # (requires prometheus-operator CRDs).
+  prometheusRule:
+    enabled: false
+    namespace: ""
+    additionalLabels: {}
+    thresholds:
+      leaseLostFor: "30s"
+      nodeNotAdmittedFor: "2m"
+      degradedRangesWarningFor: "2m"
+      degradedRangesCriticalFor: "10m"
+      degradedRangesCriticalCount: 1
+      routerInventoryMismatchFor: "1m"
+      snapshotThrottleWaitMsPerSec: 100
+      snapshotThrottleFor: "5m"
+      replicaApplyHaltedFor: "1m"
+      replicaLagSecondsWarning: 30
+      replicaLagSecondsFor: "5m"
+      walArchiveLagRecordsWarning: 10000
+      walArchiveLagFor: "10m"
+      volumeLowAvailableRatioWarning: 0.15
+      volumeLowAvailableFor: "10m"
+    # Optional extra Prometheus alert/recording rules appended to the RedDB alert group.
+    additionalRules: []
+
+  # Grafana dashboard ConfigMap for kube-prometheus-stack Grafana sidecar discovery.
+  grafanaDashboard:
+    enabled: false
+    namespace: ""
+    # Label key/value watched by the Grafana sidecar (`grafana_dashboard: "1"` by default).
+    label: "grafana_dashboard"
+    labelValue: "1"
+    # Annotation key and target folder name inside Grafana.
+    folderAnnotation: "grafana_folder"
+    folder: "RedDB"
+    additionalLabels: {}
+    annotations: {}

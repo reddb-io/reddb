@@ -1,0 +1,22 @@
+{{- if .Values.monitoring.grafanaDashboard.enabled -}}
+{{- $dashLabels := merge (deepCopy (default (dict) .Values.monitoring.grafanaDashboard.additionalLabels)) (dict .Values.monitoring.grafanaDashboard.label (toString .Values.monitoring.grafanaDashboard.labelValue)) -}}
+{{- $dashAnnotations := deepCopy (default (dict) .Values.monitoring.grafanaDashboard.annotations) -}}
+{{- if and .Values.monitoring.grafanaDashboard.folder (not (hasKey $dashAnnotations (default "grafana_folder" .Values.monitoring.grafanaDashboard.folderAnnotation))) -}}
+{{- $_ := set $dashAnnotations (default "grafana_folder" .Values.monitoring.grafanaDashboard.folderAnnotation) .Values.monitoring.grafanaDashboard.folder -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "reddb.fullname" . }}-grafana-dashboard
+  namespace: {{ default .Release.Namespace .Values.monitoring.grafanaDashboard.namespace }}
+  labels:
+    {{- include "reddb.labels" . | nindent 4 }}
+    {{- toYaml $dashLabels | nindent 4 }}
+  {{- if gt (len $dashAnnotations) 0 }}
+  annotations:
+    {{- toYaml $dashAnnotations | nindent 4 }}
+  {{- end }}
+data:
+  reddb-cluster-overview.json: |-
+    {{- .Files.Get "dashboards/reddb-cluster-overview.json" | replace "\r\n" "\n" | trimSuffix "\n" | nindent 4 }}
+{{- end }}
