@@ -151,6 +151,46 @@ pub struct CommitRangeOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InDoubtTxnSummary {
+    pub txn_id: DistTxnId,
+    pub anchor_collection: String,
+    pub anchor_range_id: u64,
+    pub participant_collection: String,
+    pub participant_range_id: u64,
+    pub intent_count: usize,
+    pub earliest_expires_at_ms: u64,
+    pub prepare_hlc: HlcTimestamp,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RehydratedRangeSummary {
+    pub write_intents_rehydrated: usize,
+    pub anchor_records_rehydrated: usize,
+    pub ignored_records: usize,
+    pub decode_errors: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockingIntentOutcome {
+    NoBlockingIntent,
+    ResolvedCommitted {
+        txn_id: DistTxnId,
+        commit_hlc: HlcTimestamp,
+        promoted_intents: usize,
+    },
+    ResolvedAborted {
+        txn_id: DistTxnId,
+        reason: String,
+    },
+    StillActive {
+        txn_id: DistTxnId,
+        anchor_collection: String,
+        anchor_range_id: u64,
+        expires_at_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnchorRecordError {
     NotFound {
         anchor_collection: String,
@@ -1153,6 +1193,191 @@ impl DistTxnParticipantEngine {
             .and_then(|table| table.finalized_decision(txn_id))
             .cloned()
     }
+
+    pub fn rehydrate_range_intents(&self, records: &[ChangeRecord]) -> RehydratedRangeSummary {
+        let mut summary = RehydratedRangeSummary::default();
+        for record in records {
+            if record.is_write_intent() {
+                match self.rehydrate_write_intent_change_record(record) {
+                    Ok(_) => summary.write_intents_rehydrated += 1,
+                    Err(_) => summary.decode_errors += 1,
+                }
+            } else if record.is_dist_txn_record() {
+                match self.rehydrate_dist_txn_change_record(record) {
+                    Ok(_) => summary.anchor_records_rehydrated += 1,
+                    Err(_) => summary.decode_errors += 1,
+                }
+            } else {
+                summary.ignored_records += 1;
+            }
+        }
+        summary
+    }
+
+    pub fn list_in_doubt_txns(&self) -> Vec<InDoubtTxnSummary> {
+        let ranges = self.ranges.read();
+        let mut summaries = Vec::new();
+        for ((collection, range_id), table) in ranges.iter() {
+            for (&txn_id, keys) in &table.keys_by_txn {
+                if keys.is_empty() || table.finalized.contains_key(&txn_id) {
+                    continue;
+                }
+                let intents = table.active_intents_for_txn(txn_id);
+                let Some(first) = intents.first() else {
+                    continue;
+                };
+                let earliest_expires_at_ms = intents
+                    .iter()
+                    .map(|intent| intent.expires_at_ms)
+                    .min()
+                    .unwrap_or(0);
+                let prepare_hlc = table
+                    .prepare_hlc_for_txn(txn_id)
+                    .unwrap_or(first.prepare_hlc);
+                summaries.push(InDoubtTxnSummary {
+                    txn_id,
+                    anchor_collection: first.anchor_collection.clone(),
+                    anchor_range_id: first.anchor_range_id,
+                    participant_collection: collection.clone(),
+                    participant_range_id: *range_id,
+                    intent_count: intents.len(),
+                    earliest_expires_at_ms,
+                    prepare_hlc,
+                });
+            }
+        }
+        summaries.sort_by(|left, right| {
+            left.earliest_expires_at_ms
+                .cmp(&right.earliest_expires_at_ms)
+                .then_with(|| {
+                    left.participant_collection
+                        .cmp(&right.participant_collection)
+                })
+                .then_with(|| left.participant_range_id.cmp(&right.participant_range_id))
+                .then_with(|| left.txn_id.cmp(&right.txn_id))
+        });
+        summaries
+    }
+
+    pub fn list_expired_pending_anchors(&self, now_ms: u64) -> Vec<DistTxnRecord> {
+        let anchors = self.anchors.read();
+        let mut expired = Vec::new();
+        for table in anchors.values() {
+            for record in table.records.values() {
+                if record.is_heartbeat_expired(now_ms) {
+                    expired.push(record.clone());
+                }
+            }
+        }
+        expired.sort_by(|left, right| {
+            left.heartbeat_expires_at_ms
+                .cmp(&right.heartbeat_expires_at_ms)
+                .then_with(|| left.anchor_collection.cmp(&right.anchor_collection))
+                .then_with(|| left.anchor_range_id.cmp(&right.anchor_range_id))
+                .then_with(|| left.txn_id.cmp(&right.txn_id))
+        });
+        expired
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_blocking_intent(
+        &self,
+        collection: &str,
+        range_id: u64,
+        key: &[u8],
+        decision: Option<DistTxnStatus>,
+        authority: RangeAuthorityContext,
+        hlc: &HybridLogicalClock,
+        now_ms: u64,
+    ) -> BlockingIntentOutcome {
+        let Some(intent) = self.range_active_intent(collection, range_id, key) else {
+            return BlockingIntentOutcome::NoBlockingIntent;
+        };
+        let txn_id = intent.txn_id;
+        let sender_hlc = hlc.now().ok().map(hlc_to_proto);
+        match decision {
+            Some(DistTxnStatus::Committed { commit_hlc }) => {
+                let outcome = self.commit_range(
+                    CommitRangeRequest {
+                        txn_id: txn_id.as_bytes().to_vec(),
+                        collection: collection.to_string(),
+                        range_id,
+                        commit_hlc: Some(hlc_to_proto(commit_hlc)),
+                        sender_hlc,
+                    },
+                    authority,
+                    hlc,
+                );
+                if outcome.reply.committed {
+                    BlockingIntentOutcome::ResolvedCommitted {
+                        txn_id,
+                        commit_hlc,
+                        promoted_intents: outcome.promoted_intents.len(),
+                    }
+                } else {
+                    BlockingIntentOutcome::StillActive {
+                        txn_id,
+                        anchor_collection: intent.anchor_collection,
+                        anchor_range_id: intent.anchor_range_id,
+                        expires_at_ms: intent.expires_at_ms,
+                    }
+                }
+            }
+            Some(DistTxnStatus::Aborted { reason }) => {
+                let reply = self.abort_range(
+                    AbortRangeRequest {
+                        txn_id: txn_id.as_bytes().to_vec(),
+                        collection: collection.to_string(),
+                        range_id,
+                        reason: reason.clone(),
+                        sender_hlc,
+                    },
+                    authority,
+                    hlc,
+                );
+                if reply.aborted {
+                    BlockingIntentOutcome::ResolvedAborted { txn_id, reason }
+                } else {
+                    BlockingIntentOutcome::StillActive {
+                        txn_id,
+                        anchor_collection: intent.anchor_collection,
+                        anchor_range_id: intent.anchor_range_id,
+                        expires_at_ms: intent.expires_at_ms,
+                    }
+                }
+            }
+            None if intent.is_expired(now_ms) => {
+                let reason = "intent_expired_without_anchor_record".to_string();
+                let reply = self.abort_range(
+                    AbortRangeRequest {
+                        txn_id: txn_id.as_bytes().to_vec(),
+                        collection: collection.to_string(),
+                        range_id,
+                        reason: reason.clone(),
+                        sender_hlc,
+                    },
+                    authority,
+                    hlc,
+                );
+                if reply.aborted {
+                    BlockingIntentOutcome::ResolvedAborted { txn_id, reason }
+                } else {
+                    BlockingIntentOutcome::StillActive {
+                        txn_id,
+                        anchor_collection: intent.anchor_collection,
+                        anchor_range_id: intent.anchor_range_id,
+                        expires_at_ms: intent.expires_at_ms,
+                    }
+                }
+            }
+            Some(DistTxnStatus::Pending) | None => BlockingIntentOutcome::StillActive {
+                txn_id,
+                anchor_collection: intent.anchor_collection,
+                anchor_range_id: intent.anchor_range_id,
+                expires_at_ms: intent.expires_at_ms,
+            },
+        }
+    }
 }
 
 fn check_prepare_authority(
@@ -1979,5 +2204,126 @@ mod tests {
         engine.rollback_staged_prepare(token);
         assert_eq!(engine.range_active_intent_count("ledger", 2), 0);
         assert!(engine.range_active_intent("ledger", 2, b"k_rb").is_none());
+    }
+
+    #[test]
+    fn rehydrate_range_intents_lists_in_doubt_and_resolves_blocking_intents() {
+        let (hlc, _wall) = controllable_hlc(50_000);
+        let source = DistTxnParticipantEngine::new();
+        let authority = RangeAuthorityContext::owned(2, 10, true);
+        let txn_a = DistTxnId::from_u128(0xEE01);
+        let txn_b = DistTxnId::from_u128(0xEE02);
+        let start_hlc = HlcTimestamp::new(50_000, 1);
+
+        let (_reply_a, staged_a) = source.prepare_range(
+            prepare_req(
+                txn_a,
+                "ledger",
+                7,
+                2,
+                start_hlc,
+                10,
+                vec![intent_proto(
+                    txn_a, "ledger", 7, b"k_a", b"v_a", start_hlc, 10, 2,
+                )],
+            ),
+            authority,
+            &hlc,
+            1,
+        );
+        let (batch_a, _) = staged_a.expect("batch_a staged");
+
+        let (_reply_b, staged_b) = source.prepare_range(
+            prepare_req(
+                txn_b,
+                "ledger",
+                7,
+                2,
+                start_hlc,
+                10,
+                vec![intent_proto(
+                    txn_b, "ledger", 7, b"k_b", b"v_b", start_hlc, 10, 2,
+                )],
+            ),
+            authority,
+            &hlc,
+            1,
+        );
+        let (batch_b, _) = staged_b.expect("batch_b staged");
+
+        let anchor_change = source
+            .upsert_anchor_record(
+                sample_anchor_record(txn_a, start_hlc),
+                RangeReplicationStamp {
+                    term: 1,
+                    lsn: 11,
+                    epoch: 2,
+                },
+            )
+            .expect("anchor change record");
+
+        let unrelated = ChangeRecord::default();
+        let mut replay_records = Vec::new();
+        replay_records.extend(batch_a.change_records);
+        replay_records.extend(batch_b.change_records);
+        replay_records.push(anchor_change);
+        replay_records.push(unrelated);
+
+        let recovered = DistTxnParticipantEngine::new();
+        let summary = recovered.rehydrate_range_intents(&replay_records);
+        assert_eq!(summary.write_intents_rehydrated, 2);
+        assert_eq!(summary.anchor_records_rehydrated, 1);
+        assert_eq!(summary.ignored_records, 1);
+        assert_eq!(summary.decode_errors, 0);
+
+        let in_doubt = recovered.list_in_doubt_txns();
+        assert_eq!(in_doubt.len(), 2);
+        assert_eq!(in_doubt[0].txn_id, txn_a);
+        assert_eq!(in_doubt[1].txn_id, txn_b);
+
+        // Blocking intent with Pending status remains active before expiry.
+        let still = recovered.resolve_blocking_intent(
+            "ledger",
+            7,
+            b"k_a",
+            Some(DistTxnStatus::Pending),
+            authority,
+            &hlc,
+            50_500,
+        );
+        assert!(matches!(
+            still,
+            BlockingIntentOutcome::StillActive { txn_id, .. } if txn_id == txn_a
+        ));
+
+        // Blocking intent with Committed decision commits & clears intent immediately.
+        let commit_hlc = HlcTimestamp::new(50_100, 0);
+        let resolved_a = recovered.resolve_blocking_intent(
+            "ledger",
+            7,
+            b"k_a",
+            Some(DistTxnStatus::Committed { commit_hlc }),
+            authority,
+            &hlc,
+            50_600,
+        );
+        assert_eq!(
+            resolved_a,
+            BlockingIntentOutcome::ResolvedCommitted {
+                txn_id: txn_a,
+                commit_hlc,
+                promoted_intents: 1,
+            }
+        );
+        assert!(recovered.range_active_intent("ledger", 7, b"k_a").is_none());
+
+        // Blocking intent with None decision past TTL (99_000) aborts cleanly.
+        let resolved_b =
+            recovered.resolve_blocking_intent("ledger", 7, b"k_b", None, authority, &hlc, 100_000);
+        assert!(matches!(
+            resolved_b,
+            BlockingIntentOutcome::ResolvedAborted { txn_id, .. } if txn_id == txn_b
+        ));
+        assert!(recovered.list_in_doubt_txns().is_empty());
     }
 }
