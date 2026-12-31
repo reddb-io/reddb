@@ -31,6 +31,93 @@ fn pg_publisher_identity_survives_reopen_and_reports_native_progress() {
 }
 
 #[test]
+fn strict_slot_replacement_preserves_the_last_good_catalog() {
+    for budget in [None, Some(64 * 1024 * 1024)] {
+        check_strict_slot_replacement(budget);
+    }
+}
+
+fn check_strict_slot_replacement(budget: Option<u64>) {
+    use crate::api::DurabilityMode;
+    use crate::replication::metadata;
+    use crate::storage::unified::{UnifiedStore, UnifiedStoreConfig};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("slots.rdb");
+    let open = || {
+        let config = UnifiedStoreConfig {
+            resident_memory_bytes_max: budget,
+            ..UnifiedStoreConfig::default()
+        };
+        UnifiedStore::open_with_config(
+            &path,
+            config
+                .with_wal()
+                .with_durability_mode(DurabilityMode::Strict),
+        )
+        .unwrap()
+    };
+    let durable_lsn = |store: &UnifiedStore| {
+        let bytes = metadata::read(store, metadata::SLOTS).unwrap().unwrap();
+        let catalog = reddb_file::ReplicationSlotCatalog::decode(&bytes).unwrap();
+        assert_eq!(catalog.slots.len(), 1);
+        catalog.slots[0].confirmed_flush_lsn
+    };
+    let start = || {
+        let store = Arc::new(open());
+        let primary = PrimaryReplication::new_with_store(
+            Some(&path),
+            &crate::replication::ReplicationConfig::primary(),
+            Arc::clone(&store),
+        )
+        .unwrap();
+        (store, primary)
+    };
+    {
+        let (store, primary) = start();
+        primary.register_replica("replica-a".into());
+        primary.ack_replica_lsn("replica-a", 10, 8);
+        assert_eq!(durable_lsn(&store), 8);
+        store.persist().unwrap();
+    }
+    let (store, primary) = start();
+    assert_eq!(durable_lsn(&store), 8);
+    store.set_disk_reserve(1 << 20);
+    store.set_free_disk_for_test(Some(1 << 30));
+    store.refuse_rows_for_test(true);
+    let manager = store.get_collection("red.storage.metadata").unwrap();
+    let seals = manager.stats().seal_ops;
+    for lsn in 73..=80 {
+        primary.ack_replica_lsn("replica-a", 100, lsn);
+        assert!(primary.ensure_slot_metadata_durable().is_err());
+        assert_eq!(primary.retention_floor_lsn(), Some(0));
+        assert_eq!(durable_lsn(&store), 8);
+    }
+    assert_eq!(manager.stats().seal_ops, seals);
+    drop(manager);
+    store.refuse_rows_for_test(false);
+    let before = store.wal_fsync_count();
+    primary.ack_replica_lsn("replica-a", 100, 80);
+    primary.ensure_slot_metadata_durable().unwrap();
+    assert_eq!(store.wal_fsync_count() - before, 1);
+    assert_eq!(durable_lsn(&store), 80);
+
+    store.test_fail_wal_flush_after(1);
+    primary.ack_replica_lsn("replica-a", 200, 180);
+    assert!(primary.ensure_slot_metadata_durable().is_err());
+    assert_eq!(primary.retention_floor_lsn(), Some(0));
+    assert_eq!(durable_lsn(&store), 80);
+    drop(primary);
+    drop(store);
+    {
+        let reopened = open();
+        assert_eq!(durable_lsn(&reopened), 80);
+        reopened.persist().unwrap();
+    }
+    assert_eq!(durable_lsn(&open()), 80);
+}
+
+#[test]
 fn failed_internal_slot_publication_blocks_wal_pruning_until_durable_retry() {
     use crate::storage::unified::{store::StoreWalCaptureGuard, UnifiedStore};
     let directory = tempfile::tempdir().expect("");

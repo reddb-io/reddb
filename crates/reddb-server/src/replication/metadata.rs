@@ -1,4 +1,5 @@
-use crate::storage::unified::UnifiedStore;
+use crate::api::DurabilityMode;
+use crate::storage::unified::{store::RowPublication, UnifiedStore};
 use reddb_types::encoding::hex;
 use std::io;
 
@@ -38,9 +39,27 @@ pub(crate) fn write_many(store: &UnifiedStore, entries: &[(&str, &[u8])]) -> io:
         timeline_crash_point(key, "timeline_before_wal");
     }
     for &(key, bytes) in entries {
-        store
-            .try_set_storage_metadata_value(key, reddb_types::Value::Blob(bytes.to_vec()))
-            .map_err(io::Error::other)?;
+        let value = reddb_types::Value::Blob(bytes.to_vec());
+        if key == SLOTS
+            && store.wal_lane_count() > 0
+            && store.effective_durability_mode() == DurabilityMode::Strict
+        {
+            // Replace the slot catalog in one strict WAL commit. The deferred
+            // append checks disk space and leaves page writes to the checkpoint.
+            let mut rows = RowPublication::default();
+            store
+                .stage_storage_metadata_value(key, value, &mut rows)
+                .map_err(io::Error::other)?;
+            store
+                .publish_rows_with_outbox(rows, |actions| {
+                    store.append_deferred_store_wal_actions(actions)
+                })
+                .map_err(io::Error::other)?;
+        } else {
+            store
+                .try_set_storage_metadata_value(key, value)
+                .map_err(io::Error::other)?;
+        }
     }
     for &(key, _) in entries {
         timeline_crash_point(key, "timeline_after_wal");

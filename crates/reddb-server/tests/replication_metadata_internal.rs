@@ -95,6 +95,61 @@ fn control_records_survive_process_exit_and_repeated_cold_boot_in_every_durabili
 }
 
 #[test]
+fn strict_slot_advance_survives_a_kill_before_the_next_checkpoint() {
+    const CHILD: &str = "REDDB_STRICT_SLOT_KILL_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = Path::new(&path);
+        let runtime = RedDBRuntime::with_options(options(path, "strict")).unwrap();
+        assert!(runtime.db().store().wal_lane_count() > 0);
+        runtime
+            .ack_primary_replica_lsn_and_prune("replica-a", 10, 8, 0, 0)
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        runtime
+            .ack_primary_replica_lsn_and_prune("replica-a", 100, 80, 0, 0)
+            .unwrap();
+        std::fs::write(path.with_extension("ready"), b"ack").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        panic!("parent did not kill the writer");
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("slots.rdb");
+    let ready = path.with_extension("ready");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "strict_slot_advance_survives_a_kill_before_the_next_checkpoint",
+            "--nocapture",
+        ])
+        .env(CHILD, &path)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "writer exited before ACK"
+        );
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("slot advance timed out");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let runtime = RedDBRuntime::with_options(options(&path, "strict")).unwrap();
+    let catalog = runtime.primary_replica_slot_catalog().unwrap().unwrap();
+    assert_eq!(catalog.slots.len(), 1);
+    let slot = &catalog.slots[0];
+    assert_eq!(slot.replica_id, "replica-a");
+    assert_eq!(slot.restart_lsn, 80);
+    assert_eq!(slot.confirmed_write_lsn, 100);
+    assert_eq!(slot.confirmed_flush_lsn, 80);
+}
+
+#[test]
 fn legacy_slot_catalog_is_imported_before_retiring_its_files() {
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
