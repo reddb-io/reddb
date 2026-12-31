@@ -37,3 +37,9 @@ codegen-units = 1
 debug = false
 panic = "abort"
 strip = "symbols"
+
+[profile.release.package]
+reddb-io-file = { opt-level = 3 }
+lz4_flex = { opt-level = 3 }
+zstd-sys = { opt-level = 3 }
+reddb-io-node = { opt-level = 3 }

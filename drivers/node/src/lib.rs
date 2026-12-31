@@ -18,7 +18,7 @@ use reddb_types::Value;
 pub use crate::direct::DirectQueryOutcome;
 use crate::direct::{
     decode_js_params, execute_prepared_handle, execute_with_cached_plan, outcome_to_napi,
-    reddb_error, PlanCache, PreparedTable,
+    outcome_to_napi_with_shape, reddb_error, PlanCache, PreparedState, PreparedTable, ResultShape,
 };
 
 struct ConnIdGuard {
@@ -118,6 +118,29 @@ impl OpenEngine {
             execute_with_cached_plan(&self.runtime, &entry, sql, params, false)
         }
     }
+    fn prepare_state(&self, sql: &str) -> Result<Arc<PreparedState>> {
+        Ok(Arc::new(PreparedState::new(
+            &self.runtime,
+            &self.prepared,
+            sql,
+        )?))
+    }
+    fn execute_prepared_state(
+        &self,
+        state: &PreparedState,
+        params: &[Value],
+    ) -> Result<DirectQueryOutcome> {
+        let handle = state.get_fresh(&self.runtime, &self.prepared)?;
+        let tx_active = self.tx_active();
+        if handle.flags.session_scoped || tx_active {
+            self.with_sql_tx_connection(|| {
+                let in_tx = self.tx_active();
+                execute_prepared_handle(&self.runtime, &self.prepared, &handle, params, in_tx)
+            })
+        } else {
+            execute_prepared_handle(&self.runtime, &self.prepared, &handle, params, false)
+        }
+    }
     fn prepare(&self, sql: &str) -> Result<u32> {
         self.prepared_table
             .prepare(&self.runtime, &self.prepared, sql)
@@ -188,6 +211,20 @@ impl EngineSlot {
     fn execute_prepared(&self, stmt_id: u32, params: &[Value]) -> Result<DirectQueryOutcome> {
         let engine = self.get_open()?;
         engine.execute_prepared(stmt_id, params)
+    }
+    fn execute_prepared_state(
+        &self,
+        state: &PreparedState,
+        params: &[Value],
+    ) -> Result<DirectQueryOutcome> {
+        let engine = self.get_open()?;
+        engine.execute_prepared_state(state, params)
+    }
+    fn prepared_registry(&self) -> Option<Arc<PreparedRegistry>> {
+        self.open
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|engine| Arc::clone(&engine.prepared)))
     }
     fn in_transaction(&self) -> bool {
         self.open
@@ -307,6 +344,15 @@ impl Engine {
         let engine = self.slot.get_open()?;
         engine.prepare(&sql)
     }
+    #[napi]
+    pub fn prepare_statement(&self, sql: String) -> Result<NativeStatement> {
+        let engine = self.slot.get_open()?;
+        let state = engine.prepare_state(&sql)?;
+        Ok(NativeStatement {
+            slot: Arc::clone(&self.slot),
+            state,
+        })
+    }
     #[napi(ts_return_type = "Promise<unknown>")]
     pub fn execute_prepared(
         &self,
@@ -395,5 +441,181 @@ impl<'task> ScopedTask<'task> for PreparedQueryTask {
     }
     fn resolve(&mut self, env: &'task Env, output: Self::Output) -> Result<Self::JsValue> {
         outcome_to_napi(env.raw(), output)
+    }
+}
+
+#[napi]
+pub struct NativeStatement {
+    slot: Arc<EngineSlot>,
+    state: Arc<PreparedState>,
+}
+
+impl Drop for NativeStatement {
+    fn drop(&mut self) {
+        let registry = self.slot.prepared_registry();
+        let _ = self.state.release(registry.as_deref());
+    }
+}
+
+#[napi]
+impl NativeStatement {
+    #[napi(ts_return_type = "Promise<unknown>")]
+    pub fn execute(
+        &self,
+        env: Env,
+        params: Option<Unknown<'_>>,
+    ) -> Result<AsyncTask<StatementQueryTask>> {
+        self.spawn_task(env.raw(), params, ResultShape::Envelope)
+    }
+    #[napi(ts_return_type = "unknown")]
+    pub fn execute_sync<'env>(
+        &self,
+        env: &'env Env,
+        params: Option<Unknown<'_>>,
+    ) -> Result<Unknown<'env>> {
+        self.run_sync_with_shape(env.raw(), params, ResultShape::Envelope)
+    }
+    #[napi(ts_return_type = "Promise<unknown[]>")]
+    pub fn all(
+        &self,
+        env: Env,
+        params: Option<Unknown<'_>>,
+        raw: Option<bool>,
+    ) -> Result<AsyncTask<StatementQueryTask>> {
+        let use_raw = raw.unwrap_or_else(|| self.state.is_raw());
+        let shape = if use_raw {
+            ResultShape::AllRaw
+        } else {
+            ResultShape::AllObjects
+        };
+        self.spawn_task(env.raw(), params, shape)
+    }
+    #[napi(ts_return_type = "unknown[]")]
+    pub fn all_sync<'env>(
+        &self,
+        env: &'env Env,
+        params: Option<Unknown<'_>>,
+    ) -> Result<Unknown<'env>> {
+        let shape = if self.state.is_raw() {
+            ResultShape::AllRaw
+        } else {
+            ResultShape::AllObjects
+        };
+        self.run_sync_with_shape(env.raw(), params, shape)
+    }
+    #[napi(ts_return_type = "Promise<unknown>")]
+    pub fn get(
+        &self,
+        env: Env,
+        params: Option<Unknown<'_>>,
+        raw: Option<bool>,
+    ) -> Result<AsyncTask<StatementQueryTask>> {
+        let use_raw = raw.unwrap_or_else(|| self.state.is_raw());
+        let shape = if use_raw {
+            ResultShape::GetRaw
+        } else {
+            ResultShape::GetObject
+        };
+        self.spawn_task(env.raw(), params, shape)
+    }
+    #[napi(ts_return_type = "unknown")]
+    pub fn get_sync<'env>(
+        &self,
+        env: &'env Env,
+        params: Option<Unknown<'_>>,
+    ) -> Result<Unknown<'env>> {
+        let shape = if self.state.is_raw() {
+            ResultShape::GetRaw
+        } else {
+            ResultShape::GetObject
+        };
+        self.run_sync_with_shape(env.raw(), params, shape)
+    }
+    #[napi(ts_return_type = "Promise<unknown>")]
+    pub fn run(
+        &self,
+        env: Env,
+        params: Option<Unknown<'_>>,
+    ) -> Result<AsyncTask<StatementQueryTask>> {
+        self.spawn_task(env.raw(), params, ResultShape::RunSummary)
+    }
+    #[napi(ts_return_type = "unknown")]
+    pub fn run_sync<'env>(
+        &self,
+        env: &'env Env,
+        params: Option<Unknown<'_>>,
+    ) -> Result<Unknown<'env>> {
+        self.run_sync_with_shape(env.raw(), params, ResultShape::RunSummary)
+    }
+    #[napi]
+    pub fn raw(&self, enabled: Option<bool>) -> Result<bool> {
+        if self.state.is_closed() {
+            return Err(reddb_error(
+                "INVALID_ARGUMENT",
+                "prepared statement is closed",
+            ));
+        }
+        let next = enabled.unwrap_or(true);
+        self.state.set_raw(next);
+        Ok(next)
+    }
+    #[napi(getter)]
+    pub fn is_raw(&self) -> bool {
+        self.state.is_raw()
+    }
+    #[napi]
+    pub fn close(&self) -> Result<bool> {
+        let registry = self.slot.prepared_registry();
+        self.state.release(registry.as_deref())
+    }
+    fn spawn_task(
+        &self,
+        env: napi::sys::napi_env,
+        params: Option<Unknown<'_>>,
+        shape: ResultShape,
+    ) -> Result<AsyncTask<StatementQueryTask>> {
+        if self.state.is_closed() {
+            return Err(reddb_error(
+                "INVALID_ARGUMENT",
+                "prepared statement is closed",
+            ));
+        }
+        let bind_values = decode_js_params(env, params)?;
+        Ok(AsyncTask::new(StatementQueryTask {
+            slot: Arc::clone(&self.slot),
+            state: Arc::clone(&self.state),
+            params: bind_values,
+            shape,
+        }))
+    }
+    fn run_sync_with_shape<'env>(
+        &self,
+        env: napi::sys::napi_env,
+        params: Option<Unknown<'_>>,
+        shape: ResultShape,
+    ) -> Result<Unknown<'env>> {
+        let bind_values = decode_js_params(env, params)?;
+        let outcome = self
+            .slot
+            .execute_prepared_state(&self.state, &bind_values)?;
+        outcome_to_napi_with_shape(env, outcome, shape)
+    }
+}
+
+pub struct StatementQueryTask {
+    slot: Arc<EngineSlot>,
+    state: Arc<PreparedState>,
+    params: Vec<Value>,
+    shape: ResultShape,
+}
+
+impl<'task> ScopedTask<'task> for StatementQueryTask {
+    type Output = DirectQueryOutcome;
+    type JsValue = Unknown<'task>;
+    fn compute(&mut self) -> Result<Self::Output> {
+        self.slot.execute_prepared_state(&self.state, &self.params)
+    }
+    fn resolve(&mut self, env: &'task Env, output: Self::Output) -> Result<Self::JsValue> {
+        outcome_to_napi_with_shape(env.raw(), output, self.shape)
     }
 }

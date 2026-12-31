@@ -20,6 +20,42 @@ export interface QueryResult {
   columns: string[]
   rows: Array<Record<string, unknown>>
 }
+export interface RunResult {
+  changes: number
+  affected: number
+}
+export class PreparedStatement<TRow = Record<string, unknown>> {
+  readonly closed: boolean
+  execute(): Promise<QueryResult>
+  execute(params: QueryParam[]): Promise<QueryResult>
+  execute(...params: QueryParam[]): Promise<QueryResult>
+  executeSync(): QueryResult
+  executeSync(params: QueryParam[]): QueryResult
+  executeSync(...params: QueryParam[]): QueryResult
+  all(): Promise<TRow[]>
+  all(params: QueryParam[]): Promise<TRow[]>
+  all(...params: QueryParam[]): Promise<TRow[]>
+  allSync(): TRow[]
+  allSync(params: QueryParam[]): TRow[]
+  allSync(...params: QueryParam[]): TRow[]
+  get(): Promise<TRow | undefined>
+  get(params: QueryParam[]): Promise<TRow | undefined>
+  get(...params: QueryParam[]): Promise<TRow | undefined>
+  getSync(): TRow | undefined
+  getSync(params: QueryParam[]): TRow | undefined
+  getSync(...params: QueryParam[]): TRow | undefined
+  run(): Promise<RunResult>
+  run(params: QueryParam[]): Promise<RunResult>
+  run(...params: QueryParam[]): Promise<RunResult>
+  runSync(): RunResult
+  runSync(params: QueryParam[]): RunResult
+  runSync(...params: QueryParam[]): RunResult
+  raw(): PreparedStatement<unknown[]>
+  raw(enabled: true): PreparedStatement<unknown[]>
+  raw(enabled: false): PreparedStatement<Record<string, unknown>>
+  raw(enabled?: boolean): PreparedStatement<Record<string, unknown> | unknown[]>
+  close(): boolean
+}
 export type QueryParam =
   | bigint
   | null
@@ -433,9 +469,17 @@ export interface RedDBTransaction {
   query(sql: string): Promise<QueryResult>
   query(sql: string, params: QueryParam[]): Promise<QueryResult>
   query(sql: string, ...params: QueryParam[]): Promise<QueryResult>
+  querySync(sql: `ASK ${string}`): AskQueryResult
+  querySync(sql: string): QueryResult
+  querySync(sql: string, params: QueryParam[]): QueryResult
+  querySync(sql: string, ...params: QueryParam[]): QueryResult
   execute(sql: string): Promise<QueryResult>
   execute(sql: string, params: QueryParam[]): Promise<QueryResult>
   execute(sql: string, ...params: QueryParam[]): Promise<QueryResult>
+  executeSync(sql: string): QueryResult
+  executeSync(sql: string, params: QueryParam[]): QueryResult
+  executeSync(sql: string, ...params: QueryParam[]): QueryResult
+  prepare<TRow = Record<string, unknown>>(sql: string): PreparedStatement<TRow>
   insert(collection: string, payload: Record<string, unknown>): Promise<InsertResult>
   bulkInsert(
     collection: string,
@@ -444,6 +488,7 @@ export interface RedDBTransaction {
   transaction<T>(
     callback: (tx: RedDBTransaction) => T | Promise<T>,
   ): Promise<T>
+  transactionSync<T>(callback: (tx: RedDBTransaction) => T): T
 }
 export class RedDB {
   readonly transport: string | null
@@ -461,9 +506,17 @@ export class RedDB {
   query(sql: string): Promise<QueryResult>
   query(sql: string, params: QueryParam[]): Promise<QueryResult>
   query(sql: string, ...params: QueryParam[]): Promise<QueryResult>
+  querySync(sql: `ASK ${string}`): AskQueryResult
+  querySync(sql: string): QueryResult
+  querySync(sql: string, params: QueryParam[]): QueryResult
+  querySync(sql: string, ...params: QueryParam[]): QueryResult
   execute(sql: string): Promise<QueryResult>
   execute(sql: string, params: QueryParam[]): Promise<QueryResult>
   execute(sql: string, ...params: QueryParam[]): Promise<QueryResult>
+  executeSync(sql: string): QueryResult
+  executeSync(sql: string, params: QueryParam[]): QueryResult
+  executeSync(sql: string, ...params: QueryParam[]): QueryResult
+  prepare<TRow = Record<string, unknown>>(sql: string): PreparedStatement<TRow>
   insert(collection: string, payload: Record<string, unknown>): Promise<InsertResult>
   bulkInsert(
     collection: string,
@@ -472,6 +525,7 @@ export class RedDB {
   transaction<T>(
     callback: (tx: RedDBTransaction) => T | Promise<T>,
   ): Promise<T>
+  transactionSync<T>(callback: (tx: RedDBTransaction) => T): T
   tx(): TxClient
   exists(collection: string): Promise<boolean>
   list(): Promise<CollectionMeta[]>

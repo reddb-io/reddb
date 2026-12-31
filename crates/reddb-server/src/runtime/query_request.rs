@@ -9,6 +9,7 @@ use reddb_types::Value;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 const DEFAULT_PREPARED_CAPACITY: usize = 1_024;
 pub(crate) const MAX_REPLANS: usize = 3;
@@ -228,7 +229,7 @@ enum ParamBinding {
 
 #[derive(Debug, Clone)]
 struct PreparedStatement {
-    sql: String,
+    sql: Arc<str>,
     shape: QueryExpr,
     vectors: reddb_rql::parser::VectorBindings,
     parameter_count: usize,
@@ -238,7 +239,7 @@ struct PreparedStatement {
 }
 
 pub struct PreparedRegistry {
-    statements: parking_lot::RwLock<BTreeMap<PreparedId, PreparedStatement>>,
+    statements: parking_lot::RwLock<BTreeMap<PreparedId, Arc<PreparedStatement>>>,
     next_id: AtomicU64,
     #[cfg(test)]
     parse_count: AtomicU64,
@@ -322,7 +323,7 @@ impl PreparedRegistry {
             let parameter_count = indices.iter().copied().max().map_or(0, |index| index + 1);
             user_params::validate(&indices, parameter_count).map_err(RedDBError::query)?;
             return Ok(PreparedStatement {
-                sql: sql.to_string(),
+                sql: Arc::from(sql),
                 shape: parsed,
                 vectors,
                 parameter_count,
@@ -336,7 +337,7 @@ impl PreparedRegistry {
             _ => (parsed, 0),
         };
         Ok(PreparedStatement {
-            sql: sql.to_string(),
+            sql: Arc::from(sql),
             shape,
             vectors,
             parameter_count,
@@ -355,6 +356,7 @@ impl PreparedRegistry {
         let mut statement = Self::plan(runtime, sql, binding)?;
         statement.owner = owner;
         let parameter_count = statement.parameter_count;
+        let statement = Arc::new(statement);
         let mut statements = self.statements.write();
         let id = PreparedId(self.next_id.fetch_add(1, Ordering::Relaxed));
         if statements.len() == self.capacity.get() {
@@ -366,7 +368,11 @@ impl PreparedRegistry {
             parameter_count,
         })
     }
-    fn current(&self, runtime: &RedDBRuntime, id: PreparedId) -> RedDBResult<PreparedStatement> {
+    fn current(
+        &self,
+        runtime: &RedDBRuntime,
+        id: PreparedId,
+    ) -> RedDBResult<Arc<PreparedStatement>> {
         let mut statement = self.get(id)?;
         for _ in 0..MAX_REPLANS {
             if statement.ddl_epoch == runtime.ddl_epoch() {
@@ -374,13 +380,14 @@ impl PreparedRegistry {
             }
             #[cfg(test)]
             self.parse_count.fetch_add(1, Ordering::Relaxed);
-            statement = PreparedStatement {
-                owner: statement.owner,
+            let replanned = Arc::new(PreparedStatement {
+                owner: statement.owner.clone(),
                 ..Self::plan(runtime, &statement.sql, statement.binding)?
-            };
+            });
             if let Some(stored) = self.statements.write().get_mut(&id) {
-                *stored = statement.clone();
+                *stored = Arc::clone(&replanned);
             }
+            statement = replanned;
         }
         if statement.ddl_epoch == runtime.ddl_epoch() {
             return Ok(statement);
@@ -452,7 +459,7 @@ impl PreparedRegistry {
     pub fn release(&self, id: PreparedId) {
         self.statements.write().remove(&id);
     }
-    fn get(&self, id: PreparedId) -> RedDBResult<PreparedStatement> {
+    fn get(&self, id: PreparedId) -> RedDBResult<Arc<PreparedStatement>> {
         self.ensure_enabled()?;
         self.statements
             .read()
@@ -501,11 +508,44 @@ enum BoundStatement {
         preparsed_batch_insert: Option<Box<super::impl_fast_path::FastLiteralBatchInsert>>,
     },
     Prepared {
-        sql: String,
+        sql: Arc<str>,
         expr: Box<QueryExpr>,
         params: Vec<Value>,
         text_says_all: bool,
     },
+}
+
+fn bind_prepared_statement(
+    prepared: &PreparedStatement,
+    params: &[Value],
+) -> RedDBResult<QueryExpr> {
+    match prepared.binding {
+        ParamBinding::UserPlaceholders => match &prepared.shape {
+            QueryExpr::Explain(explain) => {
+                let bound_inner =
+                    user_params::bind_with_vectors(&explain.inner, &prepared.vectors, params)
+                        .map_err(RedDBError::query)?;
+                Ok(QueryExpr::Explain(reddb_rql::ast::ExplainQuery {
+                    inner: Box::new(bound_inner),
+                }))
+            }
+            other => user_params::bind_with_vectors(other, &prepared.vectors, params)
+                .map_err(RedDBError::query),
+        },
+        ParamBinding::AutoParameterizedLiterals if prepared.parameter_count == 0 => {
+            crate::bail_if!(
+                !params.is_empty(),
+                Query,
+                "this prepared statement takes no values, got {}; use $1 for a value",
+                params.len()
+            );
+            Ok(prepared.shape.clone())
+        }
+        ParamBinding::AutoParameterizedLiterals => {
+            bind_parameterized_query(&prepared.shape, params, prepared.parameter_count)
+                .ok_or_else(|| RedDBError::query("prepared bind failed"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -539,8 +579,10 @@ impl BoundRequest {
         }
     }
     pub(crate) fn names_a_scope(&self) -> bool {
-        let (BoundStatement::Prepared { sql, .. } | BoundStatement::Sql { sql, .. }) =
-            &self.statement;
+        let sql: &str = match &self.statement {
+            BoundStatement::Prepared { sql, .. } => sql.as_ref(),
+            BoundStatement::Sql { sql, .. } => sql.as_str(),
+        };
         !matches!(super::within_clause::try_strip_within_prefix(sql), Ok(None))
     }
 }
@@ -605,36 +647,7 @@ impl<'a> QueryRequestExecutor<'a> {
                 } else {
                     self.prepared.current(self.runtime, id)?
                 };
-                let expr = match prepared.binding {
-                    ParamBinding::UserPlaceholders => match &prepared.shape {
-                        QueryExpr::Explain(explain) => {
-                            let bound_inner = user_params::bind_with_vectors(
-                                &explain.inner,
-                                &prepared.vectors,
-                                &params,
-                            )
-                            .map_err(RedDBError::query)?;
-                            QueryExpr::Explain(reddb_rql::ast::ExplainQuery {
-                                inner: Box::new(bound_inner),
-                            })
-                        }
-                        other => user_params::bind_with_vectors(other, &prepared.vectors, &params)
-                            .map_err(RedDBError::query)?,
-                    },
-                    ParamBinding::AutoParameterizedLiterals if prepared.parameter_count == 0 => {
-                        crate::bail_if!(
-                            !params.is_empty(),
-                            Query,
-                            "this prepared statement takes no values, got {}; use $1 for a value",
-                            params.len()
-                        );
-                        prepared.shape.clone()
-                    }
-                    ParamBinding::AutoParameterizedLiterals => {
-                        bind_parameterized_query(&prepared.shape, &params, prepared.parameter_count)
-                            .ok_or_else(|| RedDBError::query("prepared bind failed"))?
-                    }
-                };
+                let expr = bind_prepared_statement(&prepared, &params)?;
                 let kind = commit_statement_kind(&prepared.sql, Some(&expr), params.len())?;
                 check_session_read_only_sql(&prepared.sql, Some(&expr))?;
                 if kind.0 {
@@ -645,7 +658,7 @@ impl<'a> QueryRequestExecutor<'a> {
                     prepared.binding == ParamBinding::UserPlaceholders || params.is_empty();
                 (
                     BoundStatement::Prepared {
-                        sql: prepared.sql,
+                        sql: Arc::clone(&prepared.sql),
                         expr: Box::new(expr),
                         params,
                         text_says_all,
@@ -664,59 +677,183 @@ impl<'a> QueryRequestExecutor<'a> {
         self.run_bound(bound)
             .and_then(|result| self.runtime.own_query_result(result))
     }
+    fn resolve_effective_commit_policy(
+        &self,
+        connection: u64,
+        in_transaction: bool,
+        statement_kind: (bool, bool),
+        requested_policy: Option<crate::replication::CommitPolicy>,
+    ) -> RedDBResult<Option<crate::replication::CommitPolicy>> {
+        let (is_write, is_commit) = statement_kind;
+        let is_commit = in_transaction && is_commit;
+        if !(is_write || is_commit) {
+            return Ok(None);
+        }
+        let mut policy = self
+            .runtime
+            .validated_request_commit_policy(requested_policy)?;
+        let pinned = self
+            .runtime
+            .inner
+            .pending_commit_policies
+            .lock()
+            .get(&connection)
+            .copied();
+        if let Some(pinned) = pinned {
+            super::impl_replication_commit::reject_incomparable_commit_policies(pinned, policy)?;
+            let floor = crate::cluster::CommitPolicyResolution {
+                effective: pinned,
+                source: crate::cluster::ResolutionSource::ClusterDefault,
+                guardrail: crate::cluster::GuardrailDisposition::NotApplicable,
+            };
+            match crate::cluster::resolve_request_commit_policy(floor, Some(policy)) {
+                Ok(resolution) => policy = resolution.effective,
+                Err(_) if requested_policy.is_none() => policy = pinned,
+                Err(error) => {
+                    return Err(
+                        super::impl_replication_commit::commit_policy_violation_error(error),
+                    )
+                }
+            }
+        }
+        if in_transaction && is_write {
+            self.runtime
+                .inner
+                .pending_commit_policies
+                .lock()
+                .insert(connection, policy);
+        }
+        Ok(Some(policy))
+    }
+    fn finish_commit_policy(
+        &self,
+        connection: u64,
+        in_transaction: bool,
+        statement_kind: (bool, bool),
+        requested_policy: Option<crate::replication::CommitPolicy>,
+        effective: Option<crate::replication::CommitPolicy>,
+        result: RedDBResult<RuntimeQueryResult>,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let (is_write, is_commit) = statement_kind;
+        let is_commit = in_transaction && is_commit;
+        let still_in_transaction = self.runtime.current_xid().is_some();
+        if !still_in_transaction && (in_transaction || is_write || is_commit) {
+            self.runtime
+                .inner
+                .pending_commit_policies
+                .lock()
+                .remove(&connection);
+        }
+        let result = result?;
+        let catalog_commit = result.statement_type == "create" && result.bookmark.is_some();
+        if catalog_commit
+            || (!still_in_transaction
+                && matches!(
+                    result.statement_type,
+                    "insert" | "update" | "delete" | "commit"
+                ))
+        {
+            let lsn = result
+                .bookmark
+                .as_deref()
+                .map(|bookmark| {
+                    crate::replication::CausalBookmark::decode(bookmark)
+                        .expect("runtime produced a valid commit bookmark")
+                        .commit_lsn()
+                })
+                .unwrap_or(0);
+            let policy = match effective {
+                Some(policy) => policy,
+                None => self
+                    .runtime
+                    .validated_request_commit_policy(requested_policy)?,
+            };
+            self.runtime.enforce_commit_policy_for_policy(lsn, policy)?;
+        }
+        Ok(result)
+    }
+    pub fn execute_prepared_direct(
+        &self,
+        id: PreparedId,
+        params: &[Value],
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let prepared = self.prepared.current(self.runtime, id)?;
+        let statement_kind =
+            commit_statement_kind(&prepared.sql, Some(&prepared.shape), params.len())?;
+        check_session_read_only_sql(&prepared.sql, Some(&prepared.shape))?;
+        let connection = super::execution_context::current_connection_id();
+        let in_transaction = self.runtime.current_xid().is_some();
+        let effective =
+            self.resolve_effective_commit_policy(connection, in_transaction, statement_kind, None)?;
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(cluster) = self.runtime.cluster_coordinator() {
+            let expr = bind_prepared_statement(&prepared, params)?;
+            let names_a_scope = !matches!(
+                super::within_clause::try_strip_within_prefix(&prepared.sql),
+                Ok(None)
+            );
+            let preparsed = (!names_a_scope).then_some(&expr);
+            if let Some(cluster_result) = cluster.intercept_query_with_expr(
+                &prepared.sql,
+                params,
+                preparsed,
+                None,
+                0,
+                false,
+            )? {
+                return Ok(cluster_result);
+            }
+            let text_says_all =
+                prepared.binding == ParamBinding::UserPlaceholders || params.is_empty();
+            let values = text_says_all.then_some(params);
+            let result = self.runtime.execute_prepared(&prepared.sql, expr, values);
+            return self.finish_commit_policy(
+                connection,
+                in_transaction,
+                statement_kind,
+                None,
+                effective,
+                result,
+            );
+        }
+        let can_short_way = (prepared.binding == ParamBinding::UserPlaceholders
+            && prepared.vectors.searches().is_empty()
+            && params.len() == prepared.parameter_count)
+            || (prepared.binding == ParamBinding::AutoParameterizedLiterals
+                && prepared.parameter_count == 0
+                && params.is_empty());
+        let values = can_short_way.then_some(params);
+        let result = self
+            .runtime
+            .execute_prepared_lazy(&prepared.sql, values, || {
+                bind_prepared_statement(&prepared, params)
+            });
+        self.finish_commit_policy(
+            connection,
+            in_transaction,
+            statement_kind,
+            None,
+            effective,
+            result,
+        )
+    }
     fn run_bound(&self, bound: BoundRequest) -> RedDBResult<RuntimeQueryResult> {
         match &bound.statement {
             BoundStatement::Sql { sql, params, .. } => {
                 check_session_read_only_sql_with_params(sql, None, params.len())?
             }
             BoundStatement::Prepared { sql, expr, .. } => {
-                check_session_read_only_sql(sql, Some(expr.as_ref()))?
+                check_session_read_only_sql(sql.as_ref(), Some(expr.as_ref()))?
             }
         }
         let connection = super::execution_context::current_connection_id();
         let in_transaction = self.runtime.current_xid().is_some();
-        let (is_write, is_commit) = bound.statement_kind;
-        let is_commit = in_transaction && is_commit;
-        let mut effective = None;
-        if is_write || is_commit {
-            let mut policy = self
-                .runtime
-                .validated_request_commit_policy(bound.commit_policy)?;
-            let pinned = self
-                .runtime
-                .inner
-                .pending_commit_policies
-                .lock()
-                .get(&connection)
-                .copied();
-            if let Some(pinned) = pinned {
-                super::impl_replication_commit::reject_incomparable_commit_policies(
-                    pinned, policy,
-                )?;
-                let floor = crate::cluster::CommitPolicyResolution {
-                    effective: pinned,
-                    source: crate::cluster::ResolutionSource::ClusterDefault,
-                    guardrail: crate::cluster::GuardrailDisposition::NotApplicable,
-                };
-                match crate::cluster::resolve_request_commit_policy(floor, Some(policy)) {
-                    Ok(resolution) => policy = resolution.effective,
-                    Err(_) if bound.commit_policy.is_none() => policy = pinned,
-                    Err(error) => {
-                        return Err(
-                            super::impl_replication_commit::commit_policy_violation_error(error),
-                        )
-                    }
-                }
-            }
-            if in_transaction && is_write {
-                self.runtime
-                    .inner
-                    .pending_commit_policies
-                    .lock()
-                    .insert(connection, policy);
-            }
-            effective = Some(policy);
-        }
+        let effective = self.resolve_effective_commit_policy(
+            connection,
+            in_transaction,
+            bound.statement_kind,
+            bound.commit_policy,
+        )?;
         #[cfg(not(target_family = "wasm"))]
         if let Some(cluster) = self.runtime.cluster_coordinator() {
             let names_a_scope = bound.names_a_scope();
@@ -729,7 +866,7 @@ impl<'a> QueryRequestExecutor<'a> {
                         sql, expr, params, ..
                     } => {
                         let expr = (!names_a_scope).then_some(expr.as_ref());
-                        (sql.as_str(), params.as_slice(), expr)
+                        (sql.as_ref(), params.as_slice(), expr)
                     }
                 };
             if let Some(cluster_result) = cluster.intercept_query_with_expr(
@@ -764,41 +901,14 @@ impl<'a> QueryRequestExecutor<'a> {
                 self.runtime.execute_prepared(&sql, *expr, values)
             }
         };
-        let still_in_transaction = self.runtime.current_xid().is_some();
-        if !still_in_transaction && (in_transaction || is_write || is_commit) {
-            self.runtime
-                .inner
-                .pending_commit_policies
-                .lock()
-                .remove(&connection);
-        }
-        let result = result?;
-        let catalog_commit = result.statement_type == "create" && result.bookmark.is_some();
-        if catalog_commit
-            || (!still_in_transaction
-                && matches!(
-                    result.statement_type,
-                    "insert" | "update" | "delete" | "commit"
-                ))
-        {
-            let lsn = result
-                .bookmark
-                .as_deref()
-                .map(|bookmark| {
-                    crate::replication::CausalBookmark::decode(bookmark)
-                        .expect("runtime produced a valid commit bookmark")
-                        .commit_lsn()
-                })
-                .unwrap_or(0);
-            let policy = match effective {
-                Some(policy) => policy,
-                None => self
-                    .runtime
-                    .validated_request_commit_policy(bound.commit_policy)?,
-            };
-            self.runtime.enforce_commit_policy_for_policy(lsn, policy)?;
-        }
-        Ok(result)
+        self.finish_commit_policy(
+            connection,
+            in_transaction,
+            bound.statement_kind,
+            bound.commit_policy,
+            effective,
+            result,
+        )
     }
     pub fn execute(&self, request: QueryRequest) -> RedDBResult<OwnedQueryResult> {
         self.execute_bound(self.bind(request)?)
@@ -809,6 +919,14 @@ impl<'a> QueryRequestExecutor<'a> {
 pub(crate) const DIRECT_WRITE_IN_CLUSTER: &str = "this call can't be used in a cluster: it writes on one server only, and the rows would be lost. Send the change as SQL, with query() of the client or with POST /query";
 
 impl RedDBRuntime {
+    pub fn execute_prepared_direct(
+        &self,
+        registry: &PreparedRegistry,
+        id: PreparedId,
+        params: &[Value],
+    ) -> RedDBResult<RuntimeQueryResult> {
+        QueryRequestExecutor::new(self, registry).execute_prepared_direct(id, params)
+    }
     pub(crate) fn execute_query_under_commit_policy(
         &self,
         sql: &str,
@@ -2182,6 +2300,148 @@ mod fast_classify_tests {
                 crate::cluster::slot::hash_shard_key_to_slot(key.as_bytes()).value()
             );
         }
+    }
+    #[test]
+    fn prepared_registry_shares_arc_and_executes_direct_with_parity() {
+        use super::super::execution_context::SessionReadOnlyGuard;
+        let runtime =
+            RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("in-memory rt");
+        runtime.exec(
+            "CREATE TABLE direct_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL, name TEXT NOT NULL)",
+        );
+        runtime.exec("CREATE INDEX direct_items_org_score ON direct_items (org_id, score)");
+
+        let registry = PreparedRegistry::new();
+        let insert_id = registry
+            .prepare(
+                &runtime,
+                "INSERT INTO direct_items (id, org_id, score, name) VALUES ($1, $2, $3, $4)",
+            )
+            .expect("prepare insert")
+            .id;
+        let select_id = registry
+            .prepare(
+                &runtime,
+                "SELECT id, name, score FROM direct_items WHERE id = $1",
+            )
+            .expect("prepare select")
+            .id;
+        let range_id = registry
+            .prepare(
+                &runtime,
+                "SELECT id, name, score FROM direct_items WHERE org_id = $1 AND score BETWEEN $2 AND $3 ORDER BY score DESC, id ASC LIMIT 3 OFFSET 1",
+            )
+            .expect("prepare range")
+            .id;
+        let update_id = registry
+            .prepare(&runtime, "UPDATE direct_items SET name = $1 WHERE id = $2")
+            .expect("prepare update")
+            .id;
+
+        // PreparedRegistry stores Arc<PreparedStatement>, so repeated get()/current() returns the same Arc allocation.
+        let first_arc = registry.get(select_id).expect("first get");
+        let second_arc = registry
+            .current(&runtime, select_id)
+            .expect("second current");
+        assert!(Arc::ptr_eq(&first_arc, &second_arc));
+
+        for i in 1..=10i64 {
+            let res = runtime
+                .execute_prepared_direct(
+                    &registry,
+                    insert_id,
+                    &[
+                        Value::Integer(i),
+                        Value::Integer(7),
+                        Value::Float((i as f64) * 10.0),
+                        Value::text(format!("item-{i}")),
+                    ],
+                )
+                .expect("direct prepared insert");
+            assert_eq!(res.affected_rows, 1);
+            assert_eq!(res.statement_type, "insert");
+        }
+
+        let point = runtime
+            .execute_prepared_direct(&registry, select_id, &[Value::Integer(5)])
+            .expect("direct prepared select");
+        assert_eq!(point.result.records.len(), 1);
+        assert_eq!(point.result.columns, vec!["id", "name", "score"]);
+        assert_eq!(
+            point.result.records[0].get("name"),
+            Some(&Value::text("item-5"))
+        );
+
+        let ranged = runtime
+            .execute_prepared_direct(
+                &registry,
+                range_id,
+                &[Value::Integer(7), Value::Float(20.0), Value::Float(90.0)],
+            )
+            .expect("direct prepared range");
+        assert_eq!(ranged.result.records.len(), 3);
+        let ids: Vec<Option<&Value>> = ranged.result.records.iter().map(|r| r.get("id")).collect();
+        assert_eq!(
+            ids,
+            vec![
+                Some(&Value::BigInt(8)),
+                Some(&Value::BigInt(7)),
+                Some(&Value::BigInt(6)),
+            ]
+        );
+
+        let updated = runtime
+            .execute_prepared_direct(
+                &registry,
+                update_id,
+                &[Value::text("updated-5"), Value::Integer(5)],
+            )
+            .expect("direct prepared update");
+        assert_eq!(updated.affected_rows, 1);
+        assert_eq!(updated.statement_type, "update");
+
+        let after_update = runtime
+            .execute_prepared_direct(&registry, select_id, &[Value::Integer(5)])
+            .expect("select after update");
+        assert_eq!(
+            after_update.result.records[0].get("name"),
+            Some(&Value::text("updated-5"))
+        );
+
+        // Wrong parameter count still returns an error.
+        assert!(runtime
+            .execute_prepared_direct(
+                &registry,
+                select_id,
+                &[Value::Integer(1), Value::Integer(2)]
+            )
+            .is_err());
+
+        // Session read-only guard is respected by execute_prepared_direct.
+        {
+            let _ro = SessionReadOnlyGuard::install(true);
+            assert!(matches!(
+                runtime.execute_prepared_direct(
+                    &registry,
+                    update_id,
+                    &[Value::text("blocked"), Value::Integer(5)],
+                ),
+                Err(RedDBError::ReadOnly(_))
+            ));
+            let ro_read = runtime
+                .execute_prepared_direct(&registry, select_id, &[Value::Integer(5)])
+                .expect("read allowed in read-only session");
+            assert_eq!(ro_read.result.records.len(), 1);
+        }
+
+        // DDL change replans transparently and replaces the cached Arc.
+        runtime.exec("ALTER TABLE direct_items ADD COLUMN note TEXT DEFAULT 'ok'");
+        let after_ddl = runtime
+            .execute_prepared_direct(&registry, select_id, &[Value::Integer(5)])
+            .expect("select after ddl");
+        assert_eq!(after_ddl.result.records.len(), 1);
+        let replanned_arc = registry.get(select_id).expect("replanned get");
+        assert!(!Arc::ptr_eq(&first_arc, &replanned_arc));
     }
 }
 
