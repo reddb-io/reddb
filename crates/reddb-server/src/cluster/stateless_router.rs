@@ -1875,22 +1875,64 @@ impl StatelessRouterNode {
     }
     fn topology_candidate_addrs(&self) -> Vec<String> {
         let mut candidates: Vec<String> = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let norm = self.normalize_peer_addr(trimmed);
+            if !candidates.contains(&norm) {
+                candidates.push(norm);
+            }
+        };
+        let local_region = self.router_region();
         if let Some(current) = self.topology.read().as_ref() {
-            for peer in &current.reply.peers {
-                if !peer.is_witness && !peer.grpc_addr.trim().is_empty() {
-                    let norm = self.normalize_peer_addr(&peer.grpc_addr);
-                    if !candidates.contains(&norm) {
-                        candidates.push(norm);
+            let non_witness_peers: Vec<&ClusterPeerEndpoint> = current
+                .reply
+                .peers
+                .iter()
+                .filter(|peer| !peer.is_witness && !peer.grpc_addr.trim().is_empty())
+                .collect();
+            let leader_norm = (!current.reply.supervisor_leader_addr.trim().is_empty())
+                .then(|| self.normalize_peer_addr(&current.reply.supervisor_leader_addr));
+            let leader_is_non_witness = leader_norm.as_deref().is_some_and(|leader| {
+                non_witness_peers
+                    .iter()
+                    .any(|peer| self.normalize_peer_addr(&peer.grpc_addr) == leader)
+            });
+
+            // 1. Local-region data peers first (local supervisor leader first): avoids WAN RTT
+            //    and guarantees fresh local-region mirror watermarks even on Raft followers.
+            if let Some(local) = local_region {
+                if let Some(leader) = leader_norm.as_deref().filter(|_| leader_is_non_witness) {
+                    if non_witness_peers.iter().any(|peer| {
+                        peer.region_id.trim() == local
+                            && self.normalize_peer_addr(&peer.grpc_addr) == leader
+                    }) {
+                        push_unique(leader);
+                    }
+                }
+                for peer in &non_witness_peers {
+                    if peer.region_id.trim() == local {
+                        push_unique(&peer.grpc_addr);
                     }
                 }
             }
+
+            // 2. Non-witness supervisor leader next (authoritative global mirror watermarks).
+            if let Some(leader) = leader_norm.as_deref().filter(|_| leader_is_non_witness) {
+                push_unique(leader);
+            }
+
+            // 3. Remaining non-witness topology peers.
+            for peer in &non_witness_peers {
+                push_unique(&peer.grpc_addr);
+            }
         }
+        // 4. Configured seed peers as bootstrap / fallback.
         for seed in &self.config.seed_peers {
             if !seed.is_witness && !seed.grpc_addr.trim().is_empty() {
-                let norm = self.normalize_peer_addr(&seed.grpc_addr);
-                if !candidates.contains(&norm) {
-                    candidates.push(norm);
-                }
+                push_unique(&seed.grpc_addr);
             }
         }
         candidates
@@ -9447,6 +9489,130 @@ mod tests {
         assert!(
             rewritten.contains("AS OF SYSTEM TIME ") && !rewritten.contains("'-2s'"),
             "expected resolved epoch ms rewrite, got: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn topology_candidate_addrs_prefers_local_region_then_supervisor_leader() {
+        let build_router = |region: Option<&str>| {
+            StatelessRouterNode::new(StatelessRouterConfig {
+                node_id: "router-locality".into(),
+                seed_peers: vec![
+                    ClusterPeerInfo::data("node-ap", "http://10.0.0.1:5000", "", ""),
+                    ClusterPeerInfo::data("node-eu", "http://10.0.0.2:5000", "", ""),
+                    ClusterPeerInfo::data("node-us", "http://10.0.0.3:5000", "", ""),
+                ],
+                shared_secret: Some("locality-secret".into()),
+                inventory_id: None,
+                region: region.map(str::to_string),
+                http_bind_addr: "127.0.0.1:0".into(),
+                wire_bind_addr: "127.0.0.1:0".into(),
+                pg_bind_addr: None,
+                topology_poll_interval: Duration::from_secs(2),
+                rpc_timeout: Duration::from_secs(5),
+            })
+            .expect("construct locality router")
+        };
+
+        // 1. us-east router with alphabetical peers [node-ap, node-eu, node-us] and remote leader node-eu:
+        //    must prefer local-region node-us first, then leader node-eu, then node-ap.
+        let us_router = build_router(Some("us-east"));
+        us_router.store_topology_reply(ClusterTopologyReply {
+            cluster_id: "geo".into(),
+            supervisor_term: 1,
+            catalog_version: 2,
+            supervisor_leader_id: "node-eu".into(),
+            supervisor_leader_addr: "http://10.0.0.2:5000".into(),
+            peers: vec![
+                peer_endpoint("node-ap", "http://10.0.0.1:5000", "ap-south"),
+                peer_endpoint("node-eu", "http://10.0.0.2:5000", "eu-west"),
+                peer_endpoint("node-us", "http://10.0.0.3:5000", "us-east"),
+            ],
+            ranges: Vec::new(),
+            ..Default::default()
+        });
+        assert_eq!(
+            us_router.topology_candidate_addrs(),
+            vec![
+                "http://10.0.0.3:5000",
+                "http://10.0.0.2:5000",
+                "http://10.0.0.1:5000",
+            ]
+        );
+
+        // 2. Multiple local-region peers: local supervisor leader comes before non-leader local peer.
+        us_router.store_topology_reply(ClusterTopologyReply {
+            cluster_id: "geo".into(),
+            supervisor_term: 2,
+            catalog_version: 3,
+            supervisor_leader_id: "node-us-b".into(),
+            supervisor_leader_addr: "http://10.0.0.4:5000".into(),
+            peers: vec![
+                peer_endpoint("node-ap", "http://10.0.0.1:5000", "ap-south"),
+                peer_endpoint("node-us-a", "http://10.0.0.3:5000", "us-east"),
+                peer_endpoint("node-us-b", "http://10.0.0.4:5000", "us-east"),
+            ],
+            ranges: Vec::new(),
+            ..Default::default()
+        });
+        assert_eq!(
+            us_router.topology_candidate_addrs(),
+            vec![
+                "http://10.0.0.4:5000",
+                "http://10.0.0.3:5000",
+                "http://10.0.0.1:5000",
+                "http://10.0.0.2:5000",
+            ]
+        );
+
+        // 3. Region-less router prefers non-witness supervisor leader first.
+        let global_router = build_router(None);
+        global_router.store_topology_reply(ClusterTopologyReply {
+            cluster_id: "geo".into(),
+            supervisor_term: 1,
+            catalog_version: 2,
+            supervisor_leader_id: "node-us".into(),
+            supervisor_leader_addr: "http://10.0.0.3:5000".into(),
+            peers: vec![
+                peer_endpoint("node-ap", "http://10.0.0.1:5000", "ap-south"),
+                peer_endpoint("node-eu", "http://10.0.0.2:5000", "eu-west"),
+                peer_endpoint("node-us", "http://10.0.0.3:5000", "us-east"),
+            ],
+            ranges: Vec::new(),
+            ..Default::default()
+        });
+        assert_eq!(
+            global_router.topology_candidate_addrs(),
+            vec![
+                "http://10.0.0.3:5000",
+                "http://10.0.0.1:5000",
+                "http://10.0.0.2:5000",
+            ]
+        );
+
+        // 4. Witness supervisor leader is never promoted into data-peer topology candidates.
+        let mut witness_leader = peer_endpoint("witness-1", "http://10.0.0.9:5000", "us-east");
+        witness_leader.is_witness = true;
+        global_router.store_topology_reply(ClusterTopologyReply {
+            cluster_id: "geo".into(),
+            supervisor_term: 3,
+            catalog_version: 4,
+            supervisor_leader_id: "witness-1".into(),
+            supervisor_leader_addr: "http://10.0.0.9:5000".into(),
+            peers: vec![
+                witness_leader,
+                peer_endpoint("node-ap", "http://10.0.0.1:5000", "ap-south"),
+                peer_endpoint("node-us", "http://10.0.0.3:5000", "us-east"),
+            ],
+            ranges: Vec::new(),
+            ..Default::default()
+        });
+        assert!(
+            !global_router
+                .topology_candidate_addrs()
+                .iter()
+                .any(|addr| addr == "http://10.0.0.9:5000"),
+            "witness supervisor leader must not be included in data topology candidates"
         );
     }
 }
