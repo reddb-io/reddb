@@ -848,19 +848,17 @@ pub(crate) fn execute_prepared_handle(
     Ok(DirectQueryOutcome::Direct(Box::new(result)))
 }
 
-pub(crate) type BindValues = smallvec::SmallVec<[Value; 4]>;
-
-pub(crate) fn decode_js_params(
+fn js_param_array(
     env: sys::napi_env,
     params: Option<Unknown<'_>>,
-) -> Result<BindValues> {
+) -> Result<Option<(sys::napi_value, u32)>> {
     let Some(unknown) = params else {
-        return Ok(BindValues::new());
+        return Ok(None);
     };
     let raw = unknown.raw();
     let value_type = napi_typeof(env, raw)?;
     if matches!(value_type, ValueType::Undefined | ValueType::Null) {
-        return Ok(BindValues::new());
+        return Ok(None);
     }
     let mut is_array = false;
     check_status!(unsafe { sys::napi_is_array(env, raw, &mut is_array) })?;
@@ -869,8 +867,38 @@ pub(crate) fn decode_js_params(
     }
     let mut count: u32 = 0;
     check_status!(unsafe { sys::napi_get_array_length(env, raw, &mut count) })?;
+    Ok((count != 0).then_some((raw, count)))
+}
+
+pub(crate) fn decode_js_params(
+    env: sys::napi_env,
+    params: Option<Unknown<'_>>,
+) -> Result<Vec<Value>> {
+    match js_param_array(env, params)? {
+        Some((raw, count)) => decode_param_array(env, raw, count),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn with_sync_params<T>(
+    env: sys::napi_env,
+    params: Option<Unknown<'_>>,
+    run: impl FnOnce(&[Value]) -> Result<T>,
+) -> Result<T> {
+    match js_param_array(env, params)? {
+        None => run(&[]),
+        Some((raw, 1)) => {
+            let mut elem = ptr::null_mut();
+            check_status!(unsafe { sys::napi_get_element(env, raw, 0, &mut elem) })?;
+            run(&[decode_single_param(env, elem, &mut None)?])
+        }
+        Some((raw, count)) => run(&decode_param_array(env, raw, count)?),
+    }
+}
+
+fn decode_param_array(env: sys::napi_env, raw: sys::napi_value, count: u32) -> Result<Vec<Value>> {
     let count_usize = usize::try_from(count).expect("invariant: u32 fits in usize");
-    let mut out = BindValues::with_capacity(count_usize);
+    let mut out = Vec::with_capacity(count_usize);
     let mut object_proto_cache: Option<sys::napi_value> = None;
     for index in 0..count {
         let mut elem = ptr::null_mut();

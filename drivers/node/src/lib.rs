@@ -18,8 +18,8 @@ use reddb_types::Value;
 pub use crate::direct::DirectQueryOutcome;
 use crate::direct::{
     decode_js_params, execute_prepared_handle, execute_with_cached_plan, outcome_to_napi,
-    outcome_to_napi_with_shape, reddb_error, BindValues, PlanCache, PreparedHandle, PreparedState,
-    PreparedTable, PreparedTransaction, ResultShape,
+    outcome_to_napi_with_shape, reddb_error, with_sync_params, PlanCache, PreparedHandle,
+    PreparedState, PreparedTable, PreparedTransaction, ResultShape,
 };
 
 struct ConnIdGuard {
@@ -423,7 +423,7 @@ impl Task for CallTask {
 pub struct DirectQueryTask {
     slot: Arc<EngineSlot>,
     sql: String,
-    params: BindValues,
+    params: Vec<Value>,
 }
 
 impl<'task> ScopedTask<'task> for DirectQueryTask {
@@ -440,7 +440,7 @@ impl<'task> ScopedTask<'task> for DirectQueryTask {
 pub struct PreparedQueryTask {
     slot: Arc<EngineSlot>,
     stmt_id: u32,
-    params: BindValues,
+    params: Vec<Value>,
 }
 
 impl<'task> ScopedTask<'task> for PreparedQueryTask {
@@ -604,10 +604,9 @@ impl NativeStatement {
         params: Option<Unknown<'_>>,
         shape: ResultShape,
     ) -> Result<Unknown<'env>> {
-        let bind_values = decode_js_params(env, params)?;
-        let outcome = self
-            .slot
-            .execute_prepared_state(&self.state, &bind_values, shape)?;
+        let outcome = with_sync_params(env, params, |values| {
+            self.slot.execute_prepared_state(&self.state, values, shape)
+        })?;
         outcome_to_napi_with_shape(env, outcome, shape)
     }
 }
@@ -615,7 +614,7 @@ impl NativeStatement {
 pub struct StatementQueryTask {
     slot: Arc<EngineSlot>,
     state: Arc<PreparedState>,
-    params: BindValues,
+    params: Vec<Value>,
     shape: ResultShape,
 }
 
