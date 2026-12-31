@@ -2174,8 +2174,12 @@ fn router_tls_reload_hook_name(node_id: &str) -> String {
 
 fn normalize_grpc_addr_with_tls(raw: &str, tls_enabled: bool) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.contains("://") {
-        trimmed.to_string()
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if tls_enabled && scheme.eq_ignore_ascii_case("http") {
+            format!("https://{rest}")
+        } else {
+            trimmed.to_string()
+        }
     } else if tls_enabled {
         format!("https://{trimmed}")
     } else {
@@ -6326,7 +6330,7 @@ mod tests {
         );
         assert_eq!(
             normalize_grpc_addr_with_tls("http://node-1:55055/", true),
-            "http://node-1:55055"
+            "https://node-1:55055"
         );
         assert_eq!(
             normalize_grpc_addr_with_tls("https://node-1:55055/", false),
