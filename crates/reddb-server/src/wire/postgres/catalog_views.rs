@@ -7,6 +7,9 @@ use crate::api::RedDBResult;
 use crate::runtime::RedDBRuntime;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use reddb_types::Value;
+pub(crate) use reddb_wire::postgres::pg_type_oid;
+pub(super) use reddb_wire::postgres::relation_oid;
+use reddb_wire::postgres::{namespace_oid, pg_data_type};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PgCatalogView {
@@ -419,80 +422,6 @@ fn collection_has_index(rows: &RedCatalogRows, collection: &str) -> bool {
     rows.indices
         .iter()
         .any(|row| text_value_opt(row, "collection").as_deref() == Some(collection))
-}
-
-fn pg_data_type(red_type: &str) -> String {
-    let parsed = reddb_types::SqlTypeName::parse_declared(red_type);
-    let base = parsed
-        .name
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_uppercase();
-    match base.as_str() {
-        "SMALLINT" | "INT2" | "SMALLSERIAL" | "SERIAL2" => "smallint",
-        "INT" | "INTEGER" | "INT4" | "SERIAL" | "SERIAL4" => "integer",
-        "BIGINT" | "INT8" | "BIGSERIAL" | "SERIAL8" => "bigint",
-        "FLOAT4" => "real",
-        "FLOAT" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => "double precision",
-        "NUMERIC" | "DECIMAL" => "numeric",
-        "BOOLEAN" | "BOOL" => "boolean",
-        "BYTEA" | "BLOB" | "BYTES" => "bytea",
-        "JSON" | "JSONB" => "jsonb",
-        "UUID" => "uuid",
-        "DATE" => "date",
-        "TIME" | "TIME WITHOUT TIME ZONE" => "time without time zone",
-        "TIME WITH TIME ZONE" | "TIMETZ" => "time with time zone",
-        "TIMESTAMP WITHOUT TIME ZONE" => "timestamp without time zone",
-        "TIMESTAMP"
-        | "TIMESTAMPTZ"
-        | "TIMESTAMP WITH TIME ZONE"
-        | "TIMESTAMP_MS"
-        | "TIMESTAMPMS" => "timestamp with time zone",
-        "VARCHAR" | "CHARACTER VARYING" => "character varying",
-        "CHAR" | "CHARACTER" | "BPCHAR" => "character",
-        _ => "text",
-    }
-    .to_string()
-}
-
-pub(crate) fn pg_type_oid(red_type: &str) -> u32 {
-    match pg_data_type(red_type).as_str() {
-        "boolean" => 16,
-        "bytea" => 17,
-        "bigint" => 20,
-        "smallint" => 21,
-        "integer" => 23,
-        "text" => 25,
-        "real" => 700,
-        "double precision" => 701,
-        "character varying" | "character" => 1043,
-        "date" => 1082,
-        "time without time zone" | "time with time zone" => 1083,
-        "timestamp without time zone" => 1114,
-        "timestamp with time zone" => 1184,
-        "numeric" => 1700,
-        "uuid" => 2950,
-        "jsonb" => 3802,
-        _ => 25,
-    }
-}
-
-fn namespace_oid(name: &str) -> u32 {
-    stable_oid(&format!("namespace:{name}"))
-}
-
-pub(super) fn relation_oid(name: &str) -> u32 {
-    stable_oid(&format!("relation:{name}"))
-}
-
-fn stable_oid(input: &str) -> u32 {
-    let mut hash = 2166136261u32;
-    for byte in input.as_bytes() {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(16777619);
-    }
-    16_384 + (hash % 1_000_000)
 }
 
 #[cfg(test)]

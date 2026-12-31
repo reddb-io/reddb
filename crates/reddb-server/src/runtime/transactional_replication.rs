@@ -799,7 +799,7 @@ impl RedDBRuntime {
                     .map(|col| {
                         (
                             col.name.clone(),
-                            crate::wire::postgres::pg_type_oid(&col.data_type),
+                            reddb_wire::postgres::pg_type_oid(&col.data_type),
                             def.primary_key.contains(&col.name),
                         )
                     })

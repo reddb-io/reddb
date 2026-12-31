@@ -1,98 +1,9 @@
-pub(super) use super::arrays::pg_array_oid;
 use crate::runtime::query_request::ParamValue;
 use reddb_types::coerce::trim_integer_whitespace;
 use reddb_types::encoding::hex;
 use reddb_types::Value;
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PgOid {
-    Bool = 16,
-    Bytea = 17,
-    Int8 = 20,
-    Int2 = 21,
-    Int4 = 23,
-    Text = 25,
-    Oid = 26,
-    Json = 114,
-    Float4 = 700,
-    Float8 = 701,
-    Unknown = 705,
-    BoolArray = 1000,
-    Int4Array = 1007,
-    TextArray = 1009,
-    Int8Array = 1016,
-    Float8Array = 1022,
-    Varchar = 1043,
-    Date = 1082,
-    Time = 1083,
-    Timestamp = 1114,
-    TimestampTz = 1184,
-    Numeric = 1700,
-    Uuid = 2950,
-    UuidArray = 2951,
-    Jsonb = 3802,
-    Vector = 38000,
-}
-
-impl PgOid {
-    pub fn as_u32(self) -> u32 {
-        self as u32
-    }
-    pub fn from_u32(oid: u32) -> Self {
-        match oid {
-            16 => PgOid::Bool,
-            17 => PgOid::Bytea,
-            20 => PgOid::Int8,
-            21 => PgOid::Int2,
-            23 => PgOid::Int4,
-            25 => PgOid::Text,
-            26 => PgOid::Oid,
-            114 => PgOid::Json,
-            700 => PgOid::Float4,
-            701 => PgOid::Float8,
-            705 => PgOid::Unknown,
-            1000 => PgOid::BoolArray,
-            1007 => PgOid::Int4Array,
-            1009 => PgOid::TextArray,
-            1016 => PgOid::Int8Array,
-            1022 => PgOid::Float8Array,
-            1043 => PgOid::Varchar,
-            1082 => PgOid::Date,
-            1083 => PgOid::Time,
-            1114 => PgOid::Timestamp,
-            1184 => PgOid::TimestampTz,
-            1700 => PgOid::Numeric,
-            2950 => PgOid::Uuid,
-            2951 => PgOid::UuidArray,
-            3802 => PgOid::Jsonb,
-            38000 => PgOid::Vector,
-            _ => PgOid::Unknown,
-        }
-    }
-    pub fn from_value(value: &Value) -> Self {
-        match value {
-            Value::Null => PgOid::Text,
-            Value::Boolean(_) => PgOid::Bool,
-            Value::Integer(_) => PgOid::Int8,
-            Value::UnsignedInteger(_) => PgOid::Int8,
-            Value::BigInt(_) => PgOid::Int8,
-            Value::Float(_) => PgOid::Float8,
-            Value::Text(_) => PgOid::Text,
-            Value::Array(values) => {
-                super::arrays::array_oid_for_values(values).unwrap_or(PgOid::Text)
-            }
-            Value::Blob(_) => PgOid::Bytea,
-            Value::Json(_) => PgOid::Jsonb,
-            Value::Uuid(_) => PgOid::Uuid,
-            Value::Date(_) => PgOid::Date,
-            Value::Timestamp(_) => PgOid::TimestampTz,
-            Value::TimestampMs(_) => PgOid::TimestampTz,
-            Value::Vector(_) => PgOid::Vector,
-            _ => PgOid::Text,
-        }
-    }
-}
+pub(super) use reddb_wire::postgres::{append_text, pg_array_oid};
+pub use reddb_wire::postgres::{value_to_pg_wire_bytes, PgOid};
 
 pub fn pg_param_to_param_value(
     oid: u32,
@@ -338,58 +249,6 @@ fn parse_uuid_text(text: &str) -> Result<[u8; 16], String> {
     hex::decode_to_slice(compact, &mut out)
         .map_err(|e| format!("invalid uuid parameter {text:?}: {e}"))?;
     Ok(out)
-}
-
-pub fn value_to_pg_wire_bytes(value: &Value) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    append_text(&mut out, value)?;
-    Some(out)
-}
-
-pub(super) fn append_text(out: &mut Vec<u8>, value: &Value) -> Option<()> {
-    use std::io::Write;
-    match value {
-        Value::Null => return None,
-        Value::Boolean(b) => out.push(if *b { b't' } else { b'f' }),
-        Value::Integer(n) | Value::BigInt(n) => {
-            out.extend_from_slice(reddb_types::numeric::format_i64(&mut [0; 20], *n))
-        }
-        Value::UnsignedInteger(n) => {
-            out.extend_from_slice(reddb_types::numeric::format_u64(&mut [0; 20], *n))
-        }
-        Value::Float(f) if f.is_infinite() => {
-            if f.is_sign_negative() {
-                out.push(b'-');
-            }
-            out.extend_from_slice(b"Infinity");
-        }
-        Value::Float(f) => write!(out, "{f}").expect("write to Vec"),
-        Value::Text(s) => out.extend_from_slice(s.as_bytes()),
-        Value::Array(values) => match super::arrays::encode_typed_array(values) {
-            Some(encoded) => out.extend_from_slice(&encoded),
-            None => write!(out, "{value}").expect("write to Vec"),
-        },
-        Value::Vector(floats) => {
-            out.push(b'[');
-            for (i, f) in floats.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                write!(out, "{f}").expect("write to Vec");
-            }
-            out.push(b']');
-        }
-        Value::Blob(b) => {
-            out.extend_from_slice(b"\\x");
-            hex::append(b, out);
-        }
-        Value::Json(bytes) => out.extend_from_slice(bytes),
-        Value::Timestamp(_) | Value::TimestampMs(_) => {
-            out.extend_from_slice(reddb_types::coerce::sql_timestamp_text(value)?.as_bytes())
-        }
-        other => write!(out, "{other}").expect("write to Vec"),
-    }
-    Some(())
 }
 
 #[cfg(test)]

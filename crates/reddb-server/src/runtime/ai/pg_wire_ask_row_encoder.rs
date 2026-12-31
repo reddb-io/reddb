@@ -2,7 +2,7 @@ use crate::runtime::ai::ask_response_envelope::{
     self, AskResult, Citation, SourceRow, Validation, ValidationError, ValidationWarning,
 };
 use crate::serde_json::{Map, Value};
-use crate::wire::postgres::types::PgOid;
+use reddb_wire::postgres::PgOid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnDesc {

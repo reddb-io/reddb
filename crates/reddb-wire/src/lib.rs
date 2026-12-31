@@ -20,6 +20,7 @@ pub mod jsonrpc;
 pub mod knowledge;
 pub mod legacy;
 pub mod moved;
+pub mod postgres;
 pub mod query_with_params;
 pub mod redwire;
 pub mod replication;
