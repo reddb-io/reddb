@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reddb_server::api::RedDBOptions;
+use reddb_server::api::{RedDBError, RedDBOptions};
 use reddb_server::auth::{AuthConfig, AuthStore};
 use reddb_server::cluster::failure_domain::{FailureDomainMap, SpreadLevel};
 use reddb_server::cluster::live_coordinator::node_id_from_identity;
@@ -458,26 +458,59 @@ async fn ensure_range_owner(
     range_id: u64,
     target_owner_id: &str,
 ) {
-    sync_all_nodes(nodes);
-    let current = range_snapshot(&nodes[0].coordinator, collection, range_id);
-    let current_owner = node_id_from_identity(current.owner());
-    if current_owner == target_owner_id {
-        return;
+    const STALE_RPC: &str = r#"message: "INVALID_OPERATION: range changed during owner transfer""#;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut attempts = 0;
+    let mut moved_from = None;
+    while Instant::now() < deadline {
+        sync_all_nodes(nodes);
+        if let Some(leader) = nodes.iter().find(|node| {
+            node.supervisor.is_control_leader() && node.supervisor.has_valid_cluster_lease()
+        }) {
+            let current = range_snapshot(&leader.coordinator, collection, range_id);
+            let epoch = current.epoch().value();
+            let agreed = nodes.iter().all(|node| {
+                let range = range_snapshot(&node.coordinator, collection, range_id);
+                range.owner() == current.owner() && range.epoch() == current.epoch()
+            });
+            if agreed && node_id_from_identity(current.owner()) == target_owner_id {
+                if moved_from.is_none_or(|before| epoch > before) {
+                    return;
+                }
+            } else if agreed && attempts < 25 {
+                attempts += 1;
+                moved_from = Some(epoch);
+                match leader
+                    .coordinator
+                    .rebalance_range_online(collection, range_id, target_owner_id)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(RedDBError::InvalidOperation(reason))
+                        if reason == "range changed during owner transfer" => {}
+                    Err(RedDBError::Internal(reason)) if reason.contains(STALE_RPC) => {}
+                    Err(err) => panic!(
+                        "rebalance {collection}/{range_id} to `{target_owner_id}` failed: {err}"
+                    ),
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let leader = find_leader(nodes);
-    leader
-        .coordinator
-        .rebalance_range_online(collection, range_id, target_owner_id)
-        .await
-        .unwrap_or_else(|err| {
-            panic!("rebalance {collection}/{range_id} to `{target_owner_id}` failed: {err}")
-        });
-    sync_all_nodes(nodes);
-    let updated = range_snapshot(&leader.coordinator, collection, range_id);
-    assert_eq!(
-        node_id_from_identity(updated.owner()),
-        target_owner_id,
-        "range {collection}/{range_id} owner must match `{target_owner_id}`"
+    let observed: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            let range = range_snapshot(&node.coordinator, collection, range_id);
+            (
+                &node.node_id,
+                node_id_from_identity(range.owner()),
+                range.epoch().value(),
+            )
+        })
+        .collect();
+    panic!(
+        "range {collection}/{range_id} failed to converge on `{target_owner_id}` after \
+         {attempts} transfers from epoch {moved_from:?}: {observed:?}"
     );
 }
 
