@@ -3658,8 +3658,16 @@ impl LiveClusterCoordinator {
         let hlc_safe_time = Arc::new(crate::cluster::range_causal_wait::HlcSafeTimeTracker::new());
         let follower_read_metrics =
             Arc::new(crate::cluster::follower_read::FollowerReadMetrics::new());
+        let gossip_cfg =
+            crate::cluster::gossip_loop::GossipLoopConfig::from_env().unwrap_or_else(|err| {
+                tracing::warn!(
+                    error = %err,
+                    "invalid REDDB_CLUSTER_GOSSIP_* environment config; using defaults"
+                );
+                crate::cluster::gossip_loop::GossipLoopConfig::default()
+            });
         let gossip_state = Arc::new(crate::cluster::gossip_loop::GossipAdvisoryState::new(
-            crate::cluster::gossip_loop::GossipLoopConfig::from_env(),
+            gossip_cfg,
         ));
         let dist_txn_participant = Arc::new(dist_txn_participant::DistTxnParticipantEngine::new());
         let dist_txn_client = Arc::new(dist_txn_client::DistTxnRpcClient::from_supervisor(

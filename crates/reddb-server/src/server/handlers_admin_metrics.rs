@@ -1942,7 +1942,7 @@ fn render_cluster_prometheus_metrics(
     use std::fmt::Write as _;
 
     let usize_to_u64 = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
-    let scalars: [(&str, &str, &str, u64); 20] = [
+    let scalars: [(&str, &str, &str, u64); 28] = [
         (
             "reddb_cluster_supervisor_term",
             "gauge",

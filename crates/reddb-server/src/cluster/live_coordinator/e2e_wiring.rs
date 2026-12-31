@@ -1683,7 +1683,7 @@ mod tests {
         wait_for_us_mirror_lsn(cluster, eu_range_id, 1).await;
 
         tokio::time::sleep(Duration::from_millis(40)).await;
-        let t_v1_ms = super::now_epoch_ms();
+        let t_v1_ms = crate::cluster::live_coordinator::now_epoch_ms();
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         cluster
@@ -1771,7 +1771,7 @@ mod tests {
         // Verify live GossipHost over real gRPC ExchangeSignals + gossip_status_json().
         let client_a = GossipRpcClient::from_supervisor(&cluster.sups[0]);
         let client_b = GossipRpcClient::from_supervisor(&cluster.sups[1]);
-        let now_ms = super::now_epoch_ms();
+        let now_ms = crate::cluster::live_coordinator::now_epoch_ms();
         let out_a = run_gossip_round(cluster.coords[0].as_ref(), &client_a, 0, now_ms).await;
         assert_eq!(
             out_a.frames_sent, 1,
