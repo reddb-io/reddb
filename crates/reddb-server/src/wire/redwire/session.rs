@@ -1081,7 +1081,7 @@ where
 }
 
 async fn redwire_spawn_blocking_with_permit_cancellation<F, R>(
-    permit: ExecutionPermit,
+    mut permit: ExecutionPermit,
     cancellation: Option<RequestCancellation>,
     ticket: Option<Arc<crate::runtime::execution_watchdog::ExecutionTicket>>,
     execute: F,
@@ -1093,12 +1093,11 @@ where
     let completion = ticket.as_ref().map(|ticket| ticket.completion());
     let peer = exec_ctx::current_peer_ip();
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         let _peer = exec_ctx::RequestPeerGuard::install(peer);
         let _completion = completion;
         let _ticket_scope = ticket.as_ref().map(|ticket| ticket.install());
         let _cancellation_scope = cancellation.map(|cancellation| cancellation.install());
-        execute()
+        ExecutionPermit::with_scan_caller(Some(&mut permit), execute)
     })
     .await
     .map_err(RedWireExecutionError::Task)

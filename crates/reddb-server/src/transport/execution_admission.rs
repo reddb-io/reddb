@@ -971,6 +971,7 @@ impl ClassCounters {
 #[derive(Default)]
 struct State {
     bulk_waiting: usize,
+    scan_slots: usize,
     next_id: u64,
     waiting: VecDeque<Waiter>,
     picking: usize,
@@ -1001,7 +1002,22 @@ pub(crate) struct ExecutionPermit {
     wait: Duration,
 }
 
+thread_local! {
+    static SCAN_CALLER: std::cell::Cell<*const Inner> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
 impl ExecutionPermit {
+    pub(crate) fn with_scan_caller<T>(permit: Option<&mut Self>, run: impl FnOnce() -> T) -> T {
+        struct Restore(*const Inner);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SCAN_CALLER.set(self.0);
+            }
+        }
+        let gate = permit.map_or(std::ptr::null(), |p| Arc::as_ptr(&p.admission.inner));
+        let _restore = Restore(SCAN_CALLER.replace(gate));
+        run()
+    }
     pub(crate) fn wait(&self) -> Duration {
         self.wait
     }
@@ -1057,6 +1073,24 @@ impl Drop for ExecutionPermit {
 }
 
 pub(crate) struct LentSlot(ExecutionAdmission);
+
+pub(crate) struct ScanWorkers {
+    admission: ExecutionAdmission,
+    slots: usize,
+    pub(crate) workers: usize,
+}
+
+impl Drop for ScanWorkers {
+    fn drop(&mut self) {
+        let mut state = self.admission.inner.state.lock();
+        state.scan_slots -= self.slots;
+        self.admission.inner.fast_state.0.fetch_sub(
+            ExecutionAdmission::permit_delta(false) * self.slots as u64,
+            Ordering::AcqRel,
+        );
+        self.admission.progress(state);
+    }
+}
 
 impl Drop for LentSlot {
     fn drop(&mut self) {
@@ -1525,6 +1559,43 @@ impl ExecutionAdmission {
     pub(crate) fn active_max(&self) -> usize {
         self.inner.active_max
     }
+    pub(crate) fn try_borrow_scan_workers(
+        &self,
+        requested: usize,
+        cpu_limit: usize,
+    ) -> Option<ScanWorkers> {
+        if requested <= 1 || cpu_limit <= 1 {
+            return None;
+        }
+        let mut state = self.inner.state.try_lock()?;
+        let cur = self.inner.fast_state.0.load(Ordering::Acquire);
+        if cur >> EXEC_WAITING_SHIFT != 0 {
+            return None;
+        }
+        let active = (cur & EXEC_ACTIVE_MASK) as usize;
+        let bulk = ((cur >> EXEC_BULK_SHIFT) & EXEC_BULK_MASK) as usize;
+        let direct_caller = usize::from(SCAN_CALLER.get() != Arc::as_ptr(&self.inner));
+        let bulk_limit = state.reserve_policy.effective_bulk_limit(self.active_max());
+        let slots = (requested - 1 + direct_caller)
+            .min(cpu_limit.min(self.active_max()).saturating_sub(active))
+            .min(bulk_limit.saturating_sub(bulk));
+        if slots <= direct_caller {
+            return None;
+        }
+        let delta = Self::permit_delta(false) * slots as u64;
+        self.inner
+            .fast_state
+            .0
+            .compare_exchange(cur, cur + delta, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        let workers = 1 + slots - direct_caller;
+        state.scan_slots += slots;
+        Some(ScanWorkers {
+            admission: self.clone(),
+            slots,
+            workers,
+        })
+    }
     pub(crate) fn lend_slot(&self) -> LentSlot {
         let state = self.inner.state.lock();
         self.inner.lent.0.fetch_add(1, Ordering::AcqRel);
@@ -1618,7 +1689,7 @@ impl ExecutionAdmission {
                 wait_us_max: state.oltp_counters.wait_us_max,
             },
             analytics: AdmissionClassMetrics {
-                active: bulk_active,
+                active: bulk_active - state.scan_slots,
                 queued: state.bulk_waiting,
                 admitted_total: state
                     .analytics_counters
@@ -1904,6 +1975,152 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Waker};
     use tokio::sync::Barrier;
+    #[test]
+    fn scan_workers_share_cpu_and_preserve_bulk_and_probe_capacity() {
+        for (slots, cpu, callers, expected) in [
+            (1, 4, 1, 0),
+            (2, 4, 1, 0),
+            (4, 8, 2, 1),
+            (32, 1, 1, 0),
+            (32, 2, 1, 1),
+            (32, 2, 2, 0),
+            (32, 4, 2, 2),
+        ] {
+            let gate = ExecutionAdmission::new(slots, 4);
+            let mut parents: Vec<_> = (0..callers)
+                .map(|_| gate.try_acquire_classified(false).unwrap())
+                .collect();
+            let before = gate.metrics_snapshot();
+            let start = std::sync::Barrier::new(callers);
+            let held = std::thread::scope(|scope| {
+                let (gate, start) = (&gate, &start);
+                let handles: Vec<_> = parents
+                    .iter_mut()
+                    .map(|parent| {
+                        scope.spawn(move || {
+                            ExecutionPermit::with_scan_caller(Some(parent), || {
+                                start.wait();
+                                gate.try_borrow_scan_workers(cpu, cpu)
+                            })
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(held.iter().map(|w| w.workers - 1).sum::<usize>(), expected);
+            assert_eq!(gate.active(), callers + expected);
+            assert_eq!(gate.metrics_snapshot(), before);
+            assert_eq!(gate.try_acquire_classified(true).is_some(), slots > 1);
+            drop(held);
+            assert_eq!(gate.active(), callers);
+            drop(parents);
+            assert_eq!((gate.active(), gate.queued()), (0, 0));
+        }
+    }
+    #[test]
+    fn direct_scans_cannot_use_another_threads_latency_permit() {
+        let gate = ExecutionAdmission::new(32, 4);
+        let mut busy = gate.try_acquire_classified(true).unwrap();
+        let before = gate.metrics_snapshot();
+        let direct = ExecutionPermit::with_scan_caller(Some(&mut busy), || {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| gate.try_borrow_scan_workers(4, 4).unwrap())
+                    .join()
+                    .unwrap()
+            })
+        });
+        assert_eq!((direct.workers, gate.active()), (3, 4));
+        assert_eq!(gate.metrics_snapshot(), before);
+        drop((direct, busy));
+        assert_eq!(gate.active(), 0);
+    }
+    #[test]
+    fn only_the_owning_bulk_caller_can_reuse_its_slot() {
+        let gate = ExecutionAdmission::new(32, 4);
+        gate.set_analytics_max_concurrency(2).unwrap();
+        let mut busy = gate.try_acquire_classified(false).unwrap();
+        let other = ExecutionAdmission::new(32, 4);
+        let mut unrelated = other.try_acquire_classified(false).unwrap();
+        assert!(gate.try_borrow_scan_workers(2, 4).is_none());
+        ExecutionPermit::with_scan_caller(Some(&mut busy), || {
+            ExecutionPermit::with_scan_caller(Some(&mut unrelated), || {
+                assert!(gate.try_borrow_scan_workers(2, 4).is_none());
+            });
+            let lease = gate.try_borrow_scan_workers(2, 4).unwrap();
+            assert_eq!((lease.workers, gate.active()), (2, 2));
+        });
+        assert!(gate.try_borrow_scan_workers(2, 4).is_none());
+        assert_eq!(gate.active(), 1);
+    }
+    #[test]
+    fn scan_workers_wake_fifo_waiters_after_cancellation() {
+        let gate = ExecutionAdmission::new(3, 4);
+        let mut parent = gate.try_acquire_classified(false).unwrap();
+        let workers = ExecutionPermit::with_scan_caller(Some(&mut parent), || {
+            gate.try_borrow_scan_workers(3, 3).unwrap()
+        });
+        let mut first = Box::pin(gate.acquire());
+        let mut cancelled = Box::pin(gate.acquire());
+        let mut last = Box::pin(gate.acquire());
+        assert!(poll_once(first.as_mut()).is_none());
+        assert!(poll_once(cancelled.as_mut()).is_none());
+        assert!(poll_once(last.as_mut()).is_none());
+        drop(cancelled);
+        assert_eq!((gate.active(), gate.queued()), (2, 2));
+        drop(workers);
+        assert!(gate.try_borrow_scan_workers(3, 3).is_none());
+        assert!(poll_once(last.as_mut()).is_none());
+        let first_permit = poll_once(first.as_mut()).unwrap().unwrap();
+        drop(first_permit);
+        let last_permit = poll_once(last.as_mut()).unwrap().unwrap();
+        drop((last_permit, parent));
+        assert_eq!((gate.active(), gate.queued()), (0, 0));
+        let snap = gate.metrics_snapshot().analytics;
+        assert_eq!(snap.admitted_total, 3);
+        assert_eq!((snap.queued_total, snap.cancelled_total), (3, 1));
+    }
+    #[test]
+    fn cancelling_a_scan_returns_all_borrowed_slots() {
+        let gate = ExecutionAdmission::new(8, 4);
+        let mut parent = gate.try_acquire_classified(false).unwrap();
+        let mut scan = Box::pin(async {
+            let _lease = ExecutionPermit::with_scan_caller(Some(&mut parent), || {
+                gate.try_borrow_scan_workers(4, 4).unwrap()
+            });
+            std::future::pending::<()>().await;
+        });
+        assert!(poll_once(scan.as_mut()).is_none());
+        assert_eq!(gate.active(), 4);
+        drop(scan);
+        assert_eq!(gate.active(), 1);
+        ExecutionPermit::with_scan_caller(Some(&mut parent), || {
+            assert_eq!(gate.try_borrow_scan_workers(4, 4).unwrap().workers, 4);
+        });
+        drop(parent);
+        assert_eq!(gate.active(), 0);
+    }
+    #[test]
+    fn scan_workers_count_direct_callers_and_respect_policy_and_contention() {
+        let gate = ExecutionAdmission::new(32, 4);
+        gate.set_analytics_max_concurrency(4).unwrap();
+        let state = gate.inner.state.lock();
+        assert!(gate.try_borrow_scan_workers(4, 8).is_none());
+        drop(state);
+        let first = gate.try_borrow_scan_workers(2, 8).unwrap();
+        let second = gate.try_borrow_scan_workers(8, 8).unwrap();
+        assert_eq!((first.workers, second.workers, gate.active()), (2, 2, 4));
+        assert!(gate.try_borrow_scan_workers(8, 8).is_none());
+        assert_eq!(
+            gate.metrics_snapshot().analytics,
+            AdmissionClassMetrics::default()
+        );
+        drop((first, second));
+        assert_eq!(gate.active(), 0);
+    }
     #[test]
     fn returning_bulk_worker_keeps_the_probe_reserve_and_fifo_per_class() {
         let pool = tokio::runtime::Builder::new_current_thread()

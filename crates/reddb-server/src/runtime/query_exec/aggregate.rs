@@ -994,9 +994,15 @@ fn aggregate_rows(
         None
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(compare) = integer_equality
+    if let Some((compare, _workers)) = integer_equality
         .as_ref()
-        .filter(|_| scalar_count && count_projection_has_no_expiry)
+        .filter(|_| {
+            scalar_count
+                && count_projection_has_no_expiry
+                && !manager.has_backing()
+                && manager.sealed_segment_count() >= 2
+        })
+        .and_then(|compare| super::try_scan_workers(db, 2).map(|workers| (compare, workers)))
     {
         let cancel = QueryCancellationHandle::capture();
         cancel.check()?;
@@ -3402,6 +3408,7 @@ fn finish_fast_groups<S>(
 
 fn radix_scatter_partitions(
     manager: &SegmentManager,
+    workers: usize,
     snapshot: Option<&SnapshotContext>,
     group_accessor: &FastEntityAccessor,
     outputs: &[FastAggOutput],
@@ -3413,8 +3420,9 @@ fn radix_scatter_partitions(
     TEST_RADIX_GROUP_BY_HITS.with(|c| c.set(c.get() + 1));
     let cancelled_flag = AtomicBool::new(false);
     let cancelled_ref = &cancelled_flag;
-    let scattered = manager.scan_fold_parallel_mut(
+    let scattered = manager.scan_fold_with_workers(
         snapshot,
+        workers,
         RadixScatterAccumulator::new,
         |local, entity| {
             if local.unsupported_value {
@@ -3515,61 +3523,49 @@ fn radix_reduce_partitions<T: Send>(
     let next_part = AtomicUsize::new(0);
     let (emit_ref, partitions_ref, next_part_ref, cancelled_ref) =
         (&emit, &partitions, &next_part, &cancelled_flag);
-    let mut batches = Vec::with_capacity(workers);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(move || {
-                    let mut map = FastHashMap::with_capacity_and_hasher(map_cap, hasher);
-                    let mut out = Vec::new();
-                    loop {
-                        if cancel.is_active()
-                            && (cancelled_ref.load(Ordering::Acquire) || cancel.check().is_err())
-                        {
-                            cancelled_ref.store(true, Ordering::Release);
-                            return out;
+    let batches = super::run_scan_workers(workers, |_| {
+        let mut map = FastHashMap::with_capacity_and_hasher(map_cap, hasher);
+        let mut out = Vec::new();
+        loop {
+            if cancel.is_active()
+                && (cancelled_ref.load(Ordering::Acquire) || cancel.check().is_err())
+            {
+                cancelled_ref.store(true, Ordering::Release);
+                return out;
+            }
+            let part_idx = next_part_ref.fetch_add(1, Ordering::Relaxed);
+            if part_idx >= partitions_ref.len() {
+                break;
+            }
+            let part_chunks = &partitions_ref[part_idx];
+            if part_chunks.iter().all(Vec::is_empty) {
+                continue;
+            }
+            map.clear();
+            for chunk in part_chunks {
+                for entry in chunk {
+                    let state = map
+                        .entry(entry.key.clone())
+                        .or_insert_with(|| FastNumericGroupState::new(numeric_slots));
+                    state.rows += 1;
+                    let mut mask = entry.valid_mask;
+                    while mask != 0 {
+                        let slot = mask.trailing_zeros() as usize;
+                        if (entry.float_mask & (1u8 << slot)) != 0 {
+                            state.add_slot_float(slot, entry.vals[slot]);
+                        } else {
+                            state.add_slot_int(slot, entry.int_vals[slot]);
                         }
-                        let part_idx = next_part_ref.fetch_add(1, Ordering::Relaxed);
-                        if part_idx >= partitions_ref.len() {
-                            break;
-                        }
-                        let part_chunks = &partitions_ref[part_idx];
-                        if part_chunks.iter().all(Vec::is_empty) {
-                            continue;
-                        }
-                        map.clear();
-                        for chunk in part_chunks {
-                            for entry in chunk {
-                                let state = map
-                                    .entry(entry.key.clone())
-                                    .or_insert_with(|| FastNumericGroupState::new(numeric_slots));
-                                state.rows += 1;
-                                let mut mask = entry.valid_mask;
-                                while mask != 0 {
-                                    let slot = mask.trailing_zeros() as usize;
-                                    if (entry.float_mask & (1u8 << slot)) != 0 {
-                                        state.add_slot_float(slot, entry.vals[slot]);
-                                    } else {
-                                        state.add_slot_int(slot, entry.int_vals[slot]);
-                                    }
-                                    mask &= mask - 1;
-                                }
-                            }
-                        }
-                        out.reserve(map.len());
-                        for (key, state) in map.drain() {
-                            emit_ref(&mut out, key, state);
-                        }
+                        mask &= mask - 1;
                     }
-                    out
-                })
-            })
-            .collect();
-        for handle in handles {
-            if let Ok(part_out) = handle.join() {
-                batches.push(part_out);
+                }
+            }
+            out.reserve(map.len());
+            for (key, state) in map.drain() {
+                emit_ref(&mut out, key, state);
             }
         }
+        out
     });
     if cancelled_flag.load(Ordering::Acquire) {
         cancel.check()?;
@@ -3745,11 +3741,6 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
             query.limit,
         )
     };
-    let use_radix = !cfg!(target_family = "wasm")
-        && morsel_plan.workers > 1
-        && numeric_slots <= INLINE_NUMERIC_SLOTS
-        && manager.count() >= RADIX_AGG_MIN_ROWS
-        && !single_seg_resident_direct;
     if has_backing {
         if numeric_slots > INLINE_NUMERIC_SLOTS
             || !matches!(
@@ -3893,13 +3884,18 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                     );
                     let mut elastic_bail = false;
                     let mut elastic_scanned = 0u32;
+                    let lease = if budget_active {
+                        None
+                    } else {
+                        super::try_scan_workers(db, morsel_plan.workers)
+                    };
                     match proj_cache.try_execute_backed_agg(
                         &manager,
                         snapshot.as_ref(),
                         &req,
                         numeric_slots,
                         &ranges,
-                        morsel_plan.workers,
+                        lease.as_ref().map_or(1, |w| w.workers),
                         !budget_active,
                         max_groups,
                         &cancel,
@@ -4119,6 +4115,14 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         }
         return Ok(Some(finish_table(table)));
     }
+    let mut lease = if single_seg_resident_direct {
+        None
+    } else {
+        super::try_scan_workers(db, morsel_plan.workers)
+    };
+    let use_radix = lease.is_some()
+        && numeric_slots <= INLINE_NUMERIC_SLOTS
+        && manager.count() >= RADIX_AGG_MIN_ROWS;
     if !use_radix && numeric_slots <= INLINE_NUMERIC_SLOTS {
         if let (Some(row_schema_arc), Some(g_idx_u16)) =
             (schema_cols.as_ref(), group_accessor.schema_idx)
@@ -4145,6 +4149,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 .iter()
                 .all(|condition| condition.accessor.schema_idx.is_some());
             if all_direct {
+                drop(lease.take());
                 let mut table = FastSingleGroupTable::new(
                     manager.count().min(max_groups).min(1024),
                     numeric_slots,
@@ -4230,9 +4235,11 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     if max_groups < manager.count() {
         return Ok(None);
     }
+    let workers = lease.as_ref().map_or(1, |w| w.workers);
     if use_radix && matches!(order_by, FastGroupOrderBy::None) {
         let Some(partitions) = radix_scatter_partitions(
             &manager,
+            workers,
             snapshot.as_ref(),
             &group_accessor,
             &outputs,
@@ -4242,7 +4249,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         else {
             return Ok(None);
         };
-        let workers = morsel_plan.workers.clamp(1, RADIX_AGG_PARTITIONS);
+        let workers = workers.min(RADIX_AGG_PARTITIONS);
         let part_batches = radix_reduce_partitions(
             partitions,
             workers,
@@ -4283,6 +4290,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     let groups: Vec<(SingleGroupKey, FastNumericGroupState)> = if use_radix {
         let Some(partitions) = radix_scatter_partitions(
             &manager,
+            workers,
             snapshot.as_ref(),
             &group_accessor,
             &outputs,
@@ -4292,7 +4300,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         else {
             return Ok(None);
         };
-        let workers = morsel_plan.workers.clamp(1, RADIX_AGG_PARTITIONS);
+        let workers = workers.min(RADIX_AGG_PARTITIONS);
         let part_batches = radix_reduce_partitions(
             partitions,
             workers,
@@ -4307,7 +4315,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
             results.append(&mut batch);
         }
         results
-    } else if morsel_plan.workers <= 1 || single_seg_resident_direct {
+    } else if workers <= 1 {
         let mut local = FastNumericGroupAccumulator {
             groups: FastHashMap::with_hasher(hasher),
             unsupported_value: false,
@@ -4343,8 +4351,9 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         use std::sync::atomic::{AtomicBool, Ordering};
         let cancelled_flag = AtomicBool::new(false);
         let cancelled_ref = &cancelled_flag;
-        let acc = manager.scan_fold_parallel_mut(
+        let acc = manager.scan_fold_with_workers(
             snapshot.as_ref(),
+            workers,
             || FastNumericGroupAccumulator {
                 groups: FastHashMap::with_hasher(hasher),
                 unsupported_value: false,
@@ -5453,7 +5462,7 @@ fn columnar_range_state(
         }
     };
     let morsel_plan = resolve_htap_morsel_plan(db, proof.rows as usize);
-    if !cfg!(target_family = "wasm") && morsel_plan.workers > 1 && proof.blocks.len() >= 2 {
+    if let Some(lease) = super::try_scan_workers(db, morsel_plan.workers.min(proof.blocks.len())) {
         #[cfg(not(target_family = "wasm"))]
         {
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5464,65 +5473,38 @@ fn columnar_range_state(
             };
             let cancel = QueryCancellationHandle::capture();
             cancel.check()?;
-            let active_workers = morsel_plan.workers.min(upgraded.len()).max(1);
             let cursor = AtomicUsize::new(0);
             let (failed, cancelled) = (AtomicBool::new(false), AtomicBool::new(false));
-            let partials: Vec<(u64, f64, u64, u64)> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..active_workers)
-                    .map(|_| {
-                        let (
-                            cursor_ref,
-                            failed_ref,
-                            cancelled_ref,
-                            cancel_ref,
-                            blocks_ref,
-                            eval_ref,
-                        ) = (
-                            &cursor,
-                            &failed,
-                            &cancelled,
-                            &cancel,
-                            &upgraded,
-                            &eval_block,
-                        );
-                        scope.spawn(move || {
-                            let (mut lc, mut ls, mut lr, mut lf) = (0u64, 0.0f64, 0u64, 0u64);
-                            loop {
-                                if failed_ref.load(Ordering::Acquire)
-                                    || cancelled_ref.load(Ordering::Acquire)
-                                {
-                                    break;
-                                }
-                                if cancel_ref.is_active() && cancel_ref.check().is_err() {
-                                    cancelled_ref.store(true, Ordering::Release);
-                                    break;
-                                }
-                                let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
-                                if idx >= blocks_ref.len() {
-                                    break;
-                                }
-                                match eval_ref(&blocks_ref[idx]) {
-                                    Some((c, s, r, f)) => {
-                                        lc += c;
-                                        ls += s;
-                                        lr += r;
-                                        lf += f;
-                                    }
-                                    None => {
-                                        failed_ref.store(true, Ordering::Release);
-                                        break;
-                                    }
-                                }
-                            }
-                            (lc, ls, lr, lf)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("columnar range morsel worker panicked"))
-                    .collect()
+            let partials = super::run_scan_workers(lease.workers, |_| {
+                let (mut lc, mut ls, mut lr, mut lf) = (0u64, 0.0f64, 0u64, 0u64);
+                loop {
+                    if failed.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if cancel.is_active() && cancel.check().is_err() {
+                        cancelled.store(true, Ordering::Release);
+                        break;
+                    }
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    if idx >= upgraded.len() {
+                        break;
+                    }
+                    match eval_block(&upgraded[idx]) {
+                        Some((c, s, r, f)) => {
+                            lc += c;
+                            ls += s;
+                            lr += r;
+                            lf += f;
+                        }
+                        None => {
+                            failed.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+                (lc, ls, lr, lf)
             });
+            drop(lease);
             if cancelled.load(Ordering::Acquire) {
                 cancel.check()?;
             }

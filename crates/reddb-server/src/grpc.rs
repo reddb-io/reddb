@@ -462,8 +462,8 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    use crate::transport::execution_admission::ExecutionAdmissionError;
-    let permit =
+    use crate::transport::execution_admission::{ExecutionAdmissionError, ExecutionPermit};
+    let mut permit =
         match tokio::time::timeout(runtime.execution_queue_timeout(), admission.acquire()).await {
             Ok(Ok(permit)) => permit,
             Ok(Err(ExecutionAdmissionError::QueueFull)) => {
@@ -485,9 +485,10 @@ where
     let bundle = crate::runtime::execution_context::snapshot_bundle();
     let runtime = runtime.clone();
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         let _connection = crate::runtime::request_connection::RequestConnection::enter(&runtime);
-        crate::runtime::execution_context::with_snapshot_bundle(&bundle, f)
+        ExecutionPermit::with_scan_caller(Some(&mut permit), || {
+            crate::runtime::execution_context::with_snapshot_bundle(&bundle, f)
+        })
     })
     .await
     .map_err(|error| Status::internal(format!("engine execution task failed: {error}")))
@@ -591,6 +592,22 @@ mod grpc_query_value_tests {
             name: name.to_string(),
             value: Some(QueryValue { kind: Some(kind) }),
         }
+    }
+    #[tokio::test]
+    async fn grpc_execution_reuses_its_admitted_scan_slot() {
+        let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).unwrap();
+        let admission = runtime.configure_execution_admission(3, 4, 100);
+        let worker_gate = admission.clone();
+        let workers = grpc_spawn_blocking(&runtime, move || {
+            worker_gate
+                .try_borrow_scan_workers(2, 2)
+                .map_or(1, |lease| lease.workers)
+        })
+        .await
+        .unwrap();
+        assert_eq!(workers, 2);
+        assert_eq!(admission.active(), 0);
+        assert_eq!(admission.metrics_snapshot().analytics.admitted_total, 1);
     }
     #[tokio::test]
     async fn grpc_execution_refuses_when_shared_runtime_queue_is_full() {

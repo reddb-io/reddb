@@ -2348,15 +2348,12 @@ fn try_execute_direct_table_radix_join(
     let (left_stride, right_stride) = (left_needed.len(), right_needed.len());
     let is_left_outer = matches!(query.join_type, JoinType::LeftOuter);
     let r_part_cap = (right_count_est / PARTITIONS).max(16);
-    let workers = if left_row_count >= 4_096 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8)
+    let lease = if left_row_count >= 4_096 {
+        super::try_scan_workers(db, 8)
     } else {
-        1
+        None
     };
-    let chunk_size = PARTITIONS.div_ceil(workers);
+    let workers = lease.as_ref().map_or(1, |w| w.workers);
     let (left_vals_ref, right_vals_ref, out_sources_ref, out_schema_ref) = (
         left_vals.as_slice(),
         right_vals.as_slice(),
@@ -2367,99 +2364,82 @@ fn try_execute_direct_table_radix_join(
     let row_limit = crate::runtime::materialization_limit::max_materialized_rows(db)?;
     let emitted = AtomicUsize::new(0);
     let (emitted_ref, cancel_ref, cancelled_ref) = (&emitted, &cancel, &cancelled_flag);
-    let mut worker_batches: Vec<Vec<UnifiedRecord>> = Vec::with_capacity(workers);
-    let mut total_emitted = 0usize;
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = left_parts
-            .chunks(chunk_size)
-            .zip(right_parts.chunks(chunk_size))
-            .map(|(l_chunk, r_chunk)| {
-                scope.spawn(move || {
-                    let mut heads: FastHashMap<i64, u32> =
-                        FastHashMap::with_capacity_and_hasher(r_part_cap * 2, hasher);
-                    let mut next = Vec::with_capacity(r_part_cap * 2);
-                    let mut out = Vec::with_capacity(l_chunk.iter().map(Vec::len).sum());
-                    let push_row =
-                        |out: &mut Vec<UnifiedRecord>, l_base: usize, r_base: Option<usize>| {
-                            let row_vals = out_sources_ref
-                                .iter()
-                                .map(|src| match *src {
-                                    OutSrc::Left(off) => left_vals_ref[l_base + off].clone(),
-                                    OutSrc::Right(off) => r_base
-                                        .map_or(Value::Null, |rb| right_vals_ref[rb + off].clone()),
-                                })
-                                .collect();
-                            out.push(UnifiedRecord::with_schema(
-                                Arc::clone(out_schema_ref),
-                                row_vals,
-                            ));
-                        };
-                    let must_stop = |rows: usize| {
-                        if !rows.is_multiple_of(256) {
-                            return false;
-                        }
-                        if cancel_ref.is_active() && cancel_ref.check().is_err() {
-                            cancelled_ref.store(true, AtomicOrdering::Release);
-                        }
-                        cancelled_ref.load(AtomicOrdering::Acquire)
-                            || emitted_ref.fetch_add(256, AtomicOrdering::Relaxed) + 256 > row_limit
-                    };
-                    for (l_part, r_part) in l_chunk.iter().zip(r_chunk.iter()) {
-                        if cancel_ref.is_active()
-                            && (cancelled_ref.load(AtomicOrdering::Acquire)
-                                || cancel_ref.check().is_err())
-                        {
-                            cancelled_ref.store(true, AtomicOrdering::Release);
+    let worker_batches = super::run_scan_workers(workers, |i| {
+        let chunk = PARTITIONS * i / workers..PARTITIONS * (i + 1) / workers;
+        let (l_chunk, r_chunk) = (&left_parts[chunk.clone()], &right_parts[chunk]);
+        let mut heads: FastHashMap<i64, u32> =
+            FastHashMap::with_capacity_and_hasher(r_part_cap * 2, hasher);
+        let mut next = Vec::with_capacity(r_part_cap * 2);
+        let mut out = Vec::with_capacity(l_chunk.iter().map(Vec::len).sum());
+        let push_row = |out: &mut Vec<UnifiedRecord>, l_base: usize, r_base: Option<usize>| {
+            let row_vals = out_sources_ref
+                .iter()
+                .map(|src| match *src {
+                    OutSrc::Left(off) => left_vals_ref[l_base + off].clone(),
+                    OutSrc::Right(off) => {
+                        r_base.map_or(Value::Null, |rb| right_vals_ref[rb + off].clone())
+                    }
+                })
+                .collect();
+            out.push(UnifiedRecord::with_schema(
+                Arc::clone(out_schema_ref),
+                row_vals,
+            ));
+        };
+        let must_stop = |rows: usize| {
+            if !rows.is_multiple_of(256) {
+                return false;
+            }
+            if cancel_ref.is_active() && cancel_ref.check().is_err() {
+                cancelled_ref.store(true, AtomicOrdering::Release);
+            }
+            cancelled_ref.load(AtomicOrdering::Acquire)
+                || emitted_ref.fetch_add(256, AtomicOrdering::Relaxed) + 256 > row_limit
+        };
+        for (l_part, r_part) in l_chunk.iter().zip(r_chunk.iter()) {
+            if cancel_ref.is_active()
+                && (cancelled_ref.load(AtomicOrdering::Acquire) || cancel_ref.check().is_err())
+            {
+                cancelled_ref.store(true, AtomicOrdering::Release);
+                return out;
+            }
+            if l_part.is_empty() {
+                continue;
+            }
+            if r_part.is_empty() {
+                if is_left_outer {
+                    for &(_, l_idx) in l_part {
+                        push_row(&mut out, l_idx as usize * left_stride, None);
+                    }
+                }
+                continue;
+            }
+            build_direct_hash_chains(r_part.iter().map(|&(k, _)| k), &mut heads, &mut next);
+            for &(k, l_idx) in l_part {
+                let l_base = l_idx as usize * left_stride;
+                if let Some(&head) = heads.get(&k) {
+                    let mut cur = head;
+                    while cur != DIRECT_CHAIN_END {
+                        let pos = cur as usize;
+                        push_row(
+                            &mut out,
+                            l_base,
+                            Some(r_part[pos].1 as usize * right_stride),
+                        );
+                        if must_stop(out.len()) {
                             return out;
                         }
-                        if l_part.is_empty() {
-                            continue;
-                        }
-                        if r_part.is_empty() {
-                            if is_left_outer {
-                                for &(_, l_idx) in l_part {
-                                    push_row(&mut out, l_idx as usize * left_stride, None);
-                                }
-                            }
-                            continue;
-                        }
-                        build_direct_hash_chains(
-                            r_part.iter().map(|&(k, _)| k),
-                            &mut heads,
-                            &mut next,
-                        );
-                        for &(k, l_idx) in l_part {
-                            let l_base = l_idx as usize * left_stride;
-                            if let Some(&head) = heads.get(&k) {
-                                let mut cur = head;
-                                while cur != DIRECT_CHAIN_END {
-                                    let pos = cur as usize;
-                                    push_row(
-                                        &mut out,
-                                        l_base,
-                                        Some(r_part[pos].1 as usize * right_stride),
-                                    );
-                                    if must_stop(out.len()) {
-                                        return out;
-                                    }
-                                    cur = next[pos];
-                                }
-                            } else if is_left_outer {
-                                push_row(&mut out, l_base, None);
-                            }
-                        }
+                        cur = next[pos];
                     }
-                    out
-                })
-            })
-            .collect();
-        for handle in handles {
-            if let Ok(batch) = handle.join() {
-                total_emitted += batch.len();
-                worker_batches.push(batch);
+                } else if is_left_outer {
+                    push_row(&mut out, l_base, None);
+                }
             }
         }
+        out
     });
+    drop(lease);
+    let total_emitted = worker_batches.iter().map(Vec::len).sum();
     if cancelled_flag.load(AtomicOrdering::Acquire) {
         cancel.check()?;
     }

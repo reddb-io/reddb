@@ -1850,71 +1850,60 @@ impl ElasticSqlProjectionCache {
     {
         let base_tile_count = gen.base_tiles.len();
         let mut merged = HashMap::<ElasticFoldGroupKey, ElasticParallelIntGroupState>::new();
-        let part_results: Vec<
-            Result<HashMap<ElasticFoldGroupKey, ElasticParallelIntGroupState>, RedDBError>,
-        > = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(effective_workers);
-            for w in 0..effective_workers {
+        let part_results = crate::runtime::query_exec::run_scan_workers(effective_workers, |w| {
+            let run = || {
                 let start_tile = base_tile_count * w / effective_workers;
                 let end_tile = base_tile_count * (w + 1) / effective_workers;
-                handles.push(scope.spawn(move || {
-                    let mut local: HashMap<ElasticFoldGroupKey, ElasticParallelIntGroupState> =
-                        HashMap::with_capacity(64);
-                    let mut scanned = 0u32;
-                    for tile_idx in start_tile..end_tile {
-                        let tile = &gen.base_tiles[tile_idx];
-                        let count = gen.base_tile_rows(tile_idx);
-                        let slice = tile.as_slice();
-                        for slot in 0..count {
-                            if cancel.is_active() && (scanned & 255) == 0 {
-                                cancel.check()?;
-                            }
-                            scanned = scanned.wrapping_add(1);
-                            let offset = slot * COMPACT_PROJ_ROW_BYTES;
-                            let row = CompactProjRow::decode_from(
-                                &slice[offset..offset + COMPACT_PROJ_ROW_BYTES],
-                            );
-                            if !row.is_present() {
-                                continue;
-                            }
-                            let visible = if covered_by_snapshot {
-                                row.xmax == 0
-                            } else {
-                                row_visible_at_snapshot(snapshot, &row)
-                            };
-                            if !visible || row_in_ranges(&row, ranges) != Some(true) {
-                                continue;
-                            }
-                            let Some(gkey) = decode_fold_group_key(&row, &gen.text_dict) else {
-                                return Err(RedDBError::internal(
-                                    "elastic projection group key decode failed",
-                                ));
-                            };
-                            if let Some(st) = local.get_mut(&gkey) {
-                                st.add_row(&row, agg_slots);
-                            } else {
-                                crate::runtime::materialization_limit::check(
-                                    "aggregation",
-                                    local.len() + 1,
-                                    max_groups,
-                                )?;
-                                let mut st = ElasticParallelIntGroupState::default();
-                                st.add_row(&row, agg_slots);
-                                local.insert(gkey, st);
-                            }
+                let mut local: HashMap<ElasticFoldGroupKey, ElasticParallelIntGroupState> =
+                    HashMap::with_capacity(64);
+                let mut scanned = 0u32;
+                for tile_idx in start_tile..end_tile {
+                    let tile = &gen.base_tiles[tile_idx];
+                    let count = gen.base_tile_rows(tile_idx);
+                    let slice = tile.as_slice();
+                    for slot in 0..count {
+                        if cancel.is_active() && (scanned & 255) == 0 {
+                            cancel.check()?;
+                        }
+                        scanned = scanned.wrapping_add(1);
+                        let offset = slot * COMPACT_PROJ_ROW_BYTES;
+                        let row = CompactProjRow::decode_from(
+                            &slice[offset..offset + COMPACT_PROJ_ROW_BYTES],
+                        );
+                        if !row.is_present() {
+                            continue;
+                        }
+                        let visible = if covered_by_snapshot {
+                            row.xmax == 0
+                        } else {
+                            row_visible_at_snapshot(snapshot, &row)
+                        };
+                        if !visible || row_in_ranges(&row, ranges) != Some(true) {
+                            continue;
+                        }
+                        let Some(gkey) = decode_fold_group_key(&row, &gen.text_dict) else {
+                            return Err(RedDBError::internal(
+                                "elastic projection group key decode failed",
+                            ));
+                        };
+                        if let Some(st) = local.get_mut(&gkey) {
+                            st.add_row(&row, agg_slots);
+                        } else {
+                            crate::runtime::materialization_limit::check(
+                                "aggregation",
+                                local.len() + 1,
+                                max_groups,
+                            )?;
+                            let mut st = ElasticParallelIntGroupState::default();
+                            st.add_row(&row, agg_slots);
+                            local.insert(gkey, st);
                         }
                     }
-                    Ok(local)
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        Err(RedDBError::internal("elastic projection worker panicked"))
-                    })
-                })
-                .collect()
+                }
+                Ok(local)
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                .unwrap_or_else(|_| Err(RedDBError::internal("elastic projection worker panicked")))
         });
         for part in part_results {
             let local = part?;

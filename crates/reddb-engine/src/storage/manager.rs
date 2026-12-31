@@ -2839,8 +2839,12 @@ impl SegmentManager {
             (counts, true)
         };
         let (left, right) = segments.split_at(segments.len() / 2);
-        let ((mut counts, left_done), (other, right_done)) =
-            rayon::join(|| scan(left), || scan(right));
+        let mut other = None;
+        let (mut counts, left_done) = rayon::in_place_scope(|scope| {
+            scope.spawn(|_| other = Some(scan(right)));
+            scan(left)
+        });
+        let (other, right_done) = other.expect("right scan completed");
         counts.resident += other.resident;
         let complete = left_done && right_done;
         counts.matched = if complete {
@@ -2990,7 +2994,7 @@ impl SegmentManager {
         zone_preds: &[(&str, ZoneColPred<'_>)],
         filter: &(dyn Fn(&UnifiedEntity) -> bool + Sync),
     ) -> (Vec<UnifiedEntity>, SegmentScanStats) {
-        self.project_all_zoned_with_stats(zone_preds, |entity| {
+        self.project_all_zoned_with_stats(zone_preds, usize::MAX, |entity| {
             filter(entity).then(|| entity.clone())
         })
     }
@@ -2998,6 +3002,7 @@ impl SegmentManager {
         growing: Option<Arc<ShardedRwLock<GrowingSegment>>>,
         sealed: &[&Arc<ShardedRwLock<GrowingSegment>>],
         propagate_panic: bool,
+        workers: usize,
         collect_one: F,
     ) -> Vec<T>
     where
@@ -3008,19 +3013,25 @@ impl SegmentManager {
         if let Some(growing_arc) = growing {
             collect_one(&growing_arc.read_fast(), &mut results);
         }
-        if sealed.len() > 1 && crate::execution::should_parallelize() {
-            let f = &collect_one;
-            let batches: Vec<Vec<T>> = std::thread::scope(|s| {
-                sealed
-                    .iter()
-                    .map(|seg| {
-                        s.spawn(move || {
-                            let mut local = Vec::new();
-                            f(&seg.read(), &mut local);
-                            local
-                        })
-                    })
-                    .collect::<Vec<_>>()
+        if workers > 1 && sealed.len() > 1 && crate::execution::should_parallelize() {
+            let collect_chunk = |chunk: &[&Arc<ShardedRwLock<GrowingSegment>>]| {
+                let mut local = Vec::new();
+                for seg in chunk {
+                    collect_one(&seg.read(), &mut local);
+                }
+                local
+            };
+            let batches: Vec<Vec<T>> = std::thread::scope(|scope| {
+                let mut chunks = sealed.chunks(sealed.len().div_ceil(workers));
+                let first = propagate_panic.then(|| chunks.next().expect("non-empty segments"));
+                let collect_chunk = &collect_chunk;
+                let handles: Vec<_> = chunks
+                    .map(|chunk| scope.spawn(move || collect_chunk(chunk)))
+                    .collect();
+                if let Some(first) = first {
+                    results.extend(collect_chunk(first));
+                }
+                handles
                     .into_iter()
                     .map(|h| match h.join() {
                         Ok(batch) => batch,
@@ -3042,6 +3053,7 @@ impl SegmentManager {
     fn project_all_zoned_with_stats<T, F>(
         &self,
         zone_preds: &[(&str, ZoneColPred<'_>)],
+        workers: usize,
         project: F,
     ) -> (Vec<T>, SegmentScanStats)
     where
@@ -3067,7 +3079,7 @@ impl SegmentManager {
                 }
             })
             .collect();
-        let results = Self::collect_segments(growing, &surviving, true, |seg, out| {
+        let results = Self::collect_segments(growing, &surviving, true, workers, |seg, out| {
             out.extend(seg.iter().filter_map(&project));
         });
         (results, scan_stats)
@@ -3483,6 +3495,60 @@ impl SegmentManager {
             reduce,
         )
     }
+    pub fn scan_fold_with_workers<T, FInit, FFold, FReduce>(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        workers: usize,
+        init: FInit,
+        fold: FFold,
+        reduce: FReduce,
+    ) -> T
+    where
+        T: Send,
+        FInit: Fn() -> T + Send + Sync,
+        FFold: Fn(&mut T, &UnifiedEntity) + Send + Sync,
+        FReduce: Fn(T, T) -> T + Send + Sync,
+    {
+        let (growing, mut segments) = self.segments_at_once();
+        if let Some(growing) = growing {
+            segments.insert(0, growing);
+        }
+        let scan = |segments: &[Arc<ShardedRwLock<GrowingSegment>>]| {
+            let mut local = init();
+            for seg in segments {
+                seg.read_fast().for_each_fast(|entity| {
+                    if Self::scan_entity_visible(snapshot, entity) {
+                        fold(&mut local, entity);
+                    }
+                    true
+                });
+            }
+            local
+        };
+        #[cfg(target_arch = "wasm32")]
+        let _ = (workers, reduce);
+        #[cfg(not(target_arch = "wasm32"))]
+        if workers > 1 && segments.len() > 1 {
+            let workers = workers
+                .min(segments.len())
+                .min(rayon::current_num_threads());
+            let mut partials = Vec::with_capacity(workers - 1);
+            partials.resize_with(workers - 1, || None);
+            let first = rayon::in_place_scope(|scope| {
+                let scan = &scan;
+                for (i, slot) in partials.iter_mut().enumerate() {
+                    let chunk = &segments
+                        [segments.len() * (i + 1) / workers..segments.len() * (i + 2) / workers];
+                    scope.spawn(move |_| *slot = Some(scan(chunk)));
+                }
+                scan(&segments[..segments.len() / workers])
+            });
+            return partials.into_iter().fold(first, |acc, partial| {
+                reduce(acc, partial.expect("segment scan completed"))
+            });
+        }
+        scan(&segments)
+    }
     #[inline(always)]
     pub fn scan_resident_if_all_visible(
         &self,
@@ -3560,7 +3626,7 @@ impl SegmentManager {
         T: Send,
         F: Fn(&UnifiedEntity) -> Option<T> + Sync,
     {
-        self.project_all_zoned_with_stats(zone_preds, |entity| {
+        self.project_all_zoned_with_stats(zone_preds, usize::MAX, |entity| {
             if Self::scan_entity_visible(snapshot, entity) {
                 project(entity)
             } else {
@@ -3590,7 +3656,7 @@ impl SegmentManager {
     ) -> Vec<UnifiedEntity> {
         let (growing, sealed) = self.segments_at_once();
         let sealed_refs: Vec<_> = sealed.iter().collect();
-        Self::collect_segments(growing, &sealed_refs, false, |seg, out| {
+        Self::collect_segments(growing, &sealed_refs, false, usize::MAX, |seg, out| {
             if segment_filter(seg) {
                 out.extend(seg.iter().filter(|e| filter(e)).cloned());
             }
@@ -3715,6 +3781,10 @@ impl SegmentManager {
     }
     pub fn count(&self) -> usize {
         self.total_entities_atomic.load(Ordering::Relaxed) as usize
+    }
+    #[inline]
+    pub fn sealed_segment_count(&self) -> usize {
+        self.sealed.read().len()
     }
     #[inline]
     pub fn has_at_most_one_resident_segment(&self) -> bool {
@@ -5189,6 +5259,34 @@ mod tests {
         let ids = m.bulk_insert(es).unwrap();
         m.force_seal().unwrap();
         ids
+    }
+    #[test]
+    fn bounded_segment_folds_keep_the_caller_and_serial_row_order() {
+        let manager = consolidating_manager(1);
+        for _ in 0..5 {
+            seal_bulk_segment(&manager, 16);
+        }
+        let scan = |workers| {
+            manager.scan_fold_with_workers(
+                None,
+                workers,
+                || (vec![std::thread::current().id()], Vec::new()),
+                |(_, ids), row| ids.push(row.id),
+                |(mut threads, mut ids), (other_threads, other_ids)| {
+                    threads.extend(other_threads);
+                    ids.extend(other_ids);
+                    (threads, ids)
+                },
+            )
+        };
+        let caller = std::thread::current().id();
+        let (serial_threads, expected) = scan(1);
+        assert_eq!(serial_threads, [caller]);
+        assert_eq!(expected.len(), 80);
+        let (threads, actual) = scan(2);
+        assert_eq!(threads[0], caller);
+        assert!(threads.len() <= 2);
+        assert_eq!(actual, expected);
     }
     fn live_ids(m: &SegmentManager) -> Vec<u64> {
         let mut ids = raw_ids(&m.query_all(|_| true));
