@@ -682,7 +682,8 @@ impl<'rt> MutationEngine<'rt> {
         }
         drop(_branch_publication);
         if has_secondary_indexes {
-            self.runtime
+            if let Err(err) = self
+                .runtime
                 .index_store_ref()
                 .index_entity_insert_columnar_batch(
                     &collection,
@@ -690,7 +691,28 @@ impl<'rt> MutationEngine<'rt> {
                     indexed_schema,
                     &indexed_rows,
                 )
-                .map_err(RedDBError::Internal)?;
+                .map_err(RedDBError::Internal)
+            {
+                for (&id, vals) in ids.iter().zip(&indexed_rows) {
+                    let fields: Vec<_> = indexed_schema
+                        .iter()
+                        .cloned()
+                        .zip(vals.iter().cloned())
+                        .collect();
+                    let _ = self.runtime.index_store_ref().index_entity_delete(
+                        &collection,
+                        id,
+                        &fields,
+                    );
+                }
+                if ci_enabled {
+                    for &id in &ids {
+                        self.store.context_index().remove_entity(id);
+                    }
+                }
+                let _ = self.store.delete_batch(&collection, &ids);
+                return Err(err);
+            }
         }
         drop(publication);
         drop(topology_guard);

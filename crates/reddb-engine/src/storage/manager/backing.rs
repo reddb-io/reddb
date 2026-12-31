@@ -990,6 +990,8 @@ impl SegmentManager {
             removed: HashSet::new(),
             logged_removals: HashSet::new(),
         });
+        self.backing_read_bytes_max
+            .store(read_bytes_max, Ordering::Release);
         self.backing_revision.fetch_add(1, Ordering::Relaxed);
         self.unconfirmed_removals.lock().clear();
         Some(())
@@ -3164,6 +3166,59 @@ impl SegmentManager {
     ) -> Result<(), StoreError> {
         self.try_visit_ids_projected_dyn(ids, read_bytes_max, needed_columns, &mut visit)
     }
+    fn try_visit_resident_id(
+        &self,
+        id: EntityId,
+        position: usize,
+        effective_limit: usize,
+        visit: &mut dyn FnMut(
+            usize,
+            Option<std::borrow::Cow<'_, UnifiedEntity>>,
+        ) -> Result<bool, StoreError>,
+    ) -> Result<Option<bool>, StoreError> {
+        enum ResidentFetch {
+            Visited(bool),
+            NeedsSchema(UnifiedEntity),
+        }
+        let resident = self.get_with(id, |entity| {
+            let required_bytes = if effective_limit == usize::MAX {
+                0
+            } else {
+                crate::storage::memory_size::entity_bytes(entity)
+            };
+            if required_bytes > effective_limit {
+                return Err(StoreError::ReadLimitExceeded {
+                    required_bytes,
+                    limit_bytes: effective_limit,
+                });
+            }
+            let needs_schema = matches!(
+                &entity.data,
+                crate::storage::entity::EntityData::Row(row)
+                    if row.named.is_none() && row.schema.is_none()
+            );
+            if needs_schema {
+                Ok(ResidentFetch::NeedsSchema(entity.clone()))
+            } else {
+                Ok(ResidentFetch::Visited(visit(
+                    position,
+                    Some(std::borrow::Cow::Borrowed(entity)),
+                )?))
+            }
+        });
+        match resident {
+            Some(Ok(ResidentFetch::Visited(keep_going))) => Ok(Some(keep_going)),
+            Some(Ok(ResidentFetch::NeedsSchema(mut entity))) => {
+                self.restore_owned_row_schemas(std::iter::once(&mut entity));
+                Ok(Some(visit(
+                    position,
+                    Some(std::borrow::Cow::Owned(entity)),
+                )?))
+            }
+            Some(Err(err)) => Err(err),
+            None => Ok(None),
+        }
+    }
     fn try_visit_ids_projected_dyn(
         &self,
         ids: &[EntityId],
@@ -3177,61 +3232,41 @@ impl SegmentManager {
         if ids.is_empty() {
             return Ok(());
         }
+        let mut first_cold = None;
+        for (position, &id) in ids.iter().enumerate() {
+            let effective_limit =
+                read_bytes_max.min(self.backing_read_bytes_max.load(Ordering::Acquire));
+            match self.try_visit_resident_id(id, position, effective_limit, visit)? {
+                Some(true) => continue,
+                Some(false) => return Ok(()),
+                None => {
+                    first_cold = Some(position);
+                    break;
+                }
+            }
+        }
+        let Some(start_pos) = first_cold else {
+            return Ok(());
+        };
         let source = self.backing_source();
-        let mut probe = if ids.len() >= 2 && ids.is_sorted() {
+        let mut probe = if ids.len() - start_pos >= 2 && ids[start_pos..].is_sorted() {
             source.as_ref().and_then(|s| s.sorted_record_probe())
         } else {
             None
         };
-        let mut plan = (!needed_columns.is_empty())
+        let mut plan = (source.is_some() && !needed_columns.is_empty())
             .then(|| TableRowProjectionPlan::new(needed_columns, self.column_schema()));
         let mut sealed_cache = SealedBlockCache::default();
-        for (position, &id) in ids.iter().enumerate() {
-            enum ResidentFetch {
-                Visited(bool),
-                NeedsSchema(UnifiedEntity),
-            }
-            let effective_limit = self.backing.read().as_ref().map_or(read_bytes_max, |base| {
-                read_bytes_max.min(base.read_bytes_max)
-            });
-            let resident = self.get_with(id, |entity| {
-                let required_bytes = if effective_limit == usize::MAX {
-                    0
-                } else {
-                    crate::storage::memory_size::entity_bytes(entity)
-                };
-                if required_bytes > effective_limit {
-                    return Err(StoreError::ReadLimitExceeded {
-                        required_bytes,
-                        limit_bytes: effective_limit,
-                    });
+        for (offset, &id) in ids[start_pos..].iter().enumerate() {
+            let position = start_pos + offset;
+            if offset > 0 {
+                let effective_limit =
+                    read_bytes_max.min(self.backing_read_bytes_max.load(Ordering::Acquire));
+                match self.try_visit_resident_id(id, position, effective_limit, visit)? {
+                    Some(true) => continue,
+                    Some(false) => return Ok(()),
+                    None => {}
                 }
-                let needs_schema = matches!(
-                    &entity.data,
-                    crate::storage::entity::EntityData::Row(row)
-                        if row.named.is_none() && row.schema.is_none()
-                );
-                if needs_schema {
-                    Ok(ResidentFetch::NeedsSchema(entity.clone()))
-                } else {
-                    Ok(ResidentFetch::Visited(visit(
-                        position,
-                        Some(std::borrow::Cow::Borrowed(entity)),
-                    )?))
-                }
-            });
-            match resident {
-                Some(Ok(ResidentFetch::Visited(true))) => continue,
-                Some(Ok(ResidentFetch::Visited(false))) => return Ok(()),
-                Some(Ok(ResidentFetch::NeedsSchema(mut entity))) => {
-                    self.restore_owned_row_schemas(std::iter::once(&mut entity));
-                    if !visit(position, Some(std::borrow::Cow::Owned(entity)))? {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                Some(Err(err)) => return Err(err),
-                None => {}
             }
             let cold_entity = {
                 let backing_guard = self.backing.read();
@@ -3832,5 +3867,81 @@ mod projected_scan_tests {
             .expect("");
         assert_eq!(proj_all, full_all);
         assert_eq!(proj_all.len(), 64);
+    }
+
+    #[test]
+    fn try_visit_ids_projected_never_drops_rows_during_concurrent_first_backing_and_enforces_stricter_limit(
+    ) {
+        let schema = Arc::new(vec![
+            "message_id".to_string(),
+            "thread_id".to_string(),
+            "seq".to_string(),
+            "payload_json".to_string(),
+        ]);
+        let needed = ["message_id", "thread_id"];
+        let ids: Vec<EntityId> = (1u64..=32).map(EntityId::new).collect();
+        for _ in 0..48 {
+            let manager = Arc::new(SegmentManager::new("messages_race"));
+            manager.set_column_schema_if_empty((*schema).clone());
+            let tree = Arc::new(BTree::new(Arc::new(TestPages::default())));
+            for &id in &ids {
+                let entity = build_row(id.raw(), &schema, 64);
+                let encoded = serialize_paged_entity_record(&entity, None, STORE_VERSION_CURRENT);
+                tree.insert(&id.raw().to_be_bytes(), &encoded).expect("");
+                manager.insert(entity).expect("");
+            }
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let reader_mgr = Arc::clone(&manager);
+            let reader_ids = ids.clone();
+            let reader_barrier = Arc::clone(&barrier);
+            let reader = std::thread::spawn(move || {
+                reader_barrier.wait();
+                for _ in 0..32 {
+                    let mut seen = 0usize;
+                    reader_mgr
+                        .try_visit_ids_projected(&reader_ids, usize::MAX, &needed, |_pos, opt| {
+                            assert!(
+                                opt.is_some(),
+                                "concurrent first backing install must never cause phantom None"
+                            );
+                            seen += 1;
+                            Ok(true)
+                        })
+                        .expect("");
+                    assert_eq!(seen, reader_ids.len());
+                }
+            });
+            barrier.wait();
+            manager.install_paged_backing(
+                PagedCollection::new(Arc::clone(&tree)),
+                tree.root_page_id(),
+                STORE_VERSION_CURRENT,
+                1024 * 1024,
+                ids.len() as u64,
+            );
+            reader.join().expect("reader thread must not panic");
+        }
+
+        // Installing a backing with a stricter read_bytes_max must apply immediately to resident rows.
+        let manager = SegmentManager::new("messages_limit");
+        manager.set_column_schema_if_empty((*schema).clone());
+        let tree = Arc::new(BTree::new(Arc::new(TestPages::default())));
+        let row1 = build_row(1, &schema, 128);
+        let encoded = serialize_paged_entity_record(&row1, None, STORE_VERSION_CURRENT);
+        tree.insert(&1u64.to_be_bytes(), &encoded).expect("");
+        manager.insert(row1).expect("");
+        manager.install_paged_backing(
+            PagedCollection::new(Arc::clone(&tree)),
+            tree.root_page_id(),
+            STORE_VERSION_CURRENT,
+            16,
+            1,
+        );
+        let resident_row2 = build_row(2, &schema, 128);
+        manager.insert(resident_row2).expect("");
+        let err = manager
+            .try_visit_ids_projected(&[EntityId::new(2)], usize::MAX, &needed, |_, _| Ok(true))
+            .expect_err("stricter backing read_bytes_max must bound resident visits");
+        assert!(matches!(err, StoreError::ReadLimitExceeded { .. }));
     }
 }
