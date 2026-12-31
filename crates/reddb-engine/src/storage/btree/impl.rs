@@ -651,6 +651,9 @@ impl<P: PageStore> BTree<P> {
             scan_ring: Some(RingBufferContext::bulk_read()),
         })
     }
+    pub fn cursor_seek_frozen(&self, key: &[u8]) -> BTreeResult<BTreeCursor<P>> {
+        Ok(self.cursor_seek(key)?.with_immutable_leaves())
+    }
     pub fn cursor_seek(&self, key: &[u8]) -> BTreeResult<BTreeCursor<P>> {
         let root_id = self.root_page_id();
         if root_id == 0 {

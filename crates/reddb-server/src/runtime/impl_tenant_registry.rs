@@ -205,6 +205,51 @@ impl RedDBRuntime {
             manager.compact_recovered_rows();
         }
     }
+    pub(crate) fn rehydrate_fts_indexes(&self) -> RedDBResult<()> {
+        let store = self.inner.db.snapshot().store();
+        if store.config().resident_memory_bytes_max.is_none() {
+            return Ok(());
+        }
+        store
+            .sync_all_fts_secondary_indices()
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let ctx = store.context_index();
+        for collection in ctx.enabled_collections() {
+            if !store.has_published_fts_index(&collection) {
+                ctx.set_collection_disk_backed(&collection, false);
+                continue;
+            }
+            let Some(manager) = store.get_collection(&collection) else {
+                continue;
+            };
+            if !manager.has_backing() {
+                continue;
+            }
+            ctx.set_collection_disk_backed(&collection, true);
+            for removed_id in manager.backing_removed_rows() {
+                ctx.retire_entity_for_overlay(removed_id);
+            }
+            let mut live_hot: Vec<UnifiedEntity> = Vec::new();
+            let mut dead_hot: Vec<EntityId> = Vec::new();
+            manager.for_each_entity(|entity| {
+                let deleted = entity.xmax != 0 && self.xid_is_committed(entity.xmax);
+                let aborted_insert = entity.xmin != 0 && !self.xid_is_committed(entity.xmin);
+                if deleted || aborted_insert {
+                    dead_hot.push(entity.id);
+                } else {
+                    live_hot.push(entity.clone());
+                }
+                true
+            });
+            for id in dead_hot {
+                ctx.retire_entity_for_overlay(id);
+            }
+            if !live_hot.is_empty() {
+                ctx.index_entities(&collection, live_hot.iter());
+            }
+        }
+        Ok(())
+    }
     pub fn register_tenant_table(&self, table: &str, column: &str) {
         self.install_tenant_policy(table, column);
         self.ensure_tenant_index(table, column);

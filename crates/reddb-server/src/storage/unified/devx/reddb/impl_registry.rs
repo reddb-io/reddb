@@ -426,6 +426,7 @@ impl RedDB {
                     .collect();
                 manager.set_column_schema_if_empty(columns);
             }
+            let _ = self.store().sync_fts_secondary_index(&contract.name);
         }
         if self.options.storage_profile.deploy_profile == DeployProfile::Embedded
             && self.options.storage_profile.packaging == StoragePackaging::SingleFile
@@ -616,6 +617,7 @@ impl RedDB {
                 .collect();
             manager.set_column_schema_if_empty(columns);
         }
+        let _ = self.store().sync_fts_secondary_index(&contract.name);
         if self.options.storage_profile.deploy_profile == DeployProfile::Embedded
             && self.options.storage_profile.packaging == StoragePackaging::SingleFile
             && !self.paged_mode
@@ -669,6 +671,7 @@ impl RedDB {
         self.store()
             .context_index()
             .set_collection_enabled(collection, false);
+        let _ = self.store().sync_fts_secondary_index(collection);
         if self.options.storage_profile.deploy_profile == DeployProfile::Embedded
             && self.options.storage_profile.packaging == StoragePackaging::SingleFile
             && !self.paged_mode

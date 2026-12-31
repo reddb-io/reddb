@@ -106,6 +106,31 @@ pub trait SecondaryIndexProjector: Send + Sync {
         entity: &UnifiedEntity,
         key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
     ) -> Result<Option<usize>, StoreError>;
+    fn is_multi_entry(&self) -> bool {
+        false
+    }
+    fn project_entries(
+        &self,
+        entity: &UnifiedEntity,
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
+        let mut key = [0u8; SECONDARY_KEY_BYTES_MAX];
+        let Some(length) = self.project(entity, &mut key)? else {
+            return Ok(());
+        };
+        crate::bail_if!(
+            length > key.len(),
+            StoreError::Serialization("secondary key exceeds its bounded buffer".into())
+        );
+        let mut posting = Vec::with_capacity(length + 8);
+        posting.extend_from_slice(&key[..length]);
+        posting.extend_from_slice(&entity.id.raw().to_be_bytes());
+        out.push((posting, Vec::new()));
+        Ok(())
+    }
+    fn project_fts_doc(&self, _entity: &UnifiedEntity) -> Option<(u32, Vec<String>)> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -198,6 +223,15 @@ impl UnifiedStore {
         let Some(index) = index else {
             return Ok(Some("missing or incompatible persisted index".into()));
         };
+        if spec.projector.is_multi_entry() && name == super::fts_index::NAME {
+            return super::fts_index::verify_persisted_fts_index(
+                data,
+                &index.tree,
+                spec.projector.as_ref(),
+                self.format_version(),
+                limit_bytes,
+            );
+        }
         let source = PagedCollection::new(Arc::clone(data));
         let mut cursor = source.scan()?;
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
@@ -430,10 +464,21 @@ impl UnifiedStore {
                     secondary: next_secondary,
                 }
             };
-            let previous = self
-                .key_indices
-                .write()
-                .insert(collection.to_owned(), updated);
+            let fts_published = self.current_fts_identity(collection).is_some_and(|id| {
+                updated
+                    .secondary
+                    .get(super::fts_index::NAME)
+                    .is_some_and(|idx| idx.identity == id)
+            });
+            let previous = {
+                let mut keys_guard = self.key_indices.write();
+                let previous = keys_guard.insert(collection.to_owned(), updated);
+                if fts_published {
+                    self.context_index()
+                        .set_collection_disk_backed(collection, true);
+                }
+                previous
+            };
             bump_secondary_index_mutation_epoch();
             if let Some(old) = previous {
                 let current_keys = self.key_indices.read();
@@ -680,11 +725,25 @@ impl UnifiedStore {
                 work.set(Some((target, rows, count + builds.len())));
             }
         });
+        enum SecondaryBuildRun {
+            Single(PostingRun),
+            Fts(super::fts_index::FtsPostingRun),
+        }
         let source = PagedCollection::new(Arc::clone(data));
         let mut cursor = source.scan()?;
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
-        let run_bytes = (limit_bytes / 8).min(POSTING_RUNS_BYTES_MAX) / builds.len();
-        let mut runs: Vec<PostingRun> = builds.iter().map(|_| PostingRun::default()).collect();
+        let run_bytes =
+            ((limit_bytes / 8).min(POSTING_RUNS_BYTES_MAX) / builds.len()).max(64 * 1024);
+        let mut runs: Vec<SecondaryBuildRun> = builds
+            .iter()
+            .map(|(name, spec, _)| {
+                if spec.projector.is_multi_entry() && *name == super::fts_index::NAME {
+                    SecondaryBuildRun::Fts(super::fts_index::FtsPostingRun::default())
+                } else {
+                    SecondaryBuildRun::Single(PostingRun::default())
+                }
+            })
+            .collect();
         while let Some(record) = cursor.next_record(limit_bytes)? {
             let (entity, _) = record.decode_with_budget(self.format_version(), limit_bytes)?;
             #[cfg(test)]
@@ -692,24 +751,40 @@ impl UnifiedStore {
                 continue;
             }
             for ((_, spec, _), run) in builds.iter().zip(&mut runs) {
-                let Some(length) = spec.projector.project(&entity, &mut key)? else {
-                    continue;
-                };
-                crate::bail_if!(
-                    length > key.len(),
-                    StoreError::Serialization("secondary key exceeds its bounded buffer".into(),)
-                );
-                let mut posting = [0; SECONDARY_KEY_BYTES_MAX + 8];
-                posting[..length].copy_from_slice(&key[..length]);
-                posting[length..length + 8].copy_from_slice(&entity.id.raw().to_be_bytes());
-                run.push(&posting[..length + 8]);
-                if run.bytes() >= run_bytes {
-                    run.spill(pager)?;
+                match run {
+                    SecondaryBuildRun::Fts(fts_run) => {
+                        fts_run.push_entity(&entity, spec.projector.as_ref(), pager, run_bytes)?;
+                    }
+                    SecondaryBuildRun::Single(single_run) => {
+                        let Some(length) = spec.projector.project(&entity, &mut key)? else {
+                            continue;
+                        };
+                        crate::bail_if!(
+                            length > key.len(),
+                            StoreError::Serialization(
+                                "secondary key exceeds its bounded buffer".into(),
+                            )
+                        );
+                        let mut posting = [0; SECONDARY_KEY_BYTES_MAX + 8];
+                        posting[..length].copy_from_slice(&key[..length]);
+                        posting[length..length + 8].copy_from_slice(&entity.id.raw().to_be_bytes());
+                        single_run.push(&posting[..length + 8]);
+                        if single_run.bytes() >= run_bytes {
+                            single_run.spill(pager)?;
+                        }
+                    }
                 }
             }
         }
         for ((_, _, tree), run) in builds.iter().zip(runs) {
-            run.finish(self, pager, tree)?;
+            match run {
+                SecondaryBuildRun::Fts(fts_run) => {
+                    fts_run.finish(self, pager, tree, run_bytes)?;
+                }
+                SecondaryBuildRun::Single(single_run) => {
+                    single_run.finish(self, pager, tree)?;
+                }
+            }
         }
         for (name, spec, tree) in builds {
             tracing::debug!(collection, index = %name, "secondary index build ended");

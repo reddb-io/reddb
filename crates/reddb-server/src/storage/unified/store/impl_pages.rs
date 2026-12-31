@@ -2971,6 +2971,7 @@ impl UnifiedStore {
                     .then_some(false),
             })?;
         }
+        self.sync_all_fts_secondary_indices()?;
         let auto_prepared = if prepared.is_none()
             && matches!(repack_scope, RepackScope::None)
             && row_blocks.is_empty()
@@ -2993,6 +2994,7 @@ impl UnifiedStore {
         let timing = CheckpointPhase::start("publication_lock", "");
         let _vault_guard = self.vault_publication_lock.lock();
         let _writers_held = WritersHeld::from_here(&self.save_holds_writers);
+        self.sync_all_fts_secondary_indices()?;
         self.volume_deltas.begin_checkpoint_phase_accum();
         drop(timing);
         let held = Instant::now();
@@ -3550,7 +3552,16 @@ impl UnifiedStore {
             hook();
         }
         *btree_indices = rebuilt_indices;
-        *self.key_indices.write() = rebuilt_keys;
+        {
+            let mut keys_guard = self.key_indices.write();
+            *keys_guard = rebuilt_keys;
+            self.retire_fts_overlays_after_publish(
+                &collections,
+                &keys_guard,
+                &checkpoint_versions,
+                &deferred_for_readers,
+            );
+        }
         drop(previous_versions);
         *self.checkpoint_versions.write() = checkpoint_versions;
         self.maintenance_spent

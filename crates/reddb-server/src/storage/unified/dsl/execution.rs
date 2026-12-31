@@ -424,24 +424,20 @@ fn ensure_context_index_hydrated(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_text_query_context_index(
-    query_str: &str,
+fn collect_context_index_matches(
     limit: Option<usize>,
     col_name: &str,
-    store: &Arc<UnifiedStore>,
     manager: &super::super::manager::SegmentManager,
     snapshot: Option<&crate::runtime::execution_context::SnapshotContext>,
     stored: Option<&crate::runtime::StoredRows>,
     allowed: &mut impl FnMut(&UnifiedEntity) -> bool,
+    mut search_candidates: impl FnMut(
+        usize,
+    ) -> Result<
+        Vec<super::super::context_index::ContextSearchHit>,
+        ExecutionError,
+    >,
 ) -> Result<Option<(Vec<ScoredMatch>, usize)>, ExecutionError> {
-    if limit == Some(0) {
-        return Ok(Some((Vec::new(), 0)));
-    }
-    if !ensure_context_index_hydrated(store, manager, col_name, snapshot)? {
-        return Ok(None);
-    }
-    let context_index = store.context_index();
-    let collection_filter = BTreeSet::from([col_name.to_string()]);
     let target_matches = limit.unwrap_or(usize::MAX);
     let mut fetch_count = match limit {
         Some(n) => n
@@ -453,7 +449,7 @@ fn execute_text_query_context_index(
     let mut matches: Vec<ScoredMatch> = Vec::new();
     let mut scanned = 0usize;
     loop {
-        let hits = context_index.search_bm25(query_str, fetch_count, Some(&collection_filter));
+        let hits = search_candidates(fetch_count)?;
         let exhausted = hits.len() < fetch_count;
         for hit in hits {
             if !visited.insert(hit.entity_id) {
@@ -504,6 +500,64 @@ fn execute_text_query_context_index(
     Ok(Some((matches, scanned)))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn execute_text_query_context_index(
+    query_str: &str,
+    limit: Option<usize>,
+    col_name: &str,
+    store: &Arc<UnifiedStore>,
+    manager: &super::super::manager::SegmentManager,
+    snapshot: Option<&crate::runtime::execution_context::SnapshotContext>,
+    stored: Option<&crate::runtime::StoredRows>,
+    allowed: &mut impl FnMut(&UnifiedEntity) -> bool,
+) -> Result<Option<(Vec<ScoredMatch>, usize)>, ExecutionError> {
+    if limit == Some(0) {
+        return Ok(Some((Vec::new(), 0)));
+    }
+    let context_index = store.context_index();
+    if !context_index.is_collection_hydrated(col_name) {
+        let query_tokens = super::super::context_index::tokenize_query(query_str);
+        if query_tokens.is_empty() {
+            return Ok(Some((Vec::new(), 0)));
+        }
+        if let Some((fts_tree, overlay)) = store.fts_index_snapshot(col_name, &query_tokens) {
+            return collect_context_index_matches(
+                limit,
+                col_name,
+                manager,
+                snapshot,
+                stored,
+                allowed,
+                |fetch_count| {
+                    super::super::store::fts_index::search_fts_btree_with_overlay(
+                        &fts_tree,
+                        &overlay,
+                        col_name,
+                        &query_tokens,
+                        fetch_count,
+                    )
+                    .map_err(|error| ExecutionError::new(error.to_string()))
+                },
+            );
+        }
+    }
+    if !ensure_context_index_hydrated(store, manager, col_name, snapshot)? {
+        return Ok(None);
+    }
+    let collection_filter = BTreeSet::from([col_name.to_string()]);
+    collect_context_index_matches(
+        limit,
+        col_name,
+        manager,
+        snapshot,
+        stored,
+        allowed,
+        |fetch_count| {
+            Ok(context_index.search_bm25(query_str, fetch_count, Some(&collection_filter)))
+        },
+    )
+}
+
 pub(crate) fn execute_text_query_filtered(
     query: TextSearchBuilder,
     store: &Arc<UnifiedStore>,
@@ -529,6 +583,7 @@ pub(crate) fn execute_text_query_filtered(
             if query_eligible_for_context_index
                 && store.context_index().is_collection_enabled(col_name)
                 && !snapshot.is_some_and(|ctx| ctx.index_is_behind(col_name))
+                && !crate::runtime::masking::active_table_has_masking(col_name)
             {
                 if let Some((col_matches, col_scanned)) = execute_text_query_context_index(
                     &query.query,

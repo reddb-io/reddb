@@ -488,6 +488,9 @@ impl UnifiedStore {
             }
             let mut sec_handles = Vec::with_capacity(keys.secondary.len());
             if let Some(specs) = specs {
+                if specs.values().any(|spec| spec.projector.is_multi_entry()) {
+                    return Ok(None);
+                }
                 for (name, index) in &keys.secondary {
                     let Some(sealed) = index.tree.sealed_primary_image() else {
                         return Ok(None);
@@ -1275,6 +1278,31 @@ impl UnifiedStore {
                         }
                         let mut data_deletes = Vec::new();
                         let mut postings = PostingPlan::new(limits);
+                        let mut fts_plans: Vec<(
+                            usize,
+                            &Arc<BTree>,
+                            &dyn SecondaryIndexProjector,
+                            super::fts_index::FtsDeltaPlan,
+                        )> = Vec::new();
+                        if let Some(specs) = specs {
+                            for (idx_pos, (name, index)) in keys.secondary.iter().enumerate() {
+                                if specs[name].projector.is_multi_entry() {
+                                    if name == super::fts_index::NAME {
+                                        fts_plans.push((
+                                            idx_pos,
+                                            &index.tree,
+                                            specs[name].projector.as_ref(),
+                                            super::fts_index::FtsDeltaPlan::new(limits),
+                                        ));
+                                    } else {
+                                        return super::checkpoint_delta::declined(
+                                            "an unsupported multi-entry index requires full rebuild",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let has_fts_plans = !fts_plans.is_empty();
                         let base_max_id = source.max_entity_id().map(|id| id.raw());
                         let usable_prep = prepared_delta.and_then(|prep| {
                             let valid = prep.collection == collection
@@ -1361,6 +1389,7 @@ impl UnifiedStore {
                                 continue;
                             }
                             let mut after_key = None;
+                            let mut after_fts_entity: Option<UnifiedEntity> = None;
                             let mut image = PublishedImage::Row;
                             secondary_after.clear();
                             let mut secondary_error: Option<StoreError> = None;
@@ -1393,6 +1422,10 @@ impl UnifiedStore {
                                     }
                                     if let Some(specs) = specs {
                                         for name in keys.secondary.keys() {
+                                            if specs[name].projector.is_multi_entry() {
+                                                secondary_after.push(None);
+                                                continue;
+                                            }
                                             match posting(
                                                 specs[name].projector.as_ref(),
                                                 &normalized,
@@ -1405,12 +1438,19 @@ impl UnifiedStore {
                                             }
                                         }
                                     }
+                                    if has_fts_plans {
+                                        after_fts_entity = Some(normalized);
+                                    }
                                 } else {
                                     if keys.indexed {
                                         after_key = key_posting(entity);
                                     }
                                     if let Some(specs) = specs {
                                         for name in keys.secondary.keys() {
+                                            if specs[name].projector.is_multi_entry() {
+                                                secondary_after.push(None);
+                                                continue;
+                                            }
                                             match posting(specs[name].projector.as_ref(), entity) {
                                                 Ok(p) => secondary_after.push(p),
                                                 Err(err) => {
@@ -1419,6 +1459,9 @@ impl UnifiedStore {
                                                 }
                                             }
                                         }
+                                    }
+                                    if has_fts_plans {
+                                        after_fts_entity = Some(entity.clone());
                                     }
                                 }
                                 true
@@ -1499,6 +1542,9 @@ impl UnifiedStore {
                             if let Some(specs) = specs {
                                 for (idx_pos, (name, index)) in keys.secondary.iter().enumerate() {
                                     let projector = specs[name].projector.as_ref();
+                                    if projector.is_multi_entry() {
+                                        continue;
+                                    }
                                     let before = old
                                         .as_ref()
                                         .map(|row| posting(projector, row))
@@ -1519,12 +1565,40 @@ impl UnifiedStore {
                                     }
                                 }
                             }
+                            if has_fts_plans {
+                                let after_ref = match image {
+                                    _ if deleting => None,
+                                    PublishedImage::Deferred => old.as_ref(),
+                                    PublishedImage::WithoutPendingDelete | PublishedImage::Row => {
+                                        after_fts_entity.as_ref()
+                                    }
+                                };
+                                for (_, _, fts_proj, fts_plan) in &mut fts_plans {
+                                    if !fts_plan.add_entity_diff(
+                                        *id,
+                                        old.as_ref(),
+                                        after_ref,
+                                        *fts_proj,
+                                    )? {
+                                        return super::checkpoint_delta::declined(
+                                            "an FTS index refused the change",
+                                        );
+                                    }
+                                }
+                            }
                         }
                         drop(published);
                         if !postings.matches_its_trees()? {
                             return super::checkpoint_delta::declined(
                                 "an index entry does not match its row",
                             );
+                        }
+                        for (_, fts_tree, _, fts_plan) in &mut fts_plans {
+                            if !fts_plan.validate_against_tree(fts_tree)? {
+                                return super::checkpoint_delta::declined(
+                                    "an FTS index entry does not match its row",
+                                );
+                            }
                         }
                         self.volume_deltas
                             .note_entry_bytes(collection, postings.entry_bytes());
@@ -1601,8 +1675,16 @@ impl UnifiedStore {
                                 )
                             );
                             let updating_indexes = std::time::Instant::now();
-                            let posting_changes = postings.len();
-                            let posting_timing = postings.apply()?;
+                            let fts_changes: usize =
+                                fts_plans.iter().map(|(_, _, _, p)| p.len()).sum();
+                            let posting_changes = postings.len() + fts_changes;
+                            let mut posting_timing = postings.apply()?;
+                            for (_, fts_tree, _, fts_plan) in fts_plans {
+                                let fts_timing = fts_plan.apply(fts_tree)?;
+                                posting_timing.inserted += fts_timing.inserted;
+                                posting_timing.removed += fts_timing.removed;
+                                posting_timing.sorted_trees += fts_timing.sorted_trees;
+                            }
                             let finished = std::time::Instant::now();
                             let held_ms = finished.duration_since(started).as_millis() as u64;
                             let validate_ms = projecting.duration_since(started).as_millis() as u64;
