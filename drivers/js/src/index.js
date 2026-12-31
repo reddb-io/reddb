@@ -319,6 +319,9 @@ class TransactionHandle {
   executeSync(sql, ...params) {
     return this.db.executeSync(sql, ...params)
   }
+  prepare(sql) {
+    return this.db.prepare(sql)
+  }
   insert(collection, payload) {
     return this.db.insert(collection, payload)
   }
@@ -328,11 +331,17 @@ class TransactionHandle {
   async transaction() {
     throw nestedTransactionError()
   }
+  transactionSync() {
+    throw nestedTransactionError()
+  }
 }
 export class PreparedStatement {
-  constructor(db, stmtId) {
+  constructor(db, stmtId, nativeStmt = null, info = null) {
     this.db = db
     this.stmtId = stmtId
+    this.nativeStmt = nativeStmt
+    this.info = info
+    this.rawMode = false
     this.closed = false
   }
   execute(...params) {
@@ -342,6 +351,15 @@ export class PreparedStatement {
       )
     }
     const rawParams = extractRawQueryParams(params)
+    if (this.nativeStmt) {
+      return this.db.client.executeNativeStatement(
+        this.nativeStmt,
+        this.info,
+        'execute',
+        rawParams,
+        { inTransaction: this.db.inTransaction },
+      )
+    }
     return this.db.client.executePrepared(this.stmtId, rawParams, {
       inTransaction: this.db.inTransaction,
     })
@@ -351,13 +369,158 @@ export class PreparedStatement {
       throw new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed')
     }
     const rawParams = extractRawQueryParams(params)
+    if (this.nativeStmt) {
+      return this.db.client.executeNativeStatementSync(
+        this.nativeStmt,
+        this.info,
+        'executeSync',
+        rawParams,
+      )
+    }
     return this.db.client.executePreparedSync(this.stmtId, rawParams)
+  }
+  all(...params) {
+    if (this.closed) {
+      return Promise.reject(
+        new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed'),
+      )
+    }
+    const rawParams = extractRawQueryParams(params)
+    const raw = this.rawMode
+    if (this.nativeStmt) {
+      return this.db.client.executeNativeStatement(
+        this.nativeStmt,
+        this.info,
+        'all',
+        rawParams,
+        { inTransaction: this.db.inTransaction, raw },
+      )
+    }
+    return this.db.client
+      .executePrepared(this.stmtId, rawParams, { inTransaction: this.db.inTransaction })
+      .then((res) => formatStatementRows(res, raw))
+  }
+  allSync(...params) {
+    if (this.closed) {
+      throw new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed')
+    }
+    const rawParams = extractRawQueryParams(params)
+    if (this.nativeStmt) {
+      return this.db.client.executeNativeStatementSync(
+        this.nativeStmt,
+        this.info,
+        'allSync',
+        rawParams,
+      )
+    }
+    return formatStatementRows(
+      this.db.client.executePreparedSync(this.stmtId, rawParams),
+      this.rawMode,
+    )
+  }
+  get(...params) {
+    if (this.closed) {
+      return Promise.reject(
+        new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed'),
+      )
+    }
+    const rawParams = extractRawQueryParams(params)
+    const raw = this.rawMode
+    if (this.nativeStmt) {
+      return this.db.client.executeNativeStatement(
+        this.nativeStmt,
+        this.info,
+        'get',
+        rawParams,
+        { inTransaction: this.db.inTransaction, raw },
+      )
+    }
+    return this.db.client
+      .executePrepared(this.stmtId, rawParams, { inTransaction: this.db.inTransaction })
+      .then((res) => formatStatementRows(res, raw)[0])
+  }
+  getSync(...params) {
+    if (this.closed) {
+      throw new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed')
+    }
+    const rawParams = extractRawQueryParams(params)
+    if (this.nativeStmt) {
+      return this.db.client.executeNativeStatementSync(
+        this.nativeStmt,
+        this.info,
+        'getSync',
+        rawParams,
+      )
+    }
+    return formatStatementRows(
+      this.db.client.executePreparedSync(this.stmtId, rawParams),
+      this.rawMode,
+    )[0]
+  }
+  run(...params) {
+    if (this.closed) {
+      return Promise.reject(
+        new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed'),
+      )
+    }
+    const rawParams = extractRawQueryParams(params)
+    if (this.nativeStmt) {
+      return this.db.client.executeNativeStatement(
+        this.nativeStmt,
+        this.info,
+        'run',
+        rawParams,
+        { inTransaction: this.db.inTransaction },
+      )
+    }
+    return this.db.client
+      .executePrepared(this.stmtId, rawParams, { inTransaction: this.db.inTransaction })
+      .then(formatRunSummary)
+  }
+  runSync(...params) {
+    if (this.closed) {
+      throw new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed')
+    }
+    const rawParams = extractRawQueryParams(params)
+    if (this.nativeStmt) {
+      return this.db.client.executeNativeStatementSync(
+        this.nativeStmt,
+        this.info,
+        'runSync',
+        rawParams,
+      )
+    }
+    return formatRunSummary(this.db.client.executePreparedSync(this.stmtId, rawParams))
+  }
+  raw(enabled = true) {
+    if (this.closed) {
+      throw new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed')
+    }
+    const next = Boolean(enabled)
+    this.rawMode = next
+    if (this.nativeStmt) {
+      this.db.client.setNativeStatementRaw(this.nativeStmt, next)
+    }
+    return this
   }
   close() {
     if (this.closed) return false
     this.closed = true
+    if (this.nativeStmt) {
+      return this.db.client.releaseNativeStatement(this.nativeStmt)
+    }
     return this.db.client.releasePrepared(this.stmtId)
   }
+}
+function formatStatementRows(res, raw) {
+  const rows = Array.isArray(res?.rows) ? res.rows : []
+  if (!raw) return rows
+  const columns = Array.isArray(res?.columns) ? res.columns : []
+  return rows.map((row) => columns.map((col) => row[col]))
+}
+function formatRunSummary(res) {
+  const count = typeof res?.affected === 'number' ? res.affected : 0
+  return { changes: count, affected: count }
 }
 export class TxClient {
   constructor(db) {
@@ -507,6 +670,10 @@ export class RedDB {
         'prepare() requires the in-process native RedDB addon',
       )
     }
+    if (this.client.supportsNativeStatement) {
+      const { handle, info } = this.client.prepareStatement(sql)
+      return new PreparedStatement(this, null, handle, info)
+    }
     const stmtId = this.client.prepare(sql)
     return new PreparedStatement(this, stmtId)
   }
@@ -549,6 +716,49 @@ export class RedDB {
       if (began) {
         try {
           await this.query('ROLLBACK')
+        } catch (rollbackErr) {
+          attachRollbackError(err, rollbackErr)
+        }
+      }
+      throw err
+    } finally {
+      this.inTransaction = false
+    }
+  }
+  transactionSync(callback) {
+    if (this.inTransaction) {
+      throw nestedTransactionError()
+    }
+    if (typeof callback !== 'function') {
+      throw new TypeError('transactionSync(callback) requires a function')
+    }
+    if (!this.client?.supportsDirectQuerySync) {
+      throw new RedDBError(
+        'UNSUPPORTED_TRANSPORT',
+        'transactionSync() requires the in-process native RedDB addon',
+      )
+    }
+    this.inTransaction = true
+    let began = false
+    try {
+      this.querySync('BEGIN')
+      began = true
+      const result = callback(new TransactionHandle(this))
+      if (
+        result !== null &&
+        (typeof result === 'object' || typeof result === 'function') &&
+        typeof result.then === 'function'
+      ) {
+        throw new TypeError(
+          'transactionSync(callback) must be synchronous; use transaction() for async callbacks',
+        )
+      }
+      this.querySync('COMMIT')
+      return result
+    } catch (err) {
+      if (began) {
+        try {
+          this.querySync('ROLLBACK')
         } catch (rollbackErr) {
           attachRollbackError(err, rollbackErr)
         }

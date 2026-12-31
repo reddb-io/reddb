@@ -2,23 +2,23 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use napi::bindgen_prelude::{Error, JsValue, Result, Status, Unknown};
 use napi::{check_status, sys, ValueType};
 use reddb::api::RedDBError;
 use reddb::json::{self, Map as JsonMap, Value as JsonValue};
-use reddb::runtime::query_request::{
-    ParamValue, PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
-};
-use reddb::runtime::{OwnedQueryResult, RedDBRuntime, RuntimeQueryResult};
+use reddb::runtime::query_request::{ParamValue, PreparedId, PreparedRegistry};
+use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb_types::document_body_codec;
 use reddb_types::encoding::{base64::Base64, hex};
 use reddb_types::Value;
 
 const PLAN_CACHE_CAPACITY: usize = 256;
+
+const HANDLE_SCOPE_BATCH_SIZE: usize = 256;
 
 const JSON_BRIDGE_MAX_DEPTH: usize = 128;
 
@@ -30,6 +30,7 @@ const I64_UPPER_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
 
 const KEY_STATEMENT: &CStr = c"statement";
 const KEY_AFFECTED: &CStr = c"affected";
+const KEY_CHANGES: &CStr = c"changes";
 const KEY_COLUMNS: &CStr = c"columns";
 const KEY_ROWS: &CStr = c"rows";
 const KEY_CODE: &CStr = c"code";
@@ -59,6 +60,7 @@ pub(crate) struct SqlFlags {
     pub(crate) session_scoped: bool,
     pub(crate) is_select: bool,
     pub(crate) is_insert: bool,
+    pub(crate) is_update: bool,
     pub(crate) has_star: bool,
 }
 
@@ -85,6 +87,7 @@ pub(crate) fn analyze_sql(sql: &str) -> SqlFlags {
         session_scoped: leading_session_scoped || has_multi_statement,
         is_select: !has_multi_statement && keyword == b"SELECT",
         is_insert: !has_multi_statement && keyword == b"INSERT",
+        is_update: !has_multi_statement && keyword == b"UPDATE",
         has_star,
     }
 }
@@ -220,7 +223,16 @@ pub enum DirectQueryOutcome {
         affected_rows: u64,
     },
     Direct(Box<RuntimeQueryResult>),
-    Owned(OwnedQueryResult),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResultShape {
+    Envelope,
+    AllObjects,
+    AllRaw,
+    GetObject,
+    GetRaw,
+    RunSummary,
 }
 
 #[derive(Clone)]
@@ -237,6 +249,17 @@ pub(crate) enum FastSelectSlot {
 #[derive(Clone)]
 pub(crate) enum FastInsertSlot {
     NotInsert,
+    Unresolved,
+    Ineligible,
+    Compiled {
+        epoch: u64,
+        token: Arc<dyn Any + Send + Sync>,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) enum FastUpdateSlot {
+    NotUpdate,
     Unresolved,
     Ineligible,
     Compiled {
@@ -299,11 +322,37 @@ pub(crate) fn resolve_fast_insert_slot(
     }
 }
 
+pub(crate) fn resolve_fast_update_slot(
+    runtime: &RedDBRuntime,
+    sql: &str,
+    flags: SqlFlags,
+    ddl_epoch: u64,
+) -> FastUpdateSlot {
+    if !flags.uses_user_placeholders || !flags.is_update || sql.trim_start().len() < 16 {
+        return FastUpdateSlot::NotUpdate;
+    }
+    match runtime.resolve_prepared_fast_update_token(sql) {
+        Ok(Some((plan_epoch, token))) if plan_epoch == ddl_epoch => FastUpdateSlot::Compiled {
+            epoch: plan_epoch,
+            token,
+        },
+        Ok(Some(_)) | Err(()) => FastUpdateSlot::Unresolved,
+        Ok(None) => {
+            if runtime.ddl_epoch() == ddl_epoch {
+                FastUpdateSlot::Ineligible
+            } else {
+                FastUpdateSlot::Unresolved
+            }
+        }
+    }
+}
+
 pub(crate) struct CachedPlanEntry {
     pub(crate) flags: SqlFlags,
     pub(crate) ddl_epoch: u64,
     pub(crate) fast_select: FastSelectSlot,
     pub(crate) fast_insert: FastInsertSlot,
+    pub(crate) fast_update: FastUpdateSlot,
     last_used: AtomicU64,
 }
 
@@ -312,6 +361,7 @@ impl CachedPlanEntry {
         self.ddl_epoch != current_epoch
             || matches!(self.fast_select, FastSelectSlot::Unresolved)
             || matches!(self.fast_insert, FastInsertSlot::Unresolved)
+            || matches!(self.fast_update, FastUpdateSlot::Unresolved)
     }
     pub(crate) fn fast_select_token(&self) -> Option<&(dyn Any + Send + Sync)> {
         match &self.fast_select {
@@ -324,6 +374,14 @@ impl CachedPlanEntry {
     pub(crate) fn fast_insert_token(&self) -> Option<&(dyn Any + Send + Sync)> {
         match &self.fast_insert {
             FastInsertSlot::Compiled { epoch, token } if *epoch == self.ddl_epoch => {
+                Some(token.as_ref())
+            }
+            _ => None,
+        }
+    }
+    pub(crate) fn fast_update_token(&self) -> Option<&(dyn Any + Send + Sync)> {
+        match &self.fast_update {
+            FastUpdateSlot::Compiled { epoch, token } if *epoch == self.ddl_epoch => {
                 Some(token.as_ref())
             }
             _ => None,
@@ -357,11 +415,13 @@ impl PlanCache {
         let flags = analyze_sql(sql);
         let fast_select = resolve_fast_select_slot(runtime, sql, flags, current_epoch);
         let fast_insert = resolve_fast_insert_slot(runtime, sql, flags, current_epoch);
+        let fast_update = resolve_fast_update_slot(runtime, sql, flags, current_epoch);
         let entry = Arc::new(CachedPlanEntry {
             flags,
             ddl_epoch: current_epoch,
             fast_select,
             fast_insert,
+            fast_update,
             last_used: AtomicU64::new(tick),
         });
         if sql.len() <= 2048 {
@@ -399,6 +459,170 @@ pub(crate) struct PreparedHandle {
     pub(crate) ddl_epoch: u64,
     pub(crate) fast_select: FastSelectSlot,
     pub(crate) fast_insert: FastInsertSlot,
+    pub(crate) fast_update: FastUpdateSlot,
+}
+
+fn prepare_handle(
+    runtime: &RedDBRuntime,
+    registry: &PreparedRegistry,
+    sql: &str,
+) -> Result<Arc<PreparedHandle>> {
+    let flags = analyze_sql(sql);
+    let prepared = registry.prepare(runtime, sql).map_err(map_runtime_error)?;
+    let ddl_epoch = registry
+        .ddl_epoch(prepared.id)
+        .unwrap_or_else(|| runtime.ddl_epoch());
+    let fast_select = resolve_fast_select_slot(runtime, sql, flags, ddl_epoch);
+    let fast_insert = resolve_fast_insert_slot(runtime, sql, flags, ddl_epoch);
+    let fast_update = resolve_fast_update_slot(runtime, sql, flags, ddl_epoch);
+    Ok(Arc::new(PreparedHandle {
+        sql: sql.to_string(),
+        flags,
+        prepared_id: prepared.id,
+        parameter_count: prepared.parameter_count,
+        ddl_epoch,
+        fast_select,
+        fast_insert,
+        fast_update,
+    }))
+}
+
+fn refresh_prepared_handle(
+    runtime: &RedDBRuntime,
+    registry: &PreparedRegistry,
+    existing: &PreparedHandle,
+    needs_reprepare: bool,
+) -> Result<Arc<PreparedHandle>> {
+    let (new_prepared_id, new_param_count, new_epoch) = if needs_reprepare {
+        let prepared = registry
+            .prepare(runtime, &existing.sql)
+            .map_err(map_runtime_error)?;
+        let epoch = registry
+            .ddl_epoch(prepared.id)
+            .unwrap_or_else(|| runtime.ddl_epoch());
+        (prepared.id, prepared.parameter_count, epoch)
+    } else {
+        (
+            existing.prepared_id,
+            existing.parameter_count,
+            existing.ddl_epoch,
+        )
+    };
+    let fast_select = resolve_fast_select_slot(runtime, &existing.sql, existing.flags, new_epoch);
+    let fast_insert = resolve_fast_insert_slot(runtime, &existing.sql, existing.flags, new_epoch);
+    let fast_update = resolve_fast_update_slot(runtime, &existing.sql, existing.flags, new_epoch);
+    Ok(Arc::new(PreparedHandle {
+        sql: existing.sql.clone(),
+        flags: existing.flags,
+        prepared_id: new_prepared_id,
+        parameter_count: new_param_count,
+        ddl_epoch: new_epoch,
+        fast_select,
+        fast_insert,
+        fast_update,
+    }))
+}
+
+pub(crate) struct PreparedState {
+    handle: RwLock<Option<Arc<PreparedHandle>>>,
+    closed: AtomicBool,
+    raw_mode: AtomicBool,
+}
+
+impl PreparedState {
+    pub(crate) fn new(
+        runtime: &RedDBRuntime,
+        registry: &PreparedRegistry,
+        sql: &str,
+    ) -> Result<Self> {
+        let handle = prepare_handle(runtime, registry, sql)?;
+        Ok(Self {
+            handle: RwLock::new(Some(handle)),
+            closed: AtomicBool::new(false),
+            raw_mode: AtomicBool::new(false),
+        })
+    }
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub(crate) fn is_raw(&self) -> bool {
+        self.raw_mode.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub(crate) fn set_raw(&self, enabled: bool) {
+        self.raw_mode.store(enabled, Ordering::Release);
+    }
+    pub(crate) fn get_fresh(
+        &self,
+        runtime: &RedDBRuntime,
+        registry: &PreparedRegistry,
+    ) -> Result<Arc<PreparedHandle>> {
+        if self.is_closed() {
+            return Err(reddb_error(
+                "INVALID_ARGUMENT",
+                "prepared statement is closed",
+            ));
+        }
+        let current_epoch = runtime.ddl_epoch();
+        let existing = {
+            let guard = self
+                .handle
+                .read()
+                .map_err(|_| reddb_error("INTERNAL_ERROR", "prepared state lock poisoned"))?;
+            guard
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| reddb_error("INVALID_ARGUMENT", "prepared statement is closed"))?
+        };
+        let needs_reprepare = existing.ddl_epoch != current_epoch;
+        let needs_fast_resolve = matches!(existing.fast_select, FastSelectSlot::Unresolved)
+            || matches!(existing.fast_insert, FastInsertSlot::Unresolved)
+            || matches!(existing.fast_update, FastUpdateSlot::Unresolved);
+        if !needs_reprepare && !needs_fast_resolve {
+            return Ok(existing);
+        }
+        let updated = refresh_prepared_handle(runtime, registry, &existing, needs_reprepare)?;
+        let mut guard = self
+            .handle
+            .write()
+            .map_err(|_| reddb_error("INTERNAL_ERROR", "prepared state lock poisoned"))?;
+        if self.is_closed() || guard.is_none() {
+            if updated.prepared_id != existing.prepared_id {
+                registry.release(updated.prepared_id);
+            }
+            return Err(reddb_error(
+                "INVALID_ARGUMENT",
+                "prepared statement is closed",
+            ));
+        }
+        let old_id = guard
+            .as_ref()
+            .expect("invariant: checked guard.is_some() above")
+            .prepared_id;
+        *guard = Some(Arc::clone(&updated));
+        if old_id != updated.prepared_id {
+            registry.release(old_id);
+        }
+        Ok(updated)
+    }
+    pub(crate) fn release(&self, registry: Option<&PreparedRegistry>) -> Result<bool> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(false);
+        }
+        let mut guard = self
+            .handle
+            .write()
+            .map_err(|_| reddb_error("INTERNAL_ERROR", "prepared state lock poisoned"))?;
+        if let Some(handle) = guard.take() {
+            if let Some(registry) = registry {
+                registry.release(handle.prepared_id);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 pub(crate) struct PreparedTable {
@@ -419,23 +643,8 @@ impl PreparedTable {
         registry: &PreparedRegistry,
         sql: &str,
     ) -> Result<u32> {
-        let flags = analyze_sql(sql);
-        let prepared = registry.prepare(runtime, sql).map_err(map_runtime_error)?;
-        let ddl_epoch = registry
-            .ddl_epoch(prepared.id)
-            .unwrap_or_else(|| runtime.ddl_epoch());
-        let fast_select = resolve_fast_select_slot(runtime, sql, flags, ddl_epoch);
-        let fast_insert = resolve_fast_insert_slot(runtime, sql, flags, ddl_epoch);
+        let handle = prepare_handle(runtime, registry, sql)?;
         let stmt_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let handle = Arc::new(PreparedHandle {
-            sql: sql.to_string(),
-            flags,
-            prepared_id: prepared.id,
-            parameter_count: prepared.parameter_count,
-            ddl_epoch,
-            fast_select,
-            fast_insert,
-        });
         let mut guard = self
             .handles
             .write()
@@ -464,38 +673,12 @@ impl PreparedTable {
         };
         let needs_reprepare = existing.ddl_epoch != current_epoch;
         let needs_fast_resolve = matches!(existing.fast_select, FastSelectSlot::Unresolved)
-            || matches!(existing.fast_insert, FastInsertSlot::Unresolved);
+            || matches!(existing.fast_insert, FastInsertSlot::Unresolved)
+            || matches!(existing.fast_update, FastUpdateSlot::Unresolved);
         if !needs_reprepare && !needs_fast_resolve {
             return Ok(existing);
         }
-        let (new_prepared_id, new_param_count, new_epoch) = if needs_reprepare {
-            let prepared = registry
-                .prepare(runtime, &existing.sql)
-                .map_err(map_runtime_error)?;
-            let epoch = registry
-                .ddl_epoch(prepared.id)
-                .unwrap_or_else(|| runtime.ddl_epoch());
-            (prepared.id, prepared.parameter_count, epoch)
-        } else {
-            (
-                existing.prepared_id,
-                existing.parameter_count,
-                existing.ddl_epoch,
-            )
-        };
-        let fast_select =
-            resolve_fast_select_slot(runtime, &existing.sql, existing.flags, new_epoch);
-        let fast_insert =
-            resolve_fast_insert_slot(runtime, &existing.sql, existing.flags, new_epoch);
-        let updated = Arc::new(PreparedHandle {
-            sql: existing.sql.clone(),
-            flags: existing.flags,
-            prepared_id: new_prepared_id,
-            parameter_count: new_param_count,
-            ddl_epoch: new_epoch,
-            fast_select,
-            fast_insert,
-        });
+        let updated = refresh_prepared_handle(runtime, registry, &existing, needs_reprepare)?;
         let mut guard = self
             .handles
             .write()
@@ -503,13 +686,13 @@ impl PreparedTable {
         if let Some(slot) = guard.get_mut(&stmt_id) {
             let old_id = slot.prepared_id;
             *slot = Arc::clone(&updated);
-            if old_id != new_prepared_id {
+            if old_id != updated.prepared_id {
                 registry.release(old_id);
             }
             Ok(updated)
         } else {
-            if new_prepared_id != existing.prepared_id {
-                registry.release(new_prepared_id);
+            if updated.prepared_id != existing.prepared_id {
+                registry.release(updated.prepared_id);
             }
             Err(reddb_error(
                 "INVALID_PARAMS",
@@ -556,6 +739,18 @@ pub(crate) fn execute_with_cached_plan(
                 });
             }
         }
+        if !in_tx {
+            if let Some(token) = entry.fast_update_token() {
+                if let Some(result) = runtime.try_execute_prepared_fast_update_token(token, params)
+                {
+                    let affected_rows = result.map_err(map_runtime_error)?;
+                    return Ok(DirectQueryOutcome::FastDml {
+                        statement: "update",
+                        affected_rows,
+                    });
+                }
+            }
+        }
     }
     if !in_tx && params.len() == 1 {
         if let Some(token) = entry.fast_select_token() {
@@ -595,6 +790,21 @@ pub(crate) fn execute_prepared_handle(
                 }
             }
         }
+        if !in_tx {
+            if let FastUpdateSlot::Compiled { epoch, token } = &handle.fast_update {
+                if *epoch == handle.ddl_epoch {
+                    if let Some(result) =
+                        runtime.try_execute_prepared_fast_update_token(token.as_ref(), params)
+                    {
+                        let affected_rows = result.map_err(map_runtime_error)?;
+                        return Ok(DirectQueryOutcome::FastDml {
+                            statement: "update",
+                            affected_rows,
+                        });
+                    }
+                }
+            }
+        }
     }
     if !in_tx && params.len() == 1 {
         if let FastSelectSlot::Compiled { epoch, token } = &handle.fast_select {
@@ -618,32 +828,10 @@ pub(crate) fn execute_prepared_handle(
             ),
         ));
     }
-    let param_values = params.iter().map(value_to_param_value).collect();
-    let owned = QueryRequestExecutor::new(runtime, registry)
-        .execute(QueryRequest::prepared(handle.prepared_id, param_values))
+    let result = runtime
+        .execute_prepared_direct(registry, handle.prepared_id, params)
         .map_err(map_runtime_error)?;
-    Ok(DirectQueryOutcome::Owned(owned))
-}
-
-fn value_to_param_value(value: &Value) -> ParamValue {
-    match value {
-        Value::Null => ParamValue::Null,
-        Value::Boolean(b) => ParamValue::Bool(*b),
-        Value::Integer(n) | Value::BigInt(n) => ParamValue::Int64(*n),
-        Value::UnsignedInteger(n) => ParamValue::UInt64(*n),
-        Value::Float(f) => ParamValue::Float64(*f),
-        Value::Decimal(d) => ParamValue::DecimalText(Value::Decimal(*d).display_string()),
-        Value::DecimalText(s) => ParamValue::DecimalText(s.clone()),
-        Value::Text(s) => ParamValue::Text(s.to_string()),
-        Value::Blob(bytes) => ParamValue::Bytes(bytes.clone()),
-        Value::Vector(vec) => ParamValue::Vector(vec.clone()),
-        Value::Array(arr) => ParamValue::Array(arr.clone()),
-        Value::Json(bytes) => ParamValue::Json(bytes.clone()),
-        Value::Timestamp(ts) => ParamValue::Timestamp(*ts),
-        Value::TimestampMs(ts) => ParamValue::TimestampMs(*ts),
-        Value::Uuid(bytes) => ParamValue::Uuid(*bytes),
-        other => ParamValue::Text(other.to_string()),
-    }
+    Ok(DirectQueryOutcome::Direct(Box::new(result)))
 }
 
 pub(crate) fn decode_js_params(
@@ -1025,22 +1213,123 @@ fn single_key_json(key: &str, value: JsonValue) -> JsonValue {
     JsonValue::Object(map)
 }
 
+struct HandleScopeGuard {
+    env: sys::napi_env,
+    scope: sys::napi_handle_scope,
+}
+
+impl HandleScopeGuard {
+    #[inline]
+    fn open(env: sys::napi_env) -> Result<Self> {
+        let mut scope = ptr::null_mut();
+        check_status!(unsafe { sys::napi_open_handle_scope(env, &mut scope) })?;
+        Ok(Self { env, scope })
+    }
+}
+
+impl Drop for HandleScopeGuard {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe {
+            let _ = sys::napi_close_handle_scope(self.env, self.scope);
+        }
+    }
+}
+
+fn materialize_rows_batched<'a, T>(
+    env: sys::napi_env,
+    items: &'a [T],
+    rows_array: sys::napi_value,
+    mut build_row: impl FnMut(sys::napi_env, &'a T) -> Result<sys::napi_value>,
+) -> Result<()> {
+    if items.len() <= HANDLE_SCOPE_BATCH_SIZE {
+        for (row_idx, item) in items.iter().enumerate() {
+            let js_row = build_row(env, item)?;
+            set_element(env, rows_array, row_idx, js_row)?;
+        }
+        return Ok(());
+    }
+    let mut base_idx = 0usize;
+    for chunk in items.chunks(HANDLE_SCOPE_BATCH_SIZE) {
+        let _scope = HandleScopeGuard::open(env)?;
+        for (offset, item) in chunk.iter().enumerate() {
+            let js_row = build_row(env, item)?;
+            set_element(env, rows_array, base_idx + offset, js_row)?;
+        }
+        base_idx += chunk.len();
+    }
+    Ok(())
+}
+
 pub(crate) fn outcome_to_napi<'env>(
     env: sys::napi_env,
     outcome: DirectQueryOutcome,
 ) -> Result<Unknown<'env>> {
-    let raw = match outcome {
-        DirectQueryOutcome::FastSelect { columns, rows } => {
-            build_fast_select_result(env, &columns, &rows)?
+    outcome_to_napi_with_shape(env, outcome, ResultShape::Envelope)
+}
+
+pub(crate) fn outcome_to_napi_with_shape<'env>(
+    env: sys::napi_env,
+    outcome: DirectQueryOutcome,
+    shape: ResultShape,
+) -> Result<Unknown<'env>> {
+    let raw = match shape {
+        ResultShape::Envelope => match outcome {
+            DirectQueryOutcome::FastSelect { columns, rows } => {
+                build_fast_select_result(env, &columns, &rows)?
+            }
+            DirectQueryOutcome::FastDml {
+                statement,
+                affected_rows,
+            } => build_empty_result(env, statement, affected_rows)?,
+            DirectQueryOutcome::Direct(qr) => build_runtime_query_result(env, &qr)?,
+        },
+        ResultShape::RunSummary => {
+            let affected_rows = match outcome {
+                DirectQueryOutcome::FastDml { affected_rows, .. } => affected_rows,
+                DirectQueryOutcome::Direct(qr) => qr.affected_rows,
+                DirectQueryOutcome::FastSelect { .. } => 0,
+            };
+            build_run_summary(env, affected_rows)?
         }
-        DirectQueryOutcome::FastDml {
-            statement,
-            affected_rows,
-        } => build_empty_result(env, statement, affected_rows)?,
-        DirectQueryOutcome::Direct(qr) => build_runtime_query_result(env, &qr)?,
-        DirectQueryOutcome::Owned(qr) => build_runtime_query_result(env, &qr)?,
+        ResultShape::AllObjects => match outcome {
+            DirectQueryOutcome::FastSelect { columns, rows } => {
+                build_fast_select_rows(env, &columns, &rows, false)?
+            }
+            DirectQueryOutcome::FastDml { .. } => create_array(env, 0)?,
+            DirectQueryOutcome::Direct(qr) => build_runtime_rows(env, &qr, false)?,
+        },
+        ResultShape::AllRaw => match outcome {
+            DirectQueryOutcome::FastSelect { columns, rows } => {
+                build_fast_select_rows(env, &columns, &rows, true)?
+            }
+            DirectQueryOutcome::FastDml { .. } => create_array(env, 0)?,
+            DirectQueryOutcome::Direct(qr) => build_runtime_rows(env, &qr, true)?,
+        },
+        ResultShape::GetObject => match outcome {
+            DirectQueryOutcome::FastSelect { columns, rows } => {
+                build_fast_select_first_row(env, &columns, &rows, false)?
+            }
+            DirectQueryOutcome::FastDml { .. } => create_undefined(env)?,
+            DirectQueryOutcome::Direct(qr) => build_runtime_first_row(env, &qr, false)?,
+        },
+        ResultShape::GetRaw => match outcome {
+            DirectQueryOutcome::FastSelect { columns, rows } => {
+                build_fast_select_first_row(env, &columns, &rows, true)?
+            }
+            DirectQueryOutcome::FastDml { .. } => create_undefined(env)?,
+            DirectQueryOutcome::Direct(qr) => build_runtime_first_row(env, &qr, true)?,
+        },
     };
     Ok(unsafe { Unknown::from_raw_unchecked(env, raw) })
+}
+
+fn build_run_summary(env: sys::napi_env, affected_rows: u64) -> Result<sys::napi_value> {
+    let summary = create_object(env)?;
+    let js_count = count_to_js_number(env, affected_rows)?;
+    set_c_named_property(env, summary, KEY_CHANGES, js_count)?;
+    set_c_named_property(env, summary, KEY_AFFECTED, js_count)?;
+    Ok(summary)
 }
 
 fn build_empty_result(
@@ -1066,16 +1355,313 @@ fn build_fast_select_result(
     let js_col_keys = create_hoisted_keys(env, col_order.iter().map(|&idx| columns[idx].as_ref()))?;
     let columns_array = create_array_from_values(env, &js_col_keys)?;
     let rows_array = create_array(env, rows.len())?;
-    for (row_idx, row_values) in rows.iter().enumerate() {
+    materialize_rows_batched(env, rows, rows_array, |env, row_values| {
         let row_obj = create_object(env)?;
         for (&js_key, &src_idx) in js_col_keys.iter().zip(col_order.iter()) {
             let value = row_values.get(src_idx).unwrap_or(&Value::Null);
             let js_val = value_to_napi(env, value)?;
             set_property(env, row_obj, js_key, js_val)?;
         }
-        set_element(env, rows_array, row_idx, row_obj)?;
-    }
+        Ok(row_obj)
+    })?;
     build_result_envelope(env, "select", 0, columns_array, rows_array)
+}
+
+fn build_fast_select_rows(
+    env: sys::napi_env,
+    columns: &[Arc<str>],
+    rows: &[Vec<Value>],
+    raw: bool,
+) -> Result<sys::napi_value> {
+    if rows.is_empty() {
+        return create_array(env, 0);
+    }
+    let rows_array = create_array(env, rows.len())?;
+    if raw {
+        let width = columns.len();
+        materialize_rows_batched(env, rows, rows_array, |env, row_values| {
+            let row_arr = create_array(env, width)?;
+            for col_idx in 0..width {
+                let value = row_values.get(col_idx).unwrap_or(&Value::Null);
+                let js_val = value_to_napi(env, value)?;
+                set_element(env, row_arr, col_idx, js_val)?;
+            }
+            Ok(row_arr)
+        })?;
+    } else {
+        let js_col_keys = create_hoisted_keys(env, columns.iter().map(Arc::as_ref))?;
+        materialize_rows_batched(env, rows, rows_array, |env, row_values| {
+            let row_obj = create_object(env)?;
+            for (col_idx, &js_key) in js_col_keys.iter().enumerate() {
+                let value = row_values.get(col_idx).unwrap_or(&Value::Null);
+                let js_val = value_to_napi(env, value)?;
+                set_property(env, row_obj, js_key, js_val)?;
+            }
+            Ok(row_obj)
+        })?;
+    }
+    Ok(rows_array)
+}
+
+fn build_fast_select_first_row(
+    env: sys::napi_env,
+    columns: &[Arc<str>],
+    rows: &[Vec<Value>],
+    raw: bool,
+) -> Result<sys::napi_value> {
+    let Some(row_values) = rows.first() else {
+        return create_undefined(env);
+    };
+    if raw {
+        let row_arr = create_array(env, columns.len())?;
+        for col_idx in 0..columns.len() {
+            let value = row_values.get(col_idx).unwrap_or(&Value::Null);
+            let js_val = value_to_napi(env, value)?;
+            set_element(env, row_arr, col_idx, js_val)?;
+        }
+        Ok(row_arr)
+    } else {
+        let row_obj = create_object(env)?;
+        for (col_idx, col_name) in columns.iter().enumerate() {
+            let js_key = create_string(env, col_name)?;
+            let value = row_values.get(col_idx).unwrap_or(&Value::Null);
+            let js_val = value_to_napi(env, value)?;
+            set_property(env, row_obj, js_key, js_val)?;
+        }
+        Ok(row_obj)
+    }
+}
+
+fn explicit_projected_columns(result: &RuntimeQueryResult) -> Option<&[String]> {
+    let cols = &result.result.columns;
+    if cols.is_empty() || cols.iter().any(|c| c == "*") {
+        return None;
+    }
+    Some(cols.as_slice())
+}
+
+fn resolve_columnar_indices(schema: &[Arc<str>], projected: &[String]) -> Option<Vec<usize>> {
+    let mut indices = Vec::with_capacity(projected.len());
+    for col in projected {
+        let pos = schema
+            .iter()
+            .rposition(|name| name.as_ref() == col.as_str())?;
+        indices.push(pos);
+    }
+    Some(indices)
+}
+
+fn build_runtime_rows(
+    env: sys::napi_env,
+    result: &RuntimeQueryResult,
+    raw: bool,
+) -> Result<sys::napi_value> {
+    let records = &result.result.records;
+    if records.is_empty() {
+        return create_array(env, 0);
+    }
+    let projected = explicit_projected_columns(result);
+    if let Some(first_schema) = uniform_columnar_schema(records) {
+        if let Some(cols) = projected {
+            if let Some(col_indices) = resolve_columnar_indices(first_schema, cols) {
+                return build_columnar_rows(env, records, cols, &col_indices, raw);
+            }
+        } else {
+            let mut col_order: Vec<usize> = (0..first_schema.len()).collect();
+            col_order.sort_by(|&a, &b| first_schema[a].as_ref().cmp(first_schema[b].as_ref()));
+            let has_duplicate_col = col_order
+                .windows(2)
+                .any(|pair| first_schema[pair[0]].as_ref() == first_schema[pair[1]].as_ref());
+            if !has_duplicate_col {
+                let rows_array = create_array(env, records.len())?;
+                if raw {
+                    materialize_rows_batched(env, records, rows_array, |env, record| {
+                        let values = record.schema_values();
+                        let row_arr = create_array(env, col_order.len())?;
+                        for (dst_idx, &src_idx) in col_order.iter().enumerate() {
+                            let js_val = value_to_napi(env, &values[src_idx])?;
+                            set_element(env, row_arr, dst_idx, js_val)?;
+                        }
+                        Ok(row_arr)
+                    })?;
+                } else {
+                    let js_col_keys = create_hoisted_keys(
+                        env,
+                        col_order.iter().map(|&idx| first_schema[idx].as_ref()),
+                    )?;
+                    materialize_rows_batched(env, records, rows_array, |env, record| {
+                        let values = record.schema_values();
+                        let row_obj = create_object(env)?;
+                        for (&js_key, &src_idx) in js_col_keys.iter().zip(col_order.iter()) {
+                            let js_val = value_to_napi(env, &values[src_idx])?;
+                            set_property(env, row_obj, js_key, js_val)?;
+                        }
+                        Ok(row_obj)
+                    })?;
+                }
+                return Ok(rows_array);
+            }
+        }
+    }
+    let use_projected = projected.filter(|cols| {
+        records
+            .iter()
+            .any(|record| cols.iter().any(|col| record.get(col).is_some()))
+    });
+    let fallback_names;
+    let cols: &[String] = match use_projected {
+        Some(cols) => cols,
+        None => {
+            fallback_names = UnifiedRecord::names_of_all(records);
+            &fallback_names
+        }
+    };
+    let rows_array = create_array(env, records.len())?;
+    if raw {
+        materialize_rows_batched(env, records, rows_array, |env, record| {
+            let row_arr = create_array(env, cols.len())?;
+            for (col_idx, col_name) in cols.iter().enumerate() {
+                let value = record.get(col_name).unwrap_or(&Value::Null);
+                let js_val = value_to_napi(env, value)?;
+                set_element(env, row_arr, col_idx, js_val)?;
+            }
+            Ok(row_arr)
+        })?;
+    } else {
+        let js_col_keys = create_hoisted_keys(env, cols.iter().map(String::as_str))?;
+        materialize_rows_batched(env, records, rows_array, |env, record| {
+            let row_obj = create_object(env)?;
+            for (&js_key, col_name) in js_col_keys.iter().zip(cols.iter()) {
+                let value = record.get(col_name).unwrap_or(&Value::Null);
+                let js_val = value_to_napi(env, value)?;
+                set_property(env, row_obj, js_key, js_val)?;
+            }
+            Ok(row_obj)
+        })?;
+    }
+    Ok(rows_array)
+}
+
+fn build_columnar_rows(
+    env: sys::napi_env,
+    records: &[UnifiedRecord],
+    cols: &[String],
+    col_indices: &[usize],
+    raw: bool,
+) -> Result<sys::napi_value> {
+    let rows_array = create_array(env, records.len())?;
+    if raw {
+        materialize_rows_batched(env, records, rows_array, |env, record| {
+            let values = record.schema_values();
+            let row_arr = create_array(env, col_indices.len())?;
+            for (dst_idx, &src_idx) in col_indices.iter().enumerate() {
+                let js_val = value_to_napi(env, &values[src_idx])?;
+                set_element(env, row_arr, dst_idx, js_val)?;
+            }
+            Ok(row_arr)
+        })?;
+    } else {
+        let js_col_keys = create_hoisted_keys(env, cols.iter().map(String::as_str))?;
+        materialize_rows_batched(env, records, rows_array, |env, record| {
+            let values = record.schema_values();
+            let row_obj = create_object(env)?;
+            for (&js_key, &src_idx) in js_col_keys.iter().zip(col_indices.iter()) {
+                let js_val = value_to_napi(env, &values[src_idx])?;
+                set_property(env, row_obj, js_key, js_val)?;
+            }
+            Ok(row_obj)
+        })?;
+    }
+    Ok(rows_array)
+}
+
+fn build_runtime_first_row(
+    env: sys::napi_env,
+    result: &RuntimeQueryResult,
+    raw: bool,
+) -> Result<sys::napi_value> {
+    let Some(record) = result.result.records.first() else {
+        return create_undefined(env);
+    };
+    let projected = explicit_projected_columns(result);
+    if record.overflow().is_none() {
+        if let Some(schema) = record.columnar_schema() {
+            let values = record.schema_values();
+            if values.len() == schema.len() {
+                if let Some(cols) = projected {
+                    if let Some(col_indices) = resolve_columnar_indices(schema, cols) {
+                        return if raw {
+                            let row_arr = create_array(env, col_indices.len())?;
+                            for (dst_idx, &src_idx) in col_indices.iter().enumerate() {
+                                let js_val = value_to_napi(env, &values[src_idx])?;
+                                set_element(env, row_arr, dst_idx, js_val)?;
+                            }
+                            Ok(row_arr)
+                        } else {
+                            let row_obj = create_object(env)?;
+                            for (col_name, &src_idx) in cols.iter().zip(col_indices.iter()) {
+                                let js_key = create_string(env, col_name)?;
+                                let js_val = value_to_napi(env, &values[src_idx])?;
+                                set_property(env, row_obj, js_key, js_val)?;
+                            }
+                            Ok(row_obj)
+                        };
+                    }
+                } else {
+                    let mut col_order: Vec<usize> = (0..schema.len()).collect();
+                    col_order.sort_by(|&a, &b| schema[a].as_ref().cmp(schema[b].as_ref()));
+                    let has_duplicate_col = col_order
+                        .windows(2)
+                        .any(|pair| schema[pair[0]].as_ref() == schema[pair[1]].as_ref());
+                    if !has_duplicate_col {
+                        return if raw {
+                            let row_arr = create_array(env, col_order.len())?;
+                            for (dst_idx, &src_idx) in col_order.iter().enumerate() {
+                                let js_val = value_to_napi(env, &values[src_idx])?;
+                                set_element(env, row_arr, dst_idx, js_val)?;
+                            }
+                            Ok(row_arr)
+                        } else {
+                            let row_obj = create_object(env)?;
+                            for &src_idx in &col_order {
+                                let js_key = create_string(env, schema[src_idx].as_ref())?;
+                                let js_val = value_to_napi(env, &values[src_idx])?;
+                                set_property(env, row_obj, js_key, js_val)?;
+                            }
+                            Ok(row_obj)
+                        };
+                    }
+                }
+            }
+        }
+    }
+    let use_projected = projected.filter(|cols| cols.iter().any(|col| record.get(col).is_some()));
+    let fallback_names;
+    let cols: &[String] = match use_projected {
+        Some(cols) => cols,
+        None => {
+            fallback_names = UnifiedRecord::names_of_all(std::slice::from_ref(record));
+            &fallback_names
+        }
+    };
+    if raw {
+        let row_arr = create_array(env, cols.len())?;
+        for (col_idx, col_name) in cols.iter().enumerate() {
+            let value = record.get(col_name).unwrap_or(&Value::Null);
+            let js_val = value_to_napi(env, value)?;
+            set_element(env, row_arr, col_idx, js_val)?;
+        }
+        Ok(row_arr)
+    } else {
+        let row_obj = create_object(env)?;
+        for col_name in cols {
+            let js_key = create_string(env, col_name)?;
+            let value = record.get(col_name).unwrap_or(&Value::Null);
+            let js_val = value_to_napi(env, value)?;
+            set_property(env, row_obj, js_key, js_val)?;
+        }
+        Ok(row_obj)
+    }
 }
 
 fn build_runtime_query_result(
@@ -1097,15 +1683,15 @@ fn build_runtime_query_result(
                 create_hoisted_keys(env, col_order.iter().map(|&idx| first_schema[idx].as_ref()))?;
             let columns_array = create_array_from_values(env, &js_col_keys)?;
             let rows_array = create_array(env, records.len())?;
-            for (row_idx, record) in records.iter().enumerate() {
+            materialize_rows_batched(env, records, rows_array, |env, record| {
                 let row_obj = create_object(env)?;
                 let values = record.schema_values();
                 for (&js_key, &src_idx) in js_col_keys.iter().zip(col_order.iter()) {
                     let js_val = value_to_napi(env, &values[src_idx])?;
                     set_property(env, row_obj, js_key, js_val)?;
                 }
-                set_element(env, rows_array, row_idx, row_obj)?;
-            }
+                Ok(row_obj)
+            })?;
             return build_result_envelope(
                 env,
                 result.statement_type,
@@ -1125,7 +1711,7 @@ fn build_runtime_query_result(
     }
     let rows_array = create_array(env, records.len())?;
     let mut fields: Vec<(&str, &Value)> = Vec::new();
-    for (row_idx, record) in records.iter().enumerate() {
+    materialize_rows_batched(env, records, rows_array, |env, record| {
         fields.clear();
         fields.extend(record.iter_fields().map(|(k, v)| (k.as_ref(), v)));
         fields.sort_by(|a, b| a.0.cmp(b.0));
@@ -1138,8 +1724,8 @@ fn build_runtime_query_result(
             let js_val = value_to_napi(env, value)?;
             set_property(env, row_obj, js_key, js_val)?;
         }
-        set_element(env, rows_array, row_idx, row_obj)?;
-    }
+        Ok(row_obj)
+    })?;
     build_result_envelope(
         env,
         result.statement_type,
@@ -1432,6 +2018,26 @@ fn napi_get_string(env: sys::napi_env, val: sys::napi_value) -> Result<String> {
     unsafe { buf.set_len(copied) };
     String::from_utf8(buf)
         .map_err(|err| reddb_error("INVALID_PARAMS", format!("invalid UTF-8 string: {err}")))
+}
+
+#[inline]
+fn create_undefined(env: sys::napi_env) -> Result<sys::napi_value> {
+    let mut out = ptr::null_mut();
+    check_status!(unsafe { sys::napi_get_undefined(env, &mut out) })?;
+    Ok(out)
+}
+
+#[inline]
+fn count_to_js_number(env: sys::napi_env, count: u64) -> Result<sys::napi_value> {
+    if count <= MAX_JS_SAFE_INTEGER_U64 {
+        let signed = i64::try_from(count).expect("invariant: count <= MAX_JS_SAFE_INTEGER_U64");
+        let mut out = ptr::null_mut();
+        check_status!(unsafe { sys::napi_create_int64(env, signed, &mut out) })?;
+        Ok(out)
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        create_f64(env, count as f64)
+    }
 }
 
 #[inline]

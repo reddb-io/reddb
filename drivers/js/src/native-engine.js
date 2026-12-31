@@ -11,6 +11,8 @@ const MIN_I64 = -(1n << 63n)
 const MAX_I64 = (1n << 63n) - 1n
 const MAX_U64 = (1n << 64n) - 1n
 const MAX_JSON_PARAM_DEPTH = 128
+const CLASSIFY_CACHE_MAX = 512
+const CLASSIFY_CACHE_MAX_SQL_LEN = 2048
 
 const SESSION_SCOPED_KEYWORDS = new Set([
   'BEGIN',
@@ -143,6 +145,23 @@ export function classifySql(sql) {
   return { keyword, isAsk, isSessionScoped, isReadOnly }
 }
 
+function classifySqlCached(cache, sql) {
+  if (sql.length > CLASSIFY_CACHE_MAX_SQL_LEN) {
+    return classifySql(sql)
+  }
+  const hit = cache.get(sql)
+  if (hit !== undefined) {
+    return hit
+  }
+  const info = classifySql(sql)
+  if (cache.size >= CLASSIFY_CACHE_MAX) {
+    const oldest = cache.keys().next().value
+    cache.delete(oldest)
+  }
+  cache.set(sql, info)
+  return info
+}
+
 function validateDirectParams(params) {
   if (params == null) return
   if (!Array.isArray(params)) {
@@ -262,19 +281,22 @@ export class NativeRpcClient {
     this.rpcTxActive = false
     this.supportsDirectQuery = typeof engine.queryDirect === 'function'
     this.supportsDirectQuerySync = typeof engine.queryDirectSync === 'function'
+    this.supportsNativeStatement = typeof engine.prepareStatement === 'function'
     this.supportsPrepared =
-      typeof engine.prepare === 'function' &&
-      typeof engine.executePrepared === 'function' &&
-      typeof engine.executePreparedSync === 'function' &&
-      typeof engine.releasePrepared === 'function'
+      this.supportsNativeStatement ||
+      (typeof engine.prepare === 'function' &&
+        typeof engine.executePrepared === 'function' &&
+        typeof engine.executePreparedSync === 'function' &&
+        typeof engine.releasePrepared === 'function')
     this.preparedMeta = new Map()
+    this.sqlClassifyCache = new Map()
   }
 
   queryDirect(sql, params, opts = {}) {
     if (this.closed || this.closing) {
       return Promise.reject(this.#closedError())
     }
-    const info = classifySql(sql)
+    const info = classifySqlCached(this.sqlClassifyCache, sql)
     const inTx = Boolean(opts.inTransaction) || this.sqlTxActive || this.rpcTxActive
     const canRunConcurrently = info.isReadOnly && !info.isSessionScoped && !inTx
 
@@ -302,7 +324,8 @@ export class NativeRpcClient {
         'querySync() requires the in-process native RedDB addon',
       )
     }
-    const info = classifySql(sql)
+    this.#assertNoInFlightAsyncWrite('querySync')
+    const info = classifySqlCached(this.sqlClassifyCache, sql)
     if (info.isAsk && typeof this.engine.callSync === 'function') {
       const id = this.nextId++
       const request = JSON.stringify({ jsonrpc: '2.0', id, method: 'query', params: { sql } })
@@ -336,11 +359,83 @@ export class NativeRpcClient {
         'prepare() requires the in-process native RedDB addon',
       )
     }
-    const info = classifySql(sql)
+    const info = classifySqlCached(this.sqlClassifyCache, sql)
     try {
       const stmtId = this.engine.prepare(sql)
       this.preparedMeta.set(stmtId, info)
       return stmtId
+    } catch (err) {
+      throw toRedDBError(err)
+    }
+  }
+
+  prepareStatement(sql) {
+    if (this.closed || this.closing) {
+      throw this.#closedError()
+    }
+    if (!this.supportsNativeStatement) {
+      throw new RedDBError(
+        'UNSUPPORTED_TRANSPORT',
+        'prepare() requires the in-process native RedDB addon',
+      )
+    }
+    const info = classifySqlCached(this.sqlClassifyCache, sql)
+    try {
+      const handle = this.engine.prepareStatement(sql)
+      return { handle, info }
+    } catch (err) {
+      throw toRedDBError(err)
+    }
+  }
+
+  executeNativeStatement(handle, info, method, params, opts = {}) {
+    if (this.closed || this.closing) {
+      return Promise.reject(this.#closedError())
+    }
+    const inTx = Boolean(opts.inTransaction) || this.sqlTxActive || this.rpcTxActive
+    const canRunConcurrently = info.isReadOnly && !info.isSessionScoped && !inTx
+    const invoke =
+      opts.raw !== undefined && (method === 'all' || method === 'get')
+        ? () => handle[method](params, opts.raw)
+        : () => handle[method](params)
+
+    if (canRunConcurrently) {
+      return this.#dispatchConcurrentRead(params, invoke)
+    }
+
+    return this.#dispatchBarrierQuery(info, params, invoke)
+  }
+
+  executeNativeStatementSync(handle, info, method, params) {
+    if (this.closed || this.closing) {
+      throw this.#closedError()
+    }
+    this.#assertNoInFlightAsyncWrite(method)
+    try {
+      const result = handle[method](params)
+      if (info.isSessionScoped) this.#syncTxState()
+      return result
+    } catch (err) {
+      if (info.isSessionScoped) this.#syncTxState()
+      throw toRedDBError(err)
+    }
+  }
+
+  setNativeStatementRaw(handle, enabled) {
+    if (this.closed || this.closing) {
+      throw this.#closedError()
+    }
+    try {
+      return Boolean(handle.raw(Boolean(enabled)))
+    } catch (err) {
+      throw toRedDBError(err)
+    }
+  }
+
+  releaseNativeStatement(handle) {
+    if (this.closed || !handle) return false
+    try {
+      return Boolean(handle.close())
     } catch (err) {
       throw toRedDBError(err)
     }
@@ -383,6 +478,7 @@ export class NativeRpcClient {
         'executePreparedSync() requires the in-process native RedDB addon',
       )
     }
+    this.#assertNoInFlightAsyncWrite('executeSync')
     const info = this.preparedMeta.get(stmtId)
     try {
       const result = this.engine.executePreparedSync(stmtId, params)
@@ -455,6 +551,7 @@ export class NativeRpcClient {
       }
       this.#shutdown('close requested')
       this.preparedMeta.clear()
+      this.sqlClassifyCache.clear()
       this.engine.close()
     })()
     return this.closePromise
@@ -569,6 +666,15 @@ export class NativeRpcClient {
       } catch {
         this.sqlTxActive = false
       }
+    }
+  }
+
+  #assertNoInFlightAsyncWrite(methodName) {
+    if (this.writeTail !== null) {
+      throw new RedDBError(
+        'ASYNC_WRITE_IN_FLIGHT',
+        `${methodName}() cannot run while an async write or transaction operation is in flight; await pending writes first`,
+      )
     }
   }
 

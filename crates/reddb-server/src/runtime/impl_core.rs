@@ -465,6 +465,30 @@ impl RedDBRuntime {
         });
         self.finish_query_lifecycle(query, started, result, receipt.lsn())
     }
+    pub(super) fn execute_prepared_lazy(
+        &self,
+        query: &str,
+        values: Option<&[Value]>,
+        bind: impl Fn() -> RedDBResult<QueryExpr>,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let started = std::time::Instant::now();
+        self.inner.node_load_telemetry.query_start();
+        let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
+        let result = self.again_after_locked_rows(query, || {
+            self.with_definitions(|| {
+                self.in_statement_scope(query, |query| {
+                    if let Some(result) =
+                        values.and_then(|values| self.take_short_way(query, values))
+                    {
+                        return result;
+                    }
+                    let expr = bind()?;
+                    self.execute_bound_query_expr_in_frame(query, expr)
+                })
+            })
+        });
+        self.finish_query_lifecycle(query, started, result, receipt.lsn())
+    }
     fn take_short_way(
         &self,
         query: &str,
@@ -484,6 +508,7 @@ impl RedDBRuntime {
                 .or_else(|| self.try_fast_literal_point_update(query));
         }
         self.try_fast_param_indexed_lookup(query, values)
+            .or_else(|| self.try_fast_param_range_limit_lookup(query, values))
             .or_else(|| self.try_fast_param_insert(query, values))
             .or_else(|| self.try_fast_param_update(query, values))
     }
