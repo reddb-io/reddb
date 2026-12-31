@@ -1529,24 +1529,7 @@ fn build_runtime_with_bootstrap(
         .map_err(|e| startup_err("runtime_construction", e))?;
     crate::runtime::lease_loop::start_prepared_lease_loop(&runtime, lease_boot)
         .map_err(|e| startup_err("lease_loop", e))?;
-    if let Some(data_path) = db_options.data_path.as_deref() {
-        let watch_dir = data_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new("."));
-        use crate::runtime::disk_space_monitor::{
-            DiskSpaceMonitor, CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT,
-        };
-        let config = runtime.clone();
-        DiskSpaceMonitor::new(watch_dir, move || {
-            config.config_u64(CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT)
-        })
-        .spawn();
-    }
     let config_path = crate::runtime::config_overlay::config_file_path();
-    let watcher_runtime = runtime.clone();
-    ConfigWatcher::with_store_provider(config_path.clone(), move || watcher_runtime.db().store())
-        .spawn();
     let merged = merge_telemetry_with_config(telemetry, &runtime);
     drop(log_while_opening);
     let telemetry_guard = crate::telemetry::init(merged);
@@ -1659,14 +1642,6 @@ fn build_runtime_with_bootstrap(
             tracing::warn!("{setting} is set, but empty, so the admin routes need no token");
         }
     }
-    let purge_store = Arc::clone(&auth_store);
-    thread::Builder::new()
-        .name("reddb-session-purge".into())
-        .spawn(move || loop {
-            thread::sleep(Duration::from_secs(300));
-            purge_store.purge_expired_sessions();
-        })
-        .ok();
     if let Some(archive) = runtime.serverless_wal_archive() {
         if let Err(err) = archive.publish_if_out_of_wal_pending(&runtime) {
             tracing::warn!(
@@ -1683,6 +1658,65 @@ fn build_runtime_with_bootstrap(
     }
     runtime.enable_view_scheduler(db_options.startup_policy.materialized_views());
     Ok((runtime, auth_store, telemetry_guard))
+}
+
+const SESSION_PURGE_INTERVAL: Duration = Duration::from_secs(300);
+
+fn start_server_maintenance(
+    runtime: &RedDBRuntime,
+    auth_store: &Arc<AuthStore>,
+) -> tokio::task::JoinSet<()> {
+    use crate::runtime::disk_space_monitor::{
+        DiskSpaceMonitor, CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT,
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    let disk = runtime
+        .db()
+        .options()
+        .data_path
+        .as_deref()
+        .map(|data_path| {
+            let watch_dir = data_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            let config = runtime.clone();
+            let monitor = DiskSpaceMonitor::new(watch_dir, move || {
+                config.config_u64(CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT)
+            });
+            tasks.spawn(monitor.run())
+        });
+    let config_path = crate::runtime::config_overlay::config_file_path();
+    let watcher_runtime = runtime.clone();
+    let watcher =
+        ConfigWatcher::with_store_provider(config_path, move || watcher_runtime.db().store());
+    runtime.register_shutdown_hook(watcher.stop_handle());
+    let config = tasks.spawn(watcher.run());
+    let sessions = tasks.spawn(run_session_purge(
+        Arc::clone(auth_store),
+        SESSION_PURGE_INTERVAL,
+    ));
+    runtime.register_shutdown_hook(move || {
+        if let Some(disk) = disk {
+            disk.abort();
+        }
+        config.abort();
+        sessions.abort();
+    });
+    tasks
+}
+
+async fn run_session_purge(store: Arc<AuthStore>, interval: Duration) {
+    loop {
+        tokio::time::sleep(interval).await;
+        let store = Arc::clone(&store);
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || store.purge_expired_sessions()).await
+        {
+            tracing::warn!(%error, "session purge failed");
+            return;
+        }
+    }
 }
 
 fn maybe_apply_policy_break_glass(auth_store: &Arc<AuthStore>) {
@@ -2630,7 +2664,7 @@ mod tests {
         f(&mut cfg);
         cfg
     }
-    fn no_auth_test_config(no_auth: bool) -> ServerCommandConfig {
+    pub(super) fn no_auth_test_config(no_auth: bool) -> ServerCommandConfig {
         ServerCommandConfig {
             path: None,
             router_bind_addr: Some(DEFAULT_ROUTER_BIND_ADDR.to_string()),
@@ -2751,6 +2785,77 @@ mod tests {
         opts.auth.enabled = true;
         let (rt, store, _tel) = build_runtime_with_telemetry(opts, None).unwrap();
         assert!(Arc::ptr_eq(&store, &rt.auth_store().unwrap()));
+        let weak = Arc::downgrade(&store);
+        drop((rt, store));
+        assert!(weak.upgrade().is_none());
+    }
+    #[tokio::test]
+    async fn session_purge_waits_before_releasing_an_expired_session_slot() {
+        use crate::auth::privileges::UserAttributes;
+        assert_eq!(SESSION_PURGE_INTERVAL, Duration::from_secs(300));
+        let store = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            session_ttl_secs: 0,
+            ..AuthConfig::default()
+        }));
+        let id = UserId::platform("expired");
+        store
+            .create_user("expired", "secret", Role::Read)
+            .expect("create user");
+        store
+            .set_user_attributes(
+                &id,
+                UserAttributes {
+                    connection_limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .expect("limit connections");
+        store
+            .authenticate_with_attrs(None, "expired", "secret")
+            .expect("create counted session");
+        assert!(store.acquire_connection_lease(&id).is_err());
+        let interval = Duration::from_millis(50);
+        let start = tokio::time::Instant::now();
+        let purge = tokio::spawn(run_session_purge(Arc::clone(&store), interval));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.acquire_connection_lease(&id).is_err() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("purge frees the slot");
+        assert!(start.elapsed() >= interval);
+        purge.abort();
+        assert!(purge.await.expect_err("cancel timer").is_cancelled());
+    }
+    #[tokio::test]
+    async fn graceful_shutdown_cancels_server_maintenance_without_auth() {
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("temporary store");
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: false,
+            ..Default::default()
+        }));
+        let weak = Arc::downgrade(&auth);
+        let mut tasks = start_server_maintenance(&runtime, &auth);
+        assert_eq!(tasks.len(), 3);
+        drop(auth);
+        tokio::task::yield_now().await;
+        assert!(weak.upgrade().is_some());
+        let stopping = runtime.clone();
+        tokio::task::spawn_blocking(move || stopping.graceful_shutdown(false))
+            .await
+            .expect("shutdown worker")
+            .expect("graceful shutdown");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(result) = tasks.join_next().await {
+                assert!(result.expect_err("maintenance cancelled").is_cancelled());
+            }
+        })
+        .await
+        .expect("maintenance stops even with listeners still running");
+        assert!(weak.upgrade().is_none());
     }
     #[test]
     fn runtime_workers_use_both_cores_on_small_instances() {

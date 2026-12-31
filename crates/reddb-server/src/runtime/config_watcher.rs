@@ -28,9 +28,11 @@ pub(super) fn environment_variable(key: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone)]
 pub struct ConfigWatcher {
     path: PathBuf,
     store_provider: Arc<dyn Fn() -> Arc<UnifiedStore> + Send + Sync>,
+    stopped: Arc<parking_lot::Mutex<bool>>,
 }
 
 impl ConfigWatcher {
@@ -44,120 +46,134 @@ impl ConfigWatcher {
         Self {
             path: path.into(),
             store_provider: Arc::new(provider),
+            stopped: Arc::default(),
         }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn stop_handle(&self) -> impl FnOnce() + Send + 'static {
+        let stopped = Arc::clone(&self.stopped);
+        move || *stopped.lock() = true
     }
     pub fn spawn(self) -> std::thread::JoinHandle<()> {
         std::thread::Builder::new()
             .name("reddb-config-watcher".into())
-            .spawn(move || run(self.path, self.store_provider))
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("config watcher runtime")
+                    .block_on(self.run());
+            })
             .expect("config watcher thread spawn")
     }
-}
-
-fn run(path: PathBuf, store_provider: Arc<dyn Fn() -> Arc<UnifiedStore> + Send + Sync>) {
+    pub(crate) async fn run(self) {
+        #[cfg(target_os = "linux")]
+        self.run_inotify().await;
+        self.run_poll(POLL_INTERVAL).await;
+    }
     #[cfg(target_os = "linux")]
-    {
-        if run_inotify(&path, &*store_provider) {
+    async fn run_inotify(&self) {
+        use std::io::Read;
+        let Some(file_name) = self.path.file_name() else {
             return;
+        };
+        let path = self.path.clone();
+        let Ok(Some(watcher)) = tokio::task::spawn_blocking(move || open_inotify(&path)).await
+        else {
+            return;
+        };
+        let mut buf = vec![0u8; 4096];
+        while let Ok(n @ 1..) = watcher
+            .async_io(tokio::io::Interest::READABLE, |mut file| {
+                file.read(&mut buf)
+            })
+            .await
+        {
+            if contains_file(&buf[..n], file_name) {
+                let watcher = self.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || watcher.reload()).await {
+                    tracing::warn!(%error, "config watcher reload failed");
+                }
+            }
         }
     }
-    run_poll(&path, &*store_provider);
+    async fn run_poll(&self, interval: Duration) {
+        let mut last_mtime = None;
+        loop {
+            tokio::time::sleep(interval).await;
+            let watcher = self.clone();
+            match tokio::task::spawn_blocking(move || {
+                let mtime = watcher.path.metadata().ok().and_then(|m| m.modified().ok());
+                if mtime.is_some() && last_mtime.is_some() && mtime != last_mtime {
+                    watcher.reload();
+                }
+                mtime.or(last_mtime)
+            })
+            .await
+            {
+                Ok(mtime) => last_mtime = mtime,
+                Err(error) => tracing::warn!(%error, "config watcher poll failed"),
+            }
+        }
+    }
+    fn reload(&self) {
+        let stopped = self.stopped.lock();
+        if !*stopped {
+            apply_hot_reload(&self.path, &(self.store_provider)());
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn run_inotify(
-    path: &std::path::Path,
-    store_provider: &(dyn Fn() -> Arc<UnifiedStore> + Send + Sync),
-) -> bool {
+fn open_inotify(path: &std::path::Path) -> Option<tokio::io::unix::AsyncFd<std::fs::File>> {
     use std::ffi::CString;
+    use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
-    let fd = unsafe { libc::inotify_init1(libc::O_CLOEXEC) };
-    if fd < 0 {
-        return false;
-    }
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
-        .map(|d| d.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let file_name = match path.file_name() {
-        Some(n) => n.to_os_string(),
-        None => {
-            unsafe { libc::close(fd) };
-            return false;
-        }
-    };
-    let dir_cstr = match CString::new(dir.as_os_str().as_bytes()) {
-        Ok(s) => s,
-        Err(_) => {
-            unsafe { libc::close(fd) };
-            return false;
-        }
-    };
+        .unwrap_or(std::path::Path::new("."));
+    let dir_cstr = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe { libc::inotify_init1(libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    if fd < 0 {
+        return None;
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
     let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO;
     let wd = unsafe { libc::inotify_add_watch(fd, dir_cstr.as_ptr(), mask) };
     if wd < 0 {
-        unsafe { libc::close(fd) };
-        return false;
+        return None;
     }
-    let mut buf = vec![0u8; 4096];
-    loop {
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n <= 0 {
-            break;
-        }
-        let mut offset = 0usize;
-        let n = n as usize;
-        while offset + 16 <= n {
-            let len = u32::from_ne_bytes([
-                buf[offset + 12],
-                buf[offset + 13],
-                buf[offset + 14],
-                buf[offset + 15],
-            ]) as usize;
-            let name_end = offset + 16 + len;
-            if name_end > n {
-                break;
-            }
-            if len > 0 {
-                let name_bytes = &buf[offset + 16..name_end];
-                let nul = name_bytes
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(name_bytes.len());
-                let name = std::ffi::OsStr::from_bytes(&name_bytes[..nul]);
-                if name == file_name.as_os_str() {
-                    let store = store_provider();
-                    apply_hot_reload(path, &store);
-                }
-            }
-            offset = name_end;
-        }
-    }
-    unsafe { libc::close(fd) };
-    true
+    tokio::io::unix::AsyncFd::new(file).ok()
 }
 
-fn run_poll(
-    path: &std::path::Path,
-    store_provider: &(dyn Fn() -> Arc<UnifiedStore> + Send + Sync),
-) {
-    let mut last_mtime: Option<std::time::SystemTime> = None;
-    loop {
-        std::thread::sleep(POLL_INTERVAL);
-        let mtime = path.metadata().ok().and_then(|m| m.modified().ok());
-        if mtime.is_some() && mtime != last_mtime {
-            if last_mtime.is_some() {
-                let store = store_provider();
-                apply_hot_reload(path, &store);
-            }
-            last_mtime = mtime;
+#[cfg(target_os = "linux")]
+fn contains_file(mut events: &[u8], file_name: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    while events.len() >= 16 {
+        let len = u32::from_ne_bytes([events[12], events[13], events[14], events[15]]) as usize;
+        events = &events[16..];
+        if len > events.len() {
+            break;
         }
+        let (name, rest) = events.split_at(len);
+        if name.split(|&b| b == 0).next() == Some(file_name.as_bytes()) {
+            return true;
+        }
+        events = rest;
     }
+    false
 }
 
 fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) -> Vec<String> {
-    let raw = match std::fs::read_to_string(path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let raw = match options.open(path).and_then(std::io::read_to_string) {
         Ok(s) => s,
         Err(err) => {
             tracing::warn!(path = %path.display(), error = %err, "config watcher: read failed");
@@ -262,6 +278,81 @@ fn flatten_json(prefix: &str, value: &JsonValue, out: &mut Vec<(String, JsonValu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn polling_waits_for_a_change_and_reloads_off_the_async_worker() {
+        assert_eq!(POLL_INTERVAL, Duration::from_secs(5));
+        let runtime = crate::RedDBRuntime::mem();
+        let folder = tempfile::tempdir().expect("config directory");
+        let path = folder.path().join("config.json");
+        std::fs::write(&path, r#"{"disk_space":{"critical_pct":47}}"#).expect("initial config");
+        let store = runtime.db().store();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watcher = ConfigWatcher::with_store_provider(&path, move || {
+            let _ = tx.send(std::thread::current().id());
+            Arc::clone(&store)
+        });
+        let interval = Duration::from_millis(20);
+        let start = tokio::time::Instant::now();
+        let task = tokio::spawn(async move { watcher.run_poll(interval).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut modified = std::time::SystemTime::now();
+            while runtime.config_u64(CRITICAL_PCT_KEY, 90) != 47 {
+                tokio::time::sleep(interval).await;
+                modified += Duration::from_secs(5);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .expect("open config")
+                    .set_modified(modified)
+                    .expect("change timestamp");
+            }
+        })
+        .await
+        .expect("config change detected");
+        let worker = rx.try_recv().expect("reload worker");
+        assert!(start.elapsed() >= 2 * interval);
+        assert_ne!(worker, std::thread::current().id());
+        task.abort();
+        assert!(task.await.expect_err("cancel poll").is_cancelled());
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn inotify_reloads_closed_and_replaced_files_and_stops_on_shutdown() {
+        let runtime = crate::RedDBRuntime::mem();
+        let folder = tempfile::tempdir().expect("config directory");
+        let path = folder.path().join("config.json");
+        let watcher = ConfigWatcher::new(&path, runtime.db().store());
+        runtime.register_shutdown_hook(watcher.stop_handle());
+        let task = tokio::spawn(watcher.clone().run());
+        for threshold in [41, 42] {
+            let json = crate::json!({"disk_space": {"critical_pct": threshold}}).to_string();
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while runtime.config_u64(CRITICAL_PCT_KEY, 90) != threshold {
+                    if threshold == 41 {
+                        std::fs::write(&path, &json).expect("close config");
+                    } else {
+                        let pending = path.with_extension("tmp");
+                        std::fs::write(&pending, &json).expect("stage config");
+                        std::fs::rename(&pending, &path).expect("replace config");
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("inotify should beat the polling interval");
+        }
+        let stopping = runtime.clone();
+        tokio::task::spawn_blocking(move || stopping.graceful_shutdown(false))
+            .await
+            .expect("shutdown worker")
+            .expect("graceful shutdown");
+        std::fs::write(&path, r#"{"disk_space":{"critical_pct":43}}"#)
+            .expect("edit after shutdown");
+        watcher.reload();
+        task.abort();
+        assert!(task.await.expect_err("cancel watcher").is_cancelled());
+        assert_eq!(runtime.config_u64(CRITICAL_PCT_KEY, 90), 42);
+    }
     #[test]
     fn every_listed_setting_has_a_reader() {
         let runtime = crate::RedDBRuntime::mem();
