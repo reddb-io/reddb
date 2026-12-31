@@ -4,6 +4,7 @@
     clippy::cast_possible_truncation
 )]
 
+use std::collections::HashSet;
 use std::sync::Weak;
 use std::time::Duration;
 
@@ -14,11 +15,12 @@ use reddb_grpc_proto::dist_txn::{
 use reddb_wire::replication::ChangeRecord;
 
 use super::dist_txn_participant::{
-    hlc_from_proto, hlc_to_proto, AnchorRecordError, DistTxnParticipantEngine,
-    RangeReplicationStamp, STATUS_ABORTED, STATUS_COMMITTED, STATUS_PENDING,
+    encode_participant_intent_probe_txn_id, hlc_from_proto, hlc_to_proto, AnchorRecordError,
+    DistTxnParticipantEngine, FinalizedRangeDecision, RangeReplicationStamp, STATUS_ABORTED,
+    STATUS_COMMITTED, STATUS_PENDING, STATUS_PREPARED, STATUS_STAGING,
 };
 use super::{node_id_from_identity, now_epoch_ms, LiveClusterCoordinator};
-use crate::cluster::dist_txn::{DistTxnError, DistTxnId, DistTxnStatus};
+use crate::cluster::dist_txn::{DistTxnError, DistTxnId, DistTxnRecord, DistTxnStatus};
 use crate::cluster::ownership::{CollectionId, RangeId};
 
 pub const DEFAULT_RECOVERY_POLL_INTERVAL_MS: u64 = 500;
@@ -27,6 +29,7 @@ pub const DEFAULT_RECOVERY_MAX_TXNS_PER_SWEEP: usize = 64;
 
 pub const ABORT_REASON_HEARTBEAT_EXPIRED: &str = "coordinator_heartbeat_expired";
 pub const ABORT_REASON_ORPHAN_MISSING_ANCHOR: &str = "anchor_record_missing_after_ttl";
+pub const ABORT_REASON_STAGING_INCOMPLETE: &str = "staging_incomplete_on_recovery";
 
 const _: () = assert!(DEFAULT_RECOVERY_POLL_INTERVAL_MS > 0);
 const _: () = assert!(DEFAULT_RECOVERY_HEARTBEAT_TTL_MS > 0);
@@ -149,6 +152,32 @@ pub async fn resolve_single_in_doubt_txn(
         .await;
     }
 
+    dispatch_anchor_status_reply(
+        coord,
+        txn_id,
+        anchor_collection,
+        anchor_range_id,
+        anchor_location,
+        participant_collection,
+        participant_range_id,
+        reply,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_anchor_status_reply(
+    coord: &LiveClusterCoordinator,
+    txn_id: DistTxnId,
+    anchor_collection: &str,
+    anchor_range_id: u64,
+    anchor_location: Option<(String, u64)>,
+    participant_collection: &str,
+    participant_range_id: u64,
+    reply: QueryTxnStatusReply,
+    now_ms: u64,
+) -> InDoubtResolution {
     match reply.status.as_str() {
         STATUS_COMMITTED => {
             resolve_committed_anchor(
@@ -179,6 +208,18 @@ pub async fn resolve_single_in_doubt_txn(
                 Err(err) => InDoubtResolution::Deferred { reason: err },
             }
         }
+        STATUS_STAGING => {
+            resolve_staging_anchor_from_in_doubt(
+                coord,
+                txn_id,
+                anchor_collection,
+                anchor_range_id,
+                anchor_location,
+                reply.heartbeat_expires_at_ms,
+                now_ms,
+            )
+            .await
+        }
         STATUS_PENDING => {
             resolve_pending_anchor(
                 coord,
@@ -199,6 +240,124 @@ pub async fn resolve_single_in_doubt_txn(
     }
 }
 
+enum StagingParticipantsVerdict {
+    AllPrepared { commit_hlc: HlcTimestamp },
+    ExplicitAbort,
+    MissingIntent,
+    Unreachable { reason: String },
+}
+
+async fn inspect_staging_participants(
+    coord: &LiveClusterCoordinator,
+    record: &DistTxnRecord,
+    staging_commit_hlc: HlcTimestamp,
+) -> StagingParticipantsVerdict {
+    if record.participants.is_empty() {
+        return StagingParticipantsVerdict::ExplicitAbort;
+    }
+    let mut max_prepare_hlc = staging_commit_hlc;
+    let mut any_missing = false;
+    let mut explicit_abort = false;
+    for participant in &record.participants {
+        match check_participant_intent_state(
+            coord,
+            record.txn_id,
+            &participant.collection,
+            participant.range_id,
+        )
+        .await
+        {
+            ParticipantIntentState::Prepared { prepare_hlc } => {
+                max_prepare_hlc = max_prepare_hlc.max(prepare_hlc);
+            }
+            ParticipantIntentState::Missing => any_missing = true,
+            ParticipantIntentState::Aborted => explicit_abort = true,
+            ParticipantIntentState::Unreachable { reason } => {
+                return StagingParticipantsVerdict::Unreachable { reason };
+            }
+        }
+    }
+    if explicit_abort {
+        StagingParticipantsVerdict::ExplicitAbort
+    } else if any_missing {
+        StagingParticipantsVerdict::MissingIntent
+    } else {
+        assert!(
+            max_prepare_hlc >= staging_commit_hlc,
+            "invariant: resolved staging commit_hlc must not precede staging_commit_hlc"
+        );
+        StagingParticipantsVerdict::AllPrepared {
+            commit_hlc: max_prepare_hlc,
+        }
+    }
+}
+
+pub async fn resolve_staging_txn(
+    coord: &LiveClusterCoordinator,
+    record: &DistTxnRecord,
+    now_ms: u64,
+) -> InDoubtResolution {
+    let staging_commit_hlc = match &record.status {
+        DistTxnStatus::Staging { commit_hlc } => *commit_hlc,
+        DistTxnStatus::Committed { commit_hlc } => {
+            return drive_commit_all_participants(coord, record, *commit_hlc).await;
+        }
+        DistTxnStatus::Aborted { reason } => {
+            return drive_abort_all_participants(coord, record, reason).await;
+        }
+        DistTxnStatus::Pending => return InDoubtResolution::StillPending,
+    };
+
+    let Some((anchor_owner, anchor_epoch)) =
+        lookup_range_owner_and_epoch(coord, &record.anchor_collection, record.anchor_range_id)
+    else {
+        return InDoubtResolution::Deferred {
+            reason: format!(
+                "staging anchor range {}/{} not found in catalog",
+                record.anchor_collection, record.anchor_range_id
+            ),
+        };
+    };
+    if anchor_owner != coord.node_id() {
+        return InDoubtResolution::Deferred {
+            reason: format!(
+                "staging txn {} awaits anchor owner `{anchor_owner}` recovery",
+                record.txn_id
+            ),
+        };
+    }
+    if !coord.supervisor().has_valid_cluster_lease() {
+        return InDoubtResolution::Deferred {
+            reason: format!(
+                "local cluster lease invalid for staging anchor {}/{}",
+                record.anchor_collection, record.anchor_range_id
+            ),
+        };
+    }
+
+    match inspect_staging_participants(coord, record, staging_commit_hlc).await {
+        StagingParticipantsVerdict::Unreachable { reason } => {
+            InDoubtResolution::Deferred { reason }
+        }
+        StagingParticipantsVerdict::MissingIntent if now_ms < record.heartbeat_expires_at_ms => {
+            InDoubtResolution::StillPending
+        }
+        StagingParticipantsVerdict::ExplicitAbort | StagingParticipantsVerdict::MissingIntent => {
+            finalize_staging_abort(
+                coord,
+                record,
+                anchor_epoch,
+                ABORT_REASON_STAGING_INCOMPLETE,
+                now_ms,
+            )
+            .await
+        }
+        StagingParticipantsVerdict::AllPrepared { commit_hlc } => {
+            finalize_staging_commit(coord, record, anchor_epoch, commit_hlc, now_ms).await
+        }
+    }
+}
+
 pub async fn sweep_in_doubt_intents(
     coord: &LiveClusterCoordinator,
     now_ms: u64,
@@ -213,9 +372,11 @@ pub async fn sweep_in_doubt_intents_with_limit(
 ) -> RecoverySweepStats {
     let limit = max_txns_per_sweep.max(1);
     let mut stats = RecoverySweepStats::default();
+    let mut visited_txns: HashSet<DistTxnId> = HashSet::new();
     let in_doubt = coord.dist_txn_participant().list_in_doubt_txns();
     for item in in_doubt.into_iter().take(limit) {
         stats.inspected += 1;
+        visited_txns.insert(item.txn_id);
         let resolution = resolve_single_in_doubt_txn(
             coord,
             item.txn_id,
@@ -227,14 +388,19 @@ pub async fn sweep_in_doubt_intents_with_limit(
             now_ms,
         )
         .await;
-        match resolution {
-            InDoubtResolution::Committed { .. } => stats.committed += 1,
-            InDoubtResolution::Aborted { .. } => stats.aborted += 1,
-            InDoubtResolution::AbortedExpired => stats.aborted_expired += 1,
-            InDoubtResolution::AbortedOrphan => stats.aborted_orphan += 1,
-            InDoubtResolution::StillPending => stats.still_pending += 1,
-            InDoubtResolution::Deferred { .. } => stats.deferred += 1,
-        }
+        record_in_doubt_resolution(&mut stats, &resolution);
+    }
+
+    let remaining_after_intents = limit.saturating_sub(stats.inspected);
+    if remaining_after_intents > 0 {
+        sweep_staging_anchors(
+            coord,
+            now_ms,
+            remaining_after_intents,
+            &visited_txns,
+            &mut stats,
+        )
+        .await;
     }
 
     let remaining_budget = limit.saturating_sub(stats.inspected);
@@ -242,6 +408,48 @@ pub async fn sweep_in_doubt_intents_with_limit(
         sweep_expired_pending_anchors(coord, now_ms, remaining_budget, &mut stats).await;
     }
     stats
+}
+
+fn record_in_doubt_resolution(stats: &mut RecoverySweepStats, resolution: &InDoubtResolution) {
+    match resolution {
+        InDoubtResolution::Committed { .. } => stats.committed += 1,
+        InDoubtResolution::Aborted { .. } => stats.aborted += 1,
+        InDoubtResolution::AbortedExpired => stats.aborted_expired += 1,
+        InDoubtResolution::AbortedOrphan => stats.aborted_orphan += 1,
+        InDoubtResolution::StillPending => stats.still_pending += 1,
+        InDoubtResolution::Deferred { .. } => stats.deferred += 1,
+    }
+}
+
+async fn sweep_staging_anchors(
+    coord: &LiveClusterCoordinator,
+    now_ms: u64,
+    budget: usize,
+    visited_txns: &HashSet<DistTxnId>,
+    stats: &mut RecoverySweepStats,
+) {
+    let staging_anchors = coord.dist_txn_participant().list_staging_anchors();
+    let mut processed = 0usize;
+    for record in staging_anchors {
+        if processed >= budget {
+            break;
+        }
+        if visited_txns.contains(&record.txn_id) || now_ms < record.heartbeat_expires_at_ms {
+            continue;
+        }
+        let Some((owner_id, _epoch)) =
+            lookup_range_owner_and_epoch(coord, &record.anchor_collection, record.anchor_range_id)
+        else {
+            continue;
+        };
+        if owner_id != coord.node_id() || !coord.supervisor().has_valid_cluster_lease() {
+            continue;
+        }
+        processed += 1;
+        stats.inspected += 1;
+        let resolution = resolve_staging_txn(coord, &record, now_ms).await;
+        record_in_doubt_resolution(stats, &resolution);
+    }
 }
 
 pub fn spawn_dist_txn_recovery_loop(
@@ -369,7 +577,7 @@ async fn sweep_expired_pending_anchors(
                     .await;
                 }
             }
-            Ok(DistTxnStatus::Pending) | Err(_) => {}
+            Ok(DistTxnStatus::Pending | DistTxnStatus::Staging { .. }) | Err(_) => {}
         }
     }
 }
@@ -565,7 +773,334 @@ async fn resolve_pending_anchor(
             }
         }
         Ok(DistTxnStatus::Pending) => InDoubtResolution::StillPending,
+        Ok(DistTxnStatus::Staging { .. }) => InDoubtResolution::Deferred {
+            reason: format!("txn {txn_id} transitioned to staging; deferring to staging recovery"),
+        },
         Err(reason) => InDoubtResolution::Deferred { reason },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParticipantIntentState {
+    Prepared { prepare_hlc: HlcTimestamp },
+    Missing,
+    Aborted,
+    Unreachable { reason: String },
+}
+
+async fn resolve_staging_anchor_from_in_doubt(
+    coord: &LiveClusterCoordinator,
+    txn_id: DistTxnId,
+    anchor_collection: &str,
+    anchor_range_id: u64,
+    anchor_location: Option<(String, u64)>,
+    heartbeat_expires_at_ms: u64,
+    now_ms: u64,
+) -> InDoubtResolution {
+    if now_ms < heartbeat_expires_at_ms {
+        return InDoubtResolution::StillPending;
+    }
+    let Some((anchor_owner, _anchor_epoch)) = anchor_location else {
+        return InDoubtResolution::Deferred {
+            reason: format!("staging anchor range {anchor_collection}/{anchor_range_id} missing"),
+        };
+    };
+    if anchor_owner != coord.node_id() {
+        return InDoubtResolution::Deferred {
+            reason: format!(
+                "expired staging txn {txn_id} awaits anchor owner `{anchor_owner}` recovery"
+            ),
+        };
+    }
+    let Some(record) =
+        coord
+            .dist_txn_participant()
+            .get_anchor_record(anchor_collection, anchor_range_id, txn_id)
+    else {
+        return InDoubtResolution::Deferred {
+            reason: format!(
+                "staging anchor record {txn_id} missing on {anchor_collection}/{anchor_range_id}"
+            ),
+        };
+    };
+    resolve_staging_txn(coord, &record, now_ms).await
+}
+
+async fn check_participant_intent_state(
+    coord: &LiveClusterCoordinator,
+    txn_id: DistTxnId,
+    collection: &str,
+    range_id: u64,
+) -> ParticipantIntentState {
+    let Some((owner_id, _epoch)) = lookup_range_owner_and_epoch(coord, collection, range_id) else {
+        return ParticipantIntentState::Unreachable {
+            reason: format!("participant range {collection}/{range_id} not found in catalog"),
+        };
+    };
+    if owner_id == coord.node_id() {
+        if !coord.supervisor().has_valid_cluster_lease() {
+            return ParticipantIntentState::Unreachable {
+                reason: format!("local cluster lease invalid for {collection}/{range_id}"),
+            };
+        }
+        if let Some(decision) = coord
+            .dist_txn_participant()
+            .range_finalized_decision(collection, range_id, txn_id)
+        {
+            return match decision {
+                FinalizedRangeDecision::Committed { commit_hlc, .. } => {
+                    ParticipantIntentState::Prepared {
+                        prepare_hlc: commit_hlc,
+                    }
+                }
+                FinalizedRangeDecision::Aborted { .. } => ParticipantIntentState::Aborted,
+            };
+        }
+        if let Some(prepare_hlc) = coord
+            .dist_txn_participant()
+            .range_prepare_hlc(collection, range_id, txn_id)
+        {
+            return ParticipantIntentState::Prepared { prepare_hlc };
+        }
+        return ParticipantIntentState::Missing;
+    }
+
+    let Some(peer) = coord.peer_info(&owner_id) else {
+        return ParticipantIntentState::Unreachable {
+            reason: format!("unknown participant owner peer `{owner_id}`"),
+        };
+    };
+    let sender_hlc = coord.hlc().now().ok().map(hlc_to_proto);
+    let req = QueryTxnStatusRequest {
+        txn_id: encode_participant_intent_probe_txn_id(txn_id),
+        anchor_collection: collection.to_string(),
+        anchor_range_id: range_id,
+        sender_hlc,
+    };
+    match coord
+        .dist_txn_client()
+        .query_txn_status(&peer.grpc_addr, req)
+        .await
+    {
+        Ok(reply) => classify_remote_intent_probe_reply(collection, range_id, reply),
+        Err(err) => ParticipantIntentState::Unreachable {
+            reason: format!(
+                "participant intent probe to `{owner_id}` for {collection}/{range_id} failed: \
+                 {err}"
+            ),
+        },
+    }
+}
+
+fn classify_remote_intent_probe_reply(
+    collection: &str,
+    range_id: u64,
+    reply: QueryTxnStatusReply,
+) -> ParticipantIntentState {
+    if !reply.found {
+        if reply.status.is_empty() {
+            return ParticipantIntentState::Missing;
+        }
+        return ParticipantIntentState::Unreachable {
+            reason: format!(
+                "participant probe on {collection}/{range_id} returned {}",
+                reply.status
+            ),
+        };
+    }
+    match reply.status.as_str() {
+        STATUS_PREPARED | STATUS_COMMITTED => ParticipantIntentState::Prepared {
+            prepare_hlc: hlc_from_proto(reply.commit_hlc.as_ref()),
+        },
+        STATUS_ABORTED => ParticipantIntentState::Aborted,
+        other => ParticipantIntentState::Unreachable {
+            reason: format!(
+                "unrecognized participant probe status `{other}` on {collection}/{range_id}"
+            ),
+        },
+    }
+}
+
+async fn finalize_staging_commit(
+    coord: &LiveClusterCoordinator,
+    record: &DistTxnRecord,
+    anchor_epoch: u64,
+    commit_hlc: HlcTimestamp,
+    now_ms: u64,
+) -> InDoubtResolution {
+    if !commit_hlc.is_zero() && coord.hlc().current() < commit_hlc {
+        let _ = coord.hlc().observe(commit_hlc);
+    }
+    let stamp = RangeReplicationStamp {
+        term: coord.supervisor().current_term().max(1),
+        lsn: coord
+            .local_range_applied_lsn(&record.anchor_collection, record.anchor_range_id)
+            .saturating_add(1),
+        epoch: anchor_epoch,
+    };
+    let transition = coord.dist_txn_participant().transition_anchor_record(
+        &record.anchor_collection,
+        record.anchor_range_id,
+        record.txn_id,
+        DistTxnStatus::Committed { commit_hlc },
+        now_ms,
+        stamp,
+    );
+    match transition {
+        Ok((_updated, change_record)) => {
+            if let Err(err) = coord
+                .replicate_dist_txn_change_records(
+                    &record.anchor_collection,
+                    record.anchor_range_id,
+                    anchor_epoch,
+                    vec![change_record],
+                )
+                .await
+            {
+                return InDoubtResolution::Deferred {
+                    reason: format!("failed to replicate staging anchor commit: {err}"),
+                };
+            }
+            drive_commit_all_participants(coord, record, commit_hlc).await
+        }
+        Err(AnchorRecordError::Txn(DistTxnError::ConflictingTransition { current, .. })) => {
+            match current {
+                DistTxnStatus::Committed { commit_hlc: actual } => {
+                    drive_commit_all_participants(coord, record, actual).await
+                }
+                DistTxnStatus::Aborted { reason } => {
+                    drive_abort_all_participants(coord, record, &reason).await
+                }
+                DistTxnStatus::Staging { .. } | DistTxnStatus::Pending => {
+                    InDoubtResolution::Deferred {
+                        reason: format!(
+                            "staging commit transition conflict on txn {}",
+                            record.txn_id
+                        ),
+                    }
+                }
+            }
+        }
+        Err(err) => InDoubtResolution::Deferred {
+            reason: err.to_string(),
+        },
+    }
+}
+
+async fn finalize_staging_abort(
+    coord: &LiveClusterCoordinator,
+    record: &DistTxnRecord,
+    anchor_epoch: u64,
+    reason: &str,
+    now_ms: u64,
+) -> InDoubtResolution {
+    let stamp = RangeReplicationStamp {
+        term: coord.supervisor().current_term().max(1),
+        lsn: coord
+            .local_range_applied_lsn(&record.anchor_collection, record.anchor_range_id)
+            .saturating_add(1),
+        epoch: anchor_epoch,
+    };
+    let transition = coord.dist_txn_participant().transition_anchor_record(
+        &record.anchor_collection,
+        record.anchor_range_id,
+        record.txn_id,
+        DistTxnStatus::Aborted {
+            reason: reason.to_string(),
+        },
+        now_ms,
+        stamp,
+    );
+    match transition {
+        Ok((_updated, change_record)) => {
+            if let Err(err) = coord
+                .replicate_dist_txn_change_records(
+                    &record.anchor_collection,
+                    record.anchor_range_id,
+                    anchor_epoch,
+                    vec![change_record],
+                )
+                .await
+            {
+                return InDoubtResolution::Deferred {
+                    reason: format!("failed to replicate staging anchor abort: {err}"),
+                };
+            }
+            drive_abort_all_participants(coord, record, reason).await
+        }
+        Err(AnchorRecordError::Txn(DistTxnError::ConflictingTransition { current, .. })) => {
+            match current {
+                DistTxnStatus::Committed { commit_hlc } => {
+                    drive_commit_all_participants(coord, record, commit_hlc).await
+                }
+                DistTxnStatus::Aborted { reason: actual } => {
+                    drive_abort_all_participants(coord, record, &actual).await
+                }
+                DistTxnStatus::Staging { .. } | DistTxnStatus::Pending => {
+                    InDoubtResolution::Deferred {
+                        reason: format!(
+                            "staging abort transition conflict on txn {}",
+                            record.txn_id
+                        ),
+                    }
+                }
+            }
+        }
+        Err(err) => InDoubtResolution::Deferred {
+            reason: err.to_string(),
+        },
+    }
+}
+
+async fn drive_commit_all_participants(
+    coord: &LiveClusterCoordinator,
+    record: &DistTxnRecord,
+    commit_hlc: HlcTimestamp,
+) -> InDoubtResolution {
+    let mut first_err: Option<String> = None;
+    for participant in &record.participants {
+        if let Err(err) = drive_commit_on_participant(
+            coord,
+            record.txn_id,
+            &participant.collection,
+            participant.range_id,
+            commit_hlc,
+        )
+        .await
+        {
+            first_err.get_or_insert(err);
+        }
+    }
+    match first_err {
+        Some(reason) => InDoubtResolution::Deferred { reason },
+        None => InDoubtResolution::Committed { commit_hlc },
+    }
+}
+
+async fn drive_abort_all_participants(
+    coord: &LiveClusterCoordinator,
+    record: &DistTxnRecord,
+    reason: &str,
+) -> InDoubtResolution {
+    let mut first_err: Option<String> = None;
+    for participant in &record.participants {
+        if let Err(err) = drive_abort_on_participant(
+            coord,
+            record.txn_id,
+            &participant.collection,
+            participant.range_id,
+            reason,
+        )
+        .await
+        {
+            first_err.get_or_insert(err);
+        }
+    }
+    match first_err {
+        Some(err) => InDoubtResolution::Deferred { reason: err },
+        None => InDoubtResolution::Aborted {
+            reason: reason.to_string(),
+        },
     }
 }
 
@@ -584,16 +1119,18 @@ async fn abort_expired_anchor_locally(
             .saturating_add(1),
         epoch: anchor_epoch,
     };
-    let transition = coord.dist_txn_participant().transition_anchor_record(
-        anchor_collection,
-        anchor_range_id,
-        txn_id,
-        DistTxnStatus::Aborted {
-            reason: ABORT_REASON_HEARTBEAT_EXPIRED.to_string(),
-        },
-        now_ms,
-        stamp,
-    );
+    let transition = coord
+        .dist_txn_participant()
+        .transition_anchor_record_if_pending(
+            anchor_collection,
+            anchor_range_id,
+            txn_id,
+            DistTxnStatus::Aborted {
+                reason: ABORT_REASON_HEARTBEAT_EXPIRED.to_string(),
+            },
+            now_ms,
+            stamp,
+        );
     match transition {
         Ok((updated, change_record)) => {
             coord
@@ -701,13 +1238,15 @@ mod tests {
     use reddb_grpc_proto::dist_txn::{PrepareRangeRequest, WriteIntentProto};
 
     use super::*;
-    use crate::cluster::dist_txn::{DistTxnRecord, IntentOpKind, ParticipantRange};
-    use crate::cluster::live_coordinator::dist_txn_participant::FinalizedRangeDecision;
+    use crate::cluster::dist_txn::{IntentOpKind, ParticipantRange};
     use crate::cluster::live_coordinator::{
-        ClusterConfig, LiveClusterCoordinator, WireRangeOwnership,
+        ClusterConfig, ClusterPeerInfo, LiveClusterCoordinator, WireRangeOwnership,
     };
     use crate::cluster::slot::PRODUCTION_HASH_SLOT_COUNT;
-    use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorNode};
+    use crate::grpc::GrpcDistTxnService;
+    use crate::replication::supervisor::{
+        SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+    };
     use crate::replication::{CommitPolicy, FailoverProfile};
     use crate::runtime::RedDBRuntime;
 
@@ -1206,5 +1745,359 @@ mod tests {
             .await
             .expect("recovery loop exits once coordinator drops")
             .expect("recovery task finishes cleanly");
+    }
+
+    fn install_owned_range(
+        coord: &LiveClusterCoordinator,
+        collection: &str,
+        range_id: u64,
+        slot_start: u16,
+        slot_end: u16,
+        owner_id: &str,
+        epoch: u64,
+    ) {
+        let range = WireRangeOwnership {
+            collection: collection.to_string(),
+            range_id,
+            shard_key_mode: "hash".to_string(),
+            slot_start,
+            slot_end,
+            owner_id: owner_id.to_string(),
+            hot_mirror_replicas: Vec::new(),
+            replication_factor: 1,
+            ownership_epoch: epoch,
+            catalog_version: 1,
+        }
+        .to_range_ownership()
+        .expect("build range ownership");
+        coord
+            .catalog
+            .write()
+            .apply_update(range)
+            .expect("register range in catalog");
+    }
+
+    fn upsert_staging_anchor_for_test(
+        coord: &LiveClusterCoordinator,
+        txn_id: DistTxnId,
+        start_hlc: HlcTimestamp,
+        staging_hlc: HlcTimestamp,
+        heartbeat_expires_at_ms: u64,
+    ) {
+        let _ = coord
+            .dist_txn_participant()
+            .upsert_anchor_record(
+                DistTxnRecord {
+                    txn_id,
+                    coordinator_node_id: coord.node_id().to_string(),
+                    anchor_collection: "accounts".to_string(),
+                    anchor_range_id: 1,
+                    start_hlc,
+                    priority: 10,
+                    status: DistTxnStatus::Staging {
+                        commit_hlc: staging_hlc,
+                    },
+                    participants: vec![
+                        ParticipantRange {
+                            collection: "accounts".to_string(),
+                            range_id: 1,
+                            expected_epoch: 1,
+                        },
+                        ParticipantRange {
+                            collection: "ledger".to_string(),
+                            range_id: 2,
+                            expected_epoch: 1,
+                        },
+                    ],
+                    heartbeat_expires_at_ms,
+                    updated_at_ms: 20_000,
+                },
+                RangeReplicationStamp {
+                    term: 1,
+                    lsn: 1,
+                    epoch: 1,
+                },
+            )
+            .expect("upsert staging anchor");
+    }
+
+    fn make_two_node_recovery_pair(
+        node2_initial_addr: &str,
+        node2_live_addr: &str,
+        secret: &str,
+    ) -> (
+        Arc<LiveClusterCoordinator>,
+        Arc<LiveClusterCoordinator>,
+        Arc<SupervisorNode>,
+    ) {
+        let rt1 = RedDBRuntime::in_memory().expect("rt1");
+        let mut sup1_cfg = SupervisorConfig::from_failover_profile(
+            "node-1",
+            "http://127.0.0.1:1",
+            vec![SupervisorPeer::data("node-2", node2_initial_addr)],
+            FailoverProfile::AGGRESSIVE,
+        );
+        sup1_cfg.mode = SupervisorMode::ShardedCluster;
+        sup1_cfg.shared_secret = Some(secret.to_string());
+        sup1_cfg.self_fence_on_quorum_loss = false;
+        let sup1 = SupervisorNode::new_data(rt1, sup1_cfg);
+        let coord1 = LiveClusterCoordinator::new(
+            ClusterConfig::new(
+                "staging-unreachable-test",
+                "node-1",
+                "http://127.0.0.1:1",
+                "",
+                "",
+                vec![
+                    ClusterPeerInfo::data("node-1", "http://127.0.0.1:1", "", ""),
+                    ClusterPeerInfo::data("node-2", node2_initial_addr, "", ""),
+                ],
+            )
+            .with_replication_factor(1)
+            .with_default_commit_policy(CommitPolicy::Local)
+            .with_distributed_txn(true),
+            Arc::clone(&sup1),
+        );
+
+        let rt2 = RedDBRuntime::in_memory().expect("rt2");
+        let mut sup2_cfg = SupervisorConfig::from_failover_profile(
+            "node-2",
+            node2_live_addr,
+            vec![SupervisorPeer::data("node-1", "http://127.0.0.1:1")],
+            FailoverProfile::AGGRESSIVE,
+        );
+        sup2_cfg.mode = SupervisorMode::ShardedCluster;
+        sup2_cfg.shared_secret = Some(secret.to_string());
+        sup2_cfg.self_fence_on_quorum_loss = false;
+        let sup2 = SupervisorNode::new_data(rt2, sup2_cfg);
+        let coord2 = LiveClusterCoordinator::new(
+            ClusterConfig::new(
+                "staging-unreachable-test",
+                "node-2",
+                node2_live_addr,
+                "",
+                "",
+                vec![
+                    ClusterPeerInfo::data("node-1", "http://127.0.0.1:1", "", ""),
+                    ClusterPeerInfo::data("node-2", node2_live_addr, "", ""),
+                ],
+            )
+            .with_replication_factor(1)
+            .with_default_commit_policy(CommitPolicy::Local)
+            .with_distributed_txn(true),
+            Arc::clone(&sup2),
+        );
+
+        for coord in [&coord1, &coord2] {
+            install_owned_range(coord, "accounts", 1, 0, 8192, "node-1", 1);
+            install_owned_range(
+                coord,
+                "ledger",
+                2,
+                0,
+                PRODUCTION_HASH_SLOT_COUNT,
+                "node-2",
+                1,
+            );
+        }
+        (coord1, coord2, sup2)
+    }
+
+    #[tokio::test]
+    async fn dist_txn_crash_staging_all_participants_prepared_recovers_committed() {
+        let coord = test_coordinator("node-1");
+        install_local_range(&coord, "accounts", 1, 0, 8192, 1);
+        install_local_range(&coord, "ledger", 2, 0, PRODUCTION_HASH_SLOT_COUNT, 1);
+
+        let txn_id = DistTxnId::from_u128(0x57A1);
+        let start_hlc = coord.hlc().now().expect("start hlc");
+        let prep1 = coord.dist_txn_prepare_range(build_prepare_request(
+            txn_id, "accounts", 1, 1, "accounts", 1, start_hlc, b"acct-1", 30_000,
+        ));
+        let prep2 = coord.dist_txn_prepare_range(build_prepare_request(
+            txn_id, "ledger", 2, 1, "accounts", 1, start_hlc, b"led-2", 30_000,
+        ));
+        assert!(prep1.prepared && prep2.prepared);
+        let max_prep = hlc_from_proto(prep1.prepare_hlc.as_ref())
+            .max(hlc_from_proto(prep2.prepare_hlc.as_ref()));
+        let staging_hlc = HlcTimestamp::new(max_prep.physical_ms.saturating_add(10), 0);
+        upsert_staging_anchor_for_test(&coord, txn_id, start_hlc, staging_hlc, 30_000);
+
+        let stats = sweep_in_doubt_intents(&coord, 30_001).await;
+        assert_eq!(stats.committed, 2);
+        assert_eq!(stats.aborted, 0);
+        assert_eq!(
+            coord
+                .dist_txn_participant()
+                .get_anchor_record("accounts", 1, txn_id)
+                .expect("anchor exists")
+                .status,
+            DistTxnStatus::Committed {
+                commit_hlc: staging_hlc,
+            }
+        );
+        for (coll, rid) in [("accounts", 1u64), ("ledger", 2u64)] {
+            assert_eq!(
+                coord
+                    .dist_txn_participant()
+                    .range_active_intent_count(coll, rid),
+                0
+            );
+            assert!(matches!(
+                coord
+                    .dist_txn_participant()
+                    .range_finalized_decision(coll, rid, txn_id),
+                Some(FinalizedRangeDecision::Committed { commit_hlc, .. })
+                    if commit_hlc == staging_hlc
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn dist_txn_crash_staging_missing_participant_intent_recovers_aborted() {
+        let coord = test_coordinator("node-1");
+        install_local_range(&coord, "accounts", 1, 0, 8192, 1);
+        install_local_range(&coord, "ledger", 2, 0, PRODUCTION_HASH_SLOT_COUNT, 1);
+
+        let txn_id = DistTxnId::from_u128(0x57A2);
+        let start_hlc = coord.hlc().now().expect("start hlc");
+        let prep1 = coord.dist_txn_prepare_range(build_prepare_request(
+            txn_id,
+            "accounts",
+            1,
+            1,
+            "accounts",
+            1,
+            start_hlc,
+            b"acct-partial",
+            30_000,
+        ));
+        assert!(prep1.prepared);
+        let staging_hlc = HlcTimestamp::new(start_hlc.physical_ms.saturating_add(10), 0);
+        upsert_staging_anchor_for_test(&coord, txn_id, start_hlc, staging_hlc, 30_000);
+
+        // Before heartbeat expiry, stays Staging (does not race with live Phase 1).
+        let before = sweep_in_doubt_intents(&coord, 25_000).await;
+        assert_eq!(before.still_pending, 1);
+        assert!(coord
+            .dist_txn_participant()
+            .get_anchor_record("accounts", 1, txn_id)
+            .expect("anchor exists")
+            .status
+            .is_staging());
+
+        // Past expiry, missing ledger/2 intent forces Staging -> Aborted and zero partial commit.
+        let after = sweep_in_doubt_intents(&coord, 30_001).await;
+        assert_eq!(after.aborted, 1);
+        assert_eq!(after.committed, 0);
+        assert_eq!(
+            coord
+                .dist_txn_participant()
+                .get_anchor_record("accounts", 1, txn_id)
+                .expect("anchor exists")
+                .status,
+            DistTxnStatus::Aborted {
+                reason: ABORT_REASON_STAGING_INCOMPLETE.to_string(),
+            }
+        );
+        assert_eq!(
+            coord
+                .dist_txn_participant()
+                .range_active_intent_count("accounts", 1),
+            0
+        );
+        assert!(matches!(
+            coord
+                .dist_txn_participant()
+                .range_finalized_decision("accounts", 1, txn_id),
+            Some(FinalizedRangeDecision::Aborted { ref reason })
+                if reason == ABORT_REASON_STAGING_INCOMPLETE
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dist_txn_crash_staging_unreachable_participant_stays_staging_and_retries() {
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind live node-2");
+        let live_addr2 = format!("http://{}", listener2.local_addr().expect("addr2"));
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dead port");
+        let dead_addr2 = format!("http://{}", dead_listener.local_addr().expect("dead addr"));
+        drop(dead_listener);
+
+        let (coord1, coord2, sup2) =
+            make_two_node_recovery_pair(&dead_addr2, &live_addr2, "staging-recovery-secret");
+
+        let txn_id = DistTxnId::from_u128(0x57A3);
+        let start_hlc = coord1.hlc().now().expect("start hlc");
+        let prep1 = coord1.dist_txn_prepare_range(build_prepare_request(
+            txn_id, "accounts", 1, 1, "accounts", 1, start_hlc, b"k1", 30_000,
+        ));
+        let prep2 = coord2.dist_txn_prepare_range(build_prepare_request(
+            txn_id, "ledger", 2, 1, "accounts", 1, start_hlc, b"k2", 30_000,
+        ));
+        assert!(prep1.prepared && prep2.prepared);
+        let max_prep = hlc_from_proto(prep1.prepare_hlc.as_ref())
+            .max(hlc_from_proto(prep2.prepare_hlc.as_ref()));
+        let staging_hlc = HlcTimestamp::new(max_prep.physical_ms.saturating_add(10), 0);
+        upsert_staging_anchor_for_test(&coord1, txn_id, start_hlc, staging_hlc, 30_000);
+
+        // While node-2 is unreachable, sweep MUST remain Staging (never commit or abort).
+        let unreachable_stats = sweep_in_doubt_intents(&coord1, 50_000).await;
+        assert_eq!(unreachable_stats.deferred, 1);
+        assert_eq!(unreachable_stats.committed, 0);
+        assert_eq!(unreachable_stats.aborted, 0);
+        assert_eq!(
+            coord1
+                .dist_txn_participant()
+                .get_anchor_record("accounts", 1, txn_id)
+                .expect("anchor exists")
+                .status,
+            DistTxnStatus::Staging {
+                commit_hlc: staging_hlc,
+            }
+        );
+        assert_eq!(
+            coord1
+                .dist_txn_participant()
+                .range_active_intent_count("accounts", 1),
+            1
+        );
+
+        // Once node-2 becomes reachable over gRPC, retry confirms intent and commits both nodes.
+        let server2_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(GrpcDistTxnService::new(sup2).into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener2))
+                .await;
+        });
+        coord1.peers.write().insert(
+            "node-2".to_string(),
+            ClusterPeerInfo::data("node-2", &live_addr2, "", ""),
+        );
+
+        let recovered_stats = sweep_in_doubt_intents(&coord1, 55_000).await;
+        assert_eq!(recovered_stats.committed, 1);
+        assert_eq!(recovered_stats.deferred, 0);
+        assert_eq!(
+            coord1
+                .dist_txn_participant()
+                .get_anchor_record("accounts", 1, txn_id)
+                .expect("anchor exists")
+                .status,
+            DistTxnStatus::Committed {
+                commit_hlc: staging_hlc,
+            }
+        );
+        assert!(matches!(
+            coord2
+                .dist_txn_participant()
+                .range_finalized_decision("ledger", 2, txn_id),
+            Some(FinalizedRangeDecision::Committed { commit_hlc, .. })
+                if commit_hlc == staging_hlc
+        ));
+        server2_task.abort();
     }
 }
