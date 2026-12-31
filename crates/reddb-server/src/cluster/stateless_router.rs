@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,8 +11,8 @@ use axum::routing::{get, post};
 use axum::Router;
 use parking_lot::{Mutex, RwLock};
 use reddb_grpc_proto::supervisor::{
-    ClusterForwardReply, ClusterForwardRequest, ClusterTopologyMirror, ClusterTopologyRange,
-    ClusterTopologyReply, ClusterTopologyRequest, SupervisorStatusRequest,
+    ClusterForwardReply, ClusterForwardRequest, ClusterPeerEndpoint, ClusterTopologyMirror,
+    ClusterTopologyRange, ClusterTopologyReply, ClusterTopologyRequest, SupervisorStatusRequest,
 };
 use reddb_rql::ast::{BinOp, CompareOp, Expr, FieldRef, Filter, KvCommand, QueryExpr};
 use reddb_types::Value;
@@ -24,6 +24,7 @@ use reddb_wire::redwire::{
     read_frame_async, write_frame_async, Frame, Hello, MessageKind, RedWireIoError,
     FEATURE_READ_ONLY, MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
 };
+use reddb_wire::replication::range_bookmark::{decode_bookmark_compat, DecodedBookmark};
 use reddb_wire::routing::{hash_shard_key_to_slot, HASH_SLOT_COUNT};
 use reddb_wire::{decode_moved_redirect, MovedRedirect};
 use serde::Deserialize;
@@ -39,9 +40,12 @@ use ::serde_json::{self, json, Value as JsonValue};
 
 const DEFAULT_TOPOLOGY_POLL_MS: u64 = 2_000;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_BOOKMARK_WAIT_TIMEOUT_MS: u64 = 2_000;
 const ROUTER_REDWIRE_FEATURES: u32 = FEATURE_PARAMS | FEATURE_READ_ONLY;
 const DEFAULT_SHARD_KEY_MODE: &str = "hash";
 const INVENTORY_DIGEST_HEX_LEN: usize = 64;
+const INVENTORY_PREFIX_LOG_LEN: usize = 12;
+const MAX_ORIGIN_REGION_BYTES: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct StatelessRouterConfig {
@@ -49,6 +53,7 @@ pub struct StatelessRouterConfig {
     pub seed_peers: Vec<ClusterPeerInfo>,
     pub shared_secret: Option<String>,
     pub inventory_id: Option<String>,
+    pub region: Option<String>,
     pub http_bind_addr: String,
     pub wire_bind_addr: String,
     pub topology_poll_interval: Duration,
@@ -102,6 +107,10 @@ impl StatelessRouterConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let region = std::env::var("REDDB_ROUTER_REGION")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let poll_ms = std::env::var("REDDB_ROUTER_TOPOLOGY_POLL_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -117,6 +126,7 @@ impl StatelessRouterConfig {
             seed_peers,
             shared_secret,
             inventory_id,
+            region,
             http_bind_addr,
             wire_bind_addr,
             topology_poll_interval: Duration::from_millis(poll_ms),
@@ -339,6 +349,9 @@ impl CachedRouterRange {
     pub fn is_ordered(&self) -> bool {
         self.shard_key_mode.eq_ignore_ascii_case("ordered")
     }
+    pub fn is_list(&self) -> bool {
+        self.shard_key_mode.eq_ignore_ascii_case("list")
+    }
     pub fn contains_slot(&self, slot: u32) -> bool {
         slot >= self.slot_start && slot < self.slot_end
     }
@@ -346,8 +359,31 @@ impl CachedRouterRange {
         self.lower_bound.as_deref().is_none_or(|lo| key >= lo)
             && self.upper_bound.as_deref().is_none_or(|hi| key < hi)
     }
+    pub fn contains_list_key(&self, key: &[u8]) -> bool {
+        if self
+            .logical_partition_id
+            .as_deref()
+            .is_some_and(|pid| pid.as_bytes() == key)
+        {
+            return true;
+        }
+        if self.lower_bound.is_some() || self.upper_bound.is_some() {
+            if self.contains_ordered_key(key) {
+                return true;
+            }
+            if let Ok(group) = std::str::from_utf8(key) {
+                let tagged = tagged_list_group_probe(group);
+                if self.contains_ordered_key(&tagged) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
     pub fn contains_key(&self, key: &[u8]) -> bool {
-        if self.is_ordered() {
+        if self.is_list() {
+            self.contains_list_key(key)
+        } else if self.is_ordered() {
             self.contains_ordered_key(key)
         } else {
             self.contains_slot(u32::from(hash_shard_key_to_slot(key)))
@@ -434,12 +470,93 @@ fn parse_optional_bound_hex(raw: &JsonValue, field: &str) -> Result<Option<Vec<u
     }
 }
 
+fn tagged_list_group_probe(group: &str) -> Vec<u8> {
+    let prefix =
+        crate::cluster::partitioning::encode_partition_key_prefix(Some(group), None, Some(0));
+    let mut out = Vec::with_capacity(1 + prefix.len());
+    out.push(0x01);
+    out.extend_from_slice(&prefix);
+    out
+}
+
+fn find_ordered_route<'a>(
+    routes: &'a [CachedRouterRange],
+    key: &[u8],
+) -> Option<&'a CachedRouterRange> {
+    let idx = routes.partition_point(|route| route.lower_bound.as_deref() <= Some(key));
+    let candidate = routes.get(idx.checked_sub(1)?)?;
+    candidate.contains_ordered_key(key).then_some(candidate)
+}
+
+fn find_unique_logical_partition<'a>(
+    routes: &'a [CachedRouterRange],
+    key: &[u8],
+) -> Option<&'a CachedRouterRange> {
+    let mut matched = routes.iter().filter(|route| {
+        route
+            .logical_partition_id
+            .as_deref()
+            .is_some_and(|pid| pid.as_bytes() == key)
+    });
+    let first = matched.next()?;
+    if matched.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+fn routes_use_tagged_ordered_bounds(routes: &[CachedRouterRange]) -> bool {
+    routes.iter().any(|route| {
+        route
+            .lower_bound
+            .as_deref()
+            .is_some_and(|b| b.first() == Some(&0x01))
+            || route
+                .upper_bound
+                .as_deref()
+                .is_some_and(|b| b.first() == Some(&0x01))
+    })
+}
+
+fn routes_use_tagged_int_bounds(routes: &[CachedRouterRange]) -> bool {
+    let mut saw_int_bound = false;
+    for route in routes {
+        for bound in [route.lower_bound.as_deref(), route.upper_bound.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if matches!(bound, [0x00] | [0x01] | [0x02]) {
+                continue;
+            }
+            if bound.len() == 9
+                && bound[0] == 0x01
+                && !bound[1..]
+                    .iter()
+                    .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+            {
+                saw_int_bound = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_int_bound
+}
+
 fn sort_cached_router_ranges(routes: &mut [CachedRouterRange]) {
-    if routes.first().is_some_and(CachedRouterRange::is_ordered) {
+    if routes
+        .first()
+        .is_some_and(|r| r.is_ordered() || r.is_list())
+    {
         routes.sort_unstable_by(|a, b| {
             a.lower_bound
                 .as_deref()
                 .cmp(&b.lower_bound.as_deref())
+                .then_with(|| {
+                    a.logical_partition_id
+                        .as_deref()
+                        .cmp(&b.logical_partition_id.as_deref())
+                })
                 .then_with(|| a.range_id.cmp(&b.range_id))
         });
     } else {
@@ -487,16 +604,67 @@ impl CachedTopology {
     fn find_range_for_key(&self, collection: &str, key: &[u8]) -> Option<&CachedRouterRange> {
         let routes = self.ranges_by_collection.get(collection)?;
         let first = routes.first()?;
-        if first.is_ordered() {
-            let idx = routes.partition_point(|route| route.lower_bound.as_deref() <= Some(key));
-            let candidate = routes.get(idx.checked_sub(1)?)?;
-            candidate.contains_ordered_key(key).then_some(candidate)
-        } else {
-            let slot = u32::from(hash_shard_key_to_slot(key));
-            let idx = routes.partition_point(|route| route.slot_start <= slot);
-            let candidate = routes.get(idx.checked_sub(1)?)?;
-            (!candidate.is_ordered() && candidate.contains_slot(slot)).then_some(candidate)
+        if first.is_list() {
+            if let Some(unique) = find_unique_logical_partition(routes, key) {
+                return Some(unique);
+            }
+            let has_bounds = routes
+                .iter()
+                .any(|r| r.lower_bound.is_some() || r.upper_bound.is_some());
+            if has_bounds {
+                if let Some(found) = find_ordered_route(routes, key)
+                    .filter(|r| r.lower_bound.is_some() || r.upper_bound.is_some())
+                {
+                    return Some(found);
+                }
+                if let Ok(group) = std::str::from_utf8(key) {
+                    let tagged = tagged_list_group_probe(group);
+                    if let Some(found) = find_ordered_route(routes, &tagged)
+                        .filter(|r| r.lower_bound.is_some() || r.upper_bound.is_some())
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+            return None;
         }
+        if first.is_ordered() {
+            if let Some(found) = find_ordered_route(routes, key) {
+                return Some(found);
+            }
+            if let Some(unique) = find_unique_logical_partition(routes, key) {
+                return Some(unique);
+            }
+            if routes_use_tagged_ordered_bounds(routes) {
+                if routes_use_tagged_int_bounds(routes) {
+                    if let Some(val) = std::str::from_utf8(key)
+                        .ok()
+                        .and_then(|s| s.parse::<i64>().ok())
+                    {
+                        let mut tagged_int = Vec::with_capacity(9);
+                        tagged_int.push(0x01);
+                        tagged_int.extend_from_slice(
+                            &crate::cluster::partitioning::encode_ordered_i64(val),
+                        );
+                        if let Some(found) = find_ordered_route(routes, &tagged_int) {
+                            return Some(found);
+                        }
+                    }
+                }
+                let mut tagged_raw = Vec::with_capacity(1 + key.len());
+                tagged_raw.push(0x01);
+                tagged_raw.extend_from_slice(key);
+                if let Some(found) = find_ordered_route(routes, &tagged_raw) {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+        let slot = u32::from(hash_shard_key_to_slot(key));
+        let idx = routes.partition_point(|route| route.slot_start <= slot);
+        let candidate = routes.get(idx.checked_sub(1)?)?;
+        (!candidate.is_ordered() && !candidate.is_list() && candidate.contains_slot(slot))
+            .then_some(candidate)
     }
     fn all_ranges<'a>(
         &'a self,
@@ -555,6 +723,97 @@ impl Caller {
     }
 }
 
+#[derive(Default)]
+struct RouterMetrics {
+    forward_requests_total: AtomicU64,
+    forward_errors_total: AtomicU64,
+    mirror_routed_reads_total: AtomicU64,
+    local_region_mirror_reads_total: AtomicU64,
+    owner_routed_requests_total: AtomicU64,
+    inventory_mismatch_total: AtomicU64,
+    topology_refresh_ok_total: AtomicU64,
+    topology_refresh_err_total: AtomicU64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ForwardQueryOptions {
+    read_only: bool,
+    max_lag_ms: Option<u64>,
+    allow_primary_fallback: bool,
+    read_preference: Option<String>,
+    min_bookmark: Option<String>,
+    bookmark_wait_timeout_ms: Option<u64>,
+    causal_fallback: Option<String>,
+    allow_partial_regions: bool,
+    operation_id: Option<String>,
+    operation_created_at_ms: Option<u64>,
+    origin_region: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct RankedMirrorCandidate {
+    node_id: String,
+    grpc_addr: String,
+    is_local_region: bool,
+    bookmark_satisfied: bool,
+    lag_ms: u64,
+}
+
+impl RankedMirrorCandidate {
+    fn rank_key(&self) -> (bool, bool, u64) {
+        (!self.is_local_region, !self.bookmark_satisfied, self.lag_ms)
+    }
+}
+
+fn peer_region<'a>(peers: &'a [ClusterPeerEndpoint], node_id: &str) -> Option<&'a str> {
+    peers
+        .iter()
+        .find(|peer| peer.node_id == node_id)
+        .map(|peer| peer.region_id.trim())
+        .filter(|region| !region.is_empty())
+}
+
+fn parse_optional_bookmark(raw: Option<&str>) -> Option<DecodedBookmark> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    decode_bookmark_compat(trimmed).ok()
+}
+
+fn mirror_satisfies_bookmark(
+    range: &CachedRouterRange,
+    mirror: &CachedRouterMirror,
+    bookmark: Option<&DecodedBookmark>,
+) -> bool {
+    match bookmark {
+        None => true,
+        Some(DecodedBookmark::Sharded(sharded)) => {
+            match sharded.entry_for(&range.collection, range.range_id) {
+                Some(entry) => {
+                    range.ownership_epoch >= entry.ownership_epoch
+                        && mirror.applied_lsn >= entry.range_lsn
+                }
+                None => true,
+            }
+        }
+        Some(DecodedBookmark::LegacyLsn(required_lsn)) => mirror.applied_lsn >= *required_lsn,
+    }
+}
+
+fn inventory_prefix(inventory: Option<&str>) -> &str {
+    match inventory.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(raw) => {
+            let end = raw
+                .char_indices()
+                .nth(INVENTORY_PREFIX_LOG_LEN)
+                .map_or(raw.len(), |(idx, _)| idx);
+            &raw[..end]
+        }
+        None => "<unset>",
+    }
+}
+
 pub struct StatelessRouterNode {
     config: StatelessRouterConfig,
     topology: RwLock<Option<CachedTopology>>,
@@ -562,6 +821,7 @@ pub struct StatelessRouterNode {
     channels: Mutex<HashMap<String, Channel>>,
     rr: AtomicUsize,
     ready: AtomicBool,
+    metrics: RouterMetrics,
 }
 
 impl StatelessRouterNode {
@@ -574,6 +834,7 @@ impl StatelessRouterNode {
             channels: Mutex::new(HashMap::new()),
             rr: AtomicUsize::new(0),
             ready: AtomicBool::new(false),
+            metrics: RouterMetrics::default(),
         }))
     }
     pub fn config(&self) -> &StatelessRouterConfig {
@@ -581,6 +842,171 @@ impl StatelessRouterNode {
     }
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
+    }
+    fn router_region(&self) -> Option<&str> {
+        self.config
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|region| !region.is_empty())
+    }
+    fn current_inventory_prefix(&self) -> String {
+        match self.config.inventory_id.as_deref() {
+            Some(explicit) => inventory_prefix(Some(explicit)).to_string(),
+            None => inventory_prefix(self.discovered_inventory_id.read().as_deref()).to_string(),
+        }
+    }
+    fn record_inventory_mismatch(&self, peer_addr: &str, error_msg: &str) {
+        self.metrics
+            .inventory_mismatch_total
+            .fetch_add(1, Ordering::Relaxed);
+        let prefix = self.current_inventory_prefix();
+        tracing::warn!(
+            target: "reddb::cluster::stateless_router",
+            node_id = %self.config.node_id,
+            peer = %peer_addr,
+            inventory_prefix = %prefix,
+            error = %error_msg,
+            "stateless router detected cluster inventory mismatch"
+        );
+    }
+    pub fn render_prometheus_metrics(&self) -> String {
+        use std::fmt::Write as _;
+        let ready = self.is_ready();
+        let (peers_count, ranges_count) = {
+            let guard = self.topology.read();
+            match guard.as_ref().filter(|_| ready) {
+                Some(cached) => (
+                    cached.reply.peers.len(),
+                    cached
+                        .ranges_by_collection
+                        .values()
+                        .map(Vec::len)
+                        .sum::<usize>(),
+                ),
+                None => (0, 0),
+            }
+        };
+        let topology_loaded = u8::from(ready);
+        let forward_requests = self.metrics.forward_requests_total.load(Ordering::Relaxed);
+        let forward_errors = self.metrics.forward_errors_total.load(Ordering::Relaxed);
+        let mirror_reads = self
+            .metrics
+            .mirror_routed_reads_total
+            .load(Ordering::Relaxed);
+        let local_mirror_reads = self
+            .metrics
+            .local_region_mirror_reads_total
+            .load(Ordering::Relaxed);
+        let owner_requests = self
+            .metrics
+            .owner_routed_requests_total
+            .load(Ordering::Relaxed);
+        let inventory_mismatches = self
+            .metrics
+            .inventory_mismatch_total
+            .load(Ordering::Relaxed);
+        let refresh_ok = self
+            .metrics
+            .topology_refresh_ok_total
+            .load(Ordering::Relaxed);
+        let refresh_err = self
+            .metrics
+            .topology_refresh_err_total
+            .load(Ordering::Relaxed);
+        let mut out = String::with_capacity(1024);
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_up Whether the RedDB stateless router process is up (always 1)."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_up gauge");
+        let _ = writeln!(out, "reddb_router_up 1");
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_topology_loaded Whether the stateless router has loaded cluster topology (1) or not (0)."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_topology_loaded gauge");
+        let _ = writeln!(out, "reddb_router_topology_loaded {topology_loaded}");
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_topology_peers Number of cluster peers known to the stateless router."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_topology_peers gauge");
+        let _ = writeln!(out, "reddb_router_topology_peers {peers_count}");
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_topology_ranges Number of cluster ranges known to the stateless router."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_topology_ranges gauge");
+        let _ = writeln!(out, "reddb_router_topology_ranges {ranges_count}");
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_forward_requests_total Total queries forwarded by the stateless router."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_forward_requests_total counter");
+        let _ = writeln!(
+            out,
+            "reddb_router_forward_requests_total {forward_requests}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_forward_errors_total Total forwarded queries that returned an error."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_forward_errors_total counter");
+        let _ = writeln!(out, "reddb_router_forward_errors_total {forward_errors}");
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_mirror_routed_reads_total Total read queries routed to a hot mirror replica."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_mirror_routed_reads_total counter");
+        let _ = writeln!(out, "reddb_router_mirror_routed_reads_total {mirror_reads}");
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_local_region_mirror_reads_total Total mirror-routed reads served by a mirror in the router's local region."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE reddb_router_local_region_mirror_reads_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "reddb_router_local_region_mirror_reads_total {local_mirror_reads}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_owner_routed_requests_total Total queries routed to a range owner or data peer."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE reddb_router_owner_routed_requests_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "reddb_router_owner_routed_requests_total {owner_requests}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_inventory_mismatch_total Total cluster inventory mismatch or rotation events observed by the router."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_inventory_mismatch_total counter");
+        let _ = writeln!(
+            out,
+            "reddb_router_inventory_mismatch_total {inventory_mismatches}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_topology_refresh_total Total topology refresh attempts by outcome."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_topology_refresh_total counter");
+        let _ = writeln!(
+            out,
+            "reddb_router_topology_refresh_total{{outcome=\"ok\"}} {refresh_ok}"
+        );
+        let _ = writeln!(
+            out,
+            "reddb_router_topology_refresh_total{{outcome=\"error\"}} {refresh_err}"
+        );
+        out
     }
     pub fn topology_snapshot(&self) -> Option<ClusterTopologyReply> {
         self.topology
@@ -748,11 +1174,28 @@ impl StatelessRouterNode {
             self.config.inventory_id.is_none(),
             "invariant: cannot store discovered inventory when explicit inventory_id is configured"
         );
-        *self.discovered_inventory_id.write() = Some(digest.clone());
+        let previous = self.discovered_inventory_id.write().replace(digest.clone());
+        if let Some(prev) = previous.as_deref() {
+            if prev != digest.as_str() {
+                self.metrics
+                    .inventory_mismatch_total
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    target: "reddb::cluster::stateless_router",
+                    node_id = %self.config.node_id,
+                    peer = %addr,
+                    inventory_prefix = %inventory_prefix(Some(prev)),
+                    discovered_inventory_prefix = %inventory_prefix(Some(&digest)),
+                    error = "discovered cluster inventory digest changed",
+                    "stateless router detected cluster inventory digest change during auto-discovery"
+                );
+            }
+        }
         tracing::info!(
             target: "reddb::cluster::stateless_router",
             node_id = %self.config.node_id,
             peer = %addr,
+            inventory_prefix = %inventory_prefix(Some(&digest)),
             "stateless router auto-discovered managed cluster inventory"
         );
         Ok(Some(digest))
@@ -867,6 +1310,22 @@ impl StatelessRouterNode {
         reply
     }
     pub async fn refresh_topology(&self) -> Result<ClusterTopologyReply, String> {
+        match self.refresh_topology_inner().await {
+            Ok(reply) => {
+                self.metrics
+                    .topology_refresh_ok_total
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(reply)
+            }
+            Err(err) => {
+                self.metrics
+                    .topology_refresh_err_total
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+        }
+    }
+    async fn refresh_topology_inner(&self) -> Result<ClusterTopologyReply, String> {
         let mut candidates: Vec<String> = Vec::new();
         if let Some(current) = self.topology.read().as_ref() {
             for peer in &current.reply.peers {
@@ -903,10 +1362,13 @@ impl StatelessRouterNode {
                 .await
             {
                 Ok(Ok(resp)) => return Ok(self.store_topology_reply(resp.into_inner())),
-                Ok(Err(status))
-                    if is_inventory_mismatch_status(&status)
-                        && self.config.inventory_id.is_none() =>
-                {
+                Ok(Err(status)) if is_inventory_mismatch_status(&status) => {
+                    self.record_inventory_mismatch(&addr, status.message());
+                    if self.config.inventory_id.is_some() {
+                        self.evict_channel(&addr);
+                        last_err = format!("{addr}: {status}");
+                        continue;
+                    }
                     *self.discovered_inventory_id.write() = None;
                     match self.discover_inventory_id(&addr, channel).await {
                         Ok(Some(_)) => {
@@ -923,6 +1385,12 @@ impl StatelessRouterNode {
                                     return Ok(self.store_topology_reply(resp.into_inner()));
                                 }
                                 Ok(Err(retry_status)) => {
+                                    if is_inventory_mismatch_status(&retry_status) {
+                                        self.record_inventory_mismatch(
+                                            &addr,
+                                            retry_status.message(),
+                                        );
+                                    }
                                     self.evict_channel(&addr);
                                     last_err = format!("{addr}: {retry_status}");
                                 }
@@ -973,6 +1441,25 @@ impl StatelessRouterNode {
             }
         })
     }
+    fn pick_best_mirror(
+        &self,
+        candidates: Vec<RankedMirrorCandidate>,
+    ) -> Option<RankedMirrorCandidate> {
+        let best_rank = candidates
+            .iter()
+            .map(RankedMirrorCandidate::rank_key)
+            .min()?;
+        let mut top_tier: Vec<RankedMirrorCandidate> = candidates
+            .into_iter()
+            .filter(|candidate| candidate.rank_key() == best_rank)
+            .collect();
+        assert!(
+            !top_tier.is_empty(),
+            "invariant: best_rank came from candidates so top_tier is non-empty"
+        );
+        let idx = self.rr.fetch_add(1, Ordering::Relaxed) % top_tier.len();
+        Some(top_tier.swap_remove(idx))
+    }
     pub fn select_target(
         &self,
         collection: Option<&str>,
@@ -981,6 +1468,49 @@ impl StatelessRouterNode {
         max_lag_ms: Option<u64>,
         allow_primary_fallback: bool,
     ) -> Result<RoutedPeerTarget, StatelessRouterError> {
+        self.select_target_internal(
+            collection,
+            shard_key,
+            read_only,
+            max_lag_ms,
+            allow_primary_fallback,
+            None,
+            None,
+        )
+        .map(|(target, _)| target)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_target_with_bookmark(
+        &self,
+        collection: Option<&str>,
+        shard_key: Option<&[u8]>,
+        read_only: bool,
+        max_lag_ms: Option<u64>,
+        allow_primary_fallback: bool,
+        min_bookmark: Option<&str>,
+    ) -> Result<RoutedPeerTarget, StatelessRouterError> {
+        self.select_target_internal(
+            collection,
+            shard_key,
+            read_only,
+            max_lag_ms,
+            allow_primary_fallback,
+            None,
+            min_bookmark,
+        )
+        .map(|(target, _)| target)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn select_target_internal(
+        &self,
+        collection: Option<&str>,
+        shard_key: Option<&[u8]>,
+        read_only: bool,
+        max_lag_ms: Option<u64>,
+        allow_primary_fallback: bool,
+        explicit_read_preference: Option<&str>,
+        min_bookmark: Option<&str>,
+    ) -> Result<(RoutedPeerTarget, bool), StatelessRouterError> {
         let current = self.topology.read();
         let cached = current
             .as_ref()
@@ -989,45 +1519,77 @@ impl StatelessRouterNode {
                 StatelessRouterError::Unavailable("cluster topology not yet loaded".to_string())
             })?;
         let snapshot = &cached.reply;
+        let use_mirrors = match explicit_read_preference {
+            Some("owner_strong") => false,
+            Some("mirror_only" | "mirror_bounded") => true,
+            _ => read_only,
+        };
+        let mirror_read_preference = match explicit_read_preference {
+            Some("mirror_only") => "mirror_only".to_string(),
+            Some("mirror_bounded") => "mirror_bounded".to_string(),
+            _ if max_lag_ms.is_some() => "mirror_bounded".to_string(),
+            _ => "mirror_only".to_string(),
+        };
+        let decoded_bookmark = parse_optional_bookmark(min_bookmark);
         if let (Some(coll), Some(key)) = (collection.filter(|c| !c.is_empty()), shard_key) {
             if let Some(range) = cached.find_range_for_key(coll, key) {
                 return self.select_target_from_range(
                     snapshot,
                     range,
-                    read_only,
+                    use_mirrors,
                     max_lag_ms,
                     allow_primary_fallback,
+                    mirror_read_preference,
+                    decoded_bookmark.as_ref(),
                 );
             }
         }
-        if read_only {
-            let healthy_mirrors: Vec<(String, String)> = cached
-                .all_ranges(collection)
-                .flat_map(|r| r.hot_mirror_states.iter())
-                .filter(|m| {
-                    m.healthy
-                        && !m.grpc_addr.trim().is_empty()
-                        && max_lag_ms.is_none_or(|limit| m.lag_ms <= limit)
-                })
-                .map(|m| (m.node_id.clone(), normalize_grpc_addr(&m.grpc_addr)))
-                .collect();
-            if !healthy_mirrors.is_empty() {
-                let idx = self.rr.fetch_add(1, Ordering::Relaxed) % healthy_mirrors.len();
-                let (node_id, grpc_addr) = healthy_mirrors[idx].clone();
-                let read_preference = if max_lag_ms.is_some() {
-                    "mirror_bounded".to_string()
-                } else {
-                    "mirror_only".to_string()
-                };
-                return Ok(RoutedPeerTarget {
-                    node_id,
-                    grpc_addr,
-                    is_mirror: true,
-                    collection: collection.unwrap_or_default().to_string(),
-                    expected_range_id: 0,
-                    expected_epoch: 0,
-                    read_preference,
-                });
+        if use_mirrors {
+            let local_region = self.router_region();
+            let mut candidates: Vec<RankedMirrorCandidate> = Vec::new();
+            for range in cached.all_ranges(collection) {
+                for mirror in &range.hot_mirror_states {
+                    if !mirror.healthy
+                        || mirror.grpc_addr.trim().is_empty()
+                        || !max_lag_ms.is_none_or(|limit| mirror.lag_ms <= limit)
+                    {
+                        continue;
+                    }
+                    let bookmark_satisfied =
+                        mirror_satisfies_bookmark(range, mirror, decoded_bookmark.as_ref());
+                    if let Some(existing) = candidates
+                        .iter_mut()
+                        .find(|candidate| candidate.node_id == mirror.node_id)
+                    {
+                        existing.bookmark_satisfied &= bookmark_satisfied;
+                        existing.lag_ms = existing.lag_ms.max(mirror.lag_ms);
+                    } else {
+                        let is_local_region = local_region.is_some_and(|local| {
+                            peer_region(&snapshot.peers, &mirror.node_id) == Some(local)
+                        });
+                        candidates.push(RankedMirrorCandidate {
+                            node_id: mirror.node_id.clone(),
+                            grpc_addr: normalize_grpc_addr(&mirror.grpc_addr),
+                            is_local_region,
+                            bookmark_satisfied,
+                            lag_ms: mirror.lag_ms,
+                        });
+                    }
+                }
+            }
+            if let Some(picked) = self.pick_best_mirror(candidates) {
+                return Ok((
+                    RoutedPeerTarget {
+                        node_id: picked.node_id,
+                        grpc_addr: picked.grpc_addr,
+                        is_mirror: true,
+                        collection: collection.unwrap_or_default().to_string(),
+                        expected_range_id: 0,
+                        expected_epoch: 0,
+                        read_preference: mirror_read_preference,
+                    },
+                    picked.is_local_region,
+                ));
             }
             crate::bail_if!(
                 !allow_primary_fallback,
@@ -1053,39 +1615,49 @@ impl StatelessRouterNode {
                 .iter()
                 .find(|(id, addr)| id == &snapshot.supervisor_leader_id || addr == &leader_addr)
             {
-                return Ok(RoutedPeerTarget {
-                    node_id: node_id.clone(),
-                    grpc_addr: grpc_addr.clone(),
-                    is_mirror: false,
-                    collection: collection.unwrap_or_default().to_string(),
-                    expected_range_id: 0,
-                    expected_epoch: 0,
-                    read_preference: "owner_strong".into(),
-                });
+                return Ok((
+                    RoutedPeerTarget {
+                        node_id: node_id.clone(),
+                        grpc_addr: grpc_addr.clone(),
+                        is_mirror: false,
+                        collection: collection.unwrap_or_default().to_string(),
+                        expected_range_id: 0,
+                        expected_epoch: 0,
+                        read_preference: "owner_strong".into(),
+                    },
+                    false,
+                ));
             }
         }
         let idx = self.rr.fetch_add(1, Ordering::Relaxed) % data_peers.len();
         let (node_id, grpc_addr) = data_peers[idx].clone();
-        Ok(RoutedPeerTarget {
-            node_id,
-            grpc_addr,
-            is_mirror: false,
-            collection: collection.unwrap_or_default().to_string(),
-            expected_range_id: 0,
-            expected_epoch: 0,
-            read_preference: "owner_strong".into(),
-        })
+        Ok((
+            RoutedPeerTarget {
+                node_id,
+                grpc_addr,
+                is_mirror: false,
+                collection: collection.unwrap_or_default().to_string(),
+                expected_range_id: 0,
+                expected_epoch: 0,
+                read_preference: "owner_strong".into(),
+            },
+            false,
+        ))
     }
+    #[allow(clippy::too_many_arguments)]
     fn select_target_from_range(
         &self,
         snapshot: &ClusterTopologyReply,
         range: &CachedRouterRange,
-        read_only: bool,
+        use_mirrors: bool,
         max_lag_ms: Option<u64>,
         allow_primary_fallback: bool,
-    ) -> Result<RoutedPeerTarget, StatelessRouterError> {
-        if read_only {
-            let eligible_mirrors: Vec<(String, String)> = range
+        mirror_read_preference: String,
+        decoded_bookmark: Option<&DecodedBookmark>,
+    ) -> Result<(RoutedPeerTarget, bool), StatelessRouterError> {
+        if use_mirrors {
+            let local_region = self.router_region();
+            let candidates: Vec<RankedMirrorCandidate> = range
                 .hot_mirror_states
                 .iter()
                 .filter(|m| {
@@ -1093,25 +1665,29 @@ impl StatelessRouterNode {
                         && !m.grpc_addr.trim().is_empty()
                         && max_lag_ms.is_none_or(|limit| m.lag_ms <= limit)
                 })
-                .map(|m| (m.node_id.clone(), normalize_grpc_addr(&m.grpc_addr)))
+                .map(|m| RankedMirrorCandidate {
+                    node_id: m.node_id.clone(),
+                    grpc_addr: normalize_grpc_addr(&m.grpc_addr),
+                    is_local_region: local_region.is_some_and(|local| {
+                        peer_region(&snapshot.peers, &m.node_id) == Some(local)
+                    }),
+                    bookmark_satisfied: mirror_satisfies_bookmark(range, m, decoded_bookmark),
+                    lag_ms: m.lag_ms,
+                })
                 .collect();
-            if !eligible_mirrors.is_empty() {
-                let idx = self.rr.fetch_add(1, Ordering::Relaxed) % eligible_mirrors.len();
-                let (node_id, grpc_addr) = eligible_mirrors[idx].clone();
-                let read_preference = if max_lag_ms.is_some() {
-                    "mirror_bounded".to_string()
-                } else {
-                    "mirror_only".to_string()
-                };
-                return Ok(RoutedPeerTarget {
-                    node_id,
-                    grpc_addr,
-                    is_mirror: true,
-                    collection: range.collection.clone(),
-                    expected_range_id: range.range_id,
-                    expected_epoch: range.ownership_epoch,
-                    read_preference,
-                });
+            if let Some(picked) = self.pick_best_mirror(candidates) {
+                return Ok((
+                    RoutedPeerTarget {
+                        node_id: picked.node_id,
+                        grpc_addr: picked.grpc_addr,
+                        is_mirror: true,
+                        collection: range.collection.clone(),
+                        expected_range_id: range.range_id,
+                        expected_epoch: range.ownership_epoch,
+                        read_preference: mirror_read_preference,
+                    },
+                    picked.is_local_region,
+                ));
             }
             crate::bail_if!(!allow_primary_fallback, StatelessRouterError::ReadOnly(format!(
                     "no healthy hot mirror for collection '{}' range {} and allowPrimaryFallback=false",
@@ -1132,15 +1708,18 @@ impl StatelessRouterNode {
                 range.owner_id, range.collection, range.range_id
             )));
         };
-        Ok(RoutedPeerTarget {
-            node_id: range.owner_id.clone(),
-            grpc_addr: owner_addr,
-            is_mirror: false,
-            collection: range.collection.clone(),
-            expected_range_id: range.range_id,
-            expected_epoch: range.ownership_epoch,
-            read_preference: "owner_strong".into(),
-        })
+        Ok((
+            RoutedPeerTarget {
+                node_id: range.owner_id.clone(),
+                grpc_addr: owner_addr,
+                is_mirror: false,
+                collection: range.collection.clone(),
+                expected_range_id: range.range_id,
+                expected_epoch: range.ownership_epoch,
+                read_preference: "owner_strong".into(),
+            },
+            false,
+        ))
     }
     #[allow(clippy::too_many_arguments)]
     async fn forward_sql(
@@ -1155,6 +1734,65 @@ impl StatelessRouterNode {
         max_lag_ms: Option<u64>,
         allow_primary_fallback: bool,
     ) -> Result<JsonValue, StatelessRouterError> {
+        self.forward_sql_with_options(
+            caller,
+            sql,
+            params_json,
+            commit_policy,
+            collection,
+            shard_key,
+            ForwardQueryOptions {
+                read_only,
+                max_lag_ms,
+                allow_primary_fallback,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_sql_with_options(
+        &self,
+        caller: &Caller,
+        sql: &str,
+        params_json: Vec<u8>,
+        commit_policy: Option<&str>,
+        collection: Option<&str>,
+        shard_key: Option<&[u8]>,
+        options: ForwardQueryOptions,
+    ) -> Result<JsonValue, StatelessRouterError> {
+        self.metrics
+            .forward_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        let result = self
+            .forward_sql_inner(
+                caller,
+                sql,
+                params_json,
+                commit_policy,
+                collection,
+                shard_key,
+                options,
+            )
+            .await;
+        if result.is_err() {
+            self.metrics
+                .forward_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_sql_inner(
+        &self,
+        caller: &Caller,
+        sql: &str,
+        params_json: Vec<u8>,
+        commit_policy: Option<&str>,
+        collection: Option<&str>,
+        shard_key: Option<&[u8]>,
+        options: ForwardQueryOptions,
+    ) -> Result<JsonValue, StatelessRouterError> {
         let commit_policy = commit_policy
             .map(|policy| {
                 crate::replication::CommitPolicy::parse_strict(policy)
@@ -1165,7 +1803,13 @@ impl StatelessRouterNode {
             })
             .transpose()?
             .unwrap_or_default();
-        let read_only = read_only || caller.role.is_some_and(|role| !role.can_write());
+        let pref_uses_mirrors = matches!(
+            options.read_preference.as_deref(),
+            Some("mirror_only" | "mirror_bounded")
+        );
+        let read_only = options.read_only
+            || pref_uses_mirrors
+            || caller.role.is_some_and(|role| !role.can_write());
         crate::bail_if!(
             read_only && !is_read_only_allowed_sql(sql),
             StatelessRouterError::ReadOnly(
@@ -1184,6 +1828,25 @@ impl StatelessRouterNode {
                 "transactions require a connection to a data node".into(),
             )
         );
+        let origin_region = options
+            .origin_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|region| !region.is_empty())
+            .or_else(|| self.router_region())
+            .unwrap_or_default()
+            .to_string();
+        let bookmark_wait_timeout_ms = if options.min_bookmark.is_some() {
+            options
+                .bookmark_wait_timeout_ms
+                .unwrap_or(DEFAULT_BOOKMARK_WAIT_TIMEOUT_MS)
+                .min(crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS)
+        } else {
+            options
+                .bookmark_wait_timeout_ms
+                .unwrap_or(0)
+                .min(crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS)
+        };
         let resolve = || {
             let inferred = statement.as_ref().and_then(|expr| {
                 let guard = self.topology.read();
@@ -1193,21 +1856,37 @@ impl StatelessRouterNode {
                 Some((name, key)) => (Some(name.as_str()), Some(key.as_slice())),
                 None => (collection, shard_key),
             };
-            self.select_target(
+            self.select_target_internal(
                 collection,
                 shard_key,
                 read_only,
-                max_lag_ms,
-                allow_primary_fallback,
+                options.max_lag_ms,
+                options.allow_primary_fallback,
+                options.read_preference.as_deref(),
+                options.min_bookmark.as_deref(),
             )
         };
-        let mut target = resolve()?;
+        let (mut target, is_local_region_mirror) = resolve()?;
+        if target.is_mirror {
+            self.metrics
+                .mirror_routed_reads_total
+                .fetch_add(1, Ordering::Relaxed);
+            if is_local_region_mirror {
+                self.metrics
+                    .local_region_mirror_reads_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            self.metrics
+                .owner_routed_requests_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
         for attempt in 0..2 {
             let channel = self
                 .peer_channel(&target.grpc_addr)
                 .await
                 .map_err(StatelessRouterError::Unavailable)?;
-            let mut client = supervisor_client(channel);
+            let mut client = supervisor_client(channel.clone());
             let req = ClusterForwardRequest {
                 sql: sql.to_string(),
                 params_json: params_json.clone(),
@@ -1227,13 +1906,19 @@ impl StatelessRouterNode {
                 read_only,
                 anonymous_request: caller.role.is_none(),
                 read_preference: target.read_preference.clone(),
-                max_lag_ms: max_lag_ms.unwrap_or(0),
+                max_lag_ms: options.max_lag_ms.unwrap_or(0),
                 client_ip: caller
                     .client_ip
                     .filter(|_| caller.role.is_some())
                     .map(|ip| ip.to_string())
                     .unwrap_or_default(),
-                ..Default::default()
+                allow_partial_regions: options.allow_partial_regions,
+                min_bookmark: options.min_bookmark.clone().unwrap_or_default(),
+                bookmark_wait_timeout_ms,
+                causal_fallback: options.causal_fallback.clone().unwrap_or_default(),
+                operation_id: options.operation_id.clone().unwrap_or_default(),
+                operation_created_at_ms: options.operation_created_at_ms.unwrap_or(0),
+                origin_region: origin_region.clone(),
             };
             let reply = match tokio::time::timeout(
                 self.config.rpc_timeout,
@@ -1244,6 +1929,22 @@ impl StatelessRouterNode {
                 Ok(Ok(resp)) => resp.into_inner(),
                 Ok(Err(status)) if is_message_too_large(&status) => {
                     return Err(StatelessRouterError::Upstream(answer_too_large(&status)));
+                }
+                Ok(Err(status)) if is_inventory_mismatch_status(&status) => {
+                    self.record_inventory_mismatch(&target.grpc_addr, status.message());
+                    if self.config.inventory_id.is_none() && attempt == 0 {
+                        *self.discovered_inventory_id.write() = None;
+                        if let Ok(Some(_)) =
+                            self.discover_inventory_id(&target.grpc_addr, channel).await
+                        {
+                            continue;
+                        }
+                    }
+                    self.evict_channel(&target.grpc_addr);
+                    return Err(StatelessRouterError::Unavailable(format!(
+                        "forward_query to {} failed: {status}",
+                        target.grpc_addr
+                    )));
                 }
                 Ok(Err(status)) => {
                     self.evict_channel(&target.grpc_addr);
@@ -1277,7 +1978,8 @@ impl StatelessRouterNode {
                     self.refresh_topology()
                         .await
                         .map_err(StatelessRouterError::Unavailable)?;
-                    target = resolve()?;
+                    let (next_target, _) = resolve()?;
+                    target = next_target;
                     continue;
                 }
             }
@@ -1302,6 +2004,7 @@ impl StatelessRouterNode {
             .route("/health/startup", get(http_health_live))
             .route("/health/ready", get(http_health_ready))
             .route("/health", get(http_health_ready))
+            .route("/metrics", get(http_metrics))
             .route("/cluster/topology", get(http_cluster_topology))
             .route("/query", post(http_query))
             .route(
@@ -1389,6 +2092,14 @@ fn parse_routing_statement(sql: &str, params_json: &[u8]) -> Option<QueryExpr> {
     crate::storage::query::user_params::bind(&parsed, &params).ok()
 }
 
+fn is_supported_routing_shard_mode(mode: &str) -> bool {
+    let trimmed = mode.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("hash")
+        || trimmed.eq_ignore_ascii_case("ordered")
+        || trimmed.eq_ignore_ascii_case("list")
+}
+
 fn routing_key(
     statement: &QueryExpr,
     topology: &ClusterTopologyReply,
@@ -1438,7 +2149,9 @@ fn routing_key(
             .ranges
             .iter()
             .find(|r| {
-                r.collection == name && r.shard_key_mode == "hash" && !r.shard_column.is_empty()
+                r.collection == name
+                    && is_supported_routing_shard_mode(&r.shard_key_mode)
+                    && !r.shard_column.is_empty()
             })
             .map(|r| r.shard_column.as_str())
     };
@@ -1739,6 +2452,230 @@ fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
     headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok()
 }
 
+fn single_header_str<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+) -> Result<Option<&'a str>, StatelessRouterError> {
+    let mut all = headers.get_all(name).iter();
+    let Some(first) = all.next() else {
+        return Ok(None);
+    };
+    crate::bail_if!(
+        all.next().is_some(),
+        StatelessRouterError::InvalidRequest(format!("duplicate {name} header"))
+    );
+    let raw = first
+        .to_str()
+        .map_err(|_| StatelessRouterError::InvalidRequest(format!("invalid {name} header")))?;
+    Ok(Some(raw))
+}
+
+fn validate_bounded_token(
+    raw: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, StatelessRouterError> {
+    let trimmed = raw.trim();
+    crate::bail_if!(
+        trimmed.is_empty(),
+        StatelessRouterError::InvalidRequest(format!("'{label}' cannot be empty"))
+    );
+    crate::bail_if!(
+        trimmed.len() > max_bytes,
+        StatelessRouterError::InvalidRequest(format!(
+            "'{label}' exceeds maximum length of {max_bytes} bytes"
+        ))
+    );
+    crate::bail_if!(
+        trimmed.bytes().any(|b| b.is_ascii_control()),
+        StatelessRouterError::InvalidRequest(format!(
+            "'{label}' must not contain control characters"
+        ))
+    );
+    Ok(trimmed.to_string())
+}
+
+fn parse_header_bounded_token(
+    headers: &HeaderMap,
+    name: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, StatelessRouterError> {
+    let Some(raw) = single_header_str(headers, name)? else {
+        return Ok(None);
+    };
+    validate_bounded_token(raw, max_bytes, name).map(Some)
+}
+
+fn parse_header_strict_bool(
+    headers: &HeaderMap,
+    name: &str,
+) -> Result<Option<bool>, StatelessRouterError> {
+    let Some(raw) = single_header_str(headers, name)? else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(Some(true)),
+        "false" | "0" | "no" | "off" => Ok(Some(false)),
+        _ => Err(StatelessRouterError::InvalidRequest(format!(
+            "invalid {name} header"
+        ))),
+    }
+}
+
+fn parse_header_bookmark_wait_timeout_ms(
+    headers: &HeaderMap,
+) -> Result<Option<u64>, StatelessRouterError> {
+    let Some(raw) = single_header_str(headers, "x-reddb-bookmark-wait-timeout-ms")? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    crate::bail_if!(
+        trimmed.is_empty() || trimmed.bytes().any(|b| !b.is_ascii_digit()),
+        StatelessRouterError::InvalidRequest(
+            "'X-RedDB-Bookmark-Wait-Timeout-Ms' must be a non-negative integer".to_string()
+        )
+    );
+    let parsed = trimmed.parse::<u64>().map_err(|_| {
+        StatelessRouterError::InvalidRequest(
+            "'X-RedDB-Bookmark-Wait-Timeout-Ms' must be an unsigned 64-bit integer".to_string(),
+        )
+    })?;
+    Ok(Some(
+        parsed.min(crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS),
+    ))
+}
+
+fn validate_causal_fallback(raw: &str, label: &str) -> Result<String, StatelessRouterError> {
+    let trimmed = raw.trim();
+    match trimmed {
+        "wait_then_forward" | "route_owner" | "fail_closed" | "fail" | "serve_stale" => {
+            Ok(trimmed.to_string())
+        }
+        _ => Err(StatelessRouterError::InvalidRequest(format!(
+            "invalid {label} value '{trimmed}'; expected 'wait_then_forward', 'route_owner', 'fail_closed', 'fail', or 'serve_stale'"
+        ))),
+    }
+}
+
+fn validate_read_preference(raw: &str, label: &str) -> Result<String, StatelessRouterError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "owner_strong" | "mirror_only" | "mirror_bounded" => Ok(trimmed),
+        _ => Err(StatelessRouterError::InvalidRequest(format!(
+            "invalid {label} value '{raw}'; expected 'owner_strong', 'mirror_only', or 'mirror_bounded'"
+        ))),
+    }
+}
+
+fn parse_http_forward_options(
+    headers: &HeaderMap,
+    payload: Option<&HttpQueryPayload>,
+    default_allow_primary_fallback: bool,
+) -> Result<ForwardQueryOptions, StatelessRouterError> {
+    let read_only = header_bool(headers, "x-reddb-read-only").unwrap_or(false);
+    let max_lag_ms = header_u64(headers, "x-reddb-max-lag-ms");
+    let allow_primary_fallback = header_bool(headers, "x-reddb-allow-primary-fallback")
+        .unwrap_or(default_allow_primary_fallback);
+    let header_min_bookmark = parse_header_bounded_token(
+        headers,
+        "x-reddb-min-bookmark",
+        crate::runtime::MAX_QUERY_MIN_BOOKMARK_BYTES,
+    )?;
+    let header_bookmark_wait_timeout_ms = parse_header_bookmark_wait_timeout_ms(headers)?;
+    let header_causal_fallback = single_header_str(headers, "x-reddb-causal-fallback")?
+        .map(|raw| validate_causal_fallback(raw, "X-RedDB-Causal-Fallback"))
+        .transpose()?;
+    let header_allow_partial_regions =
+        parse_header_strict_bool(headers, "x-reddb-allow-partial-regions")?;
+    let header_operation_id = parse_header_bounded_token(
+        headers,
+        "x-reddb-operation-id",
+        crate::runtime::MAX_QUERY_OPERATION_ID_BYTES,
+    )?;
+    let header_read_preference = single_header_str(headers, "x-reddb-read-preference")?
+        .map(|raw| validate_read_preference(raw, "X-RedDB-Read-Preference"))
+        .transpose()?;
+    let header_origin_region =
+        parse_header_bounded_token(headers, "x-reddb-origin-region", MAX_ORIGIN_REGION_BYTES)?;
+    let (
+        body_min_bookmark,
+        body_bookmark_wait_timeout_ms,
+        body_causal_fallback,
+        body_allow_partial_regions,
+        body_operation_id,
+        body_operation_created_at_ms,
+        body_read_preference,
+        body_origin_region,
+    ) = match payload {
+        Some(body) => (
+            body.min_bookmark
+                .as_deref()
+                .map(|raw| {
+                    validate_bounded_token(
+                        raw,
+                        crate::runtime::MAX_QUERY_MIN_BOOKMARK_BYTES,
+                        "min_bookmark",
+                    )
+                })
+                .transpose()?,
+            body.bookmark_wait_timeout_ms
+                .map(|ms| ms.min(crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS)),
+            body.causal_fallback
+                .as_deref()
+                .map(|raw| validate_causal_fallback(raw, "causal_fallback"))
+                .transpose()?,
+            body.allow_partial_regions,
+            body.operation_id
+                .as_deref()
+                .map(|raw| {
+                    validate_bounded_token(
+                        raw,
+                        crate::runtime::MAX_QUERY_OPERATION_ID_BYTES,
+                        "operation_id",
+                    )
+                })
+                .transpose()?,
+            body.operation_created_at_ms,
+            body.read_preference
+                .as_deref()
+                .map(|raw| validate_read_preference(raw, "read_preference"))
+                .transpose()?,
+            body.origin_region
+                .as_deref()
+                .map(|raw| validate_bounded_token(raw, MAX_ORIGIN_REGION_BYTES, "origin_region"))
+                .transpose()?,
+        ),
+        None => (None, None, None, None, None, None, None, None),
+    };
+    Ok(ForwardQueryOptions {
+        read_only,
+        max_lag_ms,
+        allow_primary_fallback,
+        read_preference: body_read_preference.or(header_read_preference),
+        min_bookmark: body_min_bookmark.or(header_min_bookmark),
+        bookmark_wait_timeout_ms: body_bookmark_wait_timeout_ms.or(header_bookmark_wait_timeout_ms),
+        causal_fallback: body_causal_fallback.or(header_causal_fallback),
+        allow_partial_regions: body_allow_partial_regions
+            .or(header_allow_partial_regions)
+            .unwrap_or(false),
+        operation_id: body_operation_id.or(header_operation_id),
+        operation_created_at_ms: body_operation_created_at_ms,
+        origin_region: body_origin_region.or(header_origin_region),
+    })
+}
+
+async fn http_metrics(State(router): State<Arc<StatelessRouterNode>>) -> Response {
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        router.render_prometheus_metrics(),
+    )
+        .into_response()
+}
+
 async fn http_health_live(State(router): State<Arc<StatelessRouterNode>>) -> Response {
     (
         StatusCode::OK,
@@ -1814,6 +2751,22 @@ struct HttpQueryPayload {
     collection: Option<String>,
     #[serde(default)]
     shard_key: Option<String>,
+    #[serde(default)]
+    min_bookmark: Option<String>,
+    #[serde(default)]
+    bookmark_wait_timeout_ms: Option<u64>,
+    #[serde(default)]
+    causal_fallback: Option<String>,
+    #[serde(default)]
+    allow_partial_regions: Option<bool>,
+    #[serde(default)]
+    operation_id: Option<String>,
+    #[serde(default)]
+    operation_created_at_ms: Option<u64>,
+    #[serde(default)]
+    read_preference: Option<String>,
+    #[serde(default)]
+    origin_region: Option<String>,
 }
 
 async fn http_query(
@@ -1832,25 +2785,23 @@ async fn http_query(
         Ok(caller) => caller,
         Err(err) => return router_error_response(err),
     };
-    let read_only = header_bool(&headers, "x-reddb-read-only").unwrap_or(false);
-    let max_lag_ms = header_u64(&headers, "x-reddb-max-lag-ms");
-    let allow_primary_fallback =
-        header_bool(&headers, "x-reddb-allow-primary-fallback").unwrap_or(false);
+    let options = match parse_http_forward_options(&headers, Some(&body), false) {
+        Ok(options) => options,
+        Err(err) => return router_error_response(err),
+    };
     let params_json = match body.params {
         Some(params) if !params.is_empty() => serde_json::to_vec(&params).unwrap_or_default(),
         _ => Vec::new(),
     };
     match router
-        .forward_sql(
+        .forward_sql_with_options(
             &caller,
             &body.query,
             params_json,
             body.commit_policy.as_deref(),
             body.collection.as_deref(),
             body.shard_key.as_deref().map(str::as_bytes),
-            read_only,
-            max_lag_ms,
-            allow_primary_fallback,
+            options,
         )
         .await
     {
@@ -1883,22 +2834,20 @@ async fn http_kv_get(
         Ok(caller) => caller,
         Err(err) => return router_error_response(err),
     };
-    let read_only = header_bool(&headers, "x-reddb-read-only").unwrap_or(false);
-    let max_lag_ms = header_u64(&headers, "x-reddb-max-lag-ms");
-    let allow_primary_fallback =
-        header_bool(&headers, "x-reddb-allow-primary-fallback").unwrap_or(false);
+    let options = match parse_http_forward_options(&headers, None, false) {
+        Ok(options) => options,
+        Err(err) => return router_error_response(err),
+    };
     let sql = format!("KV GET \"{collection}\".'{key}'");
     match router
-        .forward_sql(
+        .forward_sql_with_options(
             &caller,
             &sql,
             Vec::new(),
             None,
             Some(&collection),
             Some(key.as_bytes()),
-            read_only,
-            max_lag_ms,
-            allow_primary_fallback,
+            options,
         )
         .await
     {
@@ -1932,23 +2881,24 @@ async fn http_kv_put(
         Ok(caller) => caller,
         Err(err) => return router_error_response(err),
     };
-    let read_only = header_bool(&headers, "x-reddb-read-only").unwrap_or(false);
+    let options = match parse_http_forward_options(&headers, None, true) {
+        Ok(options) => options,
+        Err(err) => return router_error_response(err),
+    };
     let literal = match &body.value {
         JsonValue::String(s) => format!("'{}'", s.replace('\'', "''")),
         other => other.to_string(),
     };
     let sql = format!("KV PUT \"{collection}\".'{key}' = {literal}");
     match router
-        .forward_sql(
+        .forward_sql_with_options(
             &caller,
             &sql,
             Vec::new(),
             None,
             Some(&collection),
             Some(key.as_bytes()),
-            read_only,
-            None,
-            true,
+            options,
         )
         .await
     {
@@ -1970,19 +2920,20 @@ async fn http_kv_delete(
         Ok(caller) => caller,
         Err(err) => return router_error_response(err),
     };
-    let read_only = header_bool(&headers, "x-reddb-read-only").unwrap_or(false);
+    let options = match parse_http_forward_options(&headers, None, true) {
+        Ok(options) => options,
+        Err(err) => return router_error_response(err),
+    };
     let sql = format!("KV DELETE \"{collection}\".'{key}'");
     match router
-        .forward_sql(
+        .forward_sql_with_options(
             &caller,
             &sql,
             Vec::new(),
             None,
             Some(&collection),
             Some(key.as_bytes()),
-            read_only,
-            None,
-            true,
+            options,
         )
         .await
     {
@@ -2637,6 +3588,7 @@ mod tests {
             )],
             shared_secret: None,
             inventory_id: None,
+            region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(2),
@@ -2649,6 +3601,7 @@ mod tests {
             seed_peers: Vec::new(),
             shared_secret: Some("s3cr3t".into()),
             inventory_id: None,
+            region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(2),
@@ -2721,6 +3674,7 @@ mod tests {
             seed_peers: vec![ClusterPeerInfo::data("node-owner", &owner_addr, "", "")],
             shared_secret: Some("wrong-secret".into()),
             inventory_id: None,
+            region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
@@ -2758,6 +3712,7 @@ mod tests {
             ],
             shared_secret: Some(secret.to_string()),
             inventory_id: None,
+            region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
@@ -3040,6 +3995,7 @@ mod tests {
             seed_peers: vec![ClusterPeerInfo::data("node-owner", &owner_addr, "", "")],
             shared_secret: Some(secret.to_string()),
             inventory_id: None,
+            region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
@@ -3078,6 +4034,7 @@ mod tests {
             )],
             shared_secret: Some("ordered-secret".into()),
             inventory_id: None,
+            region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
@@ -3325,6 +4282,7 @@ mod tests {
             ],
             shared_secret: Some(secret.to_string()),
             inventory_id: None,
+            region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
@@ -3654,6 +4612,7 @@ mod tests {
             seed_peers: vec![ClusterPeerInfo::data("node-managed", &node_addr, "", "")],
             shared_secret: Some(secret.to_string()),
             inventory_id: None,
+            region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
@@ -3721,6 +4680,7 @@ mod tests {
             seed_peers: vec![ClusterPeerInfo::data("node-managed", &node_addr, "", "")],
             shared_secret: Some("wrong-secret".into()),
             inventory_id: None,
+            region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
@@ -3747,6 +4707,7 @@ mod tests {
             inventory_id: Some(
                 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into(),
             ),
+            region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
@@ -3954,6 +4915,7 @@ mod tests {
             seed_peers: vec![ClusterPeerInfo::data("witness-disc", &addr, "", "")],
             shared_secret: Some(secret.to_string()),
             inventory_id: None,
+            region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
             topology_poll_interval: Duration::from_secs(10),
@@ -3974,5 +4936,1085 @@ mod tests {
             Some(inventory)
         );
         server_task.abort();
+    }
+    #[test]
+    fn locality_aware_mirror_selection_prefers_local_region_and_falls_back_on_lag_or_unhealthy() {
+        let router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-us-east".into(),
+            seed_peers: vec![ClusterPeerInfo::data(
+                "node-owner",
+                "http://127.0.0.1:56100",
+                "",
+                "",
+            )],
+            shared_secret: Some("locality-secret".into()),
+            inventory_id: None,
+            region: Some("us-east".into()),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct locality router");
+        let build_topology =
+            |local_a_lag: u64, local_b_lag: u64, local_healthy: bool| ClusterTopologyReply {
+                cluster_id: "geo-cluster".into(),
+                supervisor_term: 1,
+                catalog_version: 1,
+                supervisor_leader_id: "node-owner".into(),
+                supervisor_leader_addr: "http://127.0.0.1:56100".into(),
+                peers: vec![
+                    ClusterPeerEndpoint {
+                        node_id: "node-owner".into(),
+                        grpc_addr: "http://127.0.0.1:56100".into(),
+                        region_id: "us-east".into(),
+                        ..Default::default()
+                    },
+                    ClusterPeerEndpoint {
+                        node_id: "mirror-remote".into(),
+                        grpc_addr: "http://127.0.0.1:56101".into(),
+                        region_id: "eu-west".into(),
+                        ..Default::default()
+                    },
+                    ClusterPeerEndpoint {
+                        node_id: "mirror-local-a".into(),
+                        grpc_addr: "http://127.0.0.1:56102".into(),
+                        region_id: "us-east".into(),
+                        ..Default::default()
+                    },
+                    ClusterPeerEndpoint {
+                        node_id: "mirror-local-b".into(),
+                        grpc_addr: "http://127.0.0.1:56103".into(),
+                        region_id: "us-east".into(),
+                        ..Default::default()
+                    },
+                ],
+                ranges: vec![ClusterTopologyRange {
+                    collection: "orders".into(),
+                    range_id: 1,
+                    shard_key_mode: "hash".into(),
+                    slot_start: 0,
+                    slot_end: u32::from(HASH_SLOT_COUNT),
+                    owner_id: "node-owner".into(),
+                    owner_grpc_addr: "http://127.0.0.1:56100".into(),
+                    hot_mirror_replicas: vec![
+                        "mirror-remote".into(),
+                        "mirror-local-a".into(),
+                        "mirror-local-b".into(),
+                    ],
+                    ownership_epoch: 2,
+                    catalog_version: 1,
+                    shard_column: "id".into(),
+                    hot_mirror_states: vec![
+                        ClusterTopologyMirror {
+                            node_id: "mirror-remote".into(),
+                            grpc_addr: "http://127.0.0.1:56101".into(),
+                            applied_lsn: 100,
+                            lag_ms: 2,
+                            healthy: true,
+                            ..Default::default()
+                        },
+                        ClusterTopologyMirror {
+                            node_id: "mirror-local-a".into(),
+                            grpc_addr: "http://127.0.0.1:56102".into(),
+                            applied_lsn: 100,
+                            lag_ms: local_a_lag,
+                            healthy: local_healthy,
+                            ..Default::default()
+                        },
+                        ClusterTopologyMirror {
+                            node_id: "mirror-local-b".into(),
+                            grpc_addr: "http://127.0.0.1:56103".into(),
+                            applied_lsn: 100,
+                            lag_ms: local_b_lag,
+                            healthy: local_healthy,
+                            ..Default::default()
+                        },
+                    ],
+                    owner_applied_lsn: 100,
+                    ..Default::default()
+                }],
+            };
+
+        router.store_topology_reply(build_topology(25, 25, true));
+        let mut seen_local = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let target = router
+                .select_target(Some("orders"), Some(b"order-1"), true, Some(50), false)
+                .expect("local mirrors within lag bound must be selected");
+            assert!(target.is_mirror);
+            assert!(
+                target.node_id == "mirror-local-a" || target.node_id == "mirror-local-b",
+                "local-region mirror must beat lower-lag remote mirror, got {}",
+                target.node_id
+            );
+            seen_local.insert(target.node_id);
+        }
+        assert_eq!(
+            seen_local.len(),
+            2,
+            "equally ranked local mirrors must round-robin"
+        );
+
+        let fallback_unkeyed = router
+            .select_target(Some("orders"), None, true, Some(50), false)
+            .expect("unkeyed read-only query must also prefer local mirror");
+        assert!(
+            fallback_unkeyed.node_id == "mirror-local-a"
+                || fallback_unkeyed.node_id == "mirror-local-b"
+        );
+
+        router.store_topology_reply(build_topology(15, 30, true));
+        for _ in 0..3 {
+            let target = router
+                .select_target(Some("orders"), Some(b"order-1"), true, Some(50), false)
+                .expect("lowest-lag local mirror must win");
+            assert_eq!(target.node_id, "mirror-local-a");
+        }
+
+        let lag_fallback = router
+            .select_target(Some("orders"), Some(b"order-1"), true, Some(10), false)
+            .expect("must fall back to cross-region mirror when local mirrors exceed max_lag_ms");
+        assert!(lag_fallback.is_mirror);
+        assert_eq!(lag_fallback.node_id, "mirror-remote");
+
+        router.store_topology_reply(build_topology(5, 5, false));
+        let unhealthy_fallback = router
+            .select_target(Some("orders"), Some(b"order-1"), true, None, false)
+            .expect("must fall back to cross-region mirror when local mirrors are unhealthy");
+        assert!(unhealthy_fallback.is_mirror);
+        assert_eq!(unhealthy_fallback.node_id, "mirror-remote");
+    }
+    #[test]
+    fn causal_rbm2_bookmark_prefers_covered_mirror_in_same_region() {
+        use reddb_wire::replication::{RangeBookmarkEntry, RangeCausalBookmark};
+
+        let router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-eu-west".into(),
+            seed_peers: vec![ClusterPeerInfo::data(
+                "node-owner",
+                "http://127.0.0.1:56200",
+                "",
+                "",
+            )],
+            shared_secret: Some("causal-secret".into()),
+            inventory_id: None,
+            region: Some("eu-west".into()),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct causal router");
+        router.store_topology_reply(ClusterTopologyReply {
+            cluster_id: "causal-cluster".into(),
+            supervisor_term: 1,
+            catalog_version: 5,
+            supervisor_leader_id: "node-owner".into(),
+            supervisor_leader_addr: "http://127.0.0.1:56200".into(),
+            peers: vec![
+                ClusterPeerEndpoint {
+                    node_id: "node-owner".into(),
+                    grpc_addr: "http://127.0.0.1:56200".into(),
+                    region_id: "eu-west".into(),
+                    ..Default::default()
+                },
+                ClusterPeerEndpoint {
+                    node_id: "mirror-behind".into(),
+                    grpc_addr: "http://127.0.0.1:56201".into(),
+                    region_id: "eu-west".into(),
+                    ..Default::default()
+                },
+                ClusterPeerEndpoint {
+                    node_id: "mirror-caught-up".into(),
+                    grpc_addr: "http://127.0.0.1:56202".into(),
+                    region_id: "eu-west".into(),
+                    ..Default::default()
+                },
+                ClusterPeerEndpoint {
+                    node_id: "mirror-remote-caught-up".into(),
+                    grpc_addr: "http://127.0.0.1:56203".into(),
+                    region_id: "us-east".into(),
+                    ..Default::default()
+                },
+            ],
+            ranges: vec![ClusterTopologyRange {
+                collection: "orders".into(),
+                range_id: 1,
+                shard_key_mode: "hash".into(),
+                slot_start: 0,
+                slot_end: u32::from(HASH_SLOT_COUNT),
+                owner_id: "node-owner".into(),
+                owner_grpc_addr: "http://127.0.0.1:56200".into(),
+                hot_mirror_replicas: vec![
+                    "mirror-behind".into(),
+                    "mirror-caught-up".into(),
+                    "mirror-remote-caught-up".into(),
+                ],
+                ownership_epoch: 3,
+                catalog_version: 5,
+                shard_column: "id".into(),
+                hot_mirror_states: vec![
+                    ClusterTopologyMirror {
+                        node_id: "mirror-behind".into(),
+                        grpc_addr: "http://127.0.0.1:56201".into(),
+                        applied_lsn: 80,
+                        lag_ms: 4,
+                        healthy: true,
+                        ..Default::default()
+                    },
+                    ClusterTopologyMirror {
+                        node_id: "mirror-caught-up".into(),
+                        grpc_addr: "http://127.0.0.1:56202".into(),
+                        applied_lsn: 150,
+                        lag_ms: 18,
+                        healthy: true,
+                        ..Default::default()
+                    },
+                    ClusterTopologyMirror {
+                        node_id: "mirror-remote-caught-up".into(),
+                        grpc_addr: "http://127.0.0.1:56203".into(),
+                        applied_lsn: 200,
+                        lag_ms: 1,
+                        healthy: true,
+                        ..Default::default()
+                    },
+                ],
+                owner_applied_lsn: 200,
+                ..Default::default()
+            }],
+        });
+
+        let rbm2_token =
+            RangeCausalBookmark::single(5, RangeBookmarkEntry::for_collection("orders", 1, 3, 120))
+                .expect("construct rbm2 bookmark")
+                .encode_token();
+
+        let with_bookmark = router
+            .select_target_with_bookmark(
+                Some("orders"),
+                Some(b"k-1"),
+                true,
+                Some(50),
+                false,
+                Some(&rbm2_token),
+            )
+            .expect("select mirror with rbm2 bookmark");
+        assert_eq!(
+            with_bookmark.node_id, "mirror-caught-up",
+            "rbm2-covered local mirror must beat behind local mirror even with higher lag"
+        );
+
+        let without_bookmark = router
+            .select_target_with_bookmark(Some("orders"), Some(b"k-1"), true, Some(50), false, None)
+            .expect("select mirror without bookmark");
+        assert_eq!(
+            without_bookmark.node_id, "mirror-behind",
+            "without bookmark, lowest-lag local mirror wins"
+        );
+
+        let legacy_lsn = router
+            .select_target_with_bookmark(
+                Some("orders"),
+                Some(b"k-1"),
+                true,
+                Some(50),
+                false,
+                Some("120"),
+            )
+            .expect("legacy numeric bookmark must select covered mirror");
+        assert_eq!(legacy_lsn.node_id, "mirror-caught-up");
+
+        let unparseable = router
+            .select_target_with_bookmark(
+                Some("orders"),
+                Some(b"k-1"),
+                true,
+                Some(50),
+                false,
+                Some("not-a-bookmark"),
+            )
+            .expect("unparseable bookmark must fall back cleanly");
+        assert_eq!(unparseable.node_id, "mirror-behind");
+
+        let future_epoch_token =
+            RangeCausalBookmark::single(5, RangeBookmarkEntry::for_collection("orders", 1, 4, 10))
+                .expect("construct future-epoch rbm2 bookmark")
+                .encode_token();
+        let future_epoch = router
+            .select_target_with_bookmark(
+                Some("orders"),
+                Some(b"k-1"),
+                true,
+                Some(50),
+                false,
+                Some(&future_epoch_token),
+            )
+            .expect("unmet future epoch falls back to lowest-lag local mirror");
+        assert_eq!(future_epoch.node_id, "mirror-behind");
+    }
+    #[tokio::test]
+    async fn http_query_and_kv_forward_causal_headers_body_and_origin_region() {
+        use reddb_wire::replication::{RangeBookmarkEntry, RangeCausalBookmark};
+
+        let secret = "causal-forward-secret";
+        let shared_topo = Arc::new(RwLock::new(ClusterTopologyReply::default()));
+        let (owner_addr, owner_forwards) =
+            spawn_mock_data_node("node-owner", secret, Arc::clone(&shared_topo), None).await;
+        let (mirror_addr, mirror_forwards) =
+            spawn_mock_data_node("node-mirror", secret, Arc::clone(&shared_topo), None).await;
+        *shared_topo.write() = ClusterTopologyReply {
+            cluster_id: "causal-http-cluster".into(),
+            supervisor_term: 1,
+            catalog_version: 2,
+            supervisor_leader_id: "node-owner".into(),
+            supervisor_leader_addr: owner_addr.clone(),
+            peers: vec![
+                ClusterPeerEndpoint {
+                    node_id: "node-owner".into(),
+                    grpc_addr: owner_addr.clone(),
+                    region_id: "us-east".into(),
+                    ..Default::default()
+                },
+                ClusterPeerEndpoint {
+                    node_id: "node-mirror".into(),
+                    grpc_addr: mirror_addr.clone(),
+                    region_id: "us-east".into(),
+                    ..Default::default()
+                },
+            ],
+            ranges: vec![ClusterTopologyRange {
+                collection: "orders".into(),
+                range_id: 1,
+                shard_key_mode: "hash".into(),
+                slot_start: 0,
+                slot_end: u32::from(HASH_SLOT_COUNT),
+                owner_id: "node-owner".into(),
+                owner_grpc_addr: owner_addr.clone(),
+                hot_mirror_replicas: vec!["node-mirror".into()],
+                ownership_epoch: 2,
+                catalog_version: 2,
+                shard_column: "id".into(),
+                hot_mirror_states: vec![ClusterTopologyMirror {
+                    node_id: "node-mirror".into(),
+                    grpc_addr: mirror_addr.clone(),
+                    applied_lsn: 200,
+                    lag_ms: 5,
+                    healthy: true,
+                    ..Default::default()
+                }],
+                owner_applied_lsn: 200,
+                ..Default::default()
+            }],
+        };
+
+        let auth_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind auth test server");
+        let auth_addr = format!(
+            "http://{}",
+            auth_listener.local_addr().expect("auth local addr")
+        );
+        let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: false,
+            ..Default::default()
+        }));
+        let data = crate::grpc::RedDBGrpcServer::with_options(
+            crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
+                .expect("in-memory runtime"),
+            crate::grpc::GrpcServerOptions::default(),
+            auth,
+        );
+        tokio::spawn(async move {
+            let _ = data.serve_on(auth_listener).await;
+        });
+
+        let router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-causal-http".into(),
+            seed_peers: vec![
+                ClusterPeerInfo::data("auth", auth_addr, "", ""),
+                ClusterPeerInfo::data("node-owner", &owner_addr, "", ""),
+            ],
+            shared_secret: Some(secret.to_string()),
+            inventory_id: None,
+            region: Some("us-east".into()),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct causal HTTP router");
+        router
+            .refresh_topology()
+            .await
+            .expect("refresh causal topology");
+
+        let rbm2_token =
+            RangeCausalBookmark::single(2, RangeBookmarkEntry::for_collection("orders", 1, 2, 150))
+                .expect("build rbm2 token")
+                .encode_token();
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-reddb-min-bookmark",
+            rbm2_token.parse().expect("valid bookmark header"),
+        );
+        hdrs.insert(
+            "x-reddb-bookmark-wait-timeout-ms",
+            "999999".parse().expect("valid timeout header"),
+        );
+        hdrs.insert(
+            "x-reddb-causal-fallback",
+            "fail_closed".parse().expect("valid causal fallback header"),
+        );
+        hdrs.insert(
+            "x-reddb-allow-partial-regions",
+            "true".parse().expect("valid partial regions header"),
+        );
+        hdrs.insert(
+            "x-reddb-operation-id",
+            "op-hdr-1".parse().expect("valid operation id header"),
+        );
+        hdrs.insert(
+            "x-reddb-origin-region",
+            "eu-central".parse().expect("valid origin region header"),
+        );
+        hdrs.insert(
+            "x-reddb-read-preference",
+            "mirror_only".parse().expect("valid read preference header"),
+        );
+        let resp = http_query(
+            State(Arc::clone(&router)),
+            hdrs,
+            Default::default(),
+            axum::body::Bytes::from(r#"{"query":"SELECT * FROM orders WHERE id = 7"}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mirror_req = mirror_forwards
+            .lock()
+            .last()
+            .expect("mirror received forwarded query")
+            .clone();
+        assert_eq!(mirror_req.min_bookmark, rbm2_token);
+        assert_eq!(
+            mirror_req.bookmark_wait_timeout_ms,
+            crate::runtime::MAX_BOOKMARK_WAIT_TIMEOUT_MS
+        );
+        assert_eq!(mirror_req.causal_fallback, "fail_closed");
+        assert!(mirror_req.allow_partial_regions);
+        assert_eq!(mirror_req.operation_id, "op-hdr-1");
+        assert_eq!(mirror_req.origin_region, "eu-central");
+        assert_eq!(mirror_req.read_preference, "mirror_only");
+        assert!(mirror_req.read_only);
+
+        let mut override_hdrs = HeaderMap::new();
+        override_hdrs.insert(
+            "x-reddb-read-only",
+            "true".parse().expect("valid read-only header"),
+        );
+        override_hdrs.insert(
+            "x-reddb-operation-id",
+            "op-hdr-ignored".parse().expect("valid op id header"),
+        );
+        let body_json = json!({
+            "query": "SELECT * FROM orders WHERE id = 8",
+            "min_bookmark": &rbm2_token,
+            "causal_fallback": "wait_then_forward",
+            "allow_partial_regions": true,
+            "operation_id": "op-body-2",
+            "read_preference": "owner_strong"
+        })
+        .to_string();
+        let body_resp = http_query(
+            State(Arc::clone(&router)),
+            override_hdrs,
+            Default::default(),
+            axum::body::Bytes::from(body_json),
+        )
+        .await;
+        assert_eq!(body_resp.status(), StatusCode::OK);
+        let owner_req = owner_forwards
+            .lock()
+            .last()
+            .expect("owner received owner_strong query")
+            .clone();
+        assert_eq!(owner_req.min_bookmark, rbm2_token);
+        assert_eq!(
+            owner_req.bookmark_wait_timeout_ms,
+            DEFAULT_BOOKMARK_WAIT_TIMEOUT_MS
+        );
+        assert_eq!(owner_req.causal_fallback, "wait_then_forward");
+        assert!(owner_req.allow_partial_regions);
+        assert_eq!(owner_req.operation_id, "op-body-2");
+        assert_eq!(owner_req.origin_region, "us-east");
+        assert_eq!(owner_req.read_preference, "owner_strong");
+        assert!(owner_req.read_only);
+
+        let mut kv_hdrs = HeaderMap::new();
+        kv_hdrs.insert(
+            "x-reddb-min-bookmark",
+            rbm2_token.parse().expect("valid kv bookmark header"),
+        );
+        kv_hdrs.insert(
+            "x-reddb-bookmark-wait-timeout-ms",
+            "450".parse().expect("valid kv timeout header"),
+        );
+        kv_hdrs.insert(
+            "x-reddb-causal-fallback",
+            "wait_then_forward"
+                .parse()
+                .expect("valid kv fallback header"),
+        );
+        kv_hdrs.insert(
+            "x-reddb-allow-partial-regions",
+            "true".parse().expect("valid kv partial header"),
+        );
+        kv_hdrs.insert(
+            "x-reddb-operation-id",
+            "op-kv-3".parse().expect("valid kv op header"),
+        );
+        kv_hdrs.insert(
+            "x-reddb-read-preference",
+            "mirror_bounded".parse().expect("valid kv read preference"),
+        );
+        kv_hdrs.insert(
+            "x-reddb-max-lag-ms",
+            "50".parse().expect("valid kv max lag"),
+        );
+        let kv_resp = http_kv_get(
+            State(Arc::clone(&router)),
+            Path(("orders".into(), "k-1".into())),
+            kv_hdrs,
+            Default::default(),
+        )
+        .await;
+        assert_eq!(kv_resp.status(), StatusCode::OK);
+        let kv_req = mirror_forwards
+            .lock()
+            .last()
+            .expect("mirror received kv forward")
+            .clone();
+        assert_eq!(kv_req.min_bookmark, rbm2_token);
+        assert_eq!(kv_req.bookmark_wait_timeout_ms, 450);
+        assert_eq!(kv_req.causal_fallback, "wait_then_forward");
+        assert!(kv_req.allow_partial_regions);
+        assert_eq!(kv_req.operation_id, "op-kv-3");
+        assert_eq!(kv_req.origin_region, "us-east");
+        assert_eq!(kv_req.read_preference, "mirror_bounded");
+        assert_eq!(kv_req.max_lag_ms, 50);
+
+        for (bad_header, bad_value) in [
+            ("x-reddb-bookmark-wait-timeout-ms", "-5"),
+            ("x-reddb-causal-fallback", "bogus"),
+            ("x-reddb-read-preference", "invalid_pref"),
+            ("x-reddb-min-bookmark", "   "),
+        ] {
+            let mut bad_hdrs = HeaderMap::new();
+            bad_hdrs.insert(
+                axum::http::header::HeaderName::from_bytes(bad_header.as_bytes())
+                    .expect("valid header name"),
+                bad_value.parse().expect("valid header value"),
+            );
+            let bad_resp = http_query(
+                State(Arc::clone(&router)),
+                bad_hdrs,
+                Default::default(),
+                axum::body::Bytes::from(r#"{"query":"SELECT 1"}"#),
+            )
+            .await;
+            assert_eq!(
+                bad_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "invalid {bad_header}={bad_value} must be rejected with 400"
+            );
+        }
+    }
+    #[test]
+    fn routing_key_and_range_lookup_resolve_hash_ordered_and_list_tables() {
+        use crate::cluster::partitioning::{encode_ordered_i64, encode_partition_key_prefix};
+
+        let mut int_split = Vec::with_capacity(9);
+        int_split.push(0x01);
+        int_split.extend_from_slice(&encode_ordered_i64(100));
+
+        let make_list_bounds = |group: &str| {
+            let lo_prefix = encode_partition_key_prefix(Some(group), None, Some(0));
+            let hi_prefix = encode_partition_key_prefix(Some(group), None, Some(HASH_SLOT_COUNT));
+            let mut lo = Vec::with_capacity(1 + lo_prefix.len());
+            lo.push(0x01);
+            lo.extend_from_slice(&lo_prefix);
+            let mut hi = Vec::with_capacity(1 + hi_prefix.len());
+            hi.push(0x01);
+            hi.extend_from_slice(&hi_prefix);
+            (lo, hi)
+        };
+        let (eu_lo, eu_hi) = make_list_bounds("eu");
+        let (us_lo, us_hi) = make_list_bounds("us");
+
+        let topology = ClusterTopologyReply {
+            ranges: vec![
+                ClusterTopologyRange {
+                    collection: "orders".into(),
+                    range_id: 1,
+                    shard_key_mode: "hash".into(),
+                    slot_start: 0,
+                    slot_end: 8_192,
+                    owner_id: "node-hash-a".into(),
+                    shard_column: "id".into(),
+                    ..Default::default()
+                },
+                ClusterTopologyRange {
+                    collection: "orders".into(),
+                    range_id: 2,
+                    shard_key_mode: "hash".into(),
+                    slot_start: 8_192,
+                    slot_end: u32::from(HASH_SLOT_COUNT),
+                    owner_id: "node-hash-b".into(),
+                    shard_column: "id".into(),
+                    ..Default::default()
+                },
+                ClusterTopologyRange {
+                    collection: "events".into(),
+                    range_id: 10,
+                    shard_key_mode: "ordered".into(),
+                    has_lower_bound: false,
+                    has_upper_bound: true,
+                    upper_bound: b"m".to_vec(),
+                    owner_id: "node-ord-low".into(),
+                    shard_column: "pk".into(),
+                    ..Default::default()
+                },
+                ClusterTopologyRange {
+                    collection: "events".into(),
+                    range_id: 11,
+                    shard_key_mode: "ordered".into(),
+                    has_lower_bound: true,
+                    lower_bound: b"m".to_vec(),
+                    has_upper_bound: false,
+                    owner_id: "node-ord-high".into(),
+                    shard_column: "pk".into(),
+                    ..Default::default()
+                },
+                ClusterTopologyRange {
+                    collection: "readings".into(),
+                    range_id: 20,
+                    shard_key_mode: "ordered".into(),
+                    has_lower_bound: true,
+                    lower_bound: vec![0x01],
+                    has_upper_bound: true,
+                    upper_bound: int_split.clone(),
+                    owner_id: "node-int-low".into(),
+                    shard_column: "seq".into(),
+                    ..Default::default()
+                },
+                ClusterTopologyRange {
+                    collection: "readings".into(),
+                    range_id: 21,
+                    shard_key_mode: "ordered".into(),
+                    has_lower_bound: true,
+                    lower_bound: int_split,
+                    has_upper_bound: true,
+                    upper_bound: vec![0x02],
+                    owner_id: "node-int-high".into(),
+                    shard_column: "seq".into(),
+                    ..Default::default()
+                },
+                ClusterTopologyRange {
+                    collection: "geo_users".into(),
+                    range_id: 30,
+                    shard_key_mode: "list".into(),
+                    logical_partition_id: "eu".into(),
+                    owner_id: "node-eu".into(),
+                    shard_column: "region".into(),
+                    ..Default::default()
+                },
+                ClusterTopologyRange {
+                    collection: "geo_users".into(),
+                    range_id: 31,
+                    shard_key_mode: "list".into(),
+                    logical_partition_id: "us".into(),
+                    owner_id: "node-us".into(),
+                    shard_column: "region".into(),
+                    ..Default::default()
+                },
+                ClusterTopologyRange {
+                    collection: "geo_orders".into(),
+                    range_id: 40,
+                    shard_key_mode: "ordered".into(),
+                    has_lower_bound: true,
+                    lower_bound: eu_lo,
+                    has_upper_bound: true,
+                    upper_bound: eu_hi,
+                    logical_partition_id: "eu".into(),
+                    owner_id: "node-geo-eu".into(),
+                    shard_column: "region".into(),
+                    ..Default::default()
+                },
+                ClusterTopologyRange {
+                    collection: "geo_orders".into(),
+                    range_id: 41,
+                    shard_key_mode: "ordered".into(),
+                    has_lower_bound: true,
+                    lower_bound: us_lo,
+                    has_upper_bound: true,
+                    upper_bound: us_hi,
+                    logical_partition_id: "us".into(),
+                    owner_id: "node-geo-us".into(),
+                    shard_column: "region".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let cached = CachedTopology::from_reply(topology.clone(), None);
+        let route_sql = |sql: &str| {
+            let expr = parse_routing_statement(sql, b"").expect(sql);
+            let (coll, key) = routing_key(&expr, &topology)?;
+            cached
+                .find_range_for_key(&coll, &key)
+                .map(|r| (r.range_id, r.owner_id.as_str()))
+        };
+
+        assert!(route_sql("SELECT * FROM orders WHERE id = 42").is_some());
+        assert_eq!(
+            route_sql("SELECT * FROM events WHERE pk = 'alpha'"),
+            Some((10, "node-ord-low"))
+        );
+        assert_eq!(
+            route_sql("DELETE FROM events WHERE pk = 'zebra'"),
+            Some((11, "node-ord-high"))
+        );
+        assert_eq!(
+            route_sql("SELECT * FROM readings WHERE seq = 42"),
+            Some((20, "node-int-low"))
+        );
+        assert_eq!(
+            route_sql("SELECT * FROM readings WHERE seq = 250"),
+            Some((21, "node-int-high"))
+        );
+        assert_eq!(
+            route_sql("SELECT * FROM geo_users WHERE region = 'eu'"),
+            Some((30, "node-eu"))
+        );
+        assert_eq!(
+            route_sql("INSERT INTO geo_users (id, region) VALUES (1, 'us')"),
+            Some((31, "node-us"))
+        );
+        assert_eq!(
+            route_sql("SELECT * FROM geo_users WHERE region = 'apac'"),
+            None,
+            "unknown list partition must not falsely match an unbounded range"
+        );
+        assert_eq!(
+            route_sql("SELECT * FROM geo_orders WHERE region = 'eu'"),
+            Some((40, "node-geo-eu"))
+        );
+        assert_eq!(
+            route_sql("SELECT * FROM geo_orders WHERE region = 'us'"),
+            Some((41, "node-geo-us"))
+        );
+    }
+    async fn spawn_killable_managed_mock_data_node(
+        node_id: &str,
+        secret: &str,
+        inventory_id: &str,
+        topology: Arc<RwLock<ClusterTopologyReply>>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<ClusterForwardRequest>>>,
+        Arc<AtomicBool>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind killable managed mock");
+        let addr = format!(
+            "http://{}",
+            listener.local_addr().expect("killable managed local addr")
+        );
+        let forwards = Arc::new(Mutex::new(Vec::new()));
+        let killed = Arc::new(AtomicBool::new(false));
+        let svc = MockDataNode {
+            node_id: node_id.to_string(),
+            expected_secret: secret.to_string(),
+            expected_inventory: Some(inventory_id.to_string()),
+            topology,
+            recorded_forwards: Arc::clone(&forwards),
+            recorded_forward_inventories: Arc::new(Mutex::new(Vec::new())),
+            discover_calls: Arc::new(AtomicUsize::new(0)),
+            moved_reason: None,
+            killed: Arc::clone(&killed),
+        };
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(RedDbSupervisorServer::new(svc))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (addr, forwards, killed)
+    }
+    #[tokio::test]
+    async fn router_failover_kill_inventory_mismatch_rediscovery_metrics() {
+        let secret = "kill-metrics-secret";
+        let inventory = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let shared_topo = Arc::new(RwLock::new(ClusterTopologyReply::default()));
+        let (node_a_addr, _node_a_forwards, node_a_killed) = spawn_killable_managed_mock_data_node(
+            "node-a",
+            secret,
+            inventory,
+            Arc::clone(&shared_topo),
+        )
+        .await;
+        let (node_b_addr, node_b_forwards, _node_b_killed) = spawn_killable_managed_mock_data_node(
+            "node-b",
+            secret,
+            inventory,
+            Arc::clone(&shared_topo),
+        )
+        .await;
+        *shared_topo.write() = ClusterTopologyReply {
+            cluster_id: "kill-metrics-cluster".into(),
+            supervisor_term: 1,
+            catalog_version: 1,
+            supervisor_leader_id: "node-a".into(),
+            supervisor_leader_addr: node_a_addr.clone(),
+            peers: vec![
+                ClusterPeerEndpoint {
+                    node_id: "node-a".into(),
+                    grpc_addr: node_a_addr.clone(),
+                    region_id: "us-east".into(),
+                    ..Default::default()
+                },
+                ClusterPeerEndpoint {
+                    node_id: "node-b".into(),
+                    grpc_addr: node_b_addr.clone(),
+                    region_id: "us-east".into(),
+                    ..Default::default()
+                },
+            ],
+            ranges: vec![ClusterTopologyRange {
+                collection: "orders".into(),
+                range_id: 1,
+                shard_key_mode: "hash".into(),
+                slot_start: 0,
+                slot_end: u32::from(HASH_SLOT_COUNT),
+                owner_id: "node-a".into(),
+                owner_grpc_addr: node_a_addr.clone(),
+                hot_mirror_replicas: vec!["node-b".into()],
+                ownership_epoch: 1,
+                catalog_version: 1,
+                shard_column: "id".into(),
+                hot_mirror_states: vec![ClusterTopologyMirror {
+                    node_id: "node-b".into(),
+                    grpc_addr: node_b_addr.clone(),
+                    applied_lsn: 100,
+                    lag_ms: 4,
+                    healthy: true,
+                    ..Default::default()
+                }],
+                owner_applied_lsn: 100,
+                ..Default::default()
+            }],
+        };
+
+        let router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-kill-metrics".into(),
+            seed_peers: vec![
+                ClusterPeerInfo::data("node-a", &node_a_addr, "", ""),
+                ClusterPeerInfo::data("node-b", &node_b_addr, "", ""),
+            ],
+            shared_secret: Some(secret.to_string()),
+            inventory_id: None,
+            region: Some("us-east".into()),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct kill-metrics router");
+
+        let pre_load = router.render_prometheus_metrics();
+        assert!(pre_load.contains("reddb_router_up 1\n"));
+        assert!(pre_load.contains("reddb_router_topology_loaded 0\n"));
+        assert!(pre_load.contains("reddb_router_topology_peers 0\n"));
+        assert!(pre_load.contains("reddb_router_topology_ranges 0\n"));
+
+        router
+            .refresh_topology()
+            .await
+            .expect("initial refresh triggers inventory discovery");
+
+        router
+            .forward_sql(
+                &Caller::default(),
+                "SELECT * FROM orders WHERE id = 1",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"1"),
+                true,
+                Some(50),
+                false,
+            )
+            .await
+            .expect("local-region mirror read succeeds");
+
+        router
+            .forward_sql(
+                &Caller::default(),
+                "INSERT INTO orders VALUES (1)",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"1"),
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect("owner write succeeds before kill");
+
+        node_a_killed.store(true, Ordering::Release);
+        {
+            let mut topo = shared_topo.write();
+            topo.supervisor_term = 2;
+            topo.catalog_version = 2;
+            topo.supervisor_leader_id = "node-b".into();
+            topo.supervisor_leader_addr = node_b_addr.clone();
+            topo.ranges[0].owner_id = "node-b".into();
+            topo.ranges[0].owner_grpc_addr = node_b_addr.clone();
+            topo.ranges[0].ownership_epoch = 2;
+            topo.ranges[0].hot_mirror_replicas.clear();
+            topo.ranges[0].hot_mirror_states.clear();
+        }
+
+        let killed_err = router
+            .forward_sql(
+                &Caller::default(),
+                "INSERT INTO orders VALUES (2)",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"2"),
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect_err("write to killed owner must fail before refresh");
+        assert!(matches!(killed_err, StatelessRouterError::Unavailable(_)));
+
+        *router.discovered_inventory_id.write() =
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+        router
+            .refresh_topology()
+            .await
+            .expect("refresh skips killed node-a and rediscovers inventory from node-b");
+
+        *router.discovered_inventory_id.write() =
+            Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into());
+        let recovered = router
+            .forward_sql(
+                &Caller::default(),
+                "INSERT INTO orders VALUES (3)",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"3"),
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect("forward_sql rediscovers inventory on mismatch and succeeds on node-b");
+        assert_eq!(recovered["rows"][0]["served_by"], "node-b");
+        assert_eq!(
+            node_b_forwards
+                .lock()
+                .last()
+                .expect("node-b recorded write")
+                .origin_region,
+            "us-east"
+        );
+
+        let bad_explicit_router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-explicit-mismatch".into(),
+            seed_peers: vec![ClusterPeerInfo::data("node-b", &node_b_addr, "", "")],
+            shared_secret: Some(secret.to_string()),
+            inventory_id: Some(
+                "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into(),
+            ),
+            region: None,
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct explicit mismatch router");
+        assert!(bad_explicit_router.refresh_topology().await.is_err());
+        let err_metrics = bad_explicit_router.render_prometheus_metrics();
+        assert!(err_metrics.contains("reddb_router_inventory_mismatch_total 1\n"));
+        assert!(err_metrics.contains("reddb_router_topology_refresh_total{outcome=\"error\"} 1\n"));
+
+        let http_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind router HTTP metrics listener");
+        let http_addr = http_listener.local_addr().expect("metrics listener addr");
+        let http_task = tokio::spawn(Arc::clone(&router).serve_http(http_listener));
+        let mut stream = TcpStream::connect(http_addr)
+            .await
+            .expect("connect router metrics endpoint");
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nhost: router\r\nconnection: close\r\n\r\n")
+            .await
+            .expect("send GET /metrics");
+        let mut raw_response = Vec::new();
+        stream
+            .read_to_end(&mut raw_response)
+            .await
+            .expect("read GET /metrics response");
+        http_task.abort();
+
+        let response_text = String::from_utf8(raw_response).expect("metrics response is UTF-8");
+        assert!(
+            response_text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected status line: {response_text}"
+        );
+        let lower_headers = response_text
+            .split("\r\n\r\n")
+            .next()
+            .expect("HTTP headers")
+            .to_ascii_lowercase();
+        assert!(
+            lower_headers.contains("content-type: text/plain; version=0.0.4; charset=utf-8"),
+            "unexpected content-type header: {lower_headers}"
+        );
+        let body = response_text
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .expect("HTTP body");
+        for expected in [
+            "reddb_router_up 1\n",
+            "reddb_router_topology_loaded 1\n",
+            "reddb_router_topology_peers 2\n",
+            "reddb_router_topology_ranges 1\n",
+            "reddb_router_forward_requests_total 4\n",
+            "reddb_router_forward_errors_total 1\n",
+            "reddb_router_mirror_routed_reads_total 1\n",
+            "reddb_router_local_region_mirror_reads_total 1\n",
+            "reddb_router_owner_routed_requests_total 3\n",
+            "reddb_router_inventory_mismatch_total 3\n",
+            "reddb_router_topology_refresh_total{outcome=\"ok\"} 2\n",
+            "reddb_router_topology_refresh_total{outcome=\"error\"} 0\n",
+        ] {
+            assert!(
+                body.contains(expected),
+                "GET /metrics missing expected line `{}` in:\n{}",
+                expected.trim_end(),
+                body
+            );
+        }
     }
 }

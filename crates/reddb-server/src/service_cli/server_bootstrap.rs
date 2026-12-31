@@ -1579,6 +1579,7 @@ mod tests {
             )],
             shared_secret: Some("b139-test-secret".into()),
             inventory_id: None,
+            region: None,
             http_bind_addr: http.local_addr().expect("HTTP address").to_string(),
             wire_bind_addr: wire.local_addr().expect("RedWire address").to_string(),
             topology_poll_interval: Duration::from_secs(60),
