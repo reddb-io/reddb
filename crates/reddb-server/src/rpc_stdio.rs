@@ -210,6 +210,7 @@ pub(crate) const DEFAULT_CURSOR_BATCH_SIZE: usize = 100;
 pub(crate) const MAX_CURSOR_BATCH_SIZE: usize = 10_000;
 
 pub(crate) struct Session {
+    checkpoint_on_close: bool,
     next_tx_id: u64,
     current_tx: Option<OpenTx>,
     next_cursor_id: u64,
@@ -220,6 +221,7 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn new() -> Self {
         Self {
+            checkpoint_on_close: true,
             next_tx_id: 1,
             current_tx: None,
             next_cursor_id: 1,
@@ -381,6 +383,11 @@ impl EmbeddedRpcSession {
             session: Session::new(),
             conn_id: next_stdio_conn_id(),
         }
+    }
+    pub fn with_owner_checkpoint(runtime: std::sync::Arc<RedDBRuntime>) -> Self {
+        let mut session = Self::new(runtime);
+        session.session.checkpoint_on_close = false;
+        session
     }
     pub fn connection_id(&self) -> u64 {
         self.conn_id
@@ -958,7 +965,9 @@ fn dispatch_method(
         "close" => {
             let _ = session.take_tx();
             session.clear_cursors();
-            let _ = runtime.checkpoint();
+            if session.checkpoint_on_close {
+                let _ = runtime.checkpoint();
+            }
             Ok(Value::Null)
         }
         "auth.login"
@@ -1654,6 +1663,30 @@ mod tests {
         assert!(begin_b.contains("\"result\""));
         let (again, _) = a.handle(r#"{"jsonrpc":"2.0","id":4,"method":"tx.begin","params":{}}"#);
         assert!(again.contains("TX_ALREADY_OPEN"));
+    }
+    #[test]
+    fn driver_close_defers_checkpoint_to_owner_and_stdio_still_checkpoints() {
+        use crate::storage::unified::store::set_checkpoint_hook;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let dir = tempfile::tempdir().unwrap();
+        let options = crate::RedDBOptions::persistent(dir.path().join("close.rdb"))
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0)
+            .with_background_work(false);
+        let runtime = std::sync::Arc::new(RedDBRuntime::with_options(options).unwrap());
+        runtime.exec("CREATE TABLE close_rows (id INT)");
+        runtime.exec("INSERT INTO close_rows (id) VALUES (7)");
+        let checkpointed = Rc::new(Cell::new(false));
+        let observed = checkpointed.clone();
+        set_checkpoint_hook(move || observed.set(true));
+        let close = r#"{"jsonrpc":"2.0","id":1,"method":"close","params":{}}"#;
+        let mut session = EmbeddedRpcSession::with_owner_checkpoint(runtime.clone());
+        assert!(session.handle(close).1);
+        drop(session);
+        assert!(!checkpointed.get());
+        assert!(handle(&runtime, close).contains("\"__close__\":true"));
+        assert!(checkpointed.get());
     }
     #[test]
     fn close_method_marks_response_for_shutdown() {
