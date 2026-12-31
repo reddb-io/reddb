@@ -1,3 +1,4 @@
+use crate::application::bulk_graph::GraphKind;
 use crate::server::route_catalog::{
     RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults, RouteRegistry, RouteRequest,
     RouteStability,
@@ -90,8 +91,8 @@ const COLLECTIONS_ROUTES: &[RouteEntry] = routes! {
     Delete "/collections/:collection/trees/:tree" => "/v1/collections/:collection/trees/:tree" | "collections.trees.drop" => collections_trees_drop,
     Post "/collections/:collection/bulk/documents" => "/v1/collections/:collection/bulk/documents" | "collections.bulk.documents" => |s, r| with_col_policy(s, r, "insert", |c| s.handle_bulk_create(c, r.body.to_vec(), RedDBServer::handle_create_document)),
     Post "/collections/:collection/bulk/rows" => "/v1/collections/:collection/bulk/rows" | "collections.bulk.rows" => |s, r| with_col_policy(s, r, "insert", |c| s.handle_bulk_create_rows_fast(c, r.body.to_vec())),
-    Post "/collections/:collection/bulk/nodes" => "/v1/collections/:collection/bulk/nodes" | "collections.bulk.nodes" => |s, r| with_col_policy(s, r, "insert", |c| s.handle_bulk_create(c, r.body.to_vec(), RedDBServer::handle_create_node)),
-    Post "/collections/:collection/bulk/edges" => "/v1/collections/:collection/bulk/edges" | "collections.bulk.edges" => |s, r| with_col_policy(s, r, "insert", |c| s.handle_bulk_create(c, r.body.to_vec(), RedDBServer::handle_create_edge)),
+    Post "/collections/:collection/bulk/nodes" => "/v1/collections/:collection/bulk/nodes" | "collections.bulk.nodes" => |s, r| with_col_policy(s, r, "insert", |c| s.handle_bulk_graph(c, r.body, GraphKind::Node)),
+    Post "/collections/:collection/bulk/edges" => "/v1/collections/:collection/bulk/edges" | "collections.bulk.edges" => |s, r| with_col_policy(s, r, "insert", |c| s.handle_bulk_graph(c, r.body, GraphKind::Edge)),
     Post "/collections/:collection/bulk/vectors" => "/v1/collections/:collection/bulk/vectors" | "collections.bulk.vectors" => |s, r| with_col_policy(s, r, "insert", |c| s.handle_bulk_create(c, r.body.to_vec(), RedDBServer::handle_create_vector)),
     Post "/collections/:collection/rows" => "/v1/collections/:collection/rows" | "collections.rows.create" => |s, r| with_col_policy(s, r, "insert", |c| s.handle_create_row(c, r.body.to_vec())),
     Post "/collections/:collection/batch" => "/v1/collections/:collection/batch" | "collections.batch.insert" => |s, r| with_col_policy(s, r, "insert", |c| s.handle_batch_insert(c, r.body.to_vec(), r.headers.get("idempotency-key").map(|v| v.as_str()))),

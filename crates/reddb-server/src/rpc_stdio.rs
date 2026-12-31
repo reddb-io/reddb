@@ -6,9 +6,9 @@ use std::panic::AssertUnwindSafe;
 
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::application::bulk_graph;
 use crate::application::entity::{CreateRowInput, CreateRowsBatchInput};
 use crate::application::ports::RuntimeEntityPort;
-use crate::application::ttl_payload::LIFETIME_NAMES;
 use crate::json::{self as json, Value};
 use crate::runtime::query_request::{
     ParamValue, PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
@@ -867,8 +867,8 @@ fn dispatch_method(
                     .collect(),
                 ));
             }
-            if should_bulk_insert_graph(runtime, collection, &objects) {
-                return bulk_insert_graph(runtime, collection, &objects)
+            if bulk_graph::is_graph(runtime, collection, &objects) {
+                return bulk_graph::create_flat(runtime, collection, &objects)
                     .map_err(|e| (error_code::QUERY_ERROR, e.to_string()));
             }
             let rows: Vec<CreateRowInput> = objects
@@ -1063,108 +1063,6 @@ fn flat_payload_to_row_input(
         node_links: Vec::new(),
         vector_links: Vec::new(),
     }
-}
-
-pub(crate) fn should_bulk_insert_graph(
-    runtime: &RedDBRuntime,
-    collection: &str,
-    payloads: &[&json::Map<String, Value>],
-) -> bool {
-    let graph_shaped = payloads
-        .iter()
-        .all(|payload| payload.get("label").and_then(Value::as_str).is_some());
-    if !graph_shaped {
-        return false;
-    }
-    matches!(
-        runtime
-            .db()
-            .catalog_model_snapshot()
-            .collections
-            .iter()
-            .find(|descriptor| descriptor.name == collection)
-            .map(|descriptor| descriptor.declared_model.unwrap_or(descriptor.model)),
-        Some(crate::catalog::CollectionModel::GRAPH)
-    )
-}
-
-pub(crate) fn bulk_insert_graph(
-    runtime: &RedDBRuntime,
-    collection: &str,
-    payloads: &[&json::Map<String, Value>],
-) -> crate::RedDBResult<Value> {
-    use crate::application::entity_payload::{parse_create_edge_input, parse_create_node_input};
-    use crate::application::ports::RuntimeEntityPort;
-    let create = |payload: &&json::Map<String, Value>| {
-        let input_payload = normalize_flat_graph_payload(payload);
-        let id = if payload.contains_key("from") || payload.contains_key("to") {
-            runtime
-                .create_edge(parse_create_edge_input(
-                    collection.to_string(),
-                    &input_payload,
-                )?)?
-                .id
-        } else {
-            runtime
-                .create_node(parse_create_node_input(
-                    collection.to_string(),
-                    &input_payload,
-                )?)?
-                .id
-        };
-        Ok::<_, crate::RedDBError>(Value::Number(id.raw() as f64))
-    };
-    let ids: Vec<Value> = runtime
-        .store_whole_entity_list(payloads.len(), || payloads.iter().map(create).collect())??;
-    Ok(crate::json!({ "affected": ids.len() as f64, "ids": Value::Array(ids) }))
-}
-
-fn normalize_flat_graph_payload(payload: &json::Map<String, Value>) -> Value {
-    if payload.contains_key("properties") || payload.contains_key("fields") {
-        return Value::Object(payload.clone());
-    }
-    let is_edge = payload.contains_key("from") || payload.contains_key("to");
-    let mut normalized = payload.clone();
-    let mut properties = json::Map::new();
-    for (key, value) in payload {
-        let reserved = if is_edge {
-            matches!(
-                key.as_str(),
-                "label"
-                    | "from"
-                    | "to"
-                    | "weight"
-                    | "metadata"
-                    | "properties"
-                    | "fields"
-                    | "_ttl_ms"
-                    | "_expires_at"
-            )
-        } else {
-            matches!(
-                key.as_str(),
-                "label"
-                    | "node_type"
-                    | "metadata"
-                    | "links"
-                    | "embeddings"
-                    | "properties"
-                    | "fields"
-                    | "_ttl_ms"
-                    | "_expires_at"
-            )
-        };
-        if !reserved {
-            properties.insert(key.clone(), value.clone());
-            if !LIFETIME_NAMES.contains(&key.as_str()) {
-                normalized.remove(key);
-            }
-        }
-    }
-    if !properties.is_empty() {
-        normalized.insert("properties".to_string(), Value::Object(properties));
-    }
-    Value::Object(normalized)
 }
 
 pub(crate) fn value_to_sql_literal(v: &Value) -> String {
@@ -2404,6 +2302,32 @@ mod tests {
                 inlined
             );
         }
+    }
+    #[test]
+    fn bulk_graph_denied_middle_edge_rolls_back_flat_nodes() {
+        let runtime = make_runtime();
+        for sql in [
+            "CREATE GRAPH net",
+            "CREATE POLICY nodes ON NODES OF net USING (true)",
+            "CREATE POLICY edges ON EDGES OF net USING (false)",
+            "ALTER TABLE net ENABLE ROW LEVEL SECURITY",
+        ] {
+            runtime.exec(sql);
+        }
+        crate::runtime::mvcc::set_current_auth_identity("clerk".into(), crate::auth::Role::Write);
+        let reply = handle(
+            &runtime,
+            r#"{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{"collection":"net","payloads":[{"label":"Host","name":"app"},{"label":"connects","from":1,"to":2},{"label":"Host","name":"db"}]}}"#,
+        );
+        crate::runtime::mvcc::clear_current_auth_identity();
+        let envelope: Value = json::from_str(&reply).expect("stdio reply");
+        assert_eq!(
+            envelope["error"]["code"].as_str(),
+            Some(error_code::QUERY_ERROR)
+        );
+        assert!(reply.contains("denied by row-level security"), "{reply}");
+        assert!(envelope.get("result").is_none());
+        assert!(runtime.exec("SELECT * FROM net").result.records.is_empty());
     }
     #[test]
     fn bulk_insert_graph_nodes_accepts_flat_rows_and_returns_ids() {

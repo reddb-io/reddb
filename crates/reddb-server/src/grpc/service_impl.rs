@@ -1,4 +1,5 @@
 use crate::application::batch_insert::{self, BatchOutcome};
+use crate::application::bulk_graph::GraphKind;
 use crate::application::query_payload::UnifiedSearchInput;
 use crate::application::{
     admin_payload as ap, graph_payload as gp, query_payload as qp, AdminUseCases as Admin,
@@ -2339,10 +2340,16 @@ impl RedDb for GrpcRuntime {
         grpc_batch_outcome_to_reply(outcome)
     }
     async fn bulk_create_nodes(&self, r: BulkReq) -> BulkRes {
-        self.rep_bulk_create(r, create_node_reply).await
+        self.rep_write(r, |rt, req| {
+            bulk_create_graph_reply(rt, req, GraphKind::Node)
+        })
+        .await
     }
     async fn bulk_create_edges(&self, r: BulkReq) -> BulkRes {
-        self.rep_bulk_create(r, create_edge_reply).await
+        self.rep_write(r, |rt, req| {
+            bulk_create_graph_reply(rt, req, GraphKind::Edge)
+        })
+        .await
     }
     async fn bulk_create_vectors(&self, r: BulkReq) -> BulkRes {
         self.rep_bulk_create(r, create_vector_reply).await

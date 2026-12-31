@@ -1,5 +1,6 @@
 use super::*;
 use crate::application::batch_insert::{self, create_rows_batch, BatchOutcome};
+use crate::application::bulk_graph::{self, GraphKind};
 use crate::application::entity_payload::{self, json_string_array_field, parse_kv_value};
 use crate::application::patch_payload::{check_patch_of_a_key, lifetime_of_a_key, new_document};
 use crate::application::{
@@ -33,6 +34,32 @@ fn created_entity_response(result: RedDBResult<CreateEntityOutput>) -> HttpRespo
         Ok(out) => json_response(200, entity_json::created_entity_output_json(&out)),
         Err(err) => bad_req(err),
     }
+}
+
+fn bulk_items(payload: &JsonValue) -> Result<&[JsonValue], HttpResponse> {
+    match payload.get("items").and_then(JsonValue::as_array) {
+        None => Err(json_error(
+            400,
+            "JSON body must contain an array field named 'items'",
+        )),
+        Some([]) => Err(json_error(400, "field 'items' cannot be empty")),
+        Some(items) => Ok(items),
+    }
+}
+
+fn bulk_item_error(index: usize, response: HttpResponse) -> HttpResponse {
+    let message = String::from_utf8_lossy(&response.body);
+    json_error(
+        response.status,
+        format!("bulk item {index} failed: {message}"),
+    )
+}
+
+fn bulk_response(items: Vec<JsonValue>) -> HttpResponse {
+    json_response(
+        200,
+        crate::json!({ "ok": true, "count": items.len() as f64, "items": JsonValue::Array(items) }),
+    )
 }
 
 fn tree_response(result: RedDBResult<RuntimeQueryResult>, not_found_404: bool) -> HttpResponse {
@@ -175,6 +202,36 @@ impl RedDBServer {
             |i| self.entity_use_cases().create_edge(i),
         )
     }
+    pub(crate) fn handle_bulk_graph(
+        &self,
+        collection: &str,
+        body: &[u8],
+        kind: GraphKind,
+    ) -> HttpResponse {
+        try_http(|| {
+            let payload = parse_json_body_allow_empty(body)?;
+            let inputs = bulk_items(&payload)?
+                .iter()
+                .map(|item| kind.parse(collection, item).map_err(bad_req));
+            let context = || {
+                self.build_write_context(WriteKind::Dml, None, None)
+                    .map_err(|err| json_error(403, err.to_string()))
+            };
+            let items = bulk_graph::create(
+                &self.runtime,
+                inputs,
+                Some(&context),
+                |error| match kind {
+                    GraphKind::Node => runtime_err(&error),
+                    GraphKind::Edge => bad_req(error),
+                },
+                |out| entity_json::created_entity_output_json(&out),
+            )
+            .map_err(|error| runtime_err(&error))?
+            .map_err(|(index, response)| bulk_item_error(index, response))?;
+            Ok(bulk_response(items))
+        })
+    }
     pub(crate) fn handle_bulk_create(
         &self,
         collection: &str,
@@ -183,15 +240,7 @@ impl RedDBServer {
     ) -> HttpResponse {
         try_http(|| {
             let payload = parse_json_body_allow_empty(&body)?;
-            let items = payload
-                .get("items")
-                .and_then(JsonValue::as_array)
-                .ok_or_else(|| {
-                    json_error(400, "JSON body must contain an array field named 'items'")
-                })?;
-            if items.is_empty() {
-                return Err(json_error(400, "field 'items' cannot be empty"));
-            }
+            let items = bulk_items(&payload)?;
             let create = |(idx, item): (usize, &JsonValue)| {
                 let item_body = json_to_vec(item).map_err(|e| {
                     json_error(
@@ -201,11 +250,7 @@ impl RedDBServer {
                 })?;
                 let resp = handler(self, collection, item_body);
                 if resp.status >= 400 {
-                    let msg = String::from_utf8_lossy(&resp.body);
-                    return Err(json_error(
-                        resp.status,
-                        format!("bulk item {idx} failed: {msg}"),
-                    ));
+                    return Err(bulk_item_error(idx, resp));
                 }
                 Ok::<_, HttpResponse>(
                     std::str::from_utf8(&resp.body)
@@ -224,11 +269,7 @@ impl RedDBServer {
                         .collect::<Result<Vec<JsonValue>, HttpResponse>>()
                 })
                 .map_err(|e| runtime_err(&e))??;
-            let count = results.len() as f64;
-            Ok(json_response(
-                200,
-                crate::json!({ "ok": true, "count": count, "items": JsonValue::Array(results) }),
-            ))
+            Ok(bulk_response(results))
         })
     }
     pub(crate) fn handle_bulk_create_rows_fast(
@@ -1099,38 +1140,38 @@ mod tests {
         (
             "people",
             "CREATE GRAPH people",
-            RedDBServer::handle_create_node,
+            |s, collection, body| s.handle_bulk_graph(collection, &body, GraphKind::Node),
             r#"{"label": "A"}, {"label": "B"}"#,
             "{}",
         ),
         (
             "ties",
             "CREATE GRAPH ties",
-            RedDBServer::handle_create_edge,
+            |s, collection, body| s.handle_bulk_graph(collection, &body, GraphKind::Edge),
             r#"{"label": "x", "from": 1, "to": 2}, {"label": "x", "from": 2, "to": 1}"#,
             r#"{"label": "x"}"#,
         ),
         (
             "points",
             "CREATE VECTOR points DIM 2 METRIC cosine",
-            RedDBServer::handle_create_vector,
+            |s, collection, body| {
+                s.handle_bulk_create(collection, body, RedDBServer::handle_create_vector)
+            },
             r#"{"dense": [1.0, 0.0]}, {"dense": [0.0, 1.0]}"#,
             r#"{"dense": [1.0, 0.0, 0.0]}"#,
         ),
         (
             "notes",
             "CREATE DOCUMENT notes",
-            RedDBServer::handle_create_document,
+            |s, collection, body| {
+                s.handle_bulk_create(collection, body, RedDBServer::handle_create_document)
+            },
             r#"{"body": {"a": 1}}, {"body": {"a": 2}}"#,
             r#"{"body": {"a": 3}, "b": 1}"#,
         ),
     ];
     fn bulk(s: &RedDBServer, name: &str, create: Create, items: &str) -> HttpResponse {
-        s.handle_bulk_create(
-            name,
-            format!(r#"{{"items": [{items}]}}"#).into_bytes(),
-            create,
-        )
+        create(s, name, format!(r#"{{"items": [{items}]}}"#).into_bytes())
     }
     fn how_many(rt: &RedDBRuntime, name: &str) -> usize {
         rt.execute_query(&format!("SELECT * FROM {name}"))
@@ -1138,6 +1179,30 @@ mod tests {
             .result
             .records
             .len()
+    }
+    #[test]
+    fn bulk_graph_rejects_the_wrong_kind_at_the_middle_index() {
+        let server = make_server();
+        exec_sql(&server, "CREATE GRAPH net");
+        let node = r#"{"label":"Host"}"#;
+        let edge = r#"{"label":"connects","from":1,"to":2}"#;
+        for (kind, valid, invalid) in [(GraphKind::Node, node, edge), (GraphKind::Edge, edge, node)]
+        {
+            let body = format!(r#"{{"items":[{valid},{invalid},{valid}]}}"#);
+            let response = server.handle_bulk_graph("net", body.as_bytes(), kind);
+            let single = match kind {
+                GraphKind::Node => server.handle_create_node("net", invalid.as_bytes().to_vec()),
+                GraphKind::Edge => server.handle_create_edge("net", invalid.as_bytes().to_vec()),
+            };
+            assert_eq!(response.status, 400);
+            assert_eq!(response.status, single.status);
+            let expected = format!("bulk item 1 failed: {}", resp_text(&single));
+            assert_eq!(
+                jstr(&resp_json(&response), "error"),
+                Some(expected.as_str())
+            );
+            assert_eq!(how_many(&server.runtime, "net"), 0);
+        }
     }
     #[test]
     fn a_list_is_stored_whole_or_not_at_all() {
@@ -1330,7 +1395,7 @@ mod tests {
         }
         let body = br#"{"items":[{"label":"a"},{"label":"b","links":{"nodes":[{"id":1}]}},{"label":"c"}]}"#;
         crate::runtime::mvcc::set_current_auth_identity("clerk".into(), crate::auth::Role::Write);
-        let ans = s.handle_bulk_create("net", body.to_vec(), RedDBServer::handle_create_node);
+        let ans = s.handle_bulk_graph("net", body, GraphKind::Node);
         crate::runtime::mvcc::clear_current_auth_identity();
         assert!(ans.status >= 400 && resp_text(&ans).contains("bulk item 1 failed"));
         let store = s.runtime.db().store();

@@ -1,6 +1,7 @@
 pub mod admin;
 pub(crate) mod admin_payload;
 pub(crate) mod batch_insert;
+pub(crate) mod bulk_graph;
 pub(crate) mod collection_contract_enforcer;
 pub mod entity;
 pub(crate) mod entity_payload;
