@@ -1,6 +1,7 @@
 #[path = "support/runtime_ext.rs"]
 mod runtime_ext;
 use reddb_server::runtime::query_request::ParamValue;
+use reddb_server::wire::postgres;
 use reddb_server::wire::postgres::types::{pg_param_to_param_value, value_to_pg_wire_bytes, PgOid};
 use reddb_types::{serde_json, Value};
 use reddb_wire::replication::{ReplicationPayloadError, WalStreamChunk};
@@ -8,6 +9,150 @@ use reddb_wire::topology::{
     decode_topology_from_hello_ack, encode_topology_for_hello_ack, Endpoint, Topology,
 };
 use runtime_ext::RuntimeTestExt;
+
+#[test]
+fn pg_oid_preserves_wire_numbers_and_unknown_fallback() {
+    for (oid, number) in [
+        (PgOid::Bool, 16),
+        (PgOid::Bytea, 17),
+        (PgOid::Int8, 20),
+        (PgOid::Int2, 21),
+        (PgOid::Int4, 23),
+        (PgOid::Text, 25),
+        (PgOid::Oid, 26),
+        (PgOid::Json, 114),
+        (PgOid::Float4, 700),
+        (PgOid::Float8, 701),
+        (PgOid::Unknown, 705),
+        (PgOid::BoolArray, 1000),
+        (PgOid::Int4Array, 1007),
+        (PgOid::TextArray, 1009),
+        (PgOid::Int8Array, 1016),
+        (PgOid::Float8Array, 1022),
+        (PgOid::Varchar, 1043),
+        (PgOid::Date, 1082),
+        (PgOid::Time, 1083),
+        (PgOid::Timestamp, 1114),
+        (PgOid::TimestampTz, 1184),
+        (PgOid::Numeric, 1700),
+        (PgOid::Uuid, 2950),
+        (PgOid::UuidArray, 2951),
+        (PgOid::Jsonb, 3802),
+        (PgOid::Vector, 38000),
+    ] {
+        assert_eq!(oid.as_u32(), number);
+        assert_eq!(postgres::PgOid::from_u32(number), oid);
+    }
+    assert_eq!(PgOid::from_u32(0), PgOid::Unknown);
+    assert_eq!(PgOid::from_u32(u32::MAX), PgOid::Unknown);
+}
+
+fn assert_pg_text(value: Value, oid: PgOid, expected: &str) {
+    assert_eq!(postgres::PgOid::from_value(&value), oid, "{value:?}");
+    assert_eq!(
+        postgres::value_to_pg_wire_bytes(&value).as_deref(),
+        Some(expected.as_bytes()),
+        "{value:?}"
+    );
+}
+
+#[test]
+fn pg_results_distinguish_sql_null_empty_text_and_json_null() {
+    assert_eq!(PgOid::from_value(&Value::Null), PgOid::Text);
+    assert_eq!(postgres::value_to_pg_wire_bytes(&Value::Null), None);
+    assert_pg_text(Value::text(""), PgOid::Text, "");
+    assert_pg_text(Value::text("NULL"), PgOid::Text, "NULL");
+    assert_pg_text(Value::Json(b"null".to_vec()), PgOid::Jsonb, "null");
+}
+
+#[test]
+fn pg_scalar_results_preserve_type_specific_text_and_fallbacks() {
+    assert_pg_text(Value::Boolean(false), PgOid::Bool, "f");
+    assert_pg_text(Value::Float(f64::INFINITY), PgOid::Float8, "Infinity");
+    assert_pg_text(Value::Vector(vec![1.0, -0.5]), PgOid::Vector, "[1,-0.5]");
+    assert_pg_text(Value::Date(0), PgOid::Date, "1970-01-01");
+    assert_pg_text(Value::Time(1_000), PgOid::Text, "00:00:01");
+    assert_pg_text(
+        Value::UnsignedInteger(u64::MAX),
+        PgOid::Int8,
+        "18446744073709551615",
+    );
+}
+
+#[test]
+fn pg_timestamptz_preserves_units_and_trims_only_trailing_zeros() {
+    for (value, expected) in [
+        (Value::Timestamp(-1), "1969-12-31 23:59:59+00"),
+        (Value::TimestampMs(-1), "1969-12-31 23:59:59.999+00"),
+        (Value::TimestampMs(1), "1970-01-01 00:00:00.001+00"),
+        (Value::TimestampMs(120), "1970-01-01 00:00:00.12+00"),
+        (Value::TimestampMs(1_000), "1970-01-01 00:00:01+00"),
+    ] {
+        assert_pg_text(value, PgOid::TimestampTz, expected);
+    }
+}
+
+#[test]
+fn pg_text_array_quotes_literal_null_and_escapes_quotes_and_backslashes() {
+    let values = vec![
+        Value::text("plain"),
+        Value::Null,
+        Value::text("NuLl"),
+        Value::text(""),
+        Value::text("a,b"),
+        Value::text(" x "),
+        Value::text("{}"),
+        Value::text(r#"a"b\c"#),
+    ];
+    let expected = r#"{plain,NULL,"NuLl","","a,b"," x ","{}","a\"b\\c"}"#;
+    assert_pg_text(Value::Array(values.clone()), PgOid::TextArray, expected);
+    assert_eq!(
+        pg_param_to_param_value(1009, 0, Some(expected.as_bytes())).unwrap(),
+        ParamValue::Array(values)
+    );
+}
+
+#[test]
+fn pg_array_oid_and_text_agree_for_nulls_typed_values_and_mixed_fallback() {
+    assert_pg_text(Value::Array(vec![]), PgOid::TextArray, "{}");
+    assert_pg_text(Value::Array(vec![Value::Null]), PgOid::TextArray, "{NULL}");
+    assert_pg_text(
+        Value::Array(vec![
+            Value::Null,
+            Value::Integer(-2),
+            Value::UnsignedInteger(3),
+        ]),
+        PgOid::Int8Array,
+        "{NULL,-2,3}",
+    );
+    assert_pg_text(
+        Value::Array(vec![
+            Value::Boolean(false),
+            Value::Null,
+            Value::Boolean(true),
+        ]),
+        PgOid::BoolArray,
+        "{f,NULL,t}",
+    );
+    assert_pg_text(
+        Value::Array(vec![
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(f64::NAN),
+        ]),
+        PgOid::Float8Array,
+        "{-Infinity,NaN}",
+    );
+    assert_pg_text(
+        Value::Array(vec![Value::Uuid([0xab; 16])]),
+        PgOid::UuidArray,
+        "{abababab-abab-abab-abab-abababababab}",
+    );
+    assert_pg_text(
+        Value::Array(vec![Value::Integer(1), Value::text("2")]),
+        PgOid::Text,
+        "[1, '2']",
+    );
+}
 
 #[test]
 fn pg_text_and_json_writers_preserve_the_same_integer_digits() {

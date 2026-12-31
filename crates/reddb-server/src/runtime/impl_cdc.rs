@@ -43,7 +43,7 @@ impl RedDBRuntime {
             let value = fields
                 .iter()
                 .find(|(column, _)| column == name)
-                .and_then(|(_, value)| crate::wire::postgres::value_to_pg_wire_bytes(value))
+                .and_then(|(_, value)| reddb_wire::postgres::value_to_pg_wire_bytes(value))
                 .ok_or_else(|| {
                     RedDBError::InvalidOperation(format!("missing replica identity column {name}"))
                 })?;
