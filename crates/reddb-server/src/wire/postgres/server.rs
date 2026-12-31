@@ -488,7 +488,7 @@ fn is_loopback_bind(bind_addr: &str) -> bool {
     crate::transport::is_loopback_bind(bind_addr)
 }
 
-fn password_from_message(payload: &[u8]) -> Option<String> {
+pub(crate) fn password_from_message(payload: &[u8]) -> Option<String> {
     let nul = payload.iter().position(|&b| b == 0)?;
     std::str::from_utf8(&payload[..nul])
         .ok()
@@ -2437,7 +2437,7 @@ fn for_each_pg_param_cast(sql: &str, mut f: impl FnMut(usize, usize, usize, usiz
     }
 }
 
-fn rewrite_pg_parameter_casts(sql: &str) -> String {
+pub(crate) fn rewrite_pg_parameter_casts(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut cursor = 0;
     for_each_pg_param_cast(sql, |param_start, param_end, _, cast_end| {
@@ -2449,7 +2449,7 @@ fn rewrite_pg_parameter_casts(sql: &str) -> String {
     out
 }
 
-fn infer_pg_cast_param_type_oids(sql: &str) -> Vec<(usize, u32)> {
+pub(crate) fn infer_pg_cast_param_type_oids(sql: &str) -> Vec<(usize, u32)> {
     let mut out = Vec::new();
     for_each_pg_param_cast(sql, |param_start, param_end, type_start, cast_end| {
         if let Some(idx) = sql[param_start + 1..param_end]
@@ -2580,7 +2580,7 @@ pub(super) fn pg_cast_type_oid(ty: &str) -> Option<u32> {
     Some(oid.as_u32())
 }
 
-fn is_row_returning_query(sql: &str) -> bool {
+pub(crate) fn is_row_returning_query(sql: &str) -> bool {
     let s = sql.trim_start();
     ["select", "with", "ask", "search", "vector", "hybrid"]
         .iter()
@@ -2907,7 +2907,7 @@ fn pg_qualified_wildcards(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     Some(output)
 }
 
-fn pg_query_body(mut sql: &str) -> Result<&str, &'static str> {
+pub(crate) fn pg_query_body(mut sql: &str) -> Result<&str, &'static str> {
     loop {
         sql = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';');
         if let Some(comment) = sql.strip_prefix("--") {
@@ -2937,7 +2937,7 @@ fn pg_query_body(mut sql: &str) -> Result<&str, &'static str> {
     }
 }
 
-fn pg_prepared_body(sql: &str) -> Result<&str, &'static str> {
+pub(crate) fn pg_prepared_body(sql: &str) -> Result<&str, &'static str> {
     let query = pg_query_body(sql)?;
     if !query.contains(';') {
         return Ok(query);
@@ -2950,7 +2950,7 @@ fn pg_prepared_body(sql: &str) -> Result<&str, &'static str> {
     }
 }
 
-fn pg_query_statements<'a>(body: &'a str) -> Vec<&'a str> {
+pub(crate) fn pg_query_statements<'a>(body: &'a str) -> Vec<&'a str> {
     let mut statements = Vec::new();
     let mut push = |slice: Option<&'a str>| {
         if let Some(stmt) = slice.filter(|s| !pg_query_body(s).is_ok_and(str::is_empty)) {
@@ -3054,7 +3054,7 @@ fn sets_local_tenant(sql: &str) -> bool {
     )
 }
 
-fn is_reddb_set(sql: &str) -> bool {
+pub(crate) fn is_reddb_set(sql: &str) -> bool {
     let mut lexer = reddb_rql::Lexer::new(sql);
     let mut word = || {
         lexer
@@ -3072,7 +3072,7 @@ fn is_reddb_set(sql: &str) -> bool {
     }
 }
 
-fn pg_session_compat_command_tag(sql: &str) -> Option<&'static str> {
+pub(crate) fn pg_session_compat_command_tag(sql: &str) -> Option<&'static str> {
     let lower = sql.trim().trim_end_matches(';').to_ascii_lowercase();
     if lower.starts_with("set ") && !is_reddb_set(sql) {
         return Some("SET");
@@ -3080,7 +3080,7 @@ fn pg_session_compat_command_tag(sql: &str) -> Option<&'static str> {
     None
 }
 
-fn parse_pg_bool_setting(value: Option<&str>) -> bool {
+pub(crate) fn parse_pg_bool_setting(value: Option<&str>) -> bool {
     value.map(str::trim).is_some_and(|raw| {
         raw.eq_ignore_ascii_case("on")
             || raw.eq_ignore_ascii_case("true")
@@ -3587,7 +3587,7 @@ fn definition_sqlstate(detail: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
+pub(crate) fn classify_sqlstate(msg: &str) -> &'static str {
     if msg.starts_with("commit_uncertain: ") {
         return "XX000";
     }

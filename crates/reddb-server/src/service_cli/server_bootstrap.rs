@@ -961,11 +961,18 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
         .clone()
         .unwrap_or_else(|| ServerTransport::Wire.default_bind_addr().to_string());
     let default_node_id = format!("router-{}", std::process::id());
-    let router_cfg = crate::cluster::StatelessRouterConfig::from_env(
+    let mut router_cfg = crate::cluster::StatelessRouterConfig::from_env(
         &default_node_id,
         http_bind_addr.clone(),
         wire_bind_addr.clone(),
     )?;
+    if config.pg_bind_addr.is_some() {
+        router_cfg.pg_bind_addr = config.pg_bind_addr.clone();
+    }
+    let pg_bind_addr = router_cfg.pg_bind_addr.clone();
+    let pg_tls = pg_bind_addr
+        .as_ref()
+        .and_then(|_| resolve_pg_wire_tls(&config));
     let router = crate::cluster::StatelessRouterNode::new(router_cfg)?;
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -985,6 +992,23 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
         let wire_listener = tokio::net::TcpListener::bind(&wire_bind_addr)
             .await
             .map_err(|err| format!("bind stateless router RedWire {wire_bind_addr}: {err}"))?;
+        let pg_listener = match pg_bind_addr {
+            Some(ref addr) => {
+                let listener = tokio::net::TcpListener::bind(addr)
+                    .await
+                    .map_err(|err| format!("bind stateless router PGWire {addr}: {err}"))?;
+                let bound = bound_addr(addr, listener.local_addr());
+                tracing::info!(
+                    target: "reddb::cluster::stateless_router",
+                    node_id = %router.config().node_id,
+                    pg = %bound,
+                    tls = pg_tls.is_some(),
+                    "stateless cluster router PGWire listener online"
+                );
+                Some((listener, pg_tls))
+            }
+            None => None,
+        };
         tracing::info!(
             target: "reddb::cluster::stateless_router",
             node_id = %router.config().node_id,
@@ -992,7 +1016,7 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
             wire = %bound_addr(&wire_bind_addr, wire_listener.local_addr()),
             "stateless cluster router online (zero local storage)"
         );
-        serve_stateless_router(router, http_listener, wire_listener, shutdown).await
+        serve_stateless_router(router, http_listener, wire_listener, pg_listener, shutdown).await
     });
     tokio_runtime.shutdown_timeout(Duration::from_secs(2));
     result
@@ -1016,12 +1040,21 @@ async fn serve_stateless_router(
     router: Arc<crate::cluster::StatelessRouterNode>,
     http_listener: tokio::net::TcpListener,
     wire_listener: tokio::net::TcpListener,
+    pg_listener: Option<(tokio::net::TcpListener, Option<crate::wire::WireTlsConfig>)>,
     shutdown: impl Future<Output = std::io::Result<()>>,
 ) -> Result<(), String> {
     let watcher = router.spawn_topology_watcher();
+    let pg_router = Arc::clone(&router);
+    let pg_future = async move {
+        match pg_listener {
+            Some((listener, tls)) => pg_router.serve_pgwire(listener, tls).await,
+            None => std::future::pending::<Result<(), String>>().await,
+        }
+    };
     let result = tokio::select! {
         res = Arc::clone(&router).serve_http(http_listener) => res,
         res = router.serve_redwire(wire_listener) => res,
+        res = pg_future => res,
         res = shutdown => res.map_err(|err| format!("stateless router shutdown: {err}")),
     };
     watcher.abort();
@@ -1582,6 +1615,7 @@ mod tests {
             region: None,
             http_bind_addr: http.local_addr().expect("HTTP address").to_string(),
             wire_bind_addr: wire.local_addr().expect("RedWire address").to_string(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(60),
             rpc_timeout: Duration::from_secs(60),
         })
@@ -1613,7 +1647,7 @@ mod tests {
         };
         tokio::time::timeout(
             Duration::from_secs(5),
-            serve_stateless_router(router, http, wire, shutdown),
+            serve_stateless_router(router, http, wire, None, shutdown),
         )
         .await
         .expect("router waited for the seed RPC or next poll")

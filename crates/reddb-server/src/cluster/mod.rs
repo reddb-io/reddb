@@ -31,6 +31,8 @@ pub mod placement_reconciler;
 pub mod range_causal_wait;
 pub use reddb_topology::range_trace;
 pub mod regional_failover;
+#[cfg(not(target_family = "wasm"))]
+pub mod router_pgwire;
 pub use reddb_topology::routing;
 pub mod scatter_partial;
 pub use reddb_topology::slot;

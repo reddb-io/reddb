@@ -64,6 +64,7 @@ pub struct StatelessRouterConfig {
     pub region: Option<String>,
     pub http_bind_addr: String,
     pub wire_bind_addr: String,
+    pub pg_bind_addr: Option<String>,
     pub topology_poll_interval: Duration,
     pub rpc_timeout: Duration,
 }
@@ -119,6 +120,10 @@ impl StatelessRouterConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let pg_bind_addr = std::env::var("REDDB_PG_BIND_ADDR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let poll_ms = std::env::var("REDDB_ROUTER_TOPOLOGY_POLL_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -137,6 +142,7 @@ impl StatelessRouterConfig {
             region,
             http_bind_addr,
             wire_bind_addr,
+            pg_bind_addr,
             topology_poll_interval: Duration::from_millis(poll_ms),
             rpc_timeout: Duration::from_millis(rpc_timeout_ms),
         };
@@ -808,11 +814,11 @@ impl CachedTopology {
 }
 
 #[derive(Clone, Default)]
-struct Caller {
-    username: String,
-    tenant: String,
-    role: Option<crate::auth::Role>,
-    client_ip: Option<std::net::IpAddr>,
+pub(crate) struct Caller {
+    pub(crate) username: String,
+    pub(crate) tenant: String,
+    pub(crate) role: Option<crate::auth::Role>,
+    pub(crate) client_ip: Option<std::net::IpAddr>,
 }
 
 impl Caller {
@@ -846,6 +852,70 @@ impl Caller {
             client_ip: None,
         })
     }
+    fn from_login_payload(value: &JsonValue) -> Result<Self, StatelessRouterError> {
+        use StatelessRouterError::Unauthorized;
+        let username = value["username"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .ok_or(Unauthorized)?;
+        let role = value["role"]
+            .as_str()
+            .and_then(crate::auth::Role::from_str)
+            .ok_or(Unauthorized)?;
+        let tenant = match value.get("tenant_id") {
+            None | Some(JsonValue::Null) => String::new(),
+            Some(JsonValue::String(tenant)) if !tenant.is_empty() => tenant.clone(),
+            _ => return Err(Unauthorized),
+        };
+        Ok(Self {
+            username: username.to_owned(),
+            tenant,
+            role: Some(role),
+            client_ip: None,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RouterForwardResult {
+    pub(crate) statement_type: String,
+    pub(crate) affected: u64,
+    pub(crate) columns: Vec<String>,
+    pub(crate) rows: Vec<serde_json::Map<String, JsonValue>>,
+    pub(crate) unsigned: Vec<(usize, String)>,
+    pub(crate) blobs: Vec<(usize, String)>,
+    pub(crate) bookmark: Option<String>,
+}
+
+impl RouterForwardResult {
+    fn into_http_json(self) -> JsonValue {
+        let records: Vec<JsonValue> = self
+            .rows
+            .iter()
+            .map(|row| json!({ "values": row }))
+            .collect();
+        assert_eq!(
+            records.len(),
+            self.rows.len(),
+            "invariant: result.records length must match rows length"
+        );
+        json!({
+            "ok": true,
+            "statement": self.statement_type,
+            "affected": self.affected,
+            "affected_rows": self.affected,
+            "columns": self.columns,
+            "rows": self.rows,
+            "result": {
+                "columns": self.columns,
+                "records": records,
+            },
+            "bookmark": match self.bookmark {
+                Some(bookmark) => JsonValue::String(bookmark),
+                None => JsonValue::Null,
+            },
+        })
+    }
 }
 
 #[derive(Default)]
@@ -860,6 +930,10 @@ struct RouterMetrics {
     topology_refresh_err_total: AtomicU64,
     moved_retries_total: AtomicU64,
     topology_watch_deltas_total: AtomicU64,
+    pgwire_connections_total: AtomicU64,
+    pgwire_active_connections: AtomicU64,
+    pgwire_queries_total: AtomicU64,
+    pgwire_txn_sessions_total: AtomicU64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1062,6 +1136,31 @@ impl StatelessRouterNode {
             "stateless router detected cluster inventory mismatch"
         );
     }
+    pub(crate) fn record_pgwire_connection_open(&self) {
+        self.metrics
+            .pgwire_connections_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .pgwire_active_connections
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn record_pgwire_connection_close(&self) {
+        let _ = self.metrics.pgwire_active_connections.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| Some(current.saturating_sub(1)),
+        );
+    }
+    pub(crate) fn record_pgwire_query(&self) {
+        self.metrics
+            .pgwire_queries_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn record_pgwire_txn_session(&self) {
+        self.metrics
+            .pgwire_txn_sessions_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
     pub fn render_prometheus_metrics(&self) -> String {
         use std::fmt::Write as _;
         let ready = self.is_ready();
@@ -1111,7 +1210,20 @@ impl StatelessRouterNode {
             .metrics
             .topology_watch_deltas_total
             .load(Ordering::Relaxed);
-        let mut out = String::with_capacity(1280);
+        let pgwire_connections = self
+            .metrics
+            .pgwire_connections_total
+            .load(Ordering::Relaxed);
+        let pgwire_active = self
+            .metrics
+            .pgwire_active_connections
+            .load(Ordering::Relaxed);
+        let pgwire_queries = self.metrics.pgwire_queries_total.load(Ordering::Relaxed);
+        let pgwire_txn_sessions = self
+            .metrics
+            .pgwire_txn_sessions_total
+            .load(Ordering::Relaxed);
+        let mut out = String::with_capacity(1792);
         let _ = writeln!(
             out,
             "# HELP reddb_router_up Whether the RedDB stateless router process is up (always 1)."
@@ -1220,6 +1332,39 @@ impl StatelessRouterNode {
         let _ = writeln!(
             out,
             "reddb_router_topology_watch_deltas_total {watch_deltas}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_pgwire_connections_total Total PGWire v3 client connections accepted by the stateless router."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_pgwire_connections_total counter");
+        let _ = writeln!(
+            out,
+            "reddb_router_pgwire_connections_total {pgwire_connections}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_pgwire_active_connections Current number of active PGWire v3 client connections on the stateless router."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_pgwire_active_connections gauge");
+        let _ = writeln!(
+            out,
+            "reddb_router_pgwire_active_connections {pgwire_active}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_pgwire_queries_total Total PGWire v3 queries executed through the stateless router."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_pgwire_queries_total counter");
+        let _ = writeln!(out, "reddb_router_pgwire_queries_total {pgwire_queries}");
+        let _ = writeln!(
+            out,
+            "# HELP reddb_router_pgwire_txn_sessions_total Total sticky PGWire v3 transaction sessions opened through the stateless router."
+        );
+        let _ = writeln!(out, "# TYPE reddb_router_pgwire_txn_sessions_total counter");
+        let _ = writeln!(
+            out,
+            "reddb_router_pgwire_txn_sessions_total {pgwire_txn_sessions}"
         );
         if let Some(tls) = &self.client_tls {
             let tls_generation = tls.generation();
@@ -1535,7 +1680,10 @@ impl StatelessRouterNode {
         }
         Ok(channel)
     }
-    async fn authenticate(&self, token: Option<&str>) -> Result<Caller, StatelessRouterError> {
+    pub(crate) async fn authenticate(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Caller, StatelessRouterError> {
         use reddb_grpc_proto::{red_db_client::RedDbClient, Empty};
         use StatelessRouterError::Unauthorized;
         for seed in self.config.seed_peers.iter().filter(|p| !p.is_witness) {
@@ -1573,6 +1721,72 @@ impl StatelessRouterNode {
         Err(StatelessRouterError::Unavailable(
             "no authentication seed available".into(),
         ))
+    }
+    pub(crate) async fn authenticate_pg_password(
+        &self,
+        username: &str,
+        password: &str,
+        tenant: Option<&str>,
+    ) -> Result<Caller, StatelessRouterError> {
+        use reddb_grpc_proto::{red_db_client::RedDbClient, JsonPayloadRequest};
+        use StatelessRouterError::Unauthorized;
+        crate::bail_if!(password.trim().is_empty(), Unauthorized);
+        if !username.trim().is_empty() {
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "username".to_string(),
+                JsonValue::String(username.to_string()),
+            );
+            body.insert(
+                "password".to_string(),
+                JsonValue::String(password.to_string()),
+            );
+            if let Some(tenant_id) = tenant.map(str::trim).filter(|t| !t.is_empty()) {
+                body.insert(
+                    "tenant_id".to_string(),
+                    JsonValue::String(tenant_id.to_string()),
+                );
+            }
+            let payload_json = JsonValue::Object(body).to_string();
+            for addr in self.topology_candidate_addrs() {
+                let Ok(channel) = self.peer_channel(&addr).await else {
+                    continue;
+                };
+                let mut client = RedDbClient::new(channel);
+                let req = Request::new(JsonPayloadRequest {
+                    payload_json: payload_json.clone(),
+                });
+                match tokio::time::timeout(self.config.rpc_timeout, client.auth_login(req)).await {
+                    Ok(Ok(reply)) => {
+                        let reply = reply.into_inner();
+                        if !reply.ok {
+                            break;
+                        }
+                        let identity: JsonValue =
+                            serde_json::from_str(&reply.payload).map_err(|_| Unauthorized)?;
+                        return Caller::from_login_payload(&identity);
+                    }
+                    Ok(Err(status))
+                        if matches!(
+                            status.code(),
+                            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+                        ) =>
+                    {
+                        self.evict_channel(&addr);
+                    }
+                    Err(_) => {
+                        self.evict_channel(&addr);
+                    }
+                    Ok(Err(status)) if status.code() == tonic::Code::ResourceExhausted => {
+                        return Err(Unauthorized);
+                    }
+                    Ok(Err(_)) => {
+                        break;
+                    }
+                }
+            }
+        }
+        self.authenticate(Some(password)).await
     }
     async fn http_caller(
         &self,
@@ -2356,6 +2570,53 @@ impl StatelessRouterNode {
             false,
         ))
     }
+    pub(crate) fn select_sticky_txn_peer(&self) -> Result<(String, String), StatelessRouterError> {
+        let current = self.topology.read();
+        let cached = current
+            .as_ref()
+            .filter(|_| self.is_ready())
+            .ok_or_else(|| {
+                StatelessRouterError::Unavailable("cluster topology not yet loaded".to_string())
+            })?;
+        let local_region = self.router_region();
+        let mut local_peers: Vec<(String, String)> = Vec::new();
+        let mut all_peers: Vec<(String, String)> = Vec::new();
+        for peer in &cached.reply.peers {
+            if peer.is_witness || peer.grpc_addr.trim().is_empty() {
+                continue;
+            }
+            let entry = (
+                peer.node_id.clone(),
+                self.normalize_peer_addr(&peer.grpc_addr),
+            );
+            if local_region.is_some_and(|local| peer.region_id.trim() == local) {
+                local_peers.push(entry.clone());
+            }
+            all_peers.push(entry);
+        }
+        if all_peers.is_empty() {
+            for seed in &self.config.seed_peers {
+                if seed.is_witness || seed.grpc_addr.trim().is_empty() {
+                    continue;
+                }
+                all_peers.push((
+                    seed.node_id.clone(),
+                    self.normalize_peer_addr(&seed.grpc_addr),
+                ));
+            }
+        }
+        let pool = if !local_peers.is_empty() {
+            &local_peers
+        } else {
+            &all_peers
+        };
+        crate::bail_if!(
+            pool.is_empty(),
+            StatelessRouterError::Unavailable("no live data peers in cluster topology".to_string())
+        );
+        let idx = self.rr.fetch_add(1, Ordering::Relaxed) % pool.len();
+        Ok(pool[idx].clone())
+    }
     #[allow(clippy::too_many_arguments)]
     async fn forward_sql(
         &self,
@@ -2396,6 +2657,53 @@ impl StatelessRouterNode {
         shard_key: Option<&[u8]>,
         options: ForwardQueryOptions,
     ) -> Result<JsonValue, StatelessRouterError> {
+        self.forward_sql_structured_with_options(
+            caller,
+            sql,
+            params_json,
+            commit_policy,
+            collection,
+            shard_key,
+            options,
+        )
+        .await
+        .map(RouterForwardResult::into_http_json)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn forward_sql_structured(
+        &self,
+        caller: &Caller,
+        sql: &str,
+        params_json: Vec<u8>,
+        commit_policy: Option<&str>,
+        read_only: bool,
+    ) -> Result<RouterForwardResult, StatelessRouterError> {
+        self.forward_sql_structured_with_options(
+            caller,
+            sql,
+            params_json,
+            commit_policy,
+            None,
+            None,
+            ForwardQueryOptions {
+                read_only,
+                allow_primary_fallback: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_sql_structured_with_options(
+        &self,
+        caller: &Caller,
+        sql: &str,
+        params_json: Vec<u8>,
+        commit_policy: Option<&str>,
+        collection: Option<&str>,
+        shard_key: Option<&[u8]>,
+        options: ForwardQueryOptions,
+    ) -> Result<RouterForwardResult, StatelessRouterError> {
         self.metrics
             .forward_requests_total
             .fetch_add(1, Ordering::Relaxed);
@@ -2418,6 +2726,173 @@ impl StatelessRouterNode {
         result
     }
     #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn forward_pinned_txn_sql(
+        &self,
+        peer_grpc_addr: &str,
+        remote_conn_id: u64,
+        caller: &Caller,
+        sql: &str,
+        params_json: Option<&str>,
+        commit_policy: &str,
+        read_only: bool,
+    ) -> Result<RouterForwardResult, StatelessRouterError> {
+        assert!(
+            remote_conn_id > 0,
+            "invariant: sticky remote_conn_id must be non-zero"
+        );
+        self.metrics
+            .forward_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .owner_routed_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        let result = self
+            .forward_pinned_txn_sql_inner(
+                peer_grpc_addr,
+                remote_conn_id,
+                caller,
+                sql,
+                params_json,
+                commit_policy,
+                read_only,
+            )
+            .await;
+        if result.is_err() {
+            self.metrics
+                .forward_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+    fn build_pinned_txn_request(
+        &self,
+        caller: &Caller,
+        sql: &str,
+        params_bytes: &[u8],
+        encoded_policy: &str,
+        effective_read_only: bool,
+        origin_region: &str,
+    ) -> ClusterForwardRequest {
+        ClusterForwardRequest {
+            sql: sql.to_string(),
+            params_json: params_bytes.to_vec(),
+            commit_policy: encoded_policy.to_string(),
+            hop: 0,
+            collection: String::new(),
+            expected_range_id: 0,
+            expected_epoch: 0,
+            local_only: false,
+            principal: caller.username.clone(),
+            tenant: caller.tenant.clone(),
+            role: caller
+                .role
+                .map(|role| role.as_str().to_owned())
+                .unwrap_or_default(),
+            principal_tenant: caller.tenant.clone(),
+            read_only: effective_read_only,
+            anonymous_request: caller.role.is_none(),
+            read_preference: "owner_strong".to_string(),
+            max_lag_ms: 0,
+            client_ip: caller
+                .client_ip
+                .filter(|_| caller.role.is_some())
+                .map(|ip| ip.to_string())
+                .unwrap_or_default(),
+            allow_partial_regions: false,
+            min_bookmark: String::new(),
+            bookmark_wait_timeout_ms: 0,
+            causal_fallback: String::new(),
+            operation_id: String::new(),
+            operation_created_at_ms: 0,
+            origin_region: origin_region.to_string(),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_pinned_txn_sql_inner(
+        &self,
+        peer_grpc_addr: &str,
+        remote_conn_id: u64,
+        caller: &Caller,
+        sql: &str,
+        params_json: Option<&str>,
+        commit_policy: &str,
+        read_only: bool,
+    ) -> Result<RouterForwardResult, StatelessRouterError> {
+        let normalized_policy = if commit_policy.trim().is_empty() {
+            String::new()
+        } else {
+            crate::replication::CommitPolicy::parse_strict(commit_policy)
+                .map(|p| p.detail_label().to_string())
+                .ok_or_else(|| {
+                    StatelessRouterError::InvalidRequest("invalid commit policy".into())
+                })?
+        };
+        let encoded_policy = format!("__reddb_txn_v1:{normalized_policy}|{remote_conn_id}");
+        let effective_read_only = read_only || caller.role.is_some_and(|role| !role.can_write());
+        let params_bytes = params_json
+            .filter(|raw| !raw.is_empty())
+            .map(|raw| raw.as_bytes().to_vec())
+            .unwrap_or_default();
+        let origin_region = self.router_region().unwrap_or_default().to_string();
+        for attempt in 0..2 {
+            let channel = self
+                .peer_channel(peer_grpc_addr)
+                .await
+                .map_err(StatelessRouterError::Unavailable)?;
+            let mut client = supervisor_client(channel.clone());
+            let req = self.build_pinned_txn_request(
+                caller,
+                sql,
+                &params_bytes,
+                &encoded_policy,
+                effective_read_only,
+                &origin_region,
+            );
+            let reply = match tokio::time::timeout(
+                self.config.rpc_timeout,
+                client.forward_query(self.decorate_outbound(req)),
+            )
+            .await
+            {
+                Ok(Ok(resp)) => resp.into_inner(),
+                Ok(Err(status)) if is_message_too_large(&status) => {
+                    return Err(StatelessRouterError::Upstream(answer_too_large(&status)));
+                }
+                Ok(Err(status)) if is_inventory_mismatch_status(&status) => {
+                    self.record_inventory_mismatch(peer_grpc_addr, status.message());
+                    if self.config.inventory_id.is_none() && attempt == 0 {
+                        *self.discovered_inventory_id.write() = None;
+                        if let Ok(Some(_)) =
+                            self.discover_inventory_id(peer_grpc_addr, channel).await
+                        {
+                            continue;
+                        }
+                    }
+                    self.evict_channel(peer_grpc_addr);
+                    return Err(StatelessRouterError::Unavailable(format!(
+                        "forward_pinned_txn_sql to {peer_grpc_addr} failed: {status}"
+                    )));
+                }
+                Ok(Err(status)) => {
+                    self.evict_channel(peer_grpc_addr);
+                    return Err(StatelessRouterError::Unavailable(format!(
+                        "forward_pinned_txn_sql to {peer_grpc_addr} failed: {status}"
+                    )));
+                }
+                Err(_) => {
+                    self.evict_channel(peer_grpc_addr);
+                    return Err(StatelessRouterError::Unavailable(format!(
+                        "forward_pinned_txn_sql to {peer_grpc_addr} timed out"
+                    )));
+                }
+            };
+            return decode_pinned_txn_reply(reply);
+        }
+        Err(StatelessRouterError::Unavailable(
+            "pinned transaction retry budget exhausted".to_string(),
+        ))
+    }
+    #[allow(clippy::too_many_arguments)]
     async fn forward_sql_inner(
         &self,
         caller: &Caller,
@@ -2427,7 +2902,7 @@ impl StatelessRouterNode {
         collection: Option<&str>,
         shard_key: Option<&[u8]>,
         options: ForwardQueryOptions,
-    ) -> Result<JsonValue, StatelessRouterError> {
+    ) -> Result<RouterForwardResult, StatelessRouterError> {
         let commit_policy = commit_policy
             .map(|policy| {
                 crate::replication::CommitPolicy::parse_strict(policy)
@@ -2597,7 +3072,7 @@ impl StatelessRouterNode {
                 }
             };
             if reply.ok {
-                return forward_reply_to_json(&reply);
+                return decode_forward_reply(&reply);
             }
             if !reply.moved_json.is_empty() {
                 if let Ok(moved) = decode_moved_redirect(&reply.moved_json) {
@@ -2689,6 +3164,13 @@ impl StatelessRouterNode {
                 }
             });
         }
+    }
+    pub async fn serve_pgwire(
+        self: Arc<Self>,
+        listener: TcpListener,
+        tls: Option<crate::wire::WireTlsConfig>,
+    ) -> Result<(), String> {
+        crate::cluster::router_pgwire::serve_pgwire(self, listener, tls).await
     }
 }
 
@@ -3329,38 +3811,61 @@ fn topology_reply_to_json(reply: &ClusterTopologyReply) -> JsonValue {
     })
 }
 
-fn forward_reply_to_json(reply: &ClusterForwardReply) -> Result<JsonValue, StatelessRouterError> {
+fn decode_forward_reply(
+    reply: &ClusterForwardReply,
+) -> Result<RouterForwardResult, StatelessRouterError> {
     #[derive(Deserialize)]
     struct ForwardRows {
         columns: Vec<String>,
         rows: Vec<serde_json::Map<String, JsonValue>>,
+        #[serde(default)]
+        unsigned: Vec<(usize, String)>,
+        #[serde(default)]
+        blobs: Vec<(usize, String)>,
     }
     let data: ForwardRows = serde_json::from_slice(&reply.rows_json).map_err(|_| {
         StatelessRouterError::Unavailable("invalid result from cluster peer".into())
     })?;
-    let records: Vec<JsonValue> = data
-        .rows
-        .iter()
-        .map(|row| json!({ "values": row }))
-        .collect();
-    assert_eq!(
-        records.len(),
-        data.rows.len(),
-        "invariant: result.records length must match rows length"
+    Ok(RouterForwardResult {
+        statement_type: reply.statement_type.clone(),
+        affected: reply.affected,
+        columns: data.columns,
+        rows: data.rows,
+        unsigned: data.unsigned,
+        blobs: data.blobs,
+        bookmark: (!reply.bookmark.is_empty()).then(|| reply.bookmark.clone()),
+    })
+}
+
+fn decode_pinned_txn_reply(
+    reply: ClusterForwardReply,
+) -> Result<RouterForwardResult, StatelessRouterError> {
+    if reply.ok {
+        return decode_forward_reply(&reply);
+    }
+    if let Some(moved) = (!reply.moved_json.is_empty())
+        .then(|| decode_moved_redirect(&reply.moved_json).ok())
+        .flatten()
+    {
+        return Err(StatelessRouterError::Moved(MovedRedirect {
+            owner_addr: String::new(),
+            ..moved
+        }));
+    }
+    crate::bail_if!(
+        reply.error.to_ascii_lowercase().contains("read-only")
+            || reply.error.to_ascii_lowercase().contains("read only"),
+        StatelessRouterError::ReadOnly(reply.error)
     );
-    Ok(json!({
-        "ok": true,
-        "statement": reply.statement_type,
-        "affected": reply.affected,
-        "affected_rows": reply.affected,
-        "columns": data.columns,
-        "rows": data.rows,
-        "result": {
-            "columns": data.columns,
-            "records": records,
-        },
-        "bookmark": if reply.bookmark.is_empty() { JsonValue::Null } else { JsonValue::String(reply.bookmark.clone()) },
+    Err(StatelessRouterError::Upstream(if reply.error.is_empty() {
+        "upstream data node rejected pinned transaction query".to_string()
+    } else {
+        reply.error
     }))
+}
+
+fn forward_reply_to_json(reply: &ClusterForwardReply) -> Result<JsonValue, StatelessRouterError> {
+    decode_forward_reply(reply).map(RouterForwardResult::into_http_json)
 }
 
 fn json_body(value: JsonValue) -> impl IntoResponse {
@@ -4597,6 +5102,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(5),
         };
@@ -4610,6 +5116,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(2),
             rpc_timeout: Duration::from_secs(5),
         };
@@ -4683,6 +5190,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -4721,6 +5229,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -5004,6 +5513,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -5043,6 +5553,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -5291,6 +5802,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -5623,6 +6135,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -5691,6 +6204,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -5718,6 +6232,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -5926,6 +6441,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -5960,6 +6476,7 @@ mod tests {
             region: Some("us-east".into()),
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -6110,6 +6627,7 @@ mod tests {
             region: Some("eu-west".into()),
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -6348,6 +6866,7 @@ mod tests {
             region: Some("us-east".into()),
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -6840,6 +7359,7 @@ mod tests {
             region: Some("us-east".into()),
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -6959,6 +7479,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -7245,6 +7766,7 @@ mod tests {
                 region: None,
                 http_bind_addr: "127.0.0.1:0".into(),
                 wire_bind_addr: "127.0.0.1:0".into(),
+                pg_bind_addr: None,
                 topology_poll_interval: Duration::from_secs(10),
                 rpc_timeout: Duration::from_secs(5),
             },
@@ -7370,6 +7892,7 @@ mod tests {
                 region: None,
                 http_bind_addr: "127.0.0.1:0".into(),
                 wire_bind_addr: "127.0.0.1:0".into(),
+                pg_bind_addr: None,
                 topology_poll_interval: Duration::from_secs(10),
                 rpc_timeout: Duration::from_secs(5),
             },
@@ -7517,6 +8040,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(3),
         })
@@ -8517,6 +9041,7 @@ mod tests {
             region: None,
             http_bind_addr: "127.0.0.1:0".into(),
             wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
             topology_poll_interval: Duration::from_millis(250),
             rpc_timeout: Duration::from_secs(3),
         })
