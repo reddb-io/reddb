@@ -377,12 +377,15 @@ impl RedDBRuntime {
             claim_scratch()?
         };
         let mut timings = RecoveryTimings::default();
-        let mut raw_db =
-            RedDB::open_with_timings_and_plan(&options, &mut timings, Some(auto_tuning_plan))
-                .map_err(|err| match err.downcast::<crate::storage::StoreError>() {
-                    Ok(store_err) => RedDBError::from(*store_err),
-                    Err(err) => RedDBError::Internal(err.to_string()),
-                })?;
+        let mut raw_db = RedDB::open_with_timings_and_plan(
+            &options,
+            &mut timings,
+            Some((memory_budget, auto_tuning_plan)),
+        )
+        .map_err(|err| match err.downcast::<crate::storage::StoreError>() {
+            Ok(store_err) => RedDBError::from(*store_err),
+            Err(err) => RedDBError::Internal(err.to_string()),
+        })?;
         if let Some(restore) = timings.restore_ms {
             lifecycle.set_restore_started_at_ms(restore.start);
             lifecycle.set_restore_ready_at_ms(restore.end);
@@ -480,10 +483,11 @@ impl RedDBRuntime {
             .map(|(_, paths)| (paths.audit_log_destination, paths.slow_log_destination))
             .unwrap_or((LogDestination::Stderr, LogDestination::Stderr));
         let effective_vcpus = hardware_envelope.effective_vcpus;
-        let hardware_governor = Arc::new(HardwareGovernor::new(
+        let hardware_governor = Arc::new(HardwareGovernor::for_runtime(
             &hardware_envelope,
             &auto_tuning_plan,
             options.storage_profile.deploy_profile,
+            embedded_driver && options.background_work,
         ));
         if let Some(pager) = db.store().pager() {
             pager.configure_read_stream(
@@ -623,10 +627,8 @@ impl RedDBRuntime {
                 view_scheduler: Default::default(),
                 retention_sweeper: parking_lot::RwLock::new(RetentionSweeperState::new()),
                 transaction_state: crate::runtime::transaction_state::TransactionState::new(),
-                env_config_overrides,
                 lock_manager: Arc::new({
-                    let env = crate::runtime::config_overlay::collect_env_overrides();
-                    let timeout_ms = env
+                    let timeout_ms = env_config_overrides
                         .get("concurrency.locking.deadlock_timeout_ms")
                         .and_then(|raw| raw.parse::<u64>().ok())
                         .unwrap_or_else(|| {
@@ -643,6 +645,7 @@ impl RedDBRuntime {
                     };
                     LockManager::new(cfg)
                 }),
+                env_config_overrides,
                 rls_policies: parking_lot::RwLock::new(HashMap::new()),
                 rls_enabled_tables: parking_lot::RwLock::new(HashSet::new()),
                 rls_enabled_count: std::sync::atomic::AtomicUsize::new(0),
@@ -1194,6 +1197,14 @@ impl RedDBRuntime {
         }
         runtime.apply_execution_admission_reserve_config();
         runtime.apply_dashboard_dedupe_config();
+        if runtime.mvcc_follower_read_retention_ms() > 0 {
+            runtime
+                .inner
+                .db
+                .snapshot()
+                .store()
+                .set_hlc_stamping_enabled(true);
+        }
         runtime.use_saved_durability()?;
         {
             let store = runtime.inner.db.snapshot().store();

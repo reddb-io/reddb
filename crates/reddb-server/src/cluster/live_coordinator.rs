@@ -2215,24 +2215,24 @@ pub struct RangeRestoreOutcome {
     pub corrupt_shards_rejected: usize,
 }
 
-const RANGE_BACKUP_MAGIC: [u8; 4] = *b"RDAR";
-const RANGE_BACKUP_VERSION: u8 = 1;
+pub(crate) const RANGE_BACKUP_MAGIC: [u8; 4] = *b"RDAR";
+pub(crate) const RANGE_BACKUP_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PhysicalRangeBackupHeader {
-    archive_id: String,
-    collection: String,
-    range_id: u64,
-    shard_column: String,
-    ddl_sql: String,
-    records_count: u64,
-    watermark_term: u64,
-    watermark_lsn: u64,
-    ownership_epoch: u64,
-    raw_bytes_len: u64,
-    raw_crc32: u32,
-    compressed_crc32: u32,
-    created_at_ms: u64,
+pub(crate) struct PhysicalRangeBackupHeader {
+    pub(crate) archive_id: String,
+    pub(crate) collection: String,
+    pub(crate) range_id: u64,
+    pub(crate) shard_column: String,
+    pub(crate) ddl_sql: String,
+    pub(crate) records_count: u64,
+    pub(crate) watermark_term: u64,
+    pub(crate) watermark_lsn: u64,
+    pub(crate) ownership_epoch: u64,
+    pub(crate) raw_bytes_len: u64,
+    pub(crate) raw_crc32: u32,
+    pub(crate) compressed_crc32: u32,
+    pub(crate) created_at_ms: u64,
 }
 
 fn default_tiering_enabled() -> bool {
@@ -3562,6 +3562,8 @@ pub struct LiveClusterCoordinator {
     snapshot_recv_limiter: Arc<SnapshotBandwidthLimiter>,
     install_progress: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     healed_ranges_total: AtomicU64,
+    cluster_backups_total: AtomicU64,
+    cluster_restores_total: AtomicU64,
     range_archives: RwLock<BTreeMap<String, WireRangeArchiveManifest>>,
     tiering_policies: RwLock<BTreeMap<String, WireTieringPolicy>>,
     placement_proposal: tokio::sync::Mutex<()>,
@@ -3743,6 +3745,8 @@ impl LiveClusterCoordinator {
             snapshot_recv_limiter,
             install_progress: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
             healed_ranges_total: AtomicU64::new(0),
+            cluster_backups_total: AtomicU64::new(0),
+            cluster_restores_total: AtomicU64::new(0),
             range_archives: RwLock::new(BTreeMap::new()),
             tiering_policies: RwLock::new(BTreeMap::new()),
             placement_proposal: tokio::sync::Mutex::new(()),
@@ -5768,6 +5772,187 @@ impl LiveClusterCoordinator {
     }
     pub fn healed_ranges_total(&self) -> u64 {
         self.healed_ranges_total.load(Ordering::Relaxed)
+    }
+    pub fn cluster_backups_total(&self) -> u64 {
+        self.cluster_backups_total.load(Ordering::Relaxed)
+    }
+    pub fn cluster_restores_total(&self) -> u64 {
+        self.cluster_restores_total.load(Ordering::Relaxed)
+    }
+    pub(crate) fn record_cluster_backup_completed(&self) {
+        self.cluster_backups_total.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn record_cluster_restore_completed(&self) {
+        self.cluster_restores_total.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn store_format_version(&self) -> RedDBResult<u32> {
+        Ok(self.runtime_ref()?.db().store().format_version())
+    }
+    pub(crate) fn backup_metadata_snapshot(
+        &self,
+    ) -> (
+        BTreeMap<String, (String, String)>,
+        BTreeMap<String, String>,
+        BTreeMap<String, u64>,
+        BTreeMap<String, crate::cluster::partitioning::CompositePartitionScheme>,
+    ) {
+        (
+            self.known_ddl_sqls.read().clone(),
+            self.shard_columns.read().clone(),
+            self.hypertable_time_buckets.read().clone(),
+            self.collection_partition_schemes.read().clone(),
+        )
+    }
+    pub(crate) fn restore_local_collection_metadata(
+        &self,
+        shard_columns: &BTreeMap<String, String>,
+        time_buckets: &BTreeMap<String, Option<u64>>,
+        ddls: &BTreeMap<String, (String, String)>,
+        partition_schemes: &BTreeMap<
+            String,
+            crate::cluster::partitioning::CompositePartitionScheme,
+        >,
+    ) {
+        {
+            let mut cols = self.shard_columns.write();
+            for (coll, col) in shard_columns {
+                cols.insert(coll.clone(), col.clone());
+            }
+        }
+        {
+            let mut buckets = self.hypertable_time_buckets.write();
+            for (coll, bucket) in time_buckets {
+                if let Some(ns) = bucket.filter(|&v| v > 0) {
+                    buckets.insert(coll.clone(), ns);
+                } else {
+                    buckets.remove(coll);
+                }
+            }
+        }
+        {
+            let mut known = self.known_ddl_sqls.write();
+            for (coll, entry) in ddls {
+                known.insert(coll.clone(), entry.clone());
+            }
+        }
+        {
+            let mut schemes = self.collection_partition_schemes.write();
+            for (coll, scheme) in partition_schemes {
+                schemes.insert(coll.clone(), scheme.clone());
+            }
+        }
+    }
+    pub(crate) fn live_data_node_ids(&self) -> Vec<String> {
+        let mut nodes: Vec<String> = self
+            .peers
+            .read()
+            .values()
+            .filter(|peer| !peer.is_witness)
+            .map(|peer| peer.node_id.clone())
+            .collect();
+        nodes.sort();
+        nodes.dedup();
+        if nodes.is_empty() {
+            nodes.push(self.config.node_id.clone());
+        }
+        nodes
+    }
+    pub(crate) fn latest_range_watermark(
+        &self,
+        collection: &str,
+        range_id: u64,
+    ) -> CommitWatermark {
+        let mut latest_wm = CommitWatermark::new(0, 0);
+        if let Some(&(term, lsn, _)) = self
+            .range_watermarks
+            .read()
+            .get(&(collection.to_string(), range_id))
+        {
+            latest_wm = CommitWatermark::new(term, lsn);
+        }
+        for ((_, coll, rid), (term, lsn)) in self.supervisor.peer_range_watermarks() {
+            if coll == collection
+                && rid == range_id
+                && (term > latest_wm.term || (term == latest_wm.term && lsn > latest_wm.lsn))
+            {
+                latest_wm = CommitWatermark::new(term, lsn);
+            }
+        }
+        latest_wm
+    }
+    pub(crate) async fn commit_catalog_event_for_restore(
+        self: &Arc<Self>,
+        event: ClusterCatalogEvent,
+    ) -> RedDBResult<()> {
+        if self.peers.read().len() <= 1 && !self.supervisor.is_control_leader() {
+            self.apply_catalog_event(event);
+            return Ok(());
+        }
+        let payload = serde_json::to_vec(&event).map_err(|err| {
+            RedDBError::Internal(format!("serialize restore catalog event: {err}"))
+        })?;
+        let reply = self
+            .supervisor
+            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+            .await
+            .map_err(|err| RedDBError::Internal(format!("propose restore catalog event: {err}")))?;
+        if !reply.committed {
+            return Err(RedDBError::Internal(format!(
+                "restore catalog event not committed by supervisor quorum: {}",
+                reply.error
+            )));
+        }
+        let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
+        while Instant::now() < deadline {
+            self.sync_from_supervisor_log();
+            if self.applied_cp_index.load(Ordering::Acquire) >= reply.index {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        self.apply_catalog_event(event);
+        Ok(())
+    }
+    pub(crate) async fn broadcast_restored_ddl(
+        self: &Arc<Self>,
+        collection: &str,
+        sql: &str,
+        shard_column: &str,
+    ) {
+        let local_req = ClusterDdlSyncRequest {
+            collection: collection.to_string(),
+            sql: sql.to_string(),
+            shard_column: shard_column.to_string(),
+            origin_node_id: self.config.node_id.clone(),
+        };
+        let _ = self.handle_replicate_range_ddl(local_req);
+        let remote_peers: Vec<ClusterPeerInfo> = self
+            .peers
+            .read()
+            .values()
+            .filter(|peer| !peer.is_witness && peer.node_id != self.config.node_id)
+            .cloned()
+            .collect();
+        if remote_peers.is_empty() {
+            return;
+        }
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let mut set = JoinSet::new();
+        for peer in remote_peers {
+            let sup = Arc::clone(&self.supervisor);
+            let req = ClusterDdlSyncRequest {
+                collection: collection.to_string(),
+                sql: sql.to_string(),
+                shard_column: shard_column.to_string(),
+                origin_node_id: self.config.node_id.clone(),
+            };
+            set.spawn(async move {
+                let _ = sup
+                    .send_replicate_range_ddl_rpc(&peer.grpc_addr, req, timeout)
+                    .await;
+            });
+        }
+        while set.join_next().await.is_some() {}
     }
     pub fn mirror_frame_metrics(&self) -> MirrorFrameMetricsSnapshot {
         self.mirror_frame_share_cache.metrics_snapshot()
@@ -11869,7 +12054,7 @@ impl LiveClusterCoordinator {
             error: String::new(),
         }
     }
-    async fn fetch_authoritative_range_archive(
+    pub(crate) async fn fetch_authoritative_range_archive(
         self: &Arc<Self>,
         collection: &str,
         range_id: u64,
@@ -12407,6 +12592,40 @@ impl LiveClusterCoordinator {
             operator_reason,
         ))?
     }
+    pub async fn backup_cluster_to_dir(
+        self: &Arc<Self>,
+        backup_dir: &Path,
+        backup_id: Option<String>,
+    ) -> RedDBResult<crate::cluster::cluster_backup::ClusterBackupOutcome> {
+        crate::cluster::cluster_backup::backup_cluster_to_dir(self, backup_dir, backup_id).await
+    }
+    pub fn backup_cluster_to_dir_blocking(
+        self: &Arc<Self>,
+        backup_dir: &Path,
+        backup_id: Option<String>,
+    ) -> RedDBResult<crate::cluster::cluster_backup::ClusterBackupOutcome> {
+        self.block_on_cluster(self.backup_cluster_to_dir(backup_dir, backup_id))?
+    }
+    pub async fn restore_cluster_from_dir(
+        self: &Arc<Self>,
+        backup_dir: &Path,
+        options: crate::cluster::cluster_backup::ClusterRestoreOptions,
+    ) -> RedDBResult<crate::cluster::cluster_backup::ClusterRestoreOutcome> {
+        crate::cluster::cluster_backup::restore_cluster_from_dir(self, backup_dir, options).await
+    }
+    pub fn restore_cluster_from_dir_blocking(
+        self: &Arc<Self>,
+        backup_dir: &Path,
+        options: crate::cluster::cluster_backup::ClusterRestoreOptions,
+    ) -> RedDBResult<crate::cluster::cluster_backup::ClusterRestoreOutcome> {
+        self.block_on_cluster(self.restore_cluster_from_dir(backup_dir, options))?
+    }
+    pub fn inspect_cluster_backup_dir(
+        &self,
+        backup_dir: &Path,
+    ) -> RedDBResult<crate::cluster::cluster_backup::ClusterBackupInspectOutcome> {
+        crate::cluster::cluster_backup::inspect_cluster_backup_dir(backup_dir)
+    }
     pub async fn delete_erasure_archive(self: &Arc<Self>, archive_id: &str) -> RedDBResult<usize> {
         self.sync_from_supervisor_log();
         let manifest = self
@@ -12462,7 +12681,7 @@ impl LiveClusterCoordinator {
         Ok(deleted_count)
     }
     #[allow(clippy::too_many_arguments)]
-    async fn apply_restored_archive_seed(
+    pub(crate) async fn apply_restored_archive_seed(
         self: &Arc<Self>,
         collection: &str,
         range_id: u64,
@@ -33443,7 +33662,7 @@ fn active_mirror_stall_grace(rep_lsn: u64, repair_after_ms: u64) -> Duration {
     }
 }
 
-fn sanitize_archive_segment(raw: &str, label: &str) -> Result<String, String> {
+pub(crate) fn sanitize_archive_segment(raw: &str, label: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return Err(format!("{label} must be a non-empty safe identifier"));
@@ -33459,7 +33678,7 @@ fn sanitize_archive_segment(raw: &str, label: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<u64, String> {
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<u64, String> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {

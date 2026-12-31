@@ -67,11 +67,14 @@ pub fn required_format_version(entity: &UnifiedEntity) -> u32 {
 const COMPACT_NAME_VOCAB_BUDGET: usize = 127;
 const V14_AUX_FLAG_BRANCH: u8 = 1 << 0;
 const V14_AUX_FLAG_COMMIT_HLC: u8 = 1 << 1;
-const V14_AUX_FLAGS_KNOWN: u8 = V14_AUX_FLAG_BRANCH | V14_AUX_FLAG_COMMIT_HLC;
+const V14_AUX_FLAG_DELETE_HLC: u8 = 1 << 2;
+const V14_AUX_FLAGS_KNOWN: u8 =
+    V14_AUX_FLAG_BRANCH | V14_AUX_FLAG_COMMIT_HLC | V14_AUX_FLAG_DELETE_HLC;
 
 const _: () = assert!(V14_AUX_FLAG_BRANCH == 0x01);
 const _: () = assert!(V14_AUX_FLAG_COMMIT_HLC == 0x02);
-const _: () = assert!(V14_AUX_FLAGS_KNOWN == 0x03);
+const _: () = assert!(V14_AUX_FLAG_DELETE_HLC == 0x04);
+const _: () = assert!(V14_AUX_FLAGS_KNOWN == 0x07);
 
 fn varu32_encoded_len(n: usize) -> usize {
     if n < 128 {
@@ -509,6 +512,9 @@ fn write_entity_impl(
         if entity.commit_hlc().is_some() {
             aux_flags |= V14_AUX_FLAG_COMMIT_HLC;
         }
+        if entity.delete_hlc().is_some() {
+            aux_flags |= V14_AUX_FLAG_DELETE_HLC;
+        }
         buf.push(aux_flags);
         if let Some(branch) = entity.branch_version() {
             write_varu64(buf, branch.origin);
@@ -520,6 +526,9 @@ fn write_entity_impl(
         }
         if let Some(commit_hlc) = entity.commit_hlc() {
             buf.extend_from_slice(&commit_hlc.to_be_bytes());
+        }
+        if let Some(delete_hlc) = entity.delete_hlc() {
+            buf.extend_from_slice(&delete_hlc.to_be_bytes());
         }
     }
 }
@@ -1216,6 +1225,13 @@ fn read_v14_aux_tail(
             reader.reserve_elements::<EntityAux>(1)?;
         }
         entity.set_commit_hlc(crate::hlc::HlcTimestamp::from_be_bytes(bytes));
+    }
+    if (aux_flags & V14_AUX_FLAG_DELETE_HLC) != 0 {
+        let bytes = reader.fixed::<{ crate::hlc::HlcTimestamp::BYTE_LEN }>()?;
+        if !entity.has_aux() {
+            reader.reserve_elements::<EntityAux>(1)?;
+        }
+        entity.set_delete_hlc(crate::hlc::HlcTimestamp::from_be_bytes(bytes));
     }
     Ok(())
 }
@@ -2361,11 +2377,21 @@ pub(super) fn project_table_row_for_group_agg<'a>(
     } else {
         (0, 0)
     };
-    if format_version >= STORE_VERSION_V14
-        && reader.remaining() != 0
-        && reader.byte().map_err(super::metadata_codec::decode_error)? != 0
-    {
-        return Ok(ProjectedRowOutcome::NeedFullDecode);
+    if format_version >= STORE_VERSION_V14 && reader.remaining() != 0 {
+        let aux_flags = reader.byte().map_err(super::metadata_codec::decode_error)?;
+        if (aux_flags & !V14_AUX_FLAGS_KNOWN) != 0 || (aux_flags & V14_AUX_FLAG_BRANCH) != 0 {
+            return Ok(ProjectedRowOutcome::NeedFullDecode);
+        }
+        if (aux_flags & V14_AUX_FLAG_COMMIT_HLC) != 0 {
+            let _ = reader
+                .fixed::<{ crate::hlc::HlcTimestamp::BYTE_LEN }>()
+                .map_err(super::metadata_codec::decode_error)?;
+        }
+        if (aux_flags & V14_AUX_FLAG_DELETE_HLC) != 0 {
+            let _ = reader
+                .fixed::<{ crate::hlc::HlcTimestamp::BYTE_LEN }>()
+                .map_err(super::metadata_codec::decode_error)?;
+        }
     }
     if moderation_hidden {
         return Ok(ProjectedRowOutcome::ModerationHidden);
@@ -2659,11 +2685,21 @@ pub(super) fn project_document_row_borrowed<'a>(
     } else {
         (0, 0)
     };
-    if format_version >= STORE_VERSION_V14
-        && reader.remaining() != 0
-        && reader.byte().map_err(super::metadata_codec::decode_error)? != 0
-    {
-        return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+    if format_version >= STORE_VERSION_V14 && reader.remaining() != 0 {
+        let aux_flags = reader.byte().map_err(super::metadata_codec::decode_error)?;
+        if (aux_flags & !V14_AUX_FLAGS_KNOWN) != 0 || (aux_flags & V14_AUX_FLAG_BRANCH) != 0 {
+            return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+        }
+        if (aux_flags & V14_AUX_FLAG_COMMIT_HLC) != 0 {
+            let _ = reader
+                .fixed::<{ crate::hlc::HlcTimestamp::BYTE_LEN }>()
+                .map_err(super::metadata_codec::decode_error)?;
+        }
+        if (aux_flags & V14_AUX_FLAG_DELETE_HLC) != 0 {
+            let _ = reader
+                .fixed::<{ crate::hlc::HlcTimestamp::BYTE_LEN }>()
+                .map_err(super::metadata_codec::decode_error)?;
+        }
     }
     if reader.remaining() != 0 {
         return Ok(BorrowedDocumentOutcome::NeedFullDecode);
@@ -3099,5 +3135,76 @@ mod commit_hlc_codec_tests {
         let mut corrupted = bytes;
         corrupted[hlc_start - 1] |= 0x80;
         assert!(read_entity_binary(&corrupted, &mut 0, STORE_VERSION_V14).is_err());
+    }
+
+    #[test]
+    fn delete_hlc_round_trips_and_remains_backward_compatible() {
+        let commit_ts = HlcTimestamp::new(1_700_000_000_100, 2);
+        let delete_ts = HlcTimestamp::new(1_700_000_000_250, 5);
+        let mut base = UnifiedEntity::from_decoded(
+            EntityId::new(91),
+            EntityKind::TableRow {
+                table: std::sync::Arc::from("accounts"),
+                row_id: 91,
+            },
+            EntityData::Row(RowData::new(vec![Value::Integer(42)])),
+            1_700_000_000,
+            1_700_000_010,
+            9,
+        );
+        base.set_xmin(10);
+        base.set_xmax(20);
+
+        let mut legacy_bytes = Vec::new();
+        write_entity_binary(&mut legacy_bytes, &base, STORE_VERSION_V14);
+        assert_eq!(legacy_bytes.last().copied(), Some(0));
+        let decoded_legacy =
+            read_entity_binary(&legacy_bytes, &mut 0, STORE_VERSION_V14).expect("legacy decode");
+        assert_eq!(decoded_legacy.delete_hlc(), None);
+
+        // delete_hlc alone (without commit_hlc) round-trips cleanly.
+        let mut del_only = base.clone();
+        del_only.set_delete_hlc(delete_ts);
+        let mut del_only_bytes = Vec::new();
+        write_entity_binary(&mut del_only_bytes, &del_only, STORE_VERSION_V14);
+        assert_eq!(
+            del_only_bytes.len(),
+            legacy_bytes.len() + HlcTimestamp::BYTE_LEN
+        );
+        assert_eq!(
+            del_only_bytes[legacy_bytes.len() - 1],
+            V14_AUX_FLAG_DELETE_HLC
+        );
+        let decoded_del_only = read_entity_binary(&del_only_bytes, &mut 0, STORE_VERSION_V14)
+            .expect("delete_hlc only decode");
+        assert_eq!(decoded_del_only.commit_hlc(), None);
+        assert_eq!(decoded_del_only.delete_hlc(), Some(delete_ts));
+        assert_eq!(decoded_del_only, del_only);
+
+        // Combined branch + commit_hlc + delete_hlc round-trips cleanly.
+        let mut full = base;
+        full.set_branch_origin(2);
+        full.set_branch_xmax(4, 33);
+        full.set_commit_hlc(commit_ts);
+        full.set_delete_hlc(delete_ts);
+        let mut full_bytes = Vec::new();
+        write_entity_binary(&mut full_bytes, &full, STORE_VERSION_V14);
+        let mut pos = 0;
+        let decoded_full =
+            read_entity_binary(&full_bytes, &mut pos, STORE_VERSION_V14).expect("full aux decode");
+        assert_eq!(pos, full_bytes.len());
+        assert_eq!(decoded_full.commit_hlc(), Some(commit_ts));
+        assert_eq!(decoded_full.delete_hlc(), Some(delete_ts));
+        assert_eq!(decoded_full.branch_version(), full.branch_version());
+        assert_eq!(decoded_full, full);
+
+        // Torn delete_hlc truncation fails closed.
+        let del_start = full_bytes.len() - HlcTimestamp::BYTE_LEN;
+        for end in del_start..full_bytes.len() {
+            assert!(
+                read_entity_binary(&full_bytes[..end], &mut 0, STORE_VERSION_V14).is_err(),
+                "truncated delete_hlc at length {end} must fail closed"
+            );
+        }
     }
 }

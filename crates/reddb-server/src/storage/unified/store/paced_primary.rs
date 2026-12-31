@@ -1031,7 +1031,7 @@ impl PreparedCollection {
                     }
                 } else {
                     if normalize_xmax {
-                        entity.xmax = 0;
+                        entity.set_xmax(0);
                     }
                     if normalize_branch {
                         entity.retain_branch_deletions(|xid| !excluded.contains(&xid));
@@ -1413,7 +1413,7 @@ impl PreparedCollection {
                         }
                     } else {
                         if normalize_xmax {
-                            entity.xmax = 0;
+                            entity.set_xmax(0);
                         }
                         if normalize_branch {
                             entity.retain_branch_deletions(|xid| !next_excluded.contains(&xid));
@@ -1889,7 +1889,7 @@ impl UnifiedStore {
                 }
                 let mut normalized = std::borrow::Cow::Borrowed(entity);
                 if normalize_xmax {
-                    normalized.to_mut().xmax = 0;
+                    normalized.to_mut().set_xmax(0);
                 }
                 if normalize_branch {
                     normalized

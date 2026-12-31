@@ -20,6 +20,14 @@ SELECT cents FROM fare_quotes WHERE route = 'GIG-LHR';</code></pre>
 <h2 id="short">Keep transactions short</h2>
 <p><strong>End each transaction with <code>COMMIT</code> or <code>ROLLBACK</code>, also after an error.</strong> If an open transaction has changed more than about 8,000 rows of a table, queries on other connections read the whole table until it ends.</p>
 <p><strong>Queries inside a transaction use the same indexes as outside,</strong> also for rows that the transaction itself has changed. With <code>BEGIN ISOLATION LEVEL SERIALIZABLE</code> they read the whole table.</p>
+<h3 id="read-only">Mark read-only transactions</h3>
+<p>Use <code>BEGIN READ ONLY</code> (or <code>BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY</code>) when a transaction reads multiple statements from one consistent snapshot without writing.</p>
+<pre><code class="language-sql">CREATE TABLE seats (flight TEXT PRIMARY KEY, remaining INT);
+INSERT INTO seats (flight, remaining) VALUES ('LIS-FCO', 12);
+BEGIN READ ONLY;
+SELECT remaining FROM seats WHERE flight = 'LIS-FCO';
+COMMIT;</code></pre>
+<p>Read-only transactions reject writes, stay out of active-writer tracking and can use covering B-tree scans and fast point lookups while preserving Snapshot Isolation. Under <code>SERIALIZABLE</code>, read-only transactions still scan through the serializable path.</p>
 <h2 id="visibility">Snapshots and conflicting updates</h2>
 <p>For SQL table rows, snapshot isolation gives a transaction a stable view of committed row versions plus its own writes. If two concurrent transactions update the same row from the same snapshot, the first successful commit wins.</p>
 <aside data-note="info" title="Retry after a write conflict"><p>Open a fresh transaction, read the current fare and recalculate the change. Retrying only the final update can reuse a price that another writer has already changed.</p></aside>

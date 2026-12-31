@@ -1372,6 +1372,7 @@ mod tests {
                 hidden_writers_only: false,
                 is_as_of: false,
                 serializable_reader: None,
+                hlc_read: None,
             });
             for key in ["changed", "deleted"] {
                 assert_eq!(kv_str(&s, "snapshots", key).as_deref(), Some("old"));

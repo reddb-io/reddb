@@ -266,6 +266,9 @@ impl DeletePublication {
                     } else {
                         entity.set_xmax(self.stamp);
                     }
+                    if self.stamp != 0 {
+                        stamp_delete_hlc(&store, &mut entity);
+                    }
                 }
                 self.manager
                     .update(entity.clone())
@@ -300,6 +303,9 @@ impl DeletePublication {
                     entity.set_branch_xmax(epoch, self.stamp);
                 } else {
                     entity.set_xmax(self.stamp);
+                }
+                if self.stamp != 0 {
+                    stamp_delete_hlc(&store, &mut entity);
                 }
             }
             self.manager
@@ -381,6 +387,10 @@ impl DeletePublication {
                     current.set_branch_xmax(epoch, self.stamp);
                 } else {
                     current.set_xmax(self.stamp);
+                }
+                if self.stamp != 0 {
+                    let store = self.runtime.db().store();
+                    stamp_delete_hlc(&store, &mut current);
                 }
                 self.manager.update(current).map_err(RedDBError::internal)?;
             }
@@ -544,6 +554,22 @@ impl DeletePublicationScope {
         }
         failure.map_or(Ok(()), Err)
     }
+}
+
+fn stamp_delete_hlc(store: &crate::storage::UnifiedStore, entity: &mut UnifiedEntity) {
+    if !store.should_stamp_write_hlc() && entity.commit_hlc().is_none() {
+        return;
+    }
+    let mut ts = store.next_write_hlc();
+    if let Some(commit) = entity.commit_hlc() {
+        if ts <= commit {
+            ts = commit.next_logical().unwrap_or_else(|| {
+                reddb_engine::hlc::HlcTimestamp::new(commit.physical_ms.saturating_add(1), 0)
+            });
+            store.observe_write_hlc(ts);
+        }
+    }
+    entity.set_delete_hlc(ts);
 }
 
 impl Drop for DeletePublicationScope {

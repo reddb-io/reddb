@@ -70,24 +70,23 @@ fn sniff_store_format(path: &Path) -> Result<SniffedStoreFormat, std::io::Error>
     Ok(SniffedStoreFormat::NativeOrOther)
 }
 
+type BootTuning = (
+    crate::storage::memory_budget::MemoryBudget,
+    crate::utils::AutoTuningPlan,
+);
+
 fn resolve_boot_tuning_plan(
     options: &RedDBOptions,
-    precomputed: Option<crate::utils::AutoTuningPlan>,
-) -> Result<
-    (
-        crate::storage::memory_budget::MemoryBudget,
-        crate::utils::AutoTuningPlan,
-    ),
-    crate::storage::InvalidMemoryBudget,
-> {
+    precomputed: Option<BootTuning>,
+) -> Result<BootTuning, crate::storage::InvalidMemoryBudget> {
+    if let Some(tuning) = precomputed {
+        return Ok(tuning);
+    }
     let profile = options.storage_profile.deploy_profile;
     let budget =
         crate::storage::memory_budget::resolve_for_boot(profile, options.memory_budget_bytes)?;
-    let plan = precomputed.unwrap_or_else(|| {
-        let envelope = crate::utils::HardwareEnvelope::detect(budget, None, false);
-        envelope.derive_tuning_plan(profile)
-    });
-    Ok((budget, plan))
+    let envelope = crate::utils::HardwareEnvelope::detect(budget, None, false);
+    Ok((budget, envelope.derive_tuning_plan(profile)))
 }
 
 #[cfg(test)]
@@ -549,7 +548,7 @@ impl RedDB {
     pub(crate) fn open_with_timings_and_plan(
         options: &RedDBOptions,
         timings: &mut RecoveryTimings,
-        precomputed_plan: Option<crate::utils::AutoTuningPlan>,
+        precomputed_plan: Option<BootTuning>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if options.mode == StorageMode::InMemory {
             crate::bail_if!(

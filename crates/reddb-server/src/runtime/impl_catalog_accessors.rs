@@ -608,6 +608,7 @@ impl RedDBRuntime {
                 serializable_reader: context
                     .filter(|context| context.isolation == IsolationLevel::Serializable)
                     .map(|context| context.xid),
+                hlc_read: None,
             },
             retention,
         ))

@@ -160,6 +160,7 @@ pub enum AsOfSpec {
     Tag(String),
     TimestampMs(i64),
     Snapshot(Xid),
+    SystemTime(reddb_rql::ast::SystemTimeExpr),
 }
 
 #[derive(Debug, Clone)]

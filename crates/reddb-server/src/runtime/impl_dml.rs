@@ -434,6 +434,7 @@ impl RedDBRuntime {
             hidden_writers_only: false,
             is_as_of: false,
             serializable_reader: None,
+            hlc_read: None,
         }
     }
     fn branch_locks_if_needed(&self, table: &str) -> RedDBResult<Option<CollectionLocks>> {
@@ -1996,6 +1997,7 @@ impl RedDBRuntime {
                     hidden_writers_only: false,
                     is_as_of: false,
                     serializable_reader: None,
+                    hlc_read: None,
                 };
                 (Some(CurrentSnapshotGuard::install(ctx)), Some(retention))
             } else {

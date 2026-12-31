@@ -121,6 +121,7 @@ impl<'a> UpdatePreImages<'a> {
             hidden_writers_only: false,
             is_as_of: false,
             serializable_reader: base.serializable_reader,
+            hlc_read: None,
         };
         Ok(Some(TableRowMvccReadResolver::captured(Some(ctx))))
     }

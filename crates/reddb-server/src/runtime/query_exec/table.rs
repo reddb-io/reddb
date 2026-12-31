@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 #[path = "ordered_range.rs"]
-mod ordered_range;
+pub(in crate::runtime) mod ordered_range;
 #[path = "rid_lookup.rs"]
 mod rid_lookup;
 

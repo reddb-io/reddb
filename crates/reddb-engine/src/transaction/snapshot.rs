@@ -34,6 +34,14 @@ impl HlcReadSnapshot {
             max_offset_ms: DEFAULT_MAX_CLOCK_OFFSET_MS,
         }
     }
+    /// Constructs a closed historical HLC read snapshot with zero uncertainty window,
+    /// used when `read_ts <= safe_hlc` (e.g. `AS OF SYSTEM TIME` follower reads).
+    pub const fn closed(read_ts: HlcTimestamp) -> Self {
+        Self {
+            read_ts,
+            max_offset_ms: 0,
+        }
+    }
     #[inline]
     pub const fn uncertainty_upper_bound_ms(self) -> u64 {
         self.read_ts.physical_ms.saturating_add(self.max_offset_ms)
@@ -208,7 +216,12 @@ pub struct SnapshotManager {
     opened_at: AtomicU64,
     active_wait_mu: parking_lot::Mutex<u64>,
     active_wait_cv: parking_lot::Condvar,
+    xid_time_last_ms: AtomicU64,
+    xid_time_ring: parking_lot::Mutex<std::collections::VecDeque<(Xid, u64)>>,
 }
+
+const XID_TIME_SAMPLE_INTERVAL_MS: u64 = 250;
+const XID_TIME_RING_MAX: usize = 512;
 
 pub type LogicalRowKey = (String, EntityId);
 
@@ -460,6 +473,8 @@ impl SnapshotManager {
             opened_at: AtomicU64::new(u64::MAX),
             active_wait_mu: parking_lot::Mutex::new(0),
             active_wait_cv: parking_lot::Condvar::new(),
+            xid_time_last_ms: AtomicU64::new(0),
+            xid_time_ring: parking_lot::Mutex::new(std::collections::VecDeque::new()),
         }
     }
     #[inline]
@@ -1077,27 +1092,80 @@ impl SnapshotManager {
         }
         Self::prune_serializable_state(&mut state);
         drop(state);
+        self.maybe_sample_xid_timestamp(xid);
         if was_active {
             self.notify_active_waiters();
         }
     }
     pub fn allocate_committed_xid(&self) -> Xid {
-        let mut pool = self.autocommit_pool.lock();
-        if pool.next >= pool.end {
-            let start = self
-                .next_xid
-                .fetch_add(AUTOCOMMIT_POOL_BATCH, Ordering::Relaxed);
-            pool.next = start;
-            pool.end = start + AUTOCOMMIT_POOL_BATCH;
-            if pool.batches.len() == AUTOCOMMIT_POOL_BATCH_HISTORY {
-                pool.batches.pop_front();
+        let xid = {
+            let mut pool = self.autocommit_pool.lock();
+            if pool.next >= pool.end {
+                let start = self
+                    .next_xid
+                    .fetch_add(AUTOCOMMIT_POOL_BATCH, Ordering::Relaxed);
+                pool.next = start;
+                pool.end = start + AUTOCOMMIT_POOL_BATCH;
+                if pool.batches.len() == AUTOCOMMIT_POOL_BATCH_HISTORY {
+                    pool.batches.pop_front();
+                }
+                pool.batches.push_back(start);
             }
-            pool.batches.push_back(start);
-        }
-        let xid = pool.next;
-        pool.next += 1;
-        self.autocommit_issued.fetch_add(1, Ordering::Release);
+            let xid = pool.next;
+            pool.next += 1;
+            self.autocommit_issued.fetch_add(1, Ordering::Release);
+            xid
+        };
+        self.maybe_sample_xid_timestamp(xid);
         xid
+    }
+    #[inline]
+    fn maybe_sample_xid_timestamp(&self, xid: Xid) {
+        if xid == XID_NONE {
+            return;
+        }
+        let now_ms = u64::try_from(crate::clock::current_unix_ms()).unwrap_or(0);
+        if now_ms == 0 {
+            return;
+        }
+        let last = self.xid_time_last_ms.load(Ordering::Relaxed);
+        if last == 0 || now_ms >= last.saturating_add(XID_TIME_SAMPLE_INTERVAL_MS) {
+            self.record_xid_timestamp(xid, now_ms);
+        }
+    }
+    pub fn record_xid_timestamp(&self, xid: Xid, epoch_ms: u64) {
+        if xid == XID_NONE || epoch_ms == 0 {
+            return;
+        }
+        let mut ring = self.xid_time_ring.lock();
+        if let Some(&(prev_xid, prev_ms)) = ring.back() {
+            if epoch_ms <= prev_ms {
+                if xid < prev_xid {
+                    if let Some(last) = ring.back_mut() {
+                        last.0 = xid;
+                    }
+                }
+                return;
+            }
+        }
+        if ring.len() >= XID_TIME_RING_MAX {
+            ring.pop_front();
+        }
+        ring.push_back((xid, epoch_ms));
+        self.xid_time_last_ms.store(epoch_ms, Ordering::Relaxed);
+    }
+    /// Returns the lowest XID whose versions must still be retained for a time-based
+    /// follower-read retention window `[now_ms - retention_ms, now_ms]`, or `None` if all
+    /// sampled XIDs are strictly older than the retention window.
+    pub fn xid_floor_for_retention_ms(&self, now_ms: u64, retention_ms: u64) -> Option<Xid> {
+        if retention_ms == 0 {
+            return None;
+        }
+        let floor_ms = now_ms.saturating_sub(retention_ms);
+        let ring = self.xid_time_ring.lock();
+        ring.iter()
+            .find(|&&(_, ts_ms)| ts_ms.saturating_add(XID_TIME_SAMPLE_INTERVAL_MS) >= floor_ms)
+            .map(|&(xid, _)| xid)
     }
     pub fn rollback(&self, xid: Xid) {
         let mut state = self.state.write();
@@ -2361,6 +2429,31 @@ mod tests {
             hlc_snapshot.sees(in_progress, XID_NONE, Some(HlcTimestamp::new(9_000, 0))),
             HlcVisibilityOutcome::Invisible
         );
+
+        let closed = HlcReadSnapshot::closed(read_ts);
+        assert_eq!(closed.read_ts, read_ts);
+        assert_eq!(closed.max_offset_ms, 0);
+        assert_eq!(
+            evaluate_hlc_visibility(Some(HlcTimestamp::new(10_001, 0)), &closed),
+            HlcVisibilityOutcome::Invisible
+        );
+    }
+    #[test]
+    fn xid_time_ring_computes_conservative_retention_floor() {
+        let mgr = SnapshotManager::new();
+        assert_eq!(mgr.xid_floor_for_retention_ms(100_000, 60_000), None);
+        mgr.record_xid_timestamp(10, 10_000);
+        mgr.record_xid_timestamp(25, 50_000);
+        mgr.record_xid_timestamp(40, 80_000);
+        // Zero retention never holds back vacuum.
+        assert_eq!(mgr.xid_floor_for_retention_ms(90_000, 0), None);
+        // Retention floor at 90_000 - 60_000 = 30_000 holds back from xid 25 (50_000ms),
+        // allowing xid 10 (10_000ms) to be reclaimed.
+        assert_eq!(mgr.xid_floor_for_retention_ms(90_000, 60_000), Some(25));
+        // Retention floor at 100_000 - 95_000 = 5_000 holds back from the earliest xid 10.
+        assert_eq!(mgr.xid_floor_for_retention_ms(100_000, 95_000), Some(10));
+        // Once all samples are older than retention_ms + sample interval, nothing is held back.
+        assert_eq!(mgr.xid_floor_for_retention_ms(200_000, 60_000), None);
     }
     #[test]
     fn read_only_transaction_leaves_writer_atomics_idle_and_retains_snapshot_horizon() {

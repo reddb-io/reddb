@@ -1541,6 +1541,7 @@ impl RedDBRuntime {
                 hidden_writers_only: false,
                 is_as_of: false,
                 serializable_reader: None,
+                hlc_read: None,
             };
             for key in keys {
                 for (row, _) in rows.try_visible_key_entities(key, &view)? {
@@ -2030,6 +2031,51 @@ impl RedDBRuntime {
                 || self.vcs_is_versioned(collection)?);
         Ok(self.mvcc_cutoff_xid(addressable_by_as_of))
     }
+    fn configured_follower_read_retention_ms(&self) -> Option<u64> {
+        const KEY: &str = "runtime.mvcc.follower_read_retention_ms";
+        if let Some(raw) = self.inner.env_config_overrides.get(KEY) {
+            if let Some(reddb_types::Value::UnsignedInteger(value)) =
+                crate::runtime::config_overlay::coerce_env_value(KEY, raw)
+            {
+                return Some(value);
+            }
+        }
+        if let Some(value) = self.inner.db.snapshot().store().get_config(KEY) {
+            match value {
+                reddb_types::Value::UnsignedInteger(ms) => return Some(ms),
+                reddb_types::Value::Integer(ms) => return Some(u64::try_from(ms).unwrap_or(0)),
+                reddb_types::Value::Text(raw) => {
+                    if let Ok(ms) = raw.trim().parse::<u64>() {
+                        return Some(ms);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Ok(raw) = std::env::var("REDDB_MVCC_FOLLOWER_READ_RETENTION_MS") {
+            if let Ok(ms) = raw.trim().parse::<u64>() {
+                return Some(ms);
+            }
+        }
+        None
+    }
+    pub(crate) fn follower_read_query_retention_ms(&self) -> u64 {
+        self.configured_follower_read_retention_ms()
+            .unwrap_or(crate::cluster::follower_read::DEFAULT_FOLLOWER_READ_RETENTION_MS)
+    }
+    pub(crate) fn mvcc_follower_read_retention_ms(&self) -> u64 {
+        if let Some(configured) = self.configured_follower_read_retention_ms() {
+            return configured;
+        }
+        let is_replicated_or_hlc = self.replication_role()
+            != crate::replication::ReplicationRole::Standalone
+            || self.inner.db.snapshot().store().hlc_stamping_enabled();
+        if is_replicated_or_hlc {
+            crate::cluster::follower_read::DEFAULT_FOLLOWER_READ_RETENTION_MS
+        } else {
+            0
+        }
+    }
     fn mvcc_cutoff_xid(&self, honor_commit_pins: bool) -> Xid {
         let manager = self.inner.transaction_state.snapshot_manager();
         let next_xid = manager.peek_next_xid();
@@ -2045,6 +2091,16 @@ impl RedDBRuntime {
         let retention_xids = self.config_u64("runtime.mvcc.vacuum_retention_xids", 0);
         if retention_xids > 0 {
             cutoff = cutoff.min(next_xid.saturating_sub(retention_xids));
+        }
+        let follower_retention_ms = self.mvcc_follower_read_retention_ms();
+        if follower_retention_ms > 0 {
+            let now_ms = u64::try_from(reddb_engine::query::runtime::temporal::current_unix_ms())
+                .unwrap_or(0);
+            if let Some(floor_xid) =
+                manager.xid_floor_for_retention_ms(now_ms, follower_retention_ms)
+            {
+                cutoff = cutoff.min(floor_xid);
+            }
         }
         cutoff
     }

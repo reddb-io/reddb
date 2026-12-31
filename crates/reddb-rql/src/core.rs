@@ -769,6 +769,16 @@ pub struct SessionizeClause {
     pub order_col: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemTimeExpr {
+    /// Relative offset in milliseconds from current wall time (must be <= 0, e.g. '-5s' -> -5_000).
+    RelativeOffsetMs(i64),
+    /// Absolute Unix epoch timestamp in milliseconds (integer literal or RFC3339 string).
+    AbsoluteUnixMs(i64),
+    /// Default follower-read timestamp helper (`follower_read_timestamp()`).
+    FollowerReadTimestamp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AsOfClause {
     Commit(String),
@@ -776,6 +786,7 @@ pub enum AsOfClause {
     Tag(String),
     TimestampMs(i64),
     Snapshot(u64),
+    SystemTime(SystemTimeExpr),
 }
 
 #[derive(Debug, Clone)]

@@ -689,6 +689,7 @@ impl RedDBRuntime {
             hidden_writers_only: false,
             is_as_of: true,
             serializable_reader: None,
+            hlc_read: None,
         })
     }
     pub(crate) fn vcs_branch_read_view(

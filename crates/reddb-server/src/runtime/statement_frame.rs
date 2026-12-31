@@ -61,11 +61,15 @@ pub(crate) trait ReadFrame {
             own_xids: HashSet::new(),
             requires_index_fallback: true,
             hidden_writers_only: false,
-            is_as_of: self.as_of_floor().is_some(),
+            is_as_of: self.as_of_floor().is_some() || self.hlc_read().is_some(),
             serializable_reader: None,
+            hlc_read: self.hlc_read(),
         }
     }
     fn as_of_floor(&self) -> Option<Xid>;
+    fn hlc_read(&self) -> Option<reddb_engine::transaction::snapshot::HlcReadSnapshot> {
+        None
+    }
     fn cache_key(&self) -> &str;
     fn should_cache_result(&self) -> bool;
     fn required_privilege(&self) -> Privilege;
@@ -197,6 +201,7 @@ pub(super) struct StatementExecutionFrame {
     identity: Option<(String, Role)>,
     auth_principal: Option<crate::auth::UserId>,
     as_of_floor: Option<Xid>,
+    hlc_read: Option<reddb_engine::transaction::snapshot::HlcReadSnapshot>,
     requires_index_fallback: bool,
     hidden_writers_only: bool,
     required_privilege: Privilege,
@@ -371,31 +376,32 @@ impl StatementExecutionFrame {
                 ctx.isolation == crate::storage::transaction::IsolationLevel::Serializable
             })
             .map(|ctx| ctx.xid);
-        let (snapshot, as_of_floor, snapshot_retention, branch) = {
+        let (snapshot, as_of_floor, hlc_read, snapshot_retention, branch) = {
             let store = runtime.db().store();
             let uses_vcs = runtime.vcs_has_versioned_collections()?;
             let _publication = uses_vcs.then(|| store.vault_publication_lock.lock());
-            let (snapshot, as_of_floor, retention) =
+            let (snapshot, as_of_floor, hlc_read, retention) =
                 runtime.statement_snapshot(query, identity_source)?;
-            let branch = if uses_vcs {
+            let branch = if uses_vcs && hlc_read.is_none() {
                 let as_of = peek_top_level_as_of_with_table(query).map(|(spec, _)| spec);
                 runtime.vcs_branch_read_view(&snapshot, as_of.as_ref())?
             } else {
                 None
             };
-            (snapshot, as_of_floor, retention, branch)
+            (snapshot, as_of_floor, hlc_read, retention, branch)
         };
-        if as_of_floor.is_some() {
+        let is_historical_as_of = as_of_floor.is_some() || hlc_read.is_some();
+        if is_historical_as_of {
             own_xids.clear();
         }
-        let hidden_writers_only = !(as_of_floor.is_some()
+        let hidden_writers_only = !(is_historical_as_of
             || tx_context.is_some()
             || graph_insert_xid.is_some()
             || branch.is_some())
             && runtime
                 .snapshot_manager()
                 .snapshot_hides_real_writers(&snapshot);
-        let requires_index_fallback = as_of_floor.is_some()
+        let requires_index_fallback = is_historical_as_of
             || tx_context.is_some()
             || graph_insert_xid.is_some()
             || branch.is_some()
@@ -427,7 +433,7 @@ impl StatementExecutionFrame {
             && !caller_policies_depend_on_time(runtime)
             && !runtime.has_masked_tables()
             && !runtime.has_subquery_policies()
-            && as_of_floor.is_none()
+            && !is_historical_as_of
             && branch.is_none()
             && graph_insert_xid.is_none()
             && runtime.result_cache_safe(conn_id);
@@ -460,6 +466,7 @@ impl StatementExecutionFrame {
             identity,
             auth_principal: super::execution_context::current_auth_principal(),
             as_of_floor,
+            hlc_read,
             requires_index_fallback,
             hidden_writers_only,
             required_privilege,
@@ -501,8 +508,9 @@ impl StatementExecutionFrame {
                 own_xids: self.own_xids.clone(),
                 requires_index_fallback: self.requires_index_fallback,
                 hidden_writers_only: self.hidden_writers_only,
-                is_as_of: self.as_of_floor.is_some(),
+                is_as_of: self.as_of_floor.is_some() || self.hlc_read.is_some(),
                 serializable_reader: self.serializable_reader,
+                hlc_read: self.hlc_read,
             }),
         }
     }
@@ -847,9 +855,13 @@ impl ReadFrame for StatementExecutionFrame {
             own_xids: self.own_xids.clone(),
             requires_index_fallback: self.requires_index_fallback,
             hidden_writers_only: self.hidden_writers_only,
-            is_as_of: self.as_of_floor.is_some(),
+            is_as_of: self.as_of_floor.is_some() || self.hlc_read.is_some(),
             serializable_reader: self.serializable_reader,
+            hlc_read: self.hlc_read,
         }
+    }
+    fn hlc_read(&self) -> Option<reddb_engine::transaction::snapshot::HlcReadSnapshot> {
+        self.hlc_read
     }
     fn effective_scope(&self) -> Option<&str> {
         self.effective_scope.as_deref()
@@ -920,6 +932,7 @@ impl ReadFrame for EffectiveScope {
                 hidden_writers_only: false,
                 is_as_of: self.as_of_floor().is_some(),
                 serializable_reader: None,
+                hlc_read: None,
             })
     }
     fn effective_scope(&self) -> Option<&str> {
@@ -1068,8 +1081,29 @@ impl RedDBRuntime {
         &self,
         query: &str,
         identity: StatementIdentity<'_>,
-    ) -> RedDBResult<(Snapshot, Option<Xid>, SnapshotRetentionGuard)> {
+    ) -> RedDBResult<(
+        Snapshot,
+        Option<Xid>,
+        Option<reddb_engine::transaction::snapshot::HlcReadSnapshot>,
+        SnapshotRetentionGuard,
+    )> {
         match peek_top_level_as_of_with_table(query) {
+            Some((crate::application::vcs::AsOfSpec::SystemTime(expr), _)) => {
+                let now_ms =
+                    u64::try_from(reddb_engine::query::runtime::temporal::current_unix_ms())
+                        .unwrap_or(0);
+                let retention_ms = self.follower_read_query_retention_ms();
+                let target_hlc = crate::cluster::follower_read::resolve_system_time_hlc(
+                    &expr,
+                    now_ms,
+                    retention_ms,
+                )
+                .map_err(|err| RedDBError::invalid_op(err.to_string()))?;
+                let (snapshot, retention) = self.snapshot_manager().fresh_retained_snapshot();
+                let hlc_snap =
+                    reddb_engine::transaction::snapshot::HlcReadSnapshot::closed(target_hlc);
+                Ok((snapshot, None, Some(hlc_snap), retention))
+            }
             Some((spec, Some(table))) => {
                 crate::bail_if!(
                     !table.starts_with("red_")
@@ -1083,26 +1117,26 @@ impl RedDBRuntime {
                 let snapshot = self.vcs_resolve_snapshot(spec)?;
                 let xid = snapshot.xid;
                 let (snapshot, retention) = self.snapshot_manager().retain_snapshot(snapshot);
-                Ok((snapshot, Some(xid), retention))
+                Ok((snapshot, Some(xid), None, retention))
             }
             Some((spec, None)) => {
                 let snapshot = self.vcs_resolve_snapshot(spec)?;
                 let xid = snapshot.xid;
                 let (snapshot, retention) = self.snapshot_manager().retain_snapshot(snapshot);
-                Ok((snapshot, Some(xid), retention))
+                Ok((snapshot, Some(xid), None, retention))
             }
             None => match (identity, capture_current_snapshot()) {
                 (StatementIdentity::Expr(_), Some(outer)) => {
                     let (snapshot, retention) =
                         self.snapshot_manager().retain_snapshot(outer.snapshot);
-                    Ok((snapshot, None, retention))
+                    Ok((snapshot, None, outer.hlc_read, retention))
                 }
                 _ => {
                     let (snapshot, retention) = self
                         .inner
                         .transaction_state
                         .retained_current_snapshot(current_connection_id());
-                    Ok((snapshot, None, retention))
+                    Ok((snapshot, None, None, retention))
                 }
             },
         }

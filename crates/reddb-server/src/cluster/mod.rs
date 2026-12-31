@@ -1,5 +1,7 @@
 pub mod archive_recovery;
 pub mod bootstrap_authority;
+#[cfg(not(target_family = "wasm"))]
+pub mod cluster_backup;
 pub mod commit_resolution;
 pub mod control_plane;
 pub use reddb_topology::cross_range;
@@ -8,6 +10,9 @@ pub mod dist_txn;
 pub mod drain;
 pub mod erasure;
 pub use reddb_topology::failure_domain;
+pub mod follower_read;
+#[cfg(not(target_family = "wasm"))]
+pub mod gossip_loop;
 pub mod hot_mirror_failover;
 pub use reddb_topology::identity;
 pub mod join;
@@ -56,6 +61,13 @@ pub use bootstrap_authority::{
     authorize_vault_bootstrap_with_owner_proof, authorize_with_owner_proof, is_cluster_shaped,
     plan_vault_bootstrap, AuthBootstrapInput, BootstrapDisposition, SystemRangeOwnerProof,
     VaultBootstrapPlan,
+};
+#[cfg(not(target_family = "wasm"))]
+pub use cluster_backup::{
+    ClusterBackupCatalogRange, ClusterBackupDdl, ClusterBackupInspectOutcome,
+    ClusterBackupManifest, ClusterBackupManifestEnvelope, ClusterBackupOutcome,
+    ClusterBackupRangeFile, ClusterRestoreOptions, ClusterRestoreOutcome, ClusterRestoreRequest,
+    PartitionBackupEntry, WireHlcTimestamp, CLUSTER_BACKUP_FORMAT_VERSION, ENV_CLUSTER_BACKUP_ROOT,
 };
 pub use commit_resolution::{
     is_local_ack, resolve_commit_policy, resolve_request_commit_policy, CollectionDataModel,

@@ -259,3 +259,23 @@ test("curated modules exist and test files have one harness owner", () => {
   assert(modules.get(external[1])?.has("integration_external_env"),
     `missing integration_external_env in ${external[1]}`);
 });
+test("AGENTS.md and tests/README.md stay aligned with workspace crates and grouped harnesses", () => {
+  const manifest = read("Cargo.toml");
+  const agents = read("AGENTS.md");
+  const testGuide = read("tests/README.md");
+  const membersBlock = manifest.match(/\[workspace\]\s*members\s*=\s*\[([\s\S]*?)\]/)?.[1];
+  assert.ok(membersBlock, "Cargo.toml must declare [workspace] members");
+  const members = [...membersBlock.matchAll(/"(crates\/[^"]+)"/g)].map((m) => m[1]);
+  assert.ok(members.length > 0, "workspace must have crate members");
+  for (const member of members) {
+    assert.ok(agents.includes(`\`${member}\``),
+      `AGENTS.md must document workspace crate ${member}`);
+  }
+  const groupedTargets = [...manifest.matchAll(/\[\[test\]\]\s*name\s*=\s*"(grouped_[^"]+)"/g)]
+    .map((m) => m[1]);
+  assert.ok(groupedTargets.length > 0, "Cargo.toml must declare grouped_* test targets");
+  for (const target of groupedTargets) {
+    assert.ok(testGuide.includes(`\`${target}\``),
+      `tests/README.md must list grouped test target ${target}`);
+  }
+});

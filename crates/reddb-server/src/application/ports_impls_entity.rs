@@ -2906,6 +2906,9 @@ impl RedDBRuntime {
         let now = UnifiedEntity::now_unix_secs();
         let bloom = UnifiedEntity::schema_field_bloom(&target_schema);
         let mut entities = Vec::with_capacity(n);
+        let batch_hlc = store
+            .should_stamp_write_hlc()
+            .then(|| store.next_write_hlc());
         for (i, vals) in rows.into_iter().enumerate() {
             if let Some(ts) = ht_ts_idx.and_then(|idx| extract_hypertable_ts(vals.get(idx))) {
                 ht_ts.push(ts);
@@ -2929,6 +2932,9 @@ impl RedDBRuntime {
             e.ensure_table_logical_id();
             e.sequence_id = base_seq + i as u64;
             e.set_xmin(writer_xid);
+            if let Some(hlc) = batch_hlc {
+                e.set_commit_hlc(hlc);
+            }
             entities.push(e);
         }
         let fv = store.format_version();

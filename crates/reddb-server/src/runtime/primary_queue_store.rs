@@ -2176,6 +2176,7 @@ impl PrimaryQueueStore {
                 hidden_writers_only: false,
                 is_as_of: false,
                 serializable_reader: None,
+                hlc_read: None,
             });
         let (leaving, free): (Vec<_>, Vec<_>) = self
             .list_queue_messages(q)
@@ -4665,6 +4666,7 @@ mod tests {
                         hidden_writers_only: false,
                         is_as_of: false,
                         serializable_reader: None,
+                        hlc_read: None,
                     });
                     let ps = PrimaryQueueStore::new(rt.clone());
                     ps.ensure_ready_seeded("q");
