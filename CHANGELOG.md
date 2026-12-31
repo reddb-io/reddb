@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.65.0
+
+### Minor Changes
+
+- [#4504](https://github.com/reddb-io/reddb/pull/4504) [`0563aae`](https://github.com/reddb-io/reddb/commit/0563aaed804ca6a1a8b147c4e24df3b7600f2083) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Start optional server resources on demand by default. Use `--startup-policy` or the startup section in the configuration file to control which resources are prepared before the first request.
+
+### Patch Changes
+
+- [#4512](https://github.com/reddb-io/reddb/pull/4512) [`36fd0c9`](https://github.com/reddb-io/reddb/commit/36fd0c930e8e7a3ade7556b2c29ba927f9dfa188) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Remove duplicate `aws-lc-rs`/`jsonwebtoken` and `reqwest` dependency stacks from default `red` builds by verifying browser HS256 JWTs with RedDB's existing `hmac`/`sha2` primitives and backing `reddb-client`'s HTTP transport with `ureq` + `rustls`.
+
+- [#4508](https://github.com/reddb-io/reddb/pull/4508) [`90fa13f`](https://github.com/reddb-io/reddb/commit/90fa13f9435dc753fd986f0b8168e57b3461266c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - De-monomorphize PostgreSQL and RedWire stream handlers over concrete stream enums and deduplicate stability-irrelevant slice sorts in `reddb-io-server` to reduce compiled binary size.
+
+- [#4507](https://github.com/reddb-io/reddb/pull/4507) [`cec5f4d`](https://github.com/reddb-io/reddb/commit/cec5f4d041e20acc4e116f9e46e40420f001f9bd) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Exclude disk-full cluster members from new range ownership and automatic rebalance, refresh peer health during leader reconciliation, and automatically shed ranges owned by disk-pressured members onto healthy caught-up hot mirrors.
+
+- [#4509](https://github.com/reddb-io/reddb/pull/4509) [`9f809fd`](https://github.com/reddb-io/reddb/commit/9f809fd4348da3bcacd4233418275066ddfa3682) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce `red` binary size by type-erasing closure generics inside storage scan loops while keeping existing APIs and runtime behavior unchanged.
+
+- [#4505](https://github.com/reddb-io/reddb/pull/4505) [`e83f7ec`](https://github.com/reddb-io/reddb/commit/e83f7ec08c129a31c6706ceacb3dbb572699eeea) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Shrink distributed `red` release binaries by switching `[profile.release-pgo]` to base `opt-level = "s"` while keeping `opt-level = 3` on hot storage, query execution, parsing, hashing, and compression crates.
+
+- [#4510](https://github.com/reddb-io/reddb/pull/4510) [`6ab31cb`](https://github.com/reddb-io/reddb/commit/6ab31cb3abf871ac13b8eecfbf5dfb9da47bb7f9) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce stalls during replicated writes by saving replica progress in a single durable WAL transaction on strict primaries.
+
+- [#4503](https://github.com/reddb-io/reddb/pull/4503) [`740ed06`](https://github.com/reddb-io/reddb/commit/740ed06141ce834476924cdbde8f321b7819923d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Let concurrent table inserts on a replication primary share a disk flush in strict mode. Each insert still waits for its own WAL records to be durable before publication.
+
+- [#4506](https://github.com/reddb-io/reddb/pull/4506) [`43d3585`](https://github.com/reddb-io/reddb/commit/43d35856d130752a471e583ebc369b09b78dca52) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Allow `--role router` stateless cluster routers to auto-discover managed-cluster `x-reddb-inventory` via the shared supervisor secret when `REDDB_CLUSTER_INVENTORY_ID` is unset, and include standard `result.records` alongside `rows` on router `POST /query` responses.
+
 ## 1.64.4
 
 ### Patch Changes
