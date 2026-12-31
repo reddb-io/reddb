@@ -720,6 +720,15 @@ impl UnifiedStore {
                 before.push((collection.clone(), id, entity, metadata));
             }
         }
+        // A single metadata replacement only updates the resident row and stages
+        // WAL. Undo it in place so a rejected retry never seals a new segment.
+        let restore_metadata = outbox_commit.is_some()
+            && matches!(rows.as_slice(), [request]
+                if request.inserts.is_empty()
+                    && request.deletes.is_empty()
+                    && request.versioned_update.is_none()
+                    && matches!(request.replacements.as_slice(), [(name, _, None)]
+                        if name == "red.storage.metadata"));
         let capture = StoreWalCaptureGuard::begin(session);
         let mut durable_updates = Vec::new();
         let mut recorded: Vec<RecordedRows> = Vec::new();
@@ -876,7 +885,16 @@ impl UnifiedStore {
         let logged = match committed {
             Ok(logged) => logged,
             Err(error) => {
-                self.restore_rows(inserted, before)?;
+                if restore_metadata {
+                    let (collection, id, entity, metadata) =
+                        before.pop().expect("metadata preimage");
+                    self.resident.entity_cache.remove(id.raw());
+                    self.get_collection(&collection)
+                        .ok_or(StoreError::CollectionNotFound(collection))?
+                        .update_with_metadata(entity, metadata.as_ref())?;
+                } else {
+                    self.restore_rows(inserted, before)?;
+                }
                 return Err(error);
             }
         };
