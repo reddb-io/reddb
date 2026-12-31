@@ -135,15 +135,46 @@ fn data_commands_without_a_database_fail() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("isn't saved"));
 }
 
+fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+    loop {
+        let count = stream.read(&mut chunk).expect("");
+        if count == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..count]);
+        if header_end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let headers = String::from_utf8_lossy(&raw[..pos]);
+                for line in headers.lines() {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(end) = header_end {
+            if raw.len() >= end + content_length {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
 #[test]
 fn explicit_bind_routes_query_through_the_driver_http_adapter() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let address = listener.local_addr().expect("");
     let server = thread::spawn(move || loop {
         let (mut stream, _) = listener.accept().expect("");
-        let mut request = [0u8; 4096];
-        let count = stream.read(&mut request).expect("");
-        let request = String::from_utf8_lossy(&request[..count]);
+        let request = read_http_request(&mut stream);
         let (status, body, query_complete) = if request.starts_with("GET /health ") {
             ("200 OK", r#"{"ok":true,"status":"ok"}"#, false)
         } else if request.starts_with("GET /v1/topology?") {
@@ -235,9 +266,7 @@ fn admin_query_output_matches_driver_row_format_golden() {
             r#"{"ok":true,"result":{"statement":"select","affected":0,"columns":["kind","value"],"rows":[{"kind":"null","value":null},{"kind":"bool","value":true},{"kind":"integer","value":42},{"kind":"float","value":1.5},{"kind":"text","value":"line\nquote\""}]}}"#,
         )] {
             let (mut stream, _) = listener.accept().expect("");
-            let mut request = [0u8; 4096];
-            let count = stream.read(&mut request).expect("");
-            let request = String::from_utf8_lossy(&request[..count]);
+            let request = read_http_request(&mut stream);
             assert!(request.starts_with(expected_request));
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -319,10 +348,9 @@ fn mock_http_server(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<Ve
         let mut requests = Vec::new();
         for body in bodies {
             let (mut stream, _) = listener.accept().expect("");
-            let mut request = [0u8; 8192];
-            let count = stream.read(&mut request).expect("");
-            assert!(count > 0);
-            requests.push(String::from_utf8_lossy(&request[..count]).into_owned());
+            let request = read_http_request(&mut stream);
+            assert!(!request.is_empty());
+            requests.push(request);
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),

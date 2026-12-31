@@ -1,16 +1,17 @@
 use reddb_types::encoding::base64_encode;
 use reddb_wire::auth::bearer_authorization_value;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
-use reqwest::{Client, ClientBuilder, Method, StatusCode};
 use serde_json::Value;
+use ureq::http::{HeaderValue, Method, StatusCode};
 
 use crate::error::{ClientError, ErrorCode, Result};
 use crate::types::{BulkInsertResult, InsertResult, JsonValue, KvWatchEvent, QueryResult};
 
+const MAX_HTTP_RESPONSE_BYTES: u64 = 128 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct HttpClient {
     base_url: String,
-    inner: Client,
+    agent: ureq::Agent,
     token: Option<String>,
     read_only: bool,
 }
@@ -55,30 +56,27 @@ impl HttpClient {
         ca: Option<&[u8]>,
         identity: Option<&[u8]>,
     ) -> Result<Self> {
-        let mut builder = ClientBuilder::new()
-            .tcp_nodelay(true)
-            .user_agent(format!("reddb-rs/{}", env!("CARGO_PKG_VERSION")));
+        let mut tls_builder = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .disable_verification(opts.dangerous_accept_invalid_certs);
         if let Some(ca) = ca {
-            for certificate in reqwest::Certificate::from_pem_bundle(ca)
-                .map_err(|error| ClientError::new(ErrorCode::InvalidArgument, error.to_string()))?
-            {
-                builder = builder.add_root_certificate(certificate);
-            }
+            let certs = parse_pem_certificates(ca)?;
+            tls_builder = tls_builder.root_certs(ureq::tls::RootCerts::new_with_certs(&certs));
         }
         if let Some(identity) = identity {
-            builder = builder.identity(reqwest::Identity::from_pem(identity).map_err(|error| {
-                ClientError::new(ErrorCode::InvalidArgument, error.to_string())
-            })?);
+            let client_cert = parse_pem_client_cert(identity)?;
+            tls_builder = tls_builder.client_cert(Some(client_cert));
         }
-        if opts.dangerous_accept_invalid_certs {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        let client = builder
-            .build()
-            .map_err(|e| ClientError::new(ErrorCode::Network, format!("reqwest: {e}")))?;
+        let config = ureq::Agent::config_builder()
+            .no_delay(true)
+            .http_status_as_error(false)
+            .user_agent(format!("reddb-rs/{}", env!("CARGO_PKG_VERSION")))
+            .tls_config(tls_builder.build())
+            .build();
+        let agent = ureq::Agent::new_with_config(config);
         Ok(Self {
             base_url: opts.base_url,
-            inner: client,
+            agent,
             token: opts.token,
             read_only: opts.read_only,
         })
@@ -93,15 +91,10 @@ impl HttpClient {
             "username": username,
             "password": password,
         });
-        let url = format!("{}/auth/login", self.base_url);
-        let response = self
-            .inner
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(net_err)?;
-        let value = decode_envelope(response).await?;
+        let (status, text) = self
+            .execute(Method::POST, "/auth/login", false, Some(body.to_string()))
+            .await?;
+        let value = decode_envelope(status, text)?;
         if let Some(token) = value
             .as_object()
             .and_then(|o| o.get("token"))
@@ -112,53 +105,28 @@ impl HttpClient {
         Ok(value)
     }
     pub async fn health(&self) -> Result<Value> {
-        let url = format!("{}/health", self.base_url);
-        let resp = self.inner.get(&url).send().await.map_err(net_err)?;
-        decode_envelope(resp).await
+        let (status, text) = self.execute(Method::GET, "/health", false, None).await?;
+        decode_envelope(status, text)
     }
     pub async fn cluster_topology_json(&self) -> Result<Option<Value>> {
-        let url = format!("{}/cluster/topology", self.base_url);
-        let response = self
-            .inner
-            .get(&url)
-            .headers(self.headers())
-            .send()
-            .await
-            .map_err(net_err)?;
-        if response.status() == StatusCode::NOT_FOUND {
+        let (status, text) = self
+            .execute(Method::GET, "/cluster/topology", true, None)
+            .await?;
+        if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        decode_envelope(response).await.map(Some)
+        decode_envelope(status, text).map(Some)
     }
     pub async fn post_json(&self, path: &str, body: &JsonValue) -> Result<String> {
         self.post_json_value(path, &json_value_to_serde(body)).await
     }
     pub async fn get_text(&self, path: &str) -> Result<String> {
-        let url = format!("{}{}", self.base_url, path);
-        let response = self
-            .inner
-            .get(&url)
-            .headers(self.headers())
-            .send()
-            .await
-            .map_err(net_err)?;
-        decode_text(response).await
+        let (status, text) = self.execute(Method::GET, path, true, None).await?;
+        decode_text(status, text)
     }
     pub async fn get_text_with_status(&self, path: &str) -> Result<(u16, String)> {
-        let url = format!("{}{}", self.base_url, path);
-        let response = self
-            .inner
-            .get(&url)
-            .headers(self.headers())
-            .send()
-            .await
-            .map_err(net_err)?;
-        let status = response.status().as_u16();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| ClientError::new(ErrorCode::Network, format!("read body: {e}")))?;
-        Ok((status, text))
+        let (status, text) = self.execute(Method::GET, path, true, None).await?;
+        Ok((status.as_u16(), text))
     }
     pub async fn blob_cache_compare_and_set(
         &self,
@@ -259,15 +227,8 @@ impl HttpClient {
     }
     pub async fn delete(&self, collection: &str, id: &str) -> Result<u64> {
         let url_path = format!("/collections/{}/{}", urlencoded(collection), urlencoded(id),);
-        let url = format!("{}{}", self.base_url, url_path);
-        let resp = self
-            .inner
-            .delete(&url)
-            .headers(self.headers())
-            .send()
-            .await
-            .map_err(net_err)?;
-        let value = decode_envelope(resp).await?;
+        let (status, text) = self.execute(Method::DELETE, &url_path, true, None).await?;
+        let value = decode_envelope(status, text)?;
         Ok(value
             .as_object()
             .and_then(|o| o.get("affected"))
@@ -297,19 +258,7 @@ impl HttpClient {
             path.push('?');
             path.push_str(&parts.join("&"));
         }
-        let url = format!("{}{}", self.base_url, path);
-        let resp = self
-            .inner
-            .request(Method::GET, &url)
-            .headers(self.headers())
-            .send()
-            .await
-            .map_err(net_err)?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| ClientError::new(ErrorCode::Network, format!("read body: {e}")))?;
+        let (status, text) = self.execute(Method::GET, &path, true, None).await?;
         crate::bail_if!(
             !status.is_success(),
             http_err(status, Some(Value::String(text)))
@@ -352,59 +301,200 @@ impl HttpClient {
         Ok(())
     }
     async fn send_json(&self, method: Method, path: &str, body: &Value) -> Result<Value> {
-        let url = format!("{}{}", self.base_url, path);
-        let resp = self
-            .inner
-            .request(method, &url)
-            .headers(self.headers())
-            .json(body)
-            .send()
-            .await
-            .map_err(net_err)?;
-        decode_envelope(resp).await
+        let (status, text) = self
+            .execute(method, path, true, Some(body.to_string()))
+            .await?;
+        decode_envelope(status, text)
     }
     async fn post_json_value(&self, path: &str, body: &Value) -> Result<String> {
-        let url = format!("{}{}", self.base_url, path);
-        let response = self
-            .inner
-            .post(&url)
-            .headers(self.headers())
-            .json(body)
-            .send()
-            .await
-            .map_err(net_err)?;
-        decode_text(response).await
+        let (status, text) = self
+            .execute(Method::POST, path, true, Some(body.to_string()))
+            .await?;
+        decode_text(status, text)
     }
-    fn headers(&self) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        if let Some(t) = &self.token {
-            if let Ok(v) = HeaderValue::from_str(&bearer_authorization_value(t)) {
-                h.insert(AUTHORIZATION, v);
-            }
-        }
-        if self.read_only {
-            h.insert(
-                HeaderName::from_static("x-reddb-read-only"),
-                HeaderValue::from_static("true"),
-            );
-        }
-        h
+    async fn execute(
+        &self,
+        method: Method,
+        path: &str,
+        include_headers: bool,
+        json_body: Option<String>,
+    ) -> Result<(StatusCode, String)> {
+        let url = format!("{}{}", self.base_url, path);
+        let agent = self.agent.clone();
+        let auth_header = include_headers
+            .then(|| {
+                self.token
+                    .as_deref()
+                    .and_then(|t| HeaderValue::from_str(&bearer_authorization_value(t)).ok())
+            })
+            .flatten();
+        let read_only = include_headers && self.read_only;
+        tokio::task::spawn_blocking(move || {
+            execute_blocking(
+                &agent,
+                method,
+                &url,
+                include_headers,
+                auth_header,
+                read_only,
+                json_body,
+            )
+        })
+        .await
+        .map_err(|e| ClientError::new(ErrorCode::Network, format!("http worker: {e}")))?
     }
 }
 
-async fn decode_envelope(response: reqwest::Response) -> Result<Value> {
-    let status = response.status();
-    let text = response
-        .text()
-        .await
+fn execute_blocking(
+    agent: &ureq::Agent,
+    method: Method,
+    url: &str,
+    include_headers: bool,
+    auth_header: Option<HeaderValue>,
+    read_only: bool,
+    json_body: Option<String>,
+) -> Result<(StatusCode, String)> {
+    let mut resp = match method {
+        Method::GET => {
+            let mut req = agent.get(url);
+            if include_headers {
+                req = req.header("Content-Type", "application/json");
+                if let Some(auth) = auth_header {
+                    req = req.header("Authorization", auth);
+                }
+                if read_only {
+                    req = req.header("x-reddb-read-only", "true");
+                }
+            }
+            req.call().map_err(net_err)?
+        }
+        Method::DELETE => {
+            let mut req = agent.delete(url);
+            if include_headers {
+                req = req.header("Content-Type", "application/json");
+                if let Some(auth) = auth_header {
+                    req = req.header("Authorization", auth);
+                }
+                if read_only {
+                    req = req.header("x-reddb-read-only", "true");
+                }
+            }
+            req.call().map_err(net_err)?
+        }
+        Method::POST => {
+            let mut req = agent.post(url).header("Content-Type", "application/json");
+            if include_headers {
+                if let Some(auth) = auth_header {
+                    req = req.header("Authorization", auth);
+                }
+                if read_only {
+                    req = req.header("x-reddb-read-only", "true");
+                }
+            }
+            let payload = json_body.unwrap_or_default();
+            req.send(payload.as_bytes()).map_err(net_err)?
+        }
+        other => {
+            return Err(ClientError::new(
+                ErrorCode::InvalidArgument,
+                format!("unsupported HTTP method: {other}"),
+            ))
+        }
+    };
+    let status = resp.status();
+    let text = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_HTTP_RESPONSE_BYTES)
+        .lossy_utf8(true)
+        .read_to_string()
         .map_err(|e| ClientError::new(ErrorCode::Network, format!("read body: {e}")))?;
+    Ok((status, text))
+}
+
+fn parse_pem_certificates(ca: &[u8]) -> Result<Vec<ureq::tls::Certificate<'static>>> {
+    let mut certs = Vec::new();
+    for item in ureq::tls::parse_pem(ca) {
+        let item =
+            item.map_err(|error| ClientError::new(ErrorCode::InvalidArgument, error.to_string()))?;
+        if let ureq::tls::PemItem::Certificate(cert) = item {
+            certs.push(cert);
+        }
+    }
+    crate::bail_if!(
+        certs.is_empty(),
+        ClientError::new(
+            ErrorCode::InvalidArgument,
+            "no PEM certificates found in CA bundle",
+        )
+    );
+    Ok(certs)
+}
+
+fn parse_pem_client_cert(identity: &[u8]) -> Result<ureq::tls::ClientCert> {
+    let mut certs = Vec::new();
+    let mut key = None;
+    for item in ureq::tls::parse_pem(identity) {
+        let item =
+            item.map_err(|error| ClientError::new(ErrorCode::InvalidArgument, error.to_string()))?;
+        match item {
+            ureq::tls::PemItem::Certificate(cert) => certs.push(cert),
+            ureq::tls::PemItem::PrivateKey(parsed_key) if key.is_none() => {
+                key = Some(parsed_key);
+            }
+            _ => {}
+        }
+    }
+    crate::bail_if!(
+        certs.is_empty(),
+        ClientError::new(
+            ErrorCode::InvalidArgument,
+            "no client certificate found in identity PEM",
+        )
+    );
+    let key = key.ok_or_else(|| {
+        ClientError::new(
+            ErrorCode::InvalidArgument,
+            "no private key found in identity PEM",
+        )
+    })?;
+    #[cfg(feature = "redwire-tls")]
+    validate_client_cert_pair(identity)?;
+    Ok(ureq::tls::ClientCert::new_with_certs(&certs, key))
+}
+
+#[cfg(feature = "redwire-tls")]
+fn validate_client_cert_pair(identity: &[u8]) -> Result<()> {
+    let mut cert_reader = std::io::BufReader::new(identity);
+    let cert_chain = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| ClientError::new(ErrorCode::InvalidArgument, e.to_string()))?;
+    let mut key_reader = std::io::BufReader::new(identity);
+    let key_der = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| ClientError::new(ErrorCode::InvalidArgument, e.to_string()))?
+        .ok_or_else(|| {
+            ClientError::new(
+                ErrorCode::InvalidArgument,
+                "no private key found in identity PEM",
+            )
+        })?;
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ClientError::new(ErrorCode::InvalidArgument, e.to_string()))?
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_client_auth_cert(cert_chain, key_der)
+        .map_err(|e| ClientError::new(ErrorCode::InvalidArgument, e.to_string()))?;
+    Ok(())
+}
+
+fn decode_envelope(status: StatusCode, text: String) -> Result<Value> {
     let body: Option<Value> = if text.is_empty() {
         None
     } else {
         match serde_json::from_str::<Value>(&text) {
             Ok(v) => Some(v),
-            Err(_) => Some(Value::String(text.clone())),
+            Err(_) => Some(Value::String(text)),
         }
     };
     crate::bail_if!(!status.is_success(), http_err(status, body));
@@ -428,12 +518,7 @@ async fn decode_envelope(response: reqwest::Response) -> Result<Value> {
     Ok(body.unwrap_or(Value::Null))
 }
 
-async fn decode_text(response: reqwest::Response) -> Result<String> {
-    let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|e| ClientError::new(ErrorCode::Network, format!("read body: {e}")))?;
+fn decode_text(status: StatusCode, text: String) -> Result<String> {
     if status.is_success() {
         return Ok(text);
     }
@@ -506,7 +591,7 @@ fn http_err(status: StatusCode, body: Option<Value>) -> ClientError {
     ClientError::new(code, msg)
 }
 
-fn net_err(err: reqwest::Error) -> ClientError {
+fn net_err(err: ureq::Error) -> ClientError {
     ClientError::new(ErrorCode::Network, err.to_string())
 }
 
@@ -591,5 +676,23 @@ mod tests {
         });
         let error = http_err(StatusCode::TOO_MANY_REQUESTS, Some(body));
         assert_eq!(error.code, ErrorCode::Overloaded);
+    }
+    #[test]
+    fn invalid_pem_bundle_or_identity_returns_invalid_argument() {
+        let err = HttpClient::new_with_pem(
+            HttpOptions::new("https://127.0.0.1:1"),
+            Some(b"not a pem"),
+            None,
+        )
+        .expect_err("invalid CA PEM must fail");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let err = HttpClient::new_with_pem(
+            HttpOptions::new("https://127.0.0.1:1"),
+            None,
+            Some(b"not an identity"),
+        )
+        .expect_err("invalid identity PEM must fail");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
     }
 }
