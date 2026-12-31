@@ -17,6 +17,7 @@ impl SupervisorNode {
         run: impl FnOnce(&Self) -> T + Send + 'static,
     ) -> Result<T, Status> {
         let (reply, result) = oneshot::channel();
+        let stopped = self.election_stopped.notified();
         let runtime = tokio::runtime::Handle::current();
         self.enqueue_election_rpc(Box::new(move |node| {
             if reply.is_closed() {
@@ -25,7 +26,12 @@ impl SupervisorNode {
             let _guard = runtime.enter();
             let _ = reply.send(run(node));
         }))?;
-        result.await.map_err(|_| {
+        let response = tokio::select! {
+            biased;
+            response = result => response,
+            _ = stopped => return Err(Status::unavailable("supervisor node stopped")),
+        };
+        response.map_err(|_| {
             if self.is_stopped() {
                 Status::unavailable("supervisor node stopped")
             } else {
@@ -165,6 +171,18 @@ mod tests {
                 assert!(reply.granted, "{}", reply.refusal_reason);
                 assert_eq!(reply.voted_for, "leader");
                 assert_eq!(reply.voter_term, 2);
+                let stale = node.decorate_outbound(SupervisorHeartbeatRequest {
+                    leader_id: "leader".into(),
+                    term: 1,
+                    ..Default::default()
+                });
+                let reply = service
+                    .heartbeat(stale)
+                    .await
+                    .expect("stale heartbeat")
+                    .into_inner();
+                assert!(!reply.accepted);
+                assert_eq!(reply.peer_term, 2);
             })
             .await;
             assert!(!busy.is_finished());
@@ -264,12 +282,12 @@ mod tests {
                 let mut queued = Box::pin(node.run_election_rpc(|_| ()));
                 assert!(poll!(&mut queued).is_pending());
                 node.stop();
-                drop(release);
                 let discarded = timeout(WATCHDOG, queued)
                     .await
                     .expect("discard queued work")
                     .expect_err("queued job ran after stop");
                 assert_eq!(discarded.code(), Code::Unavailable);
+                drop(release);
                 let stopped = node
                     .run_election_rpc(|_| ())
                     .await

@@ -572,6 +572,7 @@ pub struct SupervisorNode {
     outbound_auth: ReplicaRequestAuth,
     shutdown: Arc<AtomicBool>,
     election_queue: Mutex<Option<election_rpc::ElectionQueue>>,
+    election_stopped: Notify,
     wake: Arc<Notify>,
     loop_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -763,6 +764,7 @@ impl SupervisorNode {
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
             election_queue: Mutex::new(None),
+            election_stopped: Notify::new(),
             wake: Arc::new(Notify::new()),
             loop_handle: Mutex::new(None),
         });
@@ -889,6 +891,7 @@ impl SupervisorNode {
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
             election_queue: Mutex::new(None),
+            election_stopped: Notify::new(),
             wake: Arc::new(Notify::new()),
             loop_handle: Mutex::new(None),
         });
@@ -3161,6 +3164,7 @@ impl SupervisorNode {
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.election_queue.lock().take();
+        self.election_stopped.notify_waiters();
         self.wake.notify_waiters();
         if let Some(handle) = self.loop_handle.lock().take() {
             handle.abort();
