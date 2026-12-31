@@ -14,6 +14,7 @@ use reddb_grpc_proto::dist_txn::{
     AbortRangeRequest, CommitRangeRequest, PrepareRangeReply, PrepareRangeRequest, WriteIntentProto,
 };
 use reddb_types::Value;
+use reddb_wire::replication::range_bookmark::RangeCausalBookmark;
 use tokio::task::JoinSet;
 
 use super::dist_txn_participant::{
@@ -153,6 +154,7 @@ pub struct DistTxnCommitOutcome {
     pub commit_hlc: HlcTimestamp,
     pub participants_committed: usize,
     pub statements_applied: usize,
+    pub bookmark: Option<RangeCausalBookmark>,
 }
 
 #[derive(Debug)]
@@ -400,7 +402,7 @@ pub async fn execute_2pc_commit(
     .await?;
     txn.state = DistTxnState::Committed;
 
-    let (participants_committed, statements_applied, sql_err) =
+    let (committed_ranges, statements_applied, sql_err) =
         run_phase2_parallel_commit(coord, txn.txn_id, commit_hlc, &participants).await;
     if let Some(err) = sql_err {
         return Err(format!(
@@ -409,13 +411,27 @@ pub async fn execute_2pc_commit(
         ));
     }
 
+    let participant_coords: Vec<(&str, u64, u64)> = participants
+        .iter()
+        .map(|p| (p.collection.as_str(), p.range_id, p.expected_epoch))
+        .collect();
+    let bookmark = super::e2e_wiring::finalize_2pc_commit_hlc_and_bookmark(
+        coord,
+        &anchor.collection,
+        anchor.range_id,
+        &participant_coords,
+        &committed_ranges,
+        commit_hlc,
+    );
+
     Ok(DistTxnCommitOutcome {
         txn_id: txn.txn_id,
         anchor_collection: anchor.collection,
         anchor_range_id: anchor.range_id,
         commit_hlc,
-        participants_committed,
+        participants_committed: committed_ranges.len(),
         statements_applied,
+        bookmark,
     })
 }
 
@@ -898,10 +914,10 @@ async fn run_phase2_parallel_commit(
     txn_id: DistTxnId,
     commit_hlc: HlcTimestamp,
     participants: &[GroupedParticipant],
-) -> (usize, usize, Option<String>) {
+) -> (Vec<(String, u64)>, usize, Option<String>) {
     let caller = crate::runtime::execution_context::snapshot_bundle();
     let forwarded_caller = coord.capture_forwarded_identity_snapshot();
-    let mut committed_count = 0usize;
+    let mut committed_ranges: Vec<(String, u64)> = Vec::with_capacity(participants.len());
     let mut statements_applied = 0usize;
     let mut first_sql_err: Option<String> = None;
 
@@ -912,7 +928,7 @@ async fn run_phase2_parallel_commit(
             let caller_snap = caller.clone();
             let fwd_snap = forwarded_caller.clone();
             set.spawn(async move {
-                commit_single_participant(
+                let (committed, applied, sql_err) = commit_single_participant(
                     &live,
                     txn_id,
                     commit_hlc,
@@ -920,13 +936,20 @@ async fn run_phase2_parallel_commit(
                     &caller_snap,
                     &fwd_snap,
                 )
-                .await
+                .await;
+                (
+                    participant.collection,
+                    participant.range_id,
+                    committed,
+                    applied,
+                    sql_err,
+                )
             });
         }
         while let Some(joined) = set.join_next().await {
-            if let Ok((committed, applied, sql_err)) = joined {
+            if let Ok((collection, range_id, committed, applied, sql_err)) = joined {
                 if committed {
-                    committed_count += 1;
+                    committed_ranges.push((collection, range_id));
                 }
                 statements_applied += applied;
                 if let Some(err) = sql_err {
@@ -945,7 +968,7 @@ async fn run_phase2_parallel_commit(
             )
             .await;
             if committed {
-                committed_count += 1;
+                committed_ranges.push((participant.collection.clone(), participant.range_id));
             }
             statements_applied += applied;
             if let Some(err) = sql_err {
@@ -954,7 +977,7 @@ async fn run_phase2_parallel_commit(
         }
     }
 
-    (committed_count, statements_applied, first_sql_err)
+    (committed_ranges, statements_applied, first_sql_err)
 }
 
 async fn commit_single_participant(

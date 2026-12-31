@@ -1,0 +1,1220 @@
+#![deny(
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation
+)]
+
+use std::collections::{BTreeMap, HashMap};
+
+use reddb_engine::hlc::HlcTimestamp;
+use reddb_rql::ast::{
+    AlterOperation, AlterTableQuery, PartitionKind, PartitionSpec as AstPartitionSpec,
+    PlacementOptionsSpec,
+};
+use reddb_wire::replication::range_bookmark::{
+    collection_bookmark_hash, BookmarkHlc, RangeBookmarkEntry, RangeCausalBookmark,
+    RANGE_BOOKMARK_ENTRIES_MAX,
+};
+
+use super::{LiveClusterCoordinator, MergedFrame, MirrorShipItem};
+use crate::api::{RedDBError, RedDBResult};
+use crate::cluster::partitioning::CompositePartitionScheme;
+use crate::cluster::placement_ddl::{
+    apply_set_placement_to_store, compile_partition_definitions,
+    compile_partition_definitions_with_defaults, compile_table_placement_policy,
+    CompiledTablePartitioning,
+};
+use crate::cluster::placement_policy::PlacementPolicyStore;
+use crate::cluster::slot::PRODUCTION_HASH_SLOT_COUNT;
+use crate::replication::mirror_shipper::MirrorShipperConfig;
+
+const DEFAULT_POLICY_DATABASE: &str = "default";
+const DRAIN_PASS_RECORD_BUDGET_MULTIPLIER: u32 = 4;
+
+const _: () = assert!(RANGE_BOOKMARK_ENTRIES_MAX == 64);
+const _: () = assert!(DRAIN_PASS_RECORD_BUDGET_MULTIPLIER >= 1);
+
+/// Snapshot captured before applying `CREATE TABLE` declarative DDL so a subsequent
+/// placement failure against live cluster topology rolls back without partial state.
+pub(super) struct CreateTableDdlRollback {
+    previous_policies: Option<PlacementPolicyStore>,
+    previous_scheme: Option<Option<CompositePartitionScheme>>,
+}
+
+fn default_hash_partition_buckets(coord: &LiveClusterCoordinator) -> u16 {
+    let data_peer_count = {
+        let draining = coord.draining_peers.read();
+        coord
+            .peers
+            .read()
+            .values()
+            .filter(|peer| !peer.is_witness && !draining.contains(&peer.node_id))
+            .count()
+    };
+    let default_buckets = if coord.config.ranges_per_collection > 0 {
+        coord.config.ranges_per_collection
+    } else {
+        data_peer_count.max(1)
+    }
+    .clamp(1, usize::from(PRODUCTION_HASH_SLOT_COUNT));
+    u16::try_from(default_buckets).unwrap_or(1)
+}
+
+fn compile_partition_spec_for_cluster(
+    coord: &LiveClusterCoordinator,
+    ast_spec: &AstPartitionSpec,
+) -> RedDBResult<CompiledTablePartitioning> {
+    let compiled = if ast_spec.kind == PartitionKind::Hash && ast_spec.hash_partitions.is_none() {
+        let default_buckets = default_hash_partition_buckets(coord);
+        compile_partition_definitions_with_defaults(ast_spec, default_buckets)
+    } else {
+        compile_partition_definitions(ast_spec)
+    };
+    compiled.map_err(|err| RedDBError::InvalidOperation(err.to_string()))
+}
+
+fn reject_self_colocation(collection: &str, spec: &PlacementOptionsSpec) -> RedDBResult<()> {
+    if spec
+        .colocate_with
+        .as_deref()
+        .is_some_and(|target| target.trim().eq_ignore_ascii_case(collection))
+    {
+        return Err(RedDBError::InvalidOperation(format!(
+            "table '{collection}' cannot specify COLOCATE_WITH itself"
+        )));
+    }
+    Ok(())
+}
+
+fn stage_create_table_policies(
+    current: &PlacementPolicyStore,
+    collection: &str,
+    partition_by: Option<&AstPartitionSpec>,
+    placement: Option<&PlacementOptionsSpec>,
+) -> RedDBResult<(Option<PlacementPolicyStore>, Vec<String>)> {
+    let has_table_placement = placement.is_some();
+    let has_partition_placements = partition_by.is_some_and(|spec| {
+        spec.list_partitions
+            .iter()
+            .any(|def| def.placement.is_some())
+    });
+    if !has_table_placement && !has_partition_placements {
+        return Ok((None, Vec::new()));
+    }
+    let mut candidate = current.clone();
+    if let Some(table_spec) = placement {
+        reject_self_colocation(collection, table_spec)?;
+        let _ = compile_table_placement_policy(table_spec)
+            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        let _ = apply_set_placement_to_store(
+            &mut candidate,
+            DEFAULT_POLICY_DATABASE,
+            collection,
+            None,
+            table_spec,
+        )
+        .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+    }
+    let mut partition_names = Vec::new();
+    if let Some(ast_spec) = partition_by {
+        for def in &ast_spec.list_partitions {
+            if let Some(part_spec) = def.placement.as_ref() {
+                let part_name = def.name.trim();
+                let _ = compile_table_placement_policy(part_spec)
+                    .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                let _ = apply_set_placement_to_store(
+                    &mut candidate,
+                    DEFAULT_POLICY_DATABASE,
+                    collection,
+                    Some(part_name),
+                    part_spec,
+                )
+                .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+                partition_names.push(part_name.to_owned());
+            }
+        }
+    }
+    candidate
+        .validate_all()
+        .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+    Ok((Some(candidate), partition_names))
+}
+
+fn commit_staged_collection_policies(
+    coord: &LiveClusterCoordinator,
+    collection: &str,
+    candidate: &PlacementPolicyStore,
+    partition_names: &[String],
+) -> RedDBResult<()> {
+    if let Some(layer) = candidate
+        .collection_policy(DEFAULT_POLICY_DATABASE, collection)
+        .cloned()
+    {
+        coord.configure_collection_placement_policy(DEFAULT_POLICY_DATABASE, collection, layer)?;
+    }
+    if let Some(target) = candidate.colocate_with(DEFAULT_POLICY_DATABASE, collection) {
+        coord.configure_collection_colocation(DEFAULT_POLICY_DATABASE, collection, target)?;
+    }
+    for part_name in partition_names {
+        if let Some(part_layer) = candidate
+            .partition_policy(DEFAULT_POLICY_DATABASE, collection, part_name)
+            .cloned()
+        {
+            coord.configure_partition_placement_policy(
+                DEFAULT_POLICY_DATABASE,
+                collection,
+                part_name,
+                part_layer,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates and registers declarative `CREATE TABLE` geo-partitioning and placement rules
+/// into `PlacementPolicyStore` and `collection_partition_schemes` before collection placement.
+///
+/// Fails closed without mutating any policy or partition state when any clause is invalid.
+pub(super) fn apply_create_table_declarative_ddl(
+    coord: &LiveClusterCoordinator,
+    collection: &str,
+    partition_by: Option<&AstPartitionSpec>,
+    placement: Option<&PlacementOptionsSpec>,
+) -> RedDBResult<CreateTableDdlRollback> {
+    if partition_by.is_none() && placement.is_none() {
+        return Ok(CreateTableDdlRollback {
+            previous_policies: None,
+            previous_scheme: None,
+        });
+    }
+    let trimmed = collection.trim();
+    if trimmed.is_empty() {
+        return Err(RedDBError::InvalidOperation(
+            "declarative placement DDL collection name must not be empty".to_owned(),
+        ));
+    }
+    let compiled_partition = partition_by
+        .map(|ast_spec| compile_partition_spec_for_cluster(coord, ast_spec))
+        .transpose()?;
+    let previous_store = coord.placement_policies().read().clone();
+    let (staged_store, partition_names) =
+        stage_create_table_policies(&previous_store, trimmed, partition_by, placement)?;
+
+    let previous_policies = if let Some(candidate) = staged_store {
+        if let Err(err) =
+            commit_staged_collection_policies(coord, trimmed, &candidate, &partition_names)
+        {
+            *coord.placement_policies().write() = previous_store;
+            return Err(err);
+        }
+        Some(previous_store)
+    } else {
+        None
+    };
+
+    let previous_scheme = if let Some(compiled) = compiled_partition {
+        let already_registered = coord
+            .collection_partition_schemes
+            .read()
+            .contains_key(trimmed)
+            || coord
+                .partition_catalog
+                .read()
+                .collection_spec(trimmed)
+                .is_some();
+        if !already_registered {
+            let prior = coord
+                .collection_partition_schemes
+                .read()
+                .get(trimmed)
+                .cloned();
+            if let Err(err) = coord.register_collection_partition_scheme(trimmed, compiled.scheme) {
+                if let Some(prev_policies) = previous_policies {
+                    *coord.placement_policies().write() = prev_policies;
+                }
+                return Err(err);
+            }
+            Some(prior)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(CreateTableDdlRollback {
+        previous_policies,
+        previous_scheme,
+    })
+}
+
+pub(super) fn rollback_create_table_declarative_ddl(
+    coord: &LiveClusterCoordinator,
+    collection: &str,
+    rollback: CreateTableDdlRollback,
+) {
+    if let Some(previous_policies) = rollback.previous_policies {
+        *coord.placement_policies().write() = previous_policies;
+    }
+    if let Some(previous_scheme) = rollback.previous_scheme {
+        let trimmed = collection.trim();
+        let mut schemes = coord.collection_partition_schemes.write();
+        match previous_scheme {
+            Some(prior) => {
+                schemes.insert(trimmed.to_owned(), prior);
+            }
+            None => {
+                schemes.remove(trimmed);
+            }
+        }
+    }
+}
+
+/// Applies declarative placement rules from a replicated `CREATE TABLE` DDL on a peer without
+/// clobbering newer placement policies already updated via `ALTER TABLE` or admin API.
+pub(super) fn apply_replicated_create_table_placement_ddl(
+    coord: &LiveClusterCoordinator,
+    collection: &str,
+    partition_by: Option<&AstPartitionSpec>,
+    placement: Option<&PlacementOptionsSpec>,
+) -> RedDBResult<()> {
+    if partition_by.is_none() && placement.is_none() {
+        return Ok(());
+    }
+    let trimmed = collection.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let has_existing_policy = {
+        let store = coord.placement_policies().read();
+        store
+            .collection_policy(DEFAULT_POLICY_DATABASE, trimmed)
+            .is_some()
+            || store
+                .colocate_with(DEFAULT_POLICY_DATABASE, trimmed)
+                .is_some()
+            || partition_by.is_some_and(|spec| {
+                spec.list_partitions.iter().any(|def| {
+                    store
+                        .partition_policy(DEFAULT_POLICY_DATABASE, trimmed, def.name.trim())
+                        .is_some()
+                })
+            })
+    };
+    if has_existing_policy {
+        if let Some(ast_spec) = partition_by {
+            let already_registered = coord
+                .collection_partition_schemes
+                .read()
+                .contains_key(trimmed)
+                || coord
+                    .partition_catalog
+                    .read()
+                    .collection_spec(trimmed)
+                    .is_some();
+            if !already_registered {
+                let compiled = compile_partition_spec_for_cluster(coord, ast_spec)?;
+                coord.register_collection_partition_scheme(trimmed, compiled.scheme)?;
+            }
+        }
+        return Ok(());
+    }
+    let _ = apply_create_table_declarative_ddl(coord, trimmed, partition_by, placement)?;
+    Ok(())
+}
+
+/// Applies `ALTER TABLE <name> [PARTITION <part>] SET PLACEMENT (...)` atomically against
+/// the live `PlacementPolicyStore`, failing closed with zero partial state on any error.
+pub(super) fn apply_alter_table_placement_ddl(
+    coord: &LiveClusterCoordinator,
+    alter: &AlterTableQuery,
+) -> RedDBResult<bool> {
+    let has_set_placement = alter
+        .operations
+        .iter()
+        .any(|op| matches!(op, AlterOperation::SetPlacement { .. }));
+    if !has_set_placement {
+        return Ok(false);
+    }
+    let collection = alter.name.trim();
+    if collection.is_empty() {
+        return Err(RedDBError::InvalidOperation(
+            "ALTER TABLE SET PLACEMENT collection name must not be empty".to_owned(),
+        ));
+    }
+    let mut candidate = coord.placement_policies().read().clone();
+    for op in &alter.operations {
+        let AlterOperation::SetPlacement { partition, options } = op else {
+            continue;
+        };
+        if partition.is_none() {
+            reject_self_colocation(collection, options)?;
+        }
+        let part_ref = partition.as_deref().map(str::trim);
+        let _ = apply_set_placement_to_store(
+            &mut candidate,
+            DEFAULT_POLICY_DATABASE,
+            collection,
+            part_ref,
+            options,
+        )
+        .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+    }
+    candidate
+        .validate_all()
+        .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+    *coord.placement_policies().write() = candidate;
+    Ok(true)
+}
+
+/// Advances per-range HLC safe time for all committed 2PC participants and constructs
+/// a monotonic `RangeCausalBookmark` carrying `min_hlc_ts` at `commit_hlc`.
+pub(super) fn finalize_2pc_commit_hlc_and_bookmark(
+    coord: &LiveClusterCoordinator,
+    anchor_collection: &str,
+    anchor_range_id: u64,
+    all_participants: &[(&str, u64, u64)],
+    committed_participants: &[(String, u64)],
+    commit_hlc: HlcTimestamp,
+) -> Option<RangeCausalBookmark> {
+    assert!(
+        !commit_hlc.is_zero(),
+        "invariant: committed 2PC transaction must carry a non-zero commit_hlc"
+    );
+    for (collection, range_id) in committed_participants {
+        let observed = coord
+            .hlc_safe_time()
+            .advance_range_hlc(collection, *range_id, commit_hlc);
+        assert!(
+            observed >= commit_hlc,
+            "invariant: HLC safe time must advance monotonically to >= commit_hlc"
+        );
+    }
+    build_2pc_commit_bookmark(
+        coord,
+        anchor_collection,
+        anchor_range_id,
+        all_participants,
+        commit_hlc,
+    )
+}
+
+fn build_2pc_commit_bookmark(
+    coord: &LiveClusterCoordinator,
+    anchor_collection: &str,
+    anchor_range_id: u64,
+    participants: &[(&str, u64, u64)],
+    commit_hlc: HlcTimestamp,
+) -> Option<RangeCausalBookmark> {
+    if participants.is_empty() {
+        return None;
+    }
+    let catalog_version = coord.catalog.read().topology_snapshot().version().value();
+    let mut by_key: BTreeMap<([u8; 8], u64), RangeBookmarkEntry> = BTreeMap::new();
+    for &(collection, range_id, expected_epoch) in participants {
+        let epoch = expected_epoch.max(1);
+        let lsn = coord.local_range_applied_lsn(collection, range_id).max(1);
+        let entry = RangeBookmarkEntry::for_collection(collection, range_id, epoch, lsn);
+        by_key
+            .entry(entry.key())
+            .and_modify(|existing| {
+                if entry.position() > existing.position() {
+                    *existing = entry;
+                }
+            })
+            .or_insert(entry);
+    }
+    let mut entries: Vec<RangeBookmarkEntry> = by_key.into_values().collect();
+    if entries.len() > RANGE_BOOKMARK_ENTRIES_MAX {
+        let anchor_key = (collection_bookmark_hash(anchor_collection), anchor_range_id);
+        let anchor_entry = entries
+            .iter()
+            .find(|entry| entry.key() == anchor_key)
+            .copied();
+        entries.retain(|entry| entry.key() != anchor_key);
+        entries.truncate(
+            RANGE_BOOKMARK_ENTRIES_MAX.saturating_sub(usize::from(anchor_entry.is_some())),
+        );
+        if let Some(anchor) = anchor_entry {
+            entries.push(anchor);
+            entries.sort_unstable_by_key(RangeBookmarkEntry::key);
+        }
+    }
+    let min_hlc = BookmarkHlc::new(commit_hlc.physical_ms, commit_hlc.logical);
+    let bookmark = RangeCausalBookmark::new(catalog_version, entries)
+        .ok()?
+        .with_min_hlc_ts(min_hlc);
+    assert_eq!(
+        bookmark.min_hlc_ts(),
+        Some(min_hlc),
+        "invariant: 2PC commit bookmark must carry exact commit_hlc min_hlc_ts"
+    );
+    Some(bookmark)
+}
+
+/// Coalesces non-adjacent `MirrorShipItem`s sharing `(collection, range_id, term, epoch)`
+/// in strict per-range FIFO order.
+///
+/// Performance sketch: draining up to `coalesce_max_items` (64) interleaved updates across
+/// R ranges in O(N) hash-indexed buckets cuts R-way interleaved RPC frames from 64 down to R
+/// while keeping each frame bounded by `coalesce_max_records` (4096).
+pub(super) fn drain_and_merge_mirror_items(
+    first: MirrorShipItem,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
+) -> Vec<MergedFrame> {
+    let config = MirrorShipperConfig::default();
+    let max_records_per_frame = u32::try_from(config.coalesce_max_records)
+        .unwrap_or(u32::MAX)
+        .max(1);
+    drain_and_merge_mirror_items_with_limits(
+        first,
+        rx,
+        config.coalesce_max_items.max(1),
+        max_records_per_frame,
+    )
+}
+
+pub(super) fn drain_and_merge_mirror_items_with_limits(
+    first: MirrorShipItem,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
+    max_items: usize,
+    max_records_per_frame: u32,
+) -> Vec<MergedFrame> {
+    let item_limit = max_items.max(1);
+    let record_cap = max_records_per_frame.max(1);
+    let pass_record_budget = record_cap.saturating_mul(DRAIN_PASS_RECORD_BUDGET_MULTIPLIER);
+    let mut merged: Vec<MergedFrame> = Vec::with_capacity(4);
+    let mut active_by_range: HashMap<(String, u64), usize> = HashMap::with_capacity(4);
+
+    let mut push_item = |item: MirrorShipItem| {
+        let range_key = (item.collection.clone(), item.range_id);
+        if let Some(&idx) = active_by_range.get(&range_key) {
+            let batch = &mut merged[idx];
+            let same_generation =
+                batch.term == item.term && batch.ownership_epoch == item.ownership_epoch;
+            if let Some(next_records) = batch
+                .total_records
+                .checked_add(item.record_count)
+                .filter(|&next| same_generation && next <= record_cap)
+            {
+                batch.total_records = next_records;
+                batch.expected_peers = batch.expected_peers.min(item.expected_peers);
+                batch.known_committed_lsn = batch.known_committed_lsn.max(item.known_committed_lsn);
+                batch.fragments.push(item.encoded_fragments);
+                if let Some(tx) = item.ack_tx {
+                    batch.waiters.push(tx);
+                }
+                return;
+            }
+        }
+        let new_idx = merged.len();
+        active_by_range.insert(range_key, new_idx);
+        let mut waiters = Vec::with_capacity(4);
+        if let Some(tx) = item.ack_tx {
+            waiters.push(tx);
+        }
+        merged.push(MergedFrame {
+            collection: item.collection,
+            range_id: item.range_id,
+            term: item.term,
+            ownership_epoch: item.ownership_epoch,
+            epoch_start: item.epoch_start,
+            known_committed_lsn: item.known_committed_lsn,
+            total_records: item.record_count,
+            expected_peers: item.expected_peers,
+            fragments: vec![item.encoded_fragments],
+            waiters,
+        });
+    };
+
+    let mut total_items = 1usize;
+    let mut total_records = first.record_count;
+    push_item(first);
+    while total_items < item_limit && total_records < pass_record_budget {
+        match rx.try_recv() {
+            Ok(next) => {
+                total_items = total_items.saturating_add(1);
+                total_records = total_records.saturating_add(next.record_count);
+                push_item(next);
+            }
+            Err(_) => break,
+        }
+    }
+
+    assert!(
+        !merged.is_empty(),
+        "invariant: drain_and_merge must emit at least one frame"
+    );
+    assert_eq!(
+        merged
+            .iter()
+            .map(|frame| frame.fragments.len())
+            .sum::<usize>(),
+        total_items,
+        "invariant: every drained MirrorShipItem must appear in exactly one merged frame"
+    );
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use reddb_grpc_proto::supervisor::ClusterDdlSyncRequest;
+    use reddb_rql::ast::ListPartitionDef;
+    use reddb_wire::replication::range_bookmark::RANGE_BOOKMARK_PREFIX;
+
+    use super::*;
+    use crate::cluster::dist_txn::IntentOpKind;
+    use crate::cluster::failure_domain::FailureDomainMap;
+    use crate::cluster::live_coordinator::dist_txn_coordinator::{
+        execute_2pc_commit, BufferedDistWriteLeg,
+    };
+    use crate::cluster::live_coordinator::{
+        ClusterConfig, EpochStart, MirrorAckSender, MirrorShipOutcome, WireRangeOwnership,
+    };
+    use crate::cluster::ownership::CollectionId;
+    use crate::cluster::partitioning::PartitionSpec;
+    use crate::replication::supervisor::{
+        SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+    };
+    use crate::replication::{CommitPolicy, FailoverProfile};
+    use crate::runtime::RedDBRuntime;
+    use crate::storage::transaction::IsolationLevel;
+
+    static TEST_NODE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn make_live_single_node(
+        label: &str,
+        region: Option<&str>,
+        enable_distributed_txn: bool,
+    ) -> (
+        tokio::runtime::Runtime,
+        RedDBRuntime,
+        Arc<LiveClusterCoordinator>,
+    ) {
+        let seq = TEST_NODE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let node_id = format!("{label}-{seq}");
+        let tokio_rt = tokio::runtime::Runtime::new().expect("invariant: test tokio runtime");
+        let rt = RedDBRuntime::in_memory().expect("invariant: in-memory runtime");
+        let endpoint = format!("http://127.0.0.1:0/{node_id}");
+        let mut sup_cfg = SupervisorConfig::from_failover_profile(
+            &node_id,
+            &endpoint,
+            vec![SupervisorPeer::data(&node_id, &endpoint)],
+            FailoverProfile::AGGRESSIVE,
+        );
+        sup_cfg.mode = SupervisorMode::ShardedCluster;
+        sup_cfg.self_fence_on_quorum_loss = false;
+        let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let mut cfg =
+            ClusterConfig::new("e2e-wiring-test", &node_id, &endpoint, "", "", Vec::new())
+                .with_replication_factor(1)
+                .with_default_commit_policy(CommitPolicy::Local)
+                .with_distributed_txn(enable_distributed_txn);
+        if let Some(reg) = region {
+            let domains =
+                FailureDomainMap::parse_cluster_env(&format!("{node_id}=region={reg}:host=h1"))
+                    .expect("invariant: test failure domain parses");
+            cfg = cfg.with_failure_domains(domains);
+        }
+        let coord = LiveClusterCoordinator::new(cfg, sup);
+        coord
+            .attach_runtime(rt.clone(), tokio_rt.handle().clone())
+            .expect("invariant: attach runtime");
+        (tokio_rt, rt, coord)
+    }
+
+    fn install_hash_range(
+        coord: &LiveClusterCoordinator,
+        collection: &str,
+        range_id: u64,
+        slot_start: u16,
+        slot_end: u16,
+        epoch: u64,
+    ) {
+        let range = WireRangeOwnership {
+            collection: collection.to_owned(),
+            range_id,
+            shard_key_mode: "hash".to_owned(),
+            slot_start,
+            slot_end,
+            owner_id: coord.node_id().to_owned(),
+            hot_mirror_replicas: Vec::new(),
+            replication_factor: 1,
+            ownership_epoch: epoch,
+            catalog_version: 1,
+        }
+        .to_range_ownership()
+        .expect("invariant: valid test range ownership");
+        coord
+            .catalog
+            .write()
+            .apply_update(range)
+            .expect("invariant: install range in catalog");
+    }
+
+    fn find_two_range_keys(coord: &LiveClusterCoordinator, collection: &str) -> (i64, i64) {
+        let coll_id = CollectionId::new(collection).expect("invariant: valid collection id");
+        let catalog = coord.catalog.read();
+        let mut r1 = None;
+        let mut r2 = None;
+        for candidate in 1i64..2000 {
+            if let Some(range) = catalog.route_shard_key(&coll_id, candidate.to_string().as_bytes())
+            {
+                match range.range_id().value() {
+                    1 if r1.is_none() => r1 = Some(candidate),
+                    2 if r2.is_none() => r2 = Some(candidate),
+                    _ => {}
+                }
+            }
+            if let (Some(k1), Some(k2)) = (r1, r2) {
+                return (k1, k2);
+            }
+        }
+        panic!("invariant: expected keys mapping into range 1 and range 2");
+    }
+
+    fn make_ship_item(
+        range_id: u64,
+        generation: (u64, u64),
+        records: u32,
+        known_committed_lsn: u64,
+        expected_peers: u8,
+        payload: &[u8],
+    ) -> (
+        MirrorShipItem,
+        tokio::sync::oneshot::Receiver<MirrorShipOutcome>,
+    ) {
+        let (term, epoch) = generation;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let item = MirrorShipItem {
+            collection: "orders".to_owned(),
+            range_id,
+            term,
+            ownership_epoch: epoch,
+            epoch_start: EpochStart {
+                epoch,
+                first_lsn: 1,
+                previous: epoch.saturating_sub(1),
+            },
+            known_committed_lsn,
+            record_count: records,
+            encoded_fragments: Arc::new(payload.to_vec()),
+            expected_peers,
+            ack_tx: Some(MirrorAckSender::Simple(tx)),
+        };
+        (item, rx)
+    }
+
+    #[test]
+    fn create_table_declarative_geo_list_partitioning_populates_catalog_and_policies() {
+        let (_tokio_rt, rt, coord) = make_live_single_node("e2e-geo-ddl", Some("us-east"), false);
+        rt.execute_query_with_params(
+            "CREATE TABLE geo_orders (id INT PRIMARY KEY, region TEXT, amount INT) \
+             PARTITION BY LIST (region) ( \
+               PARTITION us VALUES ('us-east') WITH (PRIMARY_REGION = 'us-east'), \
+               PARTITION eu VALUES ('eu-west') WITH (PRIMARY_REGION = 'eu-west') \
+             ) \
+             WITH (PRIMARY_REGION = 'us-east')",
+            &[],
+        )
+        .expect("CREATE TABLE with declarative LIST partitioning and placement succeeds");
+
+        let spec = coord
+            .partition_catalog()
+            .read()
+            .collection_spec("geo_orders")
+            .cloned()
+            .expect("geo_orders partition spec must be registered");
+        match spec {
+            PartitionSpec::List {
+                column,
+                groups,
+                allow_default,
+                ..
+            } => {
+                assert_eq!(column, "region");
+                assert!(!allow_default);
+                assert_eq!(groups.get("us"), Some(&vec!["us-east".to_owned()]));
+                assert_eq!(groups.get("eu"), Some(&vec!["eu-west".to_owned()]));
+            }
+            other => panic!("expected PartitionSpec::List, got {other:?}"),
+        }
+
+        let table_policy = coord
+            .get_placement_policies_json(Some("default"), Some("geo_orders"), None)
+            .expect("table policy json");
+        assert_eq!(
+            table_policy
+                .get("effective")
+                .and_then(|e| e.get("preferred_home"))
+                .and_then(serde_json::Value::as_str),
+            Some("us-east")
+        );
+        let us_policy = coord
+            .get_placement_policies_json(Some("default"), Some("geo_orders"), Some("us"))
+            .expect("us partition policy json");
+        assert_eq!(
+            us_policy
+                .get("effective")
+                .and_then(|e| e.get("preferred_home"))
+                .and_then(serde_json::Value::as_str),
+            Some("us-east")
+        );
+        let eu_policy = coord
+            .get_placement_policies_json(Some("default"), Some("geo_orders"), Some("eu"))
+            .expect("eu partition policy json");
+        assert_eq!(
+            eu_policy
+                .get("effective")
+                .and_then(|e| e.get("preferred_home"))
+                .and_then(serde_json::Value::as_str),
+            Some("eu-west")
+        );
+
+        let coll_id = CollectionId::new("geo_orders").expect("valid coll id");
+        assert_eq!(coord.catalog_snapshot().ranges_for(&coll_id).count(), 2);
+
+        // Backward compatibility: PARTITION BY LIST without inline definitions keeps empty default.
+        rt.execute_query_with_params(
+            "CREATE TABLE legacy_list (id INT PRIMARY KEY, region TEXT) PARTITION BY LIST (region)",
+            &[],
+        )
+        .expect("legacy list partitioning without inline definitions stays compatible");
+        let legacy_spec = coord
+            .partition_catalog()
+            .read()
+            .collection_spec("legacy_list")
+            .cloned()
+            .expect("legacy list spec registered");
+        assert!(matches!(
+            &legacy_spec,
+            PartitionSpec::List { groups, allow_default: true, .. } if groups.is_empty()
+        ));
+    }
+
+    #[test]
+    fn alter_table_set_placement_updates_live_policy_store_json() {
+        let (_tokio_rt, rt, coord) = make_live_single_node("e2e-alter-ddl", Some("us-east"), false);
+        rt.execute_query_with_params(
+            "CREATE TABLE regional_items (id INT PRIMARY KEY, region TEXT) \
+             PARTITION BY LIST (region) ( \
+               PARTITION us VALUES ('us-east') WITH (PRIMARY_REGION = 'us-east'), \
+               PARTITION eu VALUES ('eu-west') WITH (PRIMARY_REGION = 'eu-west') \
+             )",
+            &[],
+        )
+        .expect("create regional_items");
+
+        rt.execute_query_with_params(
+            "ALTER TABLE regional_items SET PLACEMENT (PRIMARY_REGION = 'eu-west', MIN_REPLICAS = 2)",
+            &[],
+        )
+        .expect("ALTER TABLE SET PLACEMENT succeeds");
+
+        let coll_json = coord
+            .get_placement_policies_json(Some("default"), Some("regional_items"), None)
+            .expect("collection policy json");
+        assert_eq!(
+            coll_json.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            coll_json
+                .get("effective")
+                .and_then(|e| e.get("preferred_home"))
+                .and_then(serde_json::Value::as_str),
+            Some("eu-west")
+        );
+        assert_eq!(
+            coll_json
+                .get("effective")
+                .and_then(|e| e.get("min_replicas"))
+                .and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+
+        rt.execute_query_with_params(
+            "ALTER TABLE regional_items PARTITION us SET PLACEMENT (PRIMARY_REGION = 'us-east', MIN_REPLICAS = 3)",
+            &[],
+        )
+        .expect("partition-level ALTER TABLE SET PLACEMENT succeeds");
+        let part_json = coord
+            .get_placement_policies_json(Some("default"), Some("regional_items"), Some("us"))
+            .expect("partition policy json");
+        assert_eq!(
+            part_json
+                .get("effective")
+                .and_then(|e| e.get("min_replicas"))
+                .and_then(serde_json::Value::as_u64),
+            Some(3)
+        );
+
+        // Peer DDL replication must mirror ALTER TABLE SET PLACEMENT on remote nodes as well.
+        let (_peer_tokio, peer_rt, peer_coord) =
+            make_live_single_node("e2e-alter-peer", Some("eu-west"), false);
+        peer_rt
+            .execute_query_with_params(
+                "CREATE TABLE regional_items (id INT PRIMARY KEY, region TEXT)",
+                &[],
+            )
+            .expect("create table on peer");
+        let reply = peer_coord.handle_replicate_range_ddl(ClusterDdlSyncRequest {
+            collection: "regional_items".to_owned(),
+            sql: "ALTER TABLE regional_items SET PLACEMENT (PRIMARY_REGION = 'eu-west', MIN_REPLICAS = 2)"
+                .to_owned(),
+            shard_column: String::new(),
+            origin_node_id: coord.node_id().to_owned(),
+        });
+        assert!(reply.ok, "peer DDL sync failed: {}", reply.error);
+        let peer_json = peer_coord
+            .get_placement_policies_json(Some("default"), Some("regional_items"), None)
+            .expect("peer policy json");
+        assert_eq!(
+            peer_json
+                .get("effective")
+                .and_then(|e| e.get("preferred_home"))
+                .and_then(serde_json::Value::as_str),
+            Some("eu-west")
+        );
+        assert_eq!(
+            peer_json
+                .get("effective")
+                .and_then(|e| e.get("min_replicas"))
+                .and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn dist_txn_2pc_commit_advances_hlc_safe_time_and_encodes_min_hlc_bookmark() {
+        let (tokio_rt, _rt, coord) = make_live_single_node("e2e-2pc-hlc", Some("us-east"), true);
+        install_hash_range(&coord, "accounts", 1, 0, 8192, 2);
+        install_hash_range(&coord, "accounts", 2, 8192, PRODUCTION_HASH_SLOT_COUNT, 3);
+
+        let start_hlc = coord.hlc().now().expect("start hlc");
+        let _txn_id = coord
+            .dist_txn_coordinator()
+            .begin_or_upgrade_txn(17, start_hlc);
+        coord
+            .dist_txn_coordinator()
+            .stage_write_leg(
+                17,
+                BufferedDistWriteLeg::raw_bytes(
+                    "accounts",
+                    1,
+                    2,
+                    coord.node_id(),
+                    b"acct:a".to_vec(),
+                    IntentOpKind::Put,
+                    b"-50".to_vec(),
+                ),
+            )
+            .expect("stage range 1");
+        coord
+            .dist_txn_coordinator()
+            .stage_write_leg(
+                17,
+                BufferedDistWriteLeg::raw_bytes(
+                    "accounts",
+                    2,
+                    3,
+                    coord.node_id(),
+                    b"acct:b".to_vec(),
+                    IntentOpKind::Put,
+                    b"+50".to_vec(),
+                ),
+            )
+            .expect("stage range 2");
+        let active = coord
+            .dist_txn_coordinator()
+            .take_active_txn(17)
+            .expect("active txn");
+        let outcome = tokio_rt
+            .block_on(execute_2pc_commit(&coord, active))
+            .expect("2PC commit succeeds");
+
+        assert_eq!(
+            coord.hlc_safe_time().range_safe_hlc("accounts", 1),
+            Some(outcome.commit_hlc)
+        );
+        assert_eq!(
+            coord.hlc_safe_time().range_safe_hlc("accounts", 2),
+            Some(outcome.commit_hlc)
+        );
+        let expected_hlc =
+            BookmarkHlc::new(outcome.commit_hlc.physical_ms, outcome.commit_hlc.logical);
+        let bookmark = outcome
+            .bookmark
+            .expect("2PC commit returns causal bookmark");
+        assert_eq!(bookmark.min_hlc_ts(), Some(expected_hlc));
+        let token = bookmark.encode_token();
+        assert!(token.starts_with(RANGE_BOOKMARK_PREFIX));
+        let decoded = RangeCausalBookmark::decode_token(&token).expect("decode rbm2 bookmark");
+        assert_eq!(decoded.min_hlc_ts(), Some(expected_hlc));
+        assert!(decoded.entry_for("accounts", 1).is_some());
+        assert!(decoded.entry_for("accounts", 2).is_some());
+    }
+
+    #[test]
+    fn sql_2pc_commit_returns_rbm2_bookmark_with_min_hlc_and_advances_safe_time() {
+        let (_tokio_rt, rt, coord) =
+            make_live_single_node("e2e-2pc-sql-hlc", Some("us-east"), true);
+        rt.execute_query_with_params(
+            "CREATE TABLE ledger (id BIGINT PRIMARY KEY, delta BIGINT) \
+             PARTITION BY HASH (id) PARTITIONS 2",
+            &[],
+        )
+        .expect("create 2-partition hash ledger");
+        let (k1, k2) = find_two_range_keys(&coord, "ledger");
+
+        rt.execute_query_with_params("BEGIN", &[]).expect("BEGIN");
+        rt.execute_query_with_params(
+            &format!("INSERT INTO ledger (id, delta) VALUES ({k1}, 100), ({k2}, -100)"),
+            &[],
+        )
+        .expect("stage multi-range SQL insert");
+        let commit_res = rt
+            .execute_query_with_params("COMMIT", &[])
+            .expect("2PC SQL COMMIT succeeds");
+        let sql_token = commit_res
+            .bookmark
+            .as_deref()
+            .expect("SQL 2PC COMMIT returns rbm2 bookmark");
+        assert!(sql_token.starts_with(RANGE_BOOKMARK_PREFIX));
+        let sql_bm = RangeCausalBookmark::decode_token(sql_token).expect("decode SQL bookmark");
+        let sql_hlc = sql_bm
+            .min_hlc_ts()
+            .expect("SQL bookmark carries min_hlc_ts");
+        let expected_ts = HlcTimestamp::new(sql_hlc.physical_ms, sql_hlc.logical);
+        assert_eq!(
+            coord.hlc_safe_time().range_safe_hlc("ledger", 1),
+            Some(expected_ts)
+        );
+        assert_eq!(
+            coord.hlc_safe_time().range_safe_hlc("ledger", 2),
+            Some(expected_ts)
+        );
+        assert!(sql_bm.entry_for("ledger", 1).is_some());
+        assert!(sql_bm.entry_for("ledger", 2).is_some());
+    }
+
+    #[test]
+    fn distributed_txn_flag_controls_snapshot_read_rejection_gate() {
+        let (_tokio_off, rt_off, coord_off) =
+            make_live_single_node("e2e-snap-off", Some("us-east"), false);
+        rt_off
+            .execute_query_with_params("BEGIN ISOLATION LEVEL REPEATABLE READ", &[])
+            .expect("begin RR");
+        assert_eq!(
+            coord_off.active_cluster_snapshot_isolation(&rt_off),
+            Some(IsolationLevel::SnapshotIsolation)
+        );
+        rt_off
+            .execute_query_with_params("ROLLBACK", &[])
+            .expect("rollback RR");
+        rt_off
+            .execute_query_with_params("BEGIN ISOLATION LEVEL SERIALIZABLE", &[])
+            .expect("begin SER");
+        assert_eq!(
+            coord_off.active_cluster_snapshot_isolation(&rt_off),
+            Some(IsolationLevel::Serializable)
+        );
+        rt_off
+            .execute_query_with_params("ROLLBACK", &[])
+            .expect("rollback SER");
+
+        let (_tokio_on, rt_on, coord_on) =
+            make_live_single_node("e2e-snap-on", Some("us-east"), true);
+        rt_on
+            .execute_query_with_params("BEGIN ISOLATION LEVEL REPEATABLE READ", &[])
+            .expect("begin RR enabled");
+        assert_eq!(coord_on.active_cluster_snapshot_isolation(&rt_on), None);
+        rt_on
+            .execute_query_with_params("ROLLBACK", &[])
+            .expect("rollback RR enabled");
+        rt_on
+            .execute_query_with_params("BEGIN ISOLATION LEVEL SERIALIZABLE", &[])
+            .expect("begin SER enabled");
+        assert_eq!(coord_on.active_cluster_snapshot_isolation(&rt_on), None);
+        rt_on
+            .execute_query_with_params("ROLLBACK", &[])
+            .expect("rollback SER enabled");
+    }
+
+    #[test]
+    fn drain_and_merge_coalesces_non_adjacent_ranges_and_splits_on_epoch_term_and_cap() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (r1_a, _w1) = make_ship_item(1, (3, 2), 10, 11, 3, b"r1-a");
+        let (r2_a, _w2) = make_ship_item(2, (3, 2), 20, 21, 2, b"r2-a");
+        let (r1_b, _w3) = make_ship_item(1, (3, 2), 5, 12, 2, b"r1-b");
+        let (r2_b, _w4) = make_ship_item(2, (3, 2), 5, 22, 1, b"r2-b");
+        for item in [r2_a, r1_b, r2_b] {
+            tx.send(item).expect("enqueue interleaved item");
+        }
+        let frames = drain_and_merge_mirror_items(r1_a, &mut rx);
+        assert_eq!(frames.len(), 2);
+        assert_eq!((frames[0].range_id, frames[0].total_records), (1, 15));
+        assert_eq!(
+            (frames[0].known_committed_lsn, frames[0].expected_peers),
+            (12, 2)
+        );
+        assert_eq!(frames[0].waiters.len(), 2);
+        assert_eq!(
+            (
+                frames[0].fragments[0].as_slice(),
+                frames[0].fragments[1].as_slice()
+            ),
+            (b"r1-a".as_slice(), b"r1-b".as_slice())
+        );
+        assert_eq!((frames[1].range_id, frames[1].total_records), (2, 25));
+        assert_eq!(
+            (frames[1].known_committed_lsn, frames[1].expected_peers),
+            (22, 1)
+        );
+        assert_eq!(frames[1].waiters.len(), 2);
+        assert_eq!(
+            (
+                frames[1].fragments[0].as_slice(),
+                frames[1].fragments[1].as_slice()
+            ),
+            (b"r2-a".as_slice(), b"r2-b".as_slice())
+        );
+
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        let (f0, _a0) = make_ship_item(1, (1, 1), 2, 1, 2, b"r1-t1-e1");
+        let (f1, _a1) = make_ship_item(2, (1, 1), 2, 1, 2, b"r2-a");
+        let (f2, _a2) = make_ship_item(1, (1, 2), 2, 2, 2, b"r1-t1-e2");
+        let (f3, _a3) = make_ship_item(1, (2, 2), 2, 3, 2, b"r1-t2-e2");
+        let (f4, _a4) = make_ship_item(2, (1, 1), 2, 2, 2, b"r2-b");
+        let (f5, _a5) = make_ship_item(1, (1, 1), 2, 4, 2, b"r1-late-e1");
+        for item in [f1, f2, f3, f4, f5] {
+            tx2.send(item).expect("enqueue split test item");
+        }
+        let split = drain_and_merge_mirror_items(f0, &mut rx2);
+        let keys: Vec<(u64, u64, u64, usize)> = split
+            .iter()
+            .map(|f| (f.range_id, f.term, f.ownership_epoch, f.fragments.len()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (1, 1, 1, 1),
+                (2, 1, 1, 2),
+                (1, 1, 2, 1),
+                (1, 2, 2, 1),
+                (1, 1, 1, 1)
+            ]
+        );
+
+        let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
+        let (c1, _w5) = make_ship_item(1, (1, 1), 3, 1, 1, b"c1");
+        let (c2, _w6) = make_ship_item(1, (1, 1), 2, 2, 1, b"c2");
+        let (c3, _w7) = make_ship_item(1, (1, 1), 1, 3, 1, b"c3");
+        tx3.send(c2).expect("enqueue c2");
+        tx3.send(c3).expect("enqueue c3");
+        let capped = drain_and_merge_mirror_items_with_limits(c1, &mut rx3, 64, 4);
+        assert_eq!(capped.len(), 2);
+        assert_eq!((capped[0].total_records, capped[0].fragments.len()), (3, 1));
+        assert_eq!((capped[1].total_records, capped[1].fragments.len()), (3, 2));
+        assert_eq!(capped[1].fragments[0].as_slice(), b"c2");
+        assert_eq!(capped[1].fragments[1].as_slice(), b"c3");
+    }
+
+    #[test]
+    fn e2e_wiring_kill_invalid_placement_ddl_fails_closed_without_partial_state() {
+        let (_tokio_rt, rt, coord) = make_live_single_node("e2e-kill-ddl", Some("us-east"), false);
+        rt.execute_query_with_params(
+            "CREATE TABLE safe_orders (id INT PRIMARY KEY, region TEXT) \
+             WITH (REGIONS = ('us-east'), PRIMARY_REGION = 'us-east')",
+            &[],
+        )
+        .expect("baseline valid collection creates cleanly");
+        let baseline_policies = coord.placement_policies().read().clone();
+
+        // 1. CREATE TABLE where partition 1 is valid but partition 2 widens parent REGIONS fails closed.
+        let invalid_partition = AstPartitionSpec {
+            kind: PartitionKind::List,
+            column: "region".to_owned(),
+            list_partitions: vec![
+                ListPartitionDef {
+                    name: "us".to_owned(),
+                    values: vec!["us-east".to_owned()],
+                    is_default: false,
+                    placement: Some(PlacementOptionsSpec {
+                        primary_region: Some("us-east".to_owned()),
+                        ..PlacementOptionsSpec::default()
+                    }),
+                },
+                ListPartitionDef {
+                    name: "eu".to_owned(),
+                    values: vec!["eu-west".to_owned()],
+                    is_default: false,
+                    placement: Some(PlacementOptionsSpec {
+                        primary_region: Some("eu-west".to_owned()),
+                        ..PlacementOptionsSpec::default()
+                    }),
+                },
+            ],
+            hash_partitions: None,
+        };
+        let parent_us_only = PlacementOptionsSpec {
+            regions: Some(vec!["us-east".to_owned()]),
+            ..PlacementOptionsSpec::default()
+        };
+        assert!(apply_create_table_declarative_ddl(
+            &coord,
+            "broken_orders",
+            Some(&invalid_partition),
+            Some(&parent_us_only),
+        )
+        .is_err());
+        assert_eq!(*coord.placement_policies().read(), baseline_policies);
+        assert!(!coord
+            .collection_partition_schemes
+            .read()
+            .contains_key("broken_orders"));
+
+        // 2. Multi-op ALTER TABLE where op 1 is valid and op 2 widens parent REGIONS leaves zero partial state.
+        let invalid_alter = AlterTableQuery {
+            name: "safe_orders".to_owned(),
+            operations: vec![
+                AlterOperation::SetPlacement {
+                    partition: None,
+                    options: PlacementOptionsSpec {
+                        regions: Some(vec!["us-east".to_owned()]),
+                        min_replicas: Some(2),
+                        ..PlacementOptionsSpec::default()
+                    },
+                },
+                AlterOperation::SetPlacement {
+                    partition: Some("eu".to_owned()),
+                    options: PlacementOptionsSpec {
+                        regions: Some(vec!["eu-west".to_owned()]),
+                        ..PlacementOptionsSpec::default()
+                    },
+                },
+            ],
+        };
+        assert!(apply_alter_table_placement_ddl(&coord, &invalid_alter).is_err());
+        assert_eq!(*coord.placement_policies().read(), baseline_policies);
+
+        // 3. Topology-impossible live SQL CREATE TABLE rolls back declarative placement & scheme cleanly.
+        assert!(
+            rt.execute_query_with_params(
+                "CREATE TABLE impossible_geo (id INT PRIMARY KEY) \
+                 WITH (REGIONS = ('us-east', 'eu-west'), SURVIVE = 'region', MIN_REPLICAS = 2)",
+                &[],
+            )
+            .is_err(),
+            "single-node cluster must reject SURVIVE='region' MIN_REPLICAS=2"
+        );
+        assert_eq!(*coord.placement_policies().read(), baseline_policies);
+        assert!(!coord
+            .collection_partition_schemes
+            .read()
+            .contains_key("impossible_geo"));
+    }
+}
