@@ -254,7 +254,11 @@ impl RedDB {
         let index = store.context_index();
         if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
             for contract in map.values() {
-                index.set_collection_enabled(&contract.name, contract.context_index_enabled);
+                index.configure_collection(
+                    &contract.name,
+                    contract.context_index_enabled,
+                    &contract.context_index_fields,
+                );
                 if let Some(ttl_ms) = contract.default_ttl_ms {
                     defaults.insert(contract.name.clone(), ttl_ms);
                 }
@@ -409,9 +413,11 @@ impl RedDB {
             }
         }
         for contract in &contracts {
-            self.store()
-                .context_index()
-                .set_collection_enabled(&contract.name, contract.context_index_enabled);
+            self.store().context_index().configure_collection(
+                &contract.name,
+                contract.context_index_enabled,
+                &contract.context_index_fields,
+            );
             if let Some(manager) = self.store().get_collection(&contract.name) {
                 let columns = contract
                     .declared_columns
@@ -597,9 +603,11 @@ impl RedDB {
                 defaults.remove(&contract.name);
             }
         }
-        self.store()
-            .context_index()
-            .set_collection_enabled(&contract.name, contract.context_index_enabled);
+        self.store().context_index().configure_collection(
+            &contract.name,
+            contract.context_index_enabled,
+            &contract.context_index_fields,
+        );
         if let Some(manager) = self.store().get_collection(&contract.name) {
             let columns = contract
                 .declared_columns
@@ -743,7 +751,11 @@ impl RedDB {
             let store = self.store();
             let index = store.context_index();
             for contract in &metadata.collection_contracts {
-                index.set_collection_enabled(&contract.name, contract.context_index_enabled);
+                index.configure_collection(
+                    &contract.name,
+                    contract.context_index_enabled,
+                    &contract.context_index_fields,
+                );
             }
         }
     }

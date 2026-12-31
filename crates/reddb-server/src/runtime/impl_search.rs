@@ -1246,6 +1246,86 @@ impl RedDBRuntime {
             })
         })
     }
+    fn ensure_context_field_index_hydrated(
+        &self,
+        store: &Arc<UnifiedStore>,
+        allowed_collections: Option<&BTreeSet<String>>,
+        snapshot: Option<&SnapshotContext>,
+    ) -> RedDBResult<()> {
+        const HYDRATE_BATCH_SIZE: usize = 1024;
+        let context_index = store.context_index();
+        let candidates: Vec<String> = match allowed_collections {
+            Some(allowed) => allowed
+                .iter()
+                .filter(|col| {
+                    context_index.is_collection_enabled(col)
+                        && !context_index.is_collection_fields_hydrated(col)
+                })
+                .cloned()
+                .collect(),
+            None => context_index.collections_needing_field_hydration(),
+        };
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        for col_name in candidates {
+            if snapshot.is_some_and(|ctx| ctx.index_is_behind(&col_name)) {
+                continue;
+            }
+            let Some(manager) = store.get_collection(&col_name) else {
+                continue;
+            };
+            let _hydrate_guard = context_index.lock_hydration();
+            if !context_index.is_collection_enabled(&col_name)
+                || context_index.is_collection_fields_hydrated(&col_name)
+            {
+                continue;
+            }
+            context_index.activate_collection_field_index(&col_name);
+            let physical_count = manager.count();
+            if !context_index.is_collection_hydrated(&col_name)
+                && context_index.collection_seen_count(&col_name) >= physical_count
+            {
+                context_index.mark_collection_hydrated(&col_name);
+            }
+            let tokens_hydrated = context_index.is_collection_hydrated(&col_name);
+            if tokens_hydrated && context_index.collection_unindexed_field_count(&col_name) == 0 {
+                let _ = context_index.mark_collection_fields_hydrated(&col_name);
+                continue;
+            }
+            let mut batch: Vec<UnifiedEntity> = Vec::with_capacity(HYDRATE_BATCH_SIZE);
+            Self::visit_search_rows(store, &manager, snapshot, |entity| {
+                if snapshot.is_none() && entity.xmax != 0 {
+                    return true;
+                }
+                batch.push(entity);
+                if batch.len() >= HYDRATE_BATCH_SIZE {
+                    if tokens_hydrated {
+                        context_index.hydrate_field_values_for_existing(&col_name, batch.iter());
+                    } else {
+                        context_index.hydrate_entities_full(&col_name, batch.iter());
+                    }
+                    batch.clear();
+                }
+                true
+            })?;
+            if !batch.is_empty() {
+                if tokens_hydrated {
+                    context_index.hydrate_field_values_for_existing(&col_name, batch.iter());
+                } else {
+                    context_index.hydrate_entities_full(&col_name, batch.iter());
+                }
+            }
+            if snapshot.is_some_and(|ctx| ctx.writer_began_after(&col_name)) {
+                continue;
+            }
+            if !tokens_hydrated {
+                context_index.mark_collection_hydrated(&col_name);
+            }
+            let _ = context_index.mark_collection_fields_hydrated(&col_name);
+        }
+        Ok(())
+    }
     pub fn search_multimodal(
         &self,
         query: String,
@@ -1364,6 +1444,11 @@ impl RedDBRuntime {
         let allowed_collections = scope_collection_set(&collection_scope);
         let result_limit = limit.unwrap_or(25).max(1);
         let store = self.inner.db.snapshot().store();
+        self.ensure_context_field_index_hydrated(
+            &store,
+            allowed_collections.as_ref(),
+            Some(&view.snapshot),
+        )?;
         let mut rls_cache = HashMap::new();
         let hits = self.visible_context_hits(
             &store,
@@ -1660,6 +1745,11 @@ impl RedDBRuntime {
             }
         };
         if let Some(ref field) = input.field {
+            self.ensure_context_field_index_hydrated(
+                &store,
+                allowed_collections.as_ref(),
+                Some(&view.snapshot),
+            )?;
             let hits = store.context_index().search_field(
                 field,
                 &query,
