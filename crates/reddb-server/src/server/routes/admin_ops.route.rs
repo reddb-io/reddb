@@ -117,6 +117,30 @@ const CLUSTER_PLACEMENT_ADVICE_APPLY_ALIASES: &[RouteAlias] = &[
         "v1 admin cluster placement advice apply path",
     ),
 ];
+const CLUSTER_BACKUP_ALIASES: &[RouteAlias] = &[
+    RouteAlias::canonical(
+        RouteMethod::Post,
+        "/v1/ops/cluster/backup",
+        "canonical v1 ops cluster backup path",
+    ),
+    RouteAlias::compatibility(
+        RouteMethod::Post,
+        "/v1/admin/cluster/backup",
+        "v1 admin cluster backup path",
+    ),
+];
+const CLUSTER_RESTORE_ALIASES: &[RouteAlias] = &[
+    RouteAlias::canonical(
+        RouteMethod::Post,
+        "/v1/ops/cluster/restore",
+        "canonical v1 ops cluster restore path",
+    ),
+    RouteAlias::compatibility(
+        RouteMethod::Post,
+        "/v1/admin/cluster/restore",
+        "v1 admin cluster restore path",
+    ),
+];
 
 macro_rules! admin_aliases {
     ($method:expr, $pattern:expr) => {
@@ -264,6 +288,20 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         "/cluster/range/restore",
         admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/range/restore"),
         admin_cluster_range_restore,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.backup",
+        RouteMethod::Post,
+        "/cluster/backup",
+        CLUSTER_BACKUP_ALIASES,
+        admin_cluster_backup,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.restore",
+        RouteMethod::Post,
+        "/cluster/restore",
+        CLUSTER_RESTORE_ALIASES,
+        admin_cluster_restore,
     ),
     RouteEntry::with_aliases(
         "admin.cluster.recovery.strict",
@@ -556,6 +594,13 @@ const OPS_READ_ROUTES: &[RouteEntry] = &[
         "/cluster/placement/reconciler",
         ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/placement/reconciler"),
         ops_cluster_placement_reconciler,
+    ),
+    RouteEntry::with_aliases(
+        "ops.cluster.backup.inspect",
+        RouteMethod::Get,
+        "/cluster/backup/inspect",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/backup/inspect"),
+        ops_cluster_backup_inspect,
     ),
     RouteEntry::with_aliases(
         "ops.deployment.profiles",
@@ -1463,6 +1508,127 @@ fn admin_cluster_range_restore(
 }
 
 #[derive(serde::Deserialize)]
+struct ClusterBackupHttpRequest {
+    backup_dir: String,
+    #[serde(default)]
+    backup_id: Option<String>,
+}
+
+fn admin_cluster_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let parsed: ClusterBackupHttpRequest = match serde_json::from_slice(req.body) {
+        Ok(body) => body,
+        Err(err) => {
+            return Some(json_error_code(
+                400,
+                "invalid_cluster_backup_request",
+                format!("invalid JSON body: {err}"),
+            ));
+        }
+    };
+    if let Err(err) = crate::cluster::cluster_backup::validate_backup_dir_path(
+        std::path::Path::new(&parsed.backup_dir),
+    ) {
+        return Some(json_error_code(
+            400,
+            "invalid_cluster_backup_path",
+            err.to_string(),
+        ));
+    }
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    Some(
+        match coord.backup_cluster_to_dir_blocking(
+            std::path::Path::new(&parsed.backup_dir),
+            parsed.backup_id,
+        ) {
+            Ok(outcome) => {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "backup": outcome,
+                });
+                serde_json_http_response(
+                    200,
+                    &payload,
+                    "cluster_backup_serialization_failed",
+                    "cluster backup outcome JSON",
+                )
+            }
+            Err(crate::api::RedDBError::InvalidOperation(msg)) => {
+                json_error_code(400, "cluster_backup_failed", msg)
+            }
+            Err(err) => json_error_code(500, "cluster_backup_failed", err.to_string()),
+        },
+    )
+}
+
+fn admin_cluster_restore(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let parsed: crate::cluster::cluster_backup::ClusterRestoreRequest =
+        match serde_json::from_slice(req.body) {
+            Ok(body) => body,
+            Err(err) => {
+                return Some(json_error_code(
+                    400,
+                    "invalid_cluster_restore_request",
+                    format!("invalid JSON body: {err}"),
+                ));
+            }
+        };
+    if let Err(err) = crate::cluster::cluster_backup::validate_backup_dir_path(
+        std::path::Path::new(&parsed.backup_dir),
+    ) {
+        return Some(json_error_code(
+            400,
+            "invalid_cluster_backup_path",
+            err.to_string(),
+        ));
+    }
+    let options = match parsed.into_options() {
+        Ok(opts) => opts,
+        Err(err) => {
+            return Some(json_error_code(
+                400,
+                "invalid_cluster_restore_request",
+                err.to_string(),
+            ));
+        }
+    };
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    Some(
+        match coord
+            .restore_cluster_from_dir_blocking(std::path::Path::new(&parsed.backup_dir), options)
+        {
+            Ok(outcome) => {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "restore": outcome,
+                });
+                serde_json_http_response(
+                    200,
+                    &payload,
+                    "cluster_restore_serialization_failed",
+                    "cluster restore outcome JSON",
+                )
+            }
+            Err(crate::api::RedDBError::InvalidOperation(msg)) => {
+                json_error_code(400, "cluster_restore_failed", msg)
+            }
+            Err(err) => json_error_code(500, "cluster_restore_failed", err.to_string()),
+        },
+    )
+}
+
+#[derive(serde::Deserialize)]
 struct StrictRecoveryHttpBody {
     collection: String,
     range_id: u64,
@@ -2137,6 +2303,60 @@ fn ops_cluster_placement_reconciler(
         "placement_reconciler_serialization_failed",
         "autonomous placement reconciler status JSON",
     ))
+}
+
+fn ops_cluster_backup_inspect(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let Some(backup_dir) = req
+        .query
+        .get("backup_dir")
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return Some(json_error_code(
+            400,
+            "invalid_cluster_backup_inspect_query",
+            "query parameter `backup_dir` is required",
+        ));
+    };
+    if let Err(err) =
+        crate::cluster::cluster_backup::validate_backup_dir_path(std::path::Path::new(backup_dir))
+    {
+        return Some(json_error_code(
+            400,
+            "invalid_cluster_backup_path",
+            err.to_string(),
+        ));
+    }
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    Some(
+        match coord.inspect_cluster_backup_dir(std::path::Path::new(backup_dir)) {
+            Ok(outcome) => {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "inspect": outcome,
+                });
+                serde_json_http_response(
+                    200,
+                    &payload,
+                    "cluster_backup_inspect_serialization_failed",
+                    "cluster backup inspect outcome JSON",
+                )
+            }
+            Err(crate::api::RedDBError::InvalidOperation(msg)) => {
+                json_error_code(400, "cluster_backup_inspect_failed", msg)
+            }
+            Err(err) => json_error_code(500, "cluster_backup_inspect_failed", err.to_string()),
+        },
+    )
 }
 
 fn ops_deployment_profiles(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -3092,6 +3312,468 @@ mod admin_cluster_recovery_strict_tests {
                     .status,
                 503,
                 "platform admin passes auth to standalone 503 on {method} {path}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod admin_cluster_backup_routes_tests {
+    use super::{ADMIN_SURFACES, ADMIN_TOKEN_MIDDLEWARE, OPS_READ_CLUSTER_MIDDLEWARE};
+    use crate::api::RedDBOptions;
+    use crate::auth::{
+        AuthConfig, AuthStore, Policy, PolicyEnforcementMode, PrincipalRef, Role, UserId,
+    };
+    use crate::runtime::RedDBRuntime;
+    use crate::server::route_catalog::{RouteAuth, RouteMethod};
+    use crate::server::transport::HttpRequest;
+    use crate::server::RedDBServer;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    struct EnvGuard {
+        name: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn unset(name: &'static str) -> Self {
+            let previous = std::env::var(name).ok();
+            std::env::remove_var(name);
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    fn standalone_server() -> RedDBServer {
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        RedDBServer::new(runtime)
+    }
+
+    fn request(
+        method: &str,
+        path: &str,
+        query: BTreeMap<String, String>,
+        body: &[u8],
+        bearer: Option<&str>,
+    ) -> HttpRequest {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        if let Some(token) = bearer {
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+        }
+        HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query,
+            headers,
+            body: body.to_vec(),
+        }
+    }
+
+    fn parse_json(body: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(body).expect("valid JSON response body")
+    }
+
+    #[test]
+    fn cluster_backup_restore_and_inspect_routes_are_registered_with_aliases_and_auth() {
+        let catalog = crate::server::discovered_route_catalog();
+
+        let backup = catalog
+            .command("admin.cluster.backup")
+            .expect("admin.cluster.backup must be registered");
+        assert_eq!(backup.method, RouteMethod::Post);
+        assert_eq!(backup.pattern, "/cluster/backup");
+        assert_eq!(backup.auth, RouteAuth::PlatformAdmin);
+        assert_eq!(backup.surfaces, ADMIN_SURFACES);
+        assert_eq!(backup.middlewares, ADMIN_TOKEN_MIDDLEWARE);
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Post, "/v1/ops/cluster/backup")
+                .as_deref(),
+            Some("/cluster/backup")
+        );
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Post, "/v1/admin/cluster/backup")
+                .as_deref(),
+            Some("/cluster/backup")
+        );
+
+        let restore = catalog
+            .command("admin.cluster.restore")
+            .expect("admin.cluster.restore must be registered");
+        assert_eq!(restore.method, RouteMethod::Post);
+        assert_eq!(restore.pattern, "/cluster/restore");
+        assert_eq!(restore.auth, RouteAuth::PlatformAdmin);
+        assert_eq!(restore.surfaces, ADMIN_SURFACES);
+        assert_eq!(restore.middlewares, ADMIN_TOKEN_MIDDLEWARE);
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Post, "/v1/ops/cluster/restore")
+                .as_deref(),
+            Some("/cluster/restore")
+        );
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Post, "/v1/admin/cluster/restore")
+                .as_deref(),
+            Some("/cluster/restore")
+        );
+
+        let inspect = catalog
+            .command("ops.cluster.backup.inspect")
+            .expect("ops.cluster.backup.inspect must be registered");
+        assert_eq!(inspect.method, RouteMethod::Get);
+        assert_eq!(inspect.pattern, "/cluster/backup/inspect");
+        assert_eq!(inspect.auth, RouteAuth::OpsCapability("ops:read:cluster"));
+        assert_eq!(inspect.middlewares, OPS_READ_CLUSTER_MIDDLEWARE);
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Get, "/v1/ops/cluster/backup/inspect")
+                .as_deref(),
+            Some("/cluster/backup/inspect")
+        );
+    }
+
+    #[test]
+    fn cluster_backup_routes_reject_path_traversal_with_400_and_return_503_standalone() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _backup_root_lock =
+            crate::cluster::cluster_backup::cluster_backup_root_env_lock().blocking_write();
+        let _token = EnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = EnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let _root = EnvGuard::unset(crate::cluster::cluster_backup::ENV_CLUSTER_BACKUP_ROOT);
+        let server = standalone_server();
+
+        for path in [
+            "/cluster/backup",
+            "/v1/ops/cluster/backup",
+            "/v1/admin/cluster/backup",
+        ] {
+            let bad_json = server.route(request("POST", path, BTreeMap::new(), b"{bad", None));
+            assert_eq!(bad_json.status, 400, "invalid JSON on {path}");
+            let traversal = server.route(request(
+                "POST",
+                path,
+                BTreeMap::new(),
+                br#"{"backup_dir":"../escape"}"#,
+                None,
+            ));
+            assert_eq!(traversal.status, 400, "traversal rejected on {path}");
+            assert_eq!(
+                parse_json(&traversal.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("invalid_cluster_backup_path")
+            );
+            let standalone = server.route(request(
+                "POST",
+                path,
+                BTreeMap::new(),
+                br#"{"backup_dir":"/tmp/safe-cluster-backup"}"#,
+                None,
+            ));
+            assert_eq!(standalone.status, 503, "standalone 503 on {path}");
+            assert_eq!(
+                parse_json(&standalone.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+            let wrong_method = server.route(request("GET", path, BTreeMap::new(), b"", None));
+            assert_eq!(wrong_method.status, 405, "GET {path} must return 405");
+        }
+
+        for path in [
+            "/cluster/restore",
+            "/v1/ops/cluster/restore",
+            "/v1/admin/cluster/restore",
+        ] {
+            let traversal = server.route(request(
+                "POST",
+                path,
+                BTreeMap::new(),
+                br#"{"backup_dir":"foo/../escape"}"#,
+                None,
+            ));
+            assert_eq!(traversal.status, 400, "traversal rejected on {path}");
+            assert_eq!(
+                parse_json(&traversal.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("invalid_cluster_backup_path")
+            );
+            let bad_hlc = server.route(request(
+                "POST",
+                path,
+                BTreeMap::new(),
+                br#"{"backup_dir":"/tmp/safe-cluster-backup","target_hlc_logical":3}"#,
+                None,
+            ));
+            assert_eq!(bad_hlc.status, 400, "logical without ms rejected on {path}");
+            let standalone = server.route(request(
+                "POST",
+                path,
+                BTreeMap::new(),
+                br#"{"backup_dir":"/tmp/safe-cluster-backup","target_hlc_ms":1700000000000}"#,
+                None,
+            ));
+            assert_eq!(standalone.status, 503, "standalone 503 on {path}");
+            assert_eq!(
+                parse_json(&standalone.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+        }
+
+        for path in ["/cluster/backup/inspect", "/v1/ops/cluster/backup/inspect"] {
+            let missing = server.route(request("GET", path, BTreeMap::new(), b"", None));
+            assert_eq!(missing.status, 400, "missing backup_dir on {path}");
+
+            let mut bad_q = BTreeMap::new();
+            bad_q.insert("backup_dir".to_string(), "../escape".to_string());
+            let traversal = server.route(request("GET", path, bad_q, b"", None));
+            assert_eq!(traversal.status, 400, "traversal rejected on {path}");
+            assert_eq!(
+                parse_json(&traversal.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("invalid_cluster_backup_path")
+            );
+
+            let mut ok_q = BTreeMap::new();
+            ok_q.insert(
+                "backup_dir".to_string(),
+                "/tmp/safe-cluster-backup".to_string(),
+            );
+            let standalone = server.route(request("GET", path, ok_q, b"", None));
+            assert_eq!(standalone.status, 503, "standalone 503 on {path}");
+            assert_eq!(
+                parse_json(&standalone.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+
+            let wrong_method = server.route(request("POST", path, BTreeMap::new(), b"", None));
+            assert_eq!(wrong_method.status, 405, "POST {path} must return 405");
+        }
+    }
+
+    #[test]
+    fn cluster_backup_inspect_enforces_rbac_resource_cluster_backup_inspect() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _backup_root_lock =
+            crate::cluster::cluster_backup::cluster_backup_root_env_lock().blocking_write();
+        let _token = EnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = EnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let _root = EnvGuard::unset(crate::cluster::cluster_backup::ENV_CLUSTER_BACKUP_ROOT);
+
+        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.create_user("no_cap", "pw", Role::Read)
+            .expect("create no_cap");
+        auth.create_user("advice_only", "pw", Role::Read)
+            .expect("create advice_only");
+        auth.create_user("backup_inspector", "pw", Role::Read)
+            .expect("create backup_inspector");
+        let advice_policy = Policy::from_json_str(
+            r#"{"id":"p_cluster_advice_only","version":1,"statements":[{"effect":"allow","actions":["ops:read:cluster"],"resources":["ops:cluster-placement-advice"]}]}"#,
+        )
+        .expect("parse advice policy");
+        auth.put_policy(advice_policy).expect("put advice policy");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::platform("advice_only")),
+            "p_cluster_advice_only",
+        )
+        .expect("attach advice policy");
+        let inspect_policy = Policy::from_json_str(
+            r#"{"id":"p_cluster_backup_inspect","version":1,"statements":[{"effect":"allow","actions":["ops:read:cluster"],"resources":["ops:cluster-backup-inspect"]}]}"#,
+        )
+        .expect("parse inspect policy");
+        auth.put_policy(inspect_policy).expect("put inspect policy");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::platform("backup_inspector")),
+            "p_cluster_backup_inspect",
+        )
+        .expect("attach inspect policy");
+        auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(Arc::clone(&auth));
+        let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
+        let no_cap_token = auth
+            .authenticate("no_cap", "pw")
+            .expect("login no_cap")
+            .token;
+        let advice_only_token = auth
+            .authenticate("advice_only", "pw")
+            .expect("login advice_only")
+            .token;
+        let inspector_token = auth
+            .authenticate("backup_inspector", "pw")
+            .expect("login backup_inspector")
+            .token;
+        let mut query = BTreeMap::new();
+        query.insert(
+            "backup_dir".to_string(),
+            "/tmp/safe-cluster-backup".to_string(),
+        );
+        for path in ["/v1/ops/cluster/backup/inspect", "/cluster/backup/inspect"] {
+            let anon = server.route(request("GET", path, query.clone(), b"", None));
+            assert_eq!(anon.status, 401, "anonymous GET {path} must return 401");
+
+            let no_cap = server.route(request(
+                "GET",
+                path,
+                query.clone(),
+                b"",
+                Some(&no_cap_token),
+            ));
+            assert_eq!(no_cap.status, 403, "no_cap GET {path} must return 403");
+            let deny_json = parse_json(&no_cap.body);
+            assert_eq!(
+                deny_json.get("action").and_then(serde_json::Value::as_str),
+                Some("ops:read:cluster")
+            );
+            assert_eq!(
+                deny_json
+                    .get("resource")
+                    .and_then(|r| r.get("name"))
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster-backup-inspect")
+            );
+
+            let wrong_res = server.route(request(
+                "GET",
+                path,
+                query.clone(),
+                b"",
+                Some(&advice_only_token),
+            ));
+            assert_eq!(
+                wrong_res.status, 403,
+                "wrong resource GET {path} must return 403"
+            );
+
+            let allowed = server.route(request(
+                "GET",
+                path,
+                query.clone(),
+                b"",
+                Some(&inspector_token),
+            ));
+            assert_eq!(
+                allowed.status, 503,
+                "authorized backup inspector must reach standalone 503 on {path}"
+            );
+            assert_eq!(
+                parse_json(&allowed.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_backup_and_restore_require_platform_admin_when_auth_enabled() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _backup_root_lock =
+            crate::cluster::cluster_backup::cluster_backup_root_env_lock().blocking_write();
+        let _token = EnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = EnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let _root = EnvGuard::unset(crate::cluster::cluster_backup::ENV_CLUSTER_BACKUP_ROOT);
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        let store = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        store
+            .create_user("boss", "pw", Role::Admin)
+            .expect("platform admin");
+        store
+            .create_user("reader", "pw", Role::Read)
+            .expect("reader");
+        store
+            .create_user_in_tenant(Some("acme"), "tenant_admin", "pw", Role::Admin)
+            .expect("tenant admin");
+        let boss = store
+            .create_api_key("boss", "k", Role::Admin)
+            .expect("platform admin key")
+            .key;
+        let reader = store
+            .create_api_key("reader", "k", Role::Read)
+            .expect("reader key")
+            .key;
+        let tenant_admin = store
+            .create_api_key_in_tenant(Some("acme"), "tenant_admin", "k", Role::Admin)
+            .expect("tenant admin key")
+            .key;
+        let server = RedDBServer::new(runtime).with_auth(store);
+        let body = br#"{"backup_dir":"/tmp/safe-cluster-backup"}"#;
+        for path in [
+            "/cluster/backup",
+            "/v1/ops/cluster/backup",
+            "/v1/admin/cluster/backup",
+            "/cluster/restore",
+            "/v1/ops/cluster/restore",
+            "/v1/admin/cluster/restore",
+        ] {
+            assert_eq!(
+                server
+                    .route(request("POST", path, BTreeMap::new(), body, None))
+                    .status,
+                401,
+                "anonymous caller rejected on POST {path}"
+            );
+            assert_eq!(
+                server
+                    .route(request("POST", path, BTreeMap::new(), body, Some(&reader)))
+                    .status,
+                401,
+                "reader rejected on POST {path}"
+            );
+            assert_eq!(
+                server
+                    .route(request(
+                        "POST",
+                        path,
+                        BTreeMap::new(),
+                        body,
+                        Some(&tenant_admin)
+                    ))
+                    .status,
+                403,
+                "tenant admin rejected on POST {path}"
+            );
+            assert_eq!(
+                server
+                    .route(request("POST", path, BTreeMap::new(), body, Some(&boss)))
+                    .status,
+                503,
+                "platform admin passes auth to standalone 503 on POST {path}"
             );
         }
     }
