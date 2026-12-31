@@ -647,13 +647,20 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
     let (other_access, _) = login();
     let now = now_unix_secs();
     let cfg = BrowserTokenConfig::new(SECRET);
-    let legacy = jsonwebtoken::encode(
-        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-        &::serde_json::json!({"iss": cfg.issuer, "aud": cfg.audience, "sub": "alice",
-            "tenant": "east", "role": "read", "typ": "access", "iat": now, "exp": now + 900}),
-        &jsonwebtoken::EncodingKey::from_secret(SECRET),
-    )
-    .unwrap();
+    let legacy = {
+        use reddb_types::encoding::base64::Base64;
+        let header = Base64::UrlSafeNoPad.encode(br#"{"typ":"JWT","alg":"HS256"}"#);
+        let payload = Base64::UrlSafeNoPad.encode(
+            ::serde_json::to_vec(&::serde_json::json!({
+                "iss": cfg.issuer, "aud": cfg.audience, "sub": "alice",
+                "tenant": "east", "role": "read", "typ": "access", "iat": now, "exp": now + 900
+            }))
+            .unwrap(),
+        );
+        let signing_input = format!("{header}.{payload}");
+        let sig = reddb_server::crypto::hmac::hmac_sha256(SECRET, signing_input.as_bytes());
+        format!("{signing_input}.{}", Base64::UrlSafeNoPad.encode(sig))
+    };
     assert_eq!(
         oauth_jwt_handshake(wire, &legacy).await.1.kind,
         MessageKind::AuthFail

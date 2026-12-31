@@ -2,13 +2,19 @@ use super::credential_registry::{
     owner_key, session_keys, CredentialRegistry, Grant, LoginGrantMemo,
 };
 use super::UserId;
+use hmac::{Hmac, KeyInit, Mac};
 use parking_lot::RwLock;
-use std::collections::HashSet;
+use reddb_types::encoding::base64::Base64;
+use sha2::Sha256;
 use std::sync::Arc;
 
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
-
 use super::Role;
+
+type HmacSha256 = Hmac<Sha256>;
+
+const HS256_HEADER_JSON: &[u8] = br#"{"typ":"JWT","alg":"HS256"}"#;
+const HS256_SIGNATURE_BYTES: usize = 32;
+const MAX_JWT_BYTES: usize = 16 * 1024;
 
 pub const MIN_SECRET_BYTES: usize = 32;
 
@@ -166,8 +172,7 @@ pub struct IssuedTokens {
 
 pub struct BrowserTokenAuthority {
     config: BrowserTokenConfig,
-    encoding: EncodingKey,
-    decoding: DecodingKey,
+    mac: HmacSha256,
     registry: RwLock<Arc<CredentialRegistry>>,
 }
 
@@ -192,12 +197,11 @@ impl BrowserTokenAuthority {
             )
         );
         let config = config.sanitised();
-        let encoding = EncodingKey::from_secret(&config.secret);
-        let decoding = DecodingKey::from_secret(&config.secret);
+        let mac = HmacSha256::new_from_slice(&config.secret)
+            .expect("invariant: HMAC-SHA256 accepts any key length");
         Ok(Self {
             config,
-            encoding,
-            decoding,
+            mac,
             registry: RwLock::new(Arc::new(CredentialRegistry::memory())),
         })
     }
@@ -355,8 +359,7 @@ impl BrowserTokenAuthority {
             sid,
             jti,
         };
-        encode(&Header::new(Algorithm::HS256), &claims, &self.encoding)
-            .map_err(|e| format!("encode browser token: {e}"))
+        encode_hs256_jwt(&claims, &self.mac).map_err(|e| format!("encode browser token: {e}"))
     }
     pub fn revoke_refresh_token(&self, token: &str) -> Result<(), BrowserTokenError> {
         if let Some((owner, key, expires)) = self.refresh_token_id(token) {
@@ -395,23 +398,59 @@ impl BrowserTokenAuthority {
             .map_err(|_| BrowserTokenError::Unavailable)?;
         Ok(())
     }
+    fn decode_claims(&self, token: &str) -> Result<Claims, BrowserTokenError> {
+        crate::bail_if!(
+            token.len() > MAX_JWT_BYTES,
+            BrowserTokenError::Decode("token exceeds maximum size".into())
+        );
+        let mut parts = token.split('.');
+        let (Some(header_b64), Some(payload_b64), Some(signature_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(BrowserTokenError::Decode("invalid token format".into()));
+        };
+        crate::bail_if!(
+            header_b64.is_empty() || payload_b64.is_empty() || signature_b64.is_empty(),
+            BrowserTokenError::Decode("empty JWT segment".into())
+        );
+        let signing_input_len = header_b64.len() + 1 + payload_b64.len();
+        assert_eq!(token.as_bytes()[header_b64.len()], b'.');
+        let signing_input = &token.as_bytes()[..signing_input_len];
+        let signature = Base64::UrlSafeNoPad
+            .decode(signature_b64)
+            .ok_or_else(|| BrowserTokenError::Decode("invalid signature encoding".into()))?;
+        crate::bail_if!(
+            signature.len() != HS256_SIGNATURE_BYTES,
+            BrowserTokenError::Decode("invalid signature".into())
+        );
+        let mut mac = self.mac.clone();
+        mac.update(signing_input);
+        mac.verify_slice(&signature)
+            .map_err(|_| BrowserTokenError::Decode("invalid signature".into()))?;
+        validate_hs256_header(header_b64)?;
+        let payload_bytes = Base64::UrlSafeNoPad
+            .decode(payload_b64)
+            .ok_or_else(|| BrowserTokenError::Decode("invalid payload encoding".into()))?;
+        let claims: Claims = serde_json::from_slice(&payload_bytes)
+            .map_err(|e| BrowserTokenError::Decode(format!("invalid claims: {e}")))?;
+        crate::bail_if!(
+            claims.iss != self.config.issuer,
+            BrowserTokenError::Decode("invalid issuer".into())
+        );
+        crate::bail_if!(
+            claims.aud != self.config.audience,
+            BrowserTokenError::Decode("invalid audience".into())
+        );
+        Ok(claims)
+    }
     fn refresh_token_id(&self, token: &str) -> Option<(String, String, i64)> {
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_issuer(&[self.config.issuer.as_str()]);
-        validation.set_audience(&[self.config.audience.as_str()]);
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
-        validation.required_spec_claims = HashSet::new();
-        decode::<Claims>(token, &self.decoding, &validation)
-            .ok()
-            .and_then(|data| {
-                let claims = data.claims;
-                if claims.typ != TokenType::Refresh.as_str() {
-                    return None;
-                }
-                let owner = owner_key(&UserId::from_parts(claims.tenant.as_deref(), &claims.sub));
-                Some((owner, format!("r:{}", claims.jti?), claims.exp))
-            })
+        self.decode_claims(token).ok().and_then(|claims| {
+            if claims.typ != TokenType::Refresh.as_str() {
+                return None;
+            }
+            let owner = owner_key(&UserId::from_parts(claims.tenant.as_deref(), &claims.sub));
+            Some((owner, format!("r:{}", claims.jti?), claims.exp))
+        })
     }
     pub fn validate_access(
         &self,
@@ -435,15 +474,7 @@ impl BrowserTokenAuthority {
         expected: TokenType,
         now: i64,
     ) -> Result<VerifiedBrowserCredential, BrowserTokenError> {
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_issuer(&[self.config.issuer.as_str()]);
-        validation.set_audience(&[self.config.audience.as_str()]);
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
-        validation.required_spec_claims = HashSet::new();
-        let data = decode::<Claims>(token, &self.decoding, &validation)
-            .map_err(|e| BrowserTokenError::Decode(e.to_string()))?;
-        let claims = data.claims;
+        let claims = self.decode_claims(token)?;
         crate::bail_if!(
             claims.typ != expected.as_str(),
             BrowserTokenError::WrongType {
@@ -522,6 +553,57 @@ impl BrowserTokenAuthority {
         }
         cookie
     }
+}
+
+fn encode_hs256_jwt<T: serde::Serialize>(
+    claims: &T,
+    mac_template: &HmacSha256,
+) -> Result<String, serde_json::Error> {
+    let header_b64 = Base64::UrlSafeNoPad.encode(HS256_HEADER_JSON);
+    let payload_json = serde_json::to_vec(claims)?;
+    let payload_b64 = Base64::UrlSafeNoPad.encode(&payload_json);
+    let mut token = String::with_capacity(header_b64.len() + 1 + payload_b64.len() + 1 + 43);
+    token.push_str(&header_b64);
+    token.push('.');
+    token.push_str(&payload_b64);
+    let mut mac = mac_template.clone();
+    mac.update(token.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    token.push('.');
+    Base64::UrlSafeNoPad.append(&tag, &mut token);
+    Ok(token)
+}
+
+fn validate_hs256_header(header_b64: &str) -> Result<(), BrowserTokenError> {
+    let header_bytes = Base64::UrlSafeNoPad
+        .decode(header_b64)
+        .ok_or_else(|| BrowserTokenError::Decode("invalid header encoding".into()))?;
+    let header_value: serde_json::Value = serde_json::from_slice(&header_bytes)
+        .map_err(|e| BrowserTokenError::Decode(format!("invalid header JSON: {e}")))?;
+    let Some(header) = header_value.as_object() else {
+        return Err(BrowserTokenError::Decode(
+            "header must be a JSON object".into(),
+        ));
+    };
+    crate::bail_if!(
+        header.get("alg").and_then(serde_json::Value::as_str) != Some("HS256"),
+        BrowserTokenError::Decode("unsupported JWT algorithm".into())
+    );
+    crate::bail_if!(
+        header.contains_key("crit"),
+        BrowserTokenError::Decode("unsupported JWT crit header".into())
+    );
+    crate::bail_if!(
+        header.contains_key("b64") || header.contains_key("enc") || header.contains_key("zip"),
+        BrowserTokenError::Decode("unsupported JWT header parameter".into())
+    );
+    if let Some(typ) = header.get("typ") {
+        crate::bail_if!(
+            !typ.as_str().is_some_and(|t| t.eq_ignore_ascii_case("JWT")),
+            BrowserTokenError::Decode("unsupported JWT typ header".into())
+        );
+    }
+    Ok(())
 }
 
 pub fn cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
@@ -690,5 +772,214 @@ mod tests {
             cookie_value("reddb_refresh=solo", "reddb_refresh"),
             Some("solo")
         );
+    }
+
+    fn sign_raw_jwt(header_json: &str, payload_json: &str, secret: &[u8]) -> String {
+        let header_b64 = Base64::UrlSafeNoPad.encode(header_json.as_bytes());
+        let payload_b64 = Base64::UrlSafeNoPad.encode(payload_json.as_bytes());
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let mut mac = HmacSha256::new_from_slice(secret).unwrap();
+        mac.update(signing_input.as_bytes());
+        let sig = Base64::UrlSafeNoPad.encode(mac.finalize().into_bytes());
+        format!("{signing_input}.{sig}")
+    }
+
+    fn valid_claims_json() -> String {
+        serde_json::json!({
+            "iss": "reddb-browser",
+            "aud": "reddb-redwire",
+            "sub": "alice",
+            "exp": NOW + 900,
+            "iat": NOW,
+            "nbf": NOW,
+            "typ": "access",
+            "role": "write",
+            "tenant": "acme",
+            "sid": "session-family"
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn rejects_malformed_segment_counts_and_padding() {
+        let auth = authority();
+        let tokens = auth.issue(&identity(), NOW).unwrap();
+        let parts: Vec<&str> = tokens.access_token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9");
+
+        for bad in [
+            "".to_string(),
+            "onlyone".to_string(),
+            format!("{}.{}", parts[0], parts[1]),
+            format!("{}.{}.{}.extra", parts[0], parts[1], parts[2]),
+            format!("{}.{}.", parts[0], parts[1]),
+            format!(".{}.{}", parts[1], parts[2]),
+            format!("{}.{}.{}=", parts[0], parts[1], parts[2]),
+            format!("{}.{}.{}==", parts[0], parts[1], parts[2]),
+        ] {
+            assert!(
+                matches!(
+                    auth.validate_access(&bad, NOW + 1),
+                    Err(BrowserTokenError::Decode(_))
+                ),
+                "expected Decode error for {bad:?}"
+            );
+        }
+
+        // Even if signed with the valid secret, padded or non-canonical segments must be rejected.
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let padded_header = format!(
+            "{}=",
+            Base64::UrlSafeNoPad.encode(br#"{"alg":"HS256","x":1}"#)
+        );
+        let payload_b64 = Base64::UrlSafeNoPad.encode(valid_claims_json().as_bytes());
+        let signing_input = format!("{padded_header}.{payload_b64}");
+        let mut mac = HmacSha256::new_from_slice(secret).unwrap();
+        mac.update(signing_input.as_bytes());
+        let padded_token = format!(
+            "{signing_input}.{}",
+            Base64::UrlSafeNoPad.encode(mac.finalize().into_bytes())
+        );
+        assert!(matches!(
+            auth.validate_access(&padded_token, NOW + 1),
+            Err(BrowserTokenError::Decode(_))
+        ));
+
+        // Non-canonical trailing bits in a signed header must also be rejected.
+        let mut non_canon_header = Base64::UrlSafeNoPad.encode(br#"{"alg":"HS256"}"#);
+        // `{"alg":"HS256"}` is 15 bytes -> 20 chars; add 1 byte so 16 bytes -> 22 chars (tail len 2, 4 unused bits).
+        let base_16 = Base64::UrlSafeNoPad.encode(br#"{"alg":"HS256"} "#);
+        let mut bytes = base_16.into_bytes();
+        // Flip the lowest bit of the last base64url char to make unused trailing bits non-zero.
+        let last = bytes.last_mut().unwrap();
+        *last = if *last == b'B' { b'C' } else { b'B' };
+        non_canon_header.clear();
+        non_canon_header.push_str(std::str::from_utf8(&bytes).unwrap());
+        let nc_input = format!("{non_canon_header}.{payload_b64}");
+        let mut mac = HmacSha256::new_from_slice(secret).unwrap();
+        mac.update(nc_input.as_bytes());
+        let nc_token = format!(
+            "{nc_input}.{}",
+            Base64::UrlSafeNoPad.encode(mac.finalize().into_bytes())
+        );
+        assert!(matches!(
+            auth.validate_access(&nc_token, NOW + 1),
+            Err(BrowserTokenError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_unsupported_algorithms_and_critical_headers() {
+        let auth = authority();
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let payload = valid_claims_json();
+
+        // Unsigned alg=none
+        let unsigned_none = format!(
+            "{}.{}.",
+            Base64::UrlSafeNoPad.encode(br#"{"alg":"none","typ":"JWT"}"#),
+            Base64::UrlSafeNoPad.encode(payload.as_bytes()),
+        );
+        assert!(matches!(
+            auth.validate_access(&unsigned_none, NOW + 1),
+            Err(BrowserTokenError::Decode(_))
+        ));
+
+        for bad_header in [
+            r#"{"alg":"none","typ":"JWT"}"#,
+            r#"{"alg":"RS256","typ":"JWT"}"#,
+            r#"{"alg":"HS512","typ":"JWT"}"#,
+            r#"{"typ":"JWT"}"#,
+            r#"{"alg":"HS256","crit":["exp"]}"#,
+            r#"{"alg":"HS256","crit":[]}"#,
+            r#"{"alg":"HS256","crit":null}"#,
+            r#"{"alg":"HS256","b64":false}"#,
+            r#"{"alg":"HS256","enc":"A256GCM"}"#,
+            r#"{"alg":"HS256","zip":"DEF"}"#,
+            r#"{"alg":"HS256","typ":"JWE"}"#,
+            r#"[]"#,
+        ] {
+            let token = sign_raw_jwt(bad_header, &payload, secret);
+            assert!(
+                matches!(
+                    auth.validate_access(&token, NOW + 1),
+                    Err(BrowserTokenError::Decode(_))
+                ),
+                "expected Decode error for header {bad_header}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_issuer_tampered_payload_and_oversized_token() {
+        let auth = authority();
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let mut cfg = BrowserTokenConfig::new(secret.to_vec());
+        cfg.issuer = "other-issuer".to_string();
+        let other = BrowserTokenAuthority::new(cfg).unwrap();
+        let wrong_iss = other.issue(&identity(), NOW).unwrap();
+        assert!(matches!(
+            auth.validate_access(&wrong_iss.access_token, NOW + 1),
+            Err(BrowserTokenError::Decode(_))
+        ));
+
+        // Tamper payload byte without updating signature.
+        let tokens = auth.issue(&identity(), NOW).unwrap();
+        let mut parts: Vec<String> = tokens
+            .access_token
+            .split('.')
+            .map(ToString::to_string)
+            .collect();
+        let tampered_payload = Base64::UrlSafeNoPad.encode(valid_claims_json().as_bytes());
+        parts[1] = tampered_payload;
+        let tampered = parts.join(".");
+        assert!(matches!(
+            auth.validate_access(&tampered, NOW + 1),
+            Err(BrowserTokenError::Decode(_))
+        ));
+
+        // Oversized token rejected before decoding.
+        let huge = format!("a.{}.c", "x".repeat(MAX_JWT_BYTES + 1));
+        assert!(matches!(
+            auth.validate_access(&huge, NOW + 1),
+            Err(BrowserTokenError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn exp_and_nbf_boundary_semantics_match_zero_leeway() {
+        let auth = authority();
+        let tokens = auth.issue(&identity(), NOW).unwrap();
+        assert!(auth.validate_access(&tokens.access_token, NOW).is_ok());
+        assert_eq!(
+            auth.validate_access(&tokens.access_token, NOW - 1),
+            Err(BrowserTokenError::NotYetValid)
+        );
+        assert!(auth
+            .validate_access(&tokens.access_token, NOW + 15 * 60 - 1)
+            .is_ok());
+        assert_eq!(
+            auth.validate_access(&tokens.access_token, NOW + 15 * 60),
+            Err(BrowserTokenError::Expired)
+        );
+    }
+
+    #[test]
+    fn rfc_7515_appendix_a1_hs256_vector() {
+        // Official RFC 7515 Appendix A.1.1 HS256 test vector.
+        let header_b64 = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9";
+        let payload_b64 = "eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ";
+        let key_b64 = "AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow";
+        let expected_sig = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let key = Base64::UrlSafeNoPad.decode(key_b64).unwrap();
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let mut mac = HmacSha256::new_from_slice(&key).unwrap();
+        mac.update(signing_input.as_bytes());
+        assert_eq!(
+            Base64::UrlSafeNoPad.encode(mac.finalize().into_bytes()),
+            expected_sig
+        );
+        assert!(validate_hs256_header(header_b64).is_ok());
     }
 }

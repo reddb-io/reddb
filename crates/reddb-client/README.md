@@ -242,7 +242,7 @@ with `QueryWithParams` and depends on the server advertising `FEATURE_PARAMS`.
 - `embedded` (default) — pulls the engine in-process for
   `memory://` / `file:///` URIs.
 - `grpc` — async tonic client for `grpc://` / `red://`.
-- `http` — REST client over reqwest+rustls for `http://` / `https://`.
+- `http` — REST client over ureq+rustls for `http://` / `https://`.
 - `redwire` — native RedWire TCP client (no engine).
 - `redwire-tls` — adds TLS / mTLS to the RedWire transport.
 
