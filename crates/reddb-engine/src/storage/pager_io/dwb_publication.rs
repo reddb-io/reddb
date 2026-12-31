@@ -118,20 +118,21 @@ pub(super) fn publication(buffer: &[u8]) -> DwbPublication {
     }
 }
 
-pub(super) fn plan<F: VfsFile>(
-    file: &mut F,
+pub(super) fn enabled_for_header(header: &reddb_file::DatabaseHeader) -> bool {
+    header.required_capabilities & f::FILE_CAPABILITY_DWB_PUBLICATION != 0
+}
+
+pub(super) fn plan_from_image(
+    image: &[u8; PAGED_SUPERBLOCK_SLOT_SIZE],
     buffer: &[u8],
-) -> Result<Option<Recovery>, PagerIoError> {
-    let Some((_, image)) = selected_slot(file)? else {
-        return Ok(None);
-    };
+) -> Result<Recovery, PagerIoError> {
     let authority =
-        f::database_header_dwb_publication(&image).map_err(|error| invalid(&error.to_string()))?;
+        f::database_header_dwb_publication(image).map_err(|error| invalid(&error.to_string()))?;
     if dwb_zone_is_clear(buffer) {
         if authority.is_some_and(|value| value.phase == DwbPhase::Ready) {
             return Err(invalid("required recovery frame is missing"));
         }
-        return Ok(Some(Recovery::Unchanged));
+        return Ok(Recovery::Unchanged);
     }
     let authority = authority.ok_or_else(|| invalid("unpublished recovery frame"))?;
     let matches = buffer
@@ -140,7 +141,7 @@ pub(super) fn plan<F: VfsFile>(
     let decoded = reddb_file::decode_paged_dwb_frame(buffer);
     if !matches {
         if authority.phase != DwbPhase::Ready && decoded.is_err() {
-            return Ok(Some(Recovery::Discard(authority)));
+            return Ok(Recovery::Discard(authority));
         }
         return Err(invalid(
             "frame differs from its independently published digest",
@@ -157,11 +158,21 @@ pub(super) fn plan<F: VfsFile>(
     {
         return Err(invalid("invalid recovery page ownership"));
     }
-    Ok(Some(if authority.phase == DwbPhase::Consumed {
+    Ok(if authority.phase == DwbPhase::Consumed {
         Recovery::Discard(authority)
     } else {
         Recovery::Apply(authority)
-    }))
+    })
+}
+
+pub(super) fn plan<F: VfsFile>(
+    file: &mut F,
+    buffer: &[u8],
+) -> Result<Option<Recovery>, PagerIoError> {
+    let Some((_, image)) = selected_slot(file)? else {
+        return Ok(None);
+    };
+    plan_from_image(&image, buffer).map(Some)
 }
 
 pub(super) fn consume<F: VfsFile>(

@@ -123,7 +123,7 @@ impl RedDBRuntime {
         self.background_tasks.as_ref().expect("").spawn(
             std::thread::Builder::new().name("reddb-old-indexes".into()),
             move |stopped| {
-                let mut wait = std::time::Duration::from_millis(1);
+                let mut wait = std::time::Duration::from_millis(250);
                 loop {
                     std::thread::park_timeout(wait);
                     if stopped.load(Ordering::Acquire) {

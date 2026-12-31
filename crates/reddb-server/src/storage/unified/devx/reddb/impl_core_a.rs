@@ -28,24 +28,92 @@ fn write_optional_snapshot_sidecar(
     Ok(())
 }
 
-fn store_config_from_options(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SniffedStoreFormat {
+    Missing,
+    BinaryDump,
+    EmbeddedArtifact,
+    NativeOrOther,
+}
+
+fn sniff_store_format(path: &Path) -> Result<SniffedStoreFormat, std::io::Error> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SniffedStoreFormat::Missing);
+        }
+        Err(err) => return Err(err),
+    };
+    let mut header = [0u8; 8];
+    let read = file.read(&mut header)?;
+    if read >= 4 && reddb_file::native_store_magic_matches(&header[..4]) {
+        return Ok(SniffedStoreFormat::BinaryDump);
+    }
+    if read == 8 && &header == b"RDBSBLK1" {
+        return Ok(SniffedStoreFormat::EmbeddedArtifact);
+    }
+    if read >= 4 && header[..4] == reddb_file::PAGE_FILE_MAGIC {
+        return Ok(SniffedStoreFormat::NativeOrOther);
+    }
+    if file
+        .seek(SeekFrom::Start(
+            reddb_file::EMBEDDED_RDB_SUPERBLOCK_1_OFFSET,
+        ))
+        .is_ok()
+    {
+        let mut slot1 = [0u8; 8];
+        if file.read(&mut slot1)? == 8 && &slot1 == b"RDBSBLK1" {
+            return Ok(SniffedStoreFormat::EmbeddedArtifact);
+        }
+    }
+    Ok(SniffedStoreFormat::NativeOrOther)
+}
+
+fn resolve_boot_tuning_plan(
     options: &RedDBOptions,
-) -> Result<UnifiedStoreConfig, crate::storage::InvalidMemoryBudget> {
+    precomputed: Option<crate::utils::AutoTuningPlan>,
+) -> Result<
+    (
+        crate::storage::memory_budget::MemoryBudget,
+        crate::utils::AutoTuningPlan,
+    ),
+    crate::storage::InvalidMemoryBudget,
+> {
     let profile = options.storage_profile.deploy_profile;
     let budget =
         crate::storage::memory_budget::resolve_for_boot(profile, options.memory_budget_bytes)?;
+    let plan = precomputed.unwrap_or_else(|| {
+        let envelope = crate::utils::HardwareEnvelope::detect(budget, None, false);
+        envelope.derive_tuning_plan(profile)
+    });
+    Ok((budget, plan))
+}
+
+#[cfg(test)]
+fn store_config_from_options(
+    options: &RedDBOptions,
+) -> Result<UnifiedStoreConfig, crate::storage::InvalidMemoryBudget> {
+    let (budget, plan) = resolve_boot_tuning_plan(options, None)?;
+    Ok(store_config_from_options_with_plan(options, budget, &plan))
+}
+
+fn store_config_from_options_with_plan(
+    options: &RedDBOptions,
+    budget: crate::storage::memory_budget::MemoryBudget,
+    plan: &crate::utils::AutoTuningPlan,
+) -> UnifiedStoreConfig {
+    let profile = options.storage_profile.deploy_profile;
     let disable_autotune = crate::utils::hardware_envelope::autotuned_page_cache_budget_disabled();
     let shares = crate::utils::hardware_envelope::resolve_boot_memory_shares_with_flag(
         budget,
         profile,
         disable_autotune,
     );
-    let envelope = crate::utils::HardwareEnvelope::detect(budget, None, false);
-    let plan = envelope.derive_tuning_plan(profile);
     let page_cache_slots = crate::utils::hardware_envelope::resolve_page_cache_construction_slots(
         budget,
         profile,
-        &plan,
+        plan,
         options.explicit_cache_pages(),
         disable_autotune,
     );
@@ -104,7 +172,7 @@ fn store_config_from_options(
             group_commit.async_ring_max_bytes = parsed.max(64 * 1024);
         }
     }
-    Ok(config.with_group_commit(group_commit))
+    config.with_group_commit(group_commit)
 }
 
 fn ensure_tier_support_dirs(options: &RedDBOptions) {
@@ -315,6 +383,9 @@ fn operational_store_from_embedded_artifact(
             true,
             None,
             None,
+            None,
+            true,
+            true,
         )?;
         let mut metadata = staged.load_or_bootstrap_physical_metadata(false)?;
         metadata.collection_contracts = contracts;
@@ -473,6 +544,13 @@ impl RedDB {
         options: &RedDBOptions,
         timings: &mut RecoveryTimings,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with_timings_and_plan(options, timings, None)
+    }
+    pub(crate) fn open_with_timings_and_plan(
+        options: &RedDBOptions,
+        timings: &mut RecoveryTimings,
+        precomputed_plan: Option<crate::utils::AutoTuningPlan>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         if options.mode == StorageMode::InMemory {
             crate::bail_if!(
                 options.data_path.is_some()
@@ -483,9 +561,22 @@ impl RedDB {
                     || options.remote_backend_atomic.is_some(),
                 "memory-only databases require writable, standalone, pathless options".into()
             );
-            let store = UnifiedStore::with_config(store_config_from_options(options)?);
+            let (budget, plan) = resolve_boot_tuning_plan(options, precomputed_plan)?;
+            let store = UnifiedStore::with_config(store_config_from_options_with_plan(
+                options, budget, &plan,
+            ));
             store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
-            return Self::finish_open(options, store, None, false, None, None);
+            return Self::finish_open(
+                options,
+                store,
+                None,
+                false,
+                None,
+                None,
+                Some(&plan),
+                false,
+                false,
+            );
         }
         crate::bail_if!(
             options.read_only
@@ -719,9 +810,11 @@ impl RedDB {
             }
             ensure_tier_support_dirs(options);
         }
-        let store_config = store_config_from_options(options)?;
-        let create_paged =
-            store_config.automatic_resident_bytes.is_some() && !path_buf.try_exists()?;
+        let (budget, tuning_plan) = resolve_boot_tuning_plan(options, precomputed_plan)?;
+        let store_config = store_config_from_options_with_plan(options, budget, &tuning_plan);
+        let sniffed = sniff_store_format(&path_buf)?;
+        let file_exists = sniffed != SniffedStoreFormat::Missing;
+        let create_paged = store_config.automatic_resident_bytes.is_some() && !file_exists;
         let embedded_store_config = if options.read_only {
             store_config.clone()
         } else {
@@ -735,10 +828,12 @@ impl RedDB {
             && !options.bounded_disk_residency
             && !create_paged
             && !options.read_only
-            && (path_buf.exists() || options.create_if_missing)
-            && (!path_buf.exists()
-                || Self::is_binary_dump(&path_buf)?
-                || crate::storage::EmbeddedRdbArtifact::try_open_strict_manifest(&path_buf).is_ok())
+            && (file_exists || options.create_if_missing)
+            && (!file_exists
+                || sniffed == SniffedStoreFormat::BinaryDump
+                || (sniffed == SniffedStoreFormat::EmbeddedArtifact
+                    && crate::storage::EmbeddedRdbArtifact::try_open_strict_manifest(&path_buf)
+                        .is_ok()))
         {
             Some(reddb_file::EmbeddedRdbWriterLock::acquire(&path_buf)?)
         } else {
@@ -746,132 +841,156 @@ impl RedDB {
         };
         let embedded_open = if options.bounded_disk_residency || create_paged {
             crate::bail_if!(
-                !path_buf.exists() && !options.create_if_missing,
+                !file_exists && !options.create_if_missing,
                 format!(
                     "database path does not exist and create_if_missing is false: {}",
                     path_buf.display()
                 )
                 .into()
             );
-            crate::bail_if!(path_buf.exists()
-                && (Self::is_binary_dump(&path_buf)?
-                    || crate::storage::EmbeddedRdbArtifact::try_open(&path_buf).is_ok()), "bounded disk residency requires a native paged database; restore legacy snapshots into an independent paged copy first".into());
-            let existed_before = path_buf.exists();
-            let store = if options.read_only {
-                UnifiedStore::open_read_only_timed(&path_buf, store_config.clone(), timings)?
+            crate::bail_if!(file_exists
+                && (sniffed == SniffedStoreFormat::BinaryDump
+                    || (sniffed == SniffedStoreFormat::EmbeddedArtifact
+                        && crate::storage::EmbeddedRdbArtifact::try_open(&path_buf).is_ok())), "bounded disk residency requires a native paged database; restore legacy snapshots into an independent paged copy first".into());
+            let existed_before = file_exists;
+            let (store, config_normalized, epoch_loaded) = if options.read_only {
+                (
+                    UnifiedStore::open_read_only_timed(&path_buf, store_config.clone(), timings)?,
+                    false,
+                    true,
+                )
             } else {
                 if options.create_if_missing && !existed_before {
                     if let Some(parent) = path_buf.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
                 }
-                UnifiedStore::open_paged_timed(&path_buf, store_config.clone(), None, timings)?
+                (
+                    UnifiedStore::open_paged_timed(&path_buf, store_config.clone(), None, timings)?,
+                    true,
+                    true,
+                )
             };
             if !existed_before && !options.read_only && store.list_collections().is_empty() {
                 store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
                 store.flush_paged_registry()?;
             }
-            Some((store, Some(path_buf.clone()), true))
+            Some((
+                store,
+                Some(path_buf.clone()),
+                true,
+                config_normalized,
+                epoch_loaded,
+            ))
         } else if embedded_single_file_selected(options) {
-            if path_buf.exists() {
+            if file_exists {
                 let restore_start = now_unix_millis();
                 let validation_started = std::time::Instant::now();
-                match crate::storage::EmbeddedRdbArtifact::try_open_with_snapshot(&path_buf) {
-                    Ok((artifact, snapshot)) => {
-                        crate::storage::EmbeddedRdbArtifact::check_recovered_wal(&artifact)?;
-                        tracing::debug!(
-                            target: "reddb::storage::startup",
-                            path = %path_buf.display(),
-                            phase = "embedded_snapshot_validation_and_read",
-                            elapsed = ?validation_started.elapsed(),
-                            snapshot_bytes = artifact.manifest.snapshot_bytes,
-                            wal_live_bytes = artifact.manifest.wal_live_bytes,
-                            "database startup phase completed"
-                        );
-                        let snapshot_decode_started = std::time::Instant::now();
-                        let (store, artifact) = match snapshot {
-                            Some(snapshot) => (
-                                UnifiedStore::load_from_bytes_with_config(
-                                    &snapshot,
-                                    embedded_store_config.clone(),
-                                )?,
-                                artifact,
-                            ),
-                            None => {
-                                let store =
-                                    UnifiedStore::with_config(embedded_store_config.clone());
-                                let artifact = if !options.read_only
-                                    && embedded_writer_lock.is_some()
-                                    && artifact.manifest.snapshot_bytes == 0
-                                    && artifact.manifest.wal_live_bytes == 0
-                                {
-                                    store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
-                                    let empty_snapshot =
-                                        store.to_binary_dump_bytes().map_err(|err| {
-                                            format!(
-                                                "encode empty embedded snapshot {}: {err}",
+                if sniffed == SniffedStoreFormat::BinaryDump {
+                    let snapshot = std::fs::read(&path_buf).map_err(|err| {
+                        format!(
+                            "read legacy embedded snapshot {}: {err}",
+                            path_buf.display()
+                        )
+                    })?;
+                    let store = UnifiedStore::load_from_bytes_with_config(
+                        &snapshot,
+                        embedded_store_config.clone(),
+                    )
+                    .map_err(|err| format!("load legacy embedded snapshot: {err}"))?;
+                    timings.restore_ms = Some(restore_start..now_unix_millis());
+                    if !options.read_only {
+                        crate::storage::EmbeddedRdbArtifact::create_with_snapshot(
+                            &path_buf, &snapshot,
+                        )
+                        .map_err(|err| format!("promote legacy snapshot to embedded rdb: {err}"))?;
+                    }
+                    Some((store, Some(path_buf.clone()), false, false, true))
+                } else if sniffed == SniffedStoreFormat::EmbeddedArtifact {
+                    match crate::storage::EmbeddedRdbArtifact::try_open_with_snapshot(&path_buf) {
+                        Ok((artifact, snapshot)) => {
+                            crate::storage::EmbeddedRdbArtifact::check_recovered_wal(&artifact)?;
+                            tracing::debug!(
+                                target: "reddb::storage::startup",
+                                path = %path_buf.display(),
+                                phase = "embedded_snapshot_validation_and_read",
+                                elapsed = ?validation_started.elapsed(),
+                                snapshot_bytes = artifact.manifest.snapshot_bytes,
+                                wal_live_bytes = artifact.manifest.wal_live_bytes,
+                                "database startup phase completed"
+                            );
+                            let snapshot_decode_started = std::time::Instant::now();
+                            let (store, artifact) = match snapshot {
+                                Some(snapshot) => (
+                                    UnifiedStore::load_from_bytes_with_config(
+                                        &snapshot,
+                                        embedded_store_config.clone(),
+                                    )?,
+                                    artifact,
+                                ),
+                                None => {
+                                    let store =
+                                        UnifiedStore::with_config(embedded_store_config.clone());
+                                    let artifact = if !options.read_only
+                                        && embedded_writer_lock.is_some()
+                                        && artifact.manifest.snapshot_bytes == 0
+                                        && artifact.manifest.wal_live_bytes == 0
+                                    {
+                                        store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
+                                        let empty_snapshot =
+                                            store.to_binary_dump_bytes().map_err(|err| {
+                                                format!(
+                                                    "encode empty embedded snapshot {}: {err}",
+                                                    path_buf.display()
+                                                )
+                                            })?;
+                                        crate::storage::EmbeddedRdbArtifact::write_snapshot(
+                                            &path_buf,
+                                            &empty_snapshot,
+                                        )
+                                        .map_err(
+                                            |err| {
+                                                format!(
+                                                "initialize empty embedded rdb snapshot {}: {err}",
                                                 path_buf.display()
                                             )
-                                        })?;
-                                    crate::storage::EmbeddedRdbArtifact::write_snapshot(
-                                        &path_buf,
-                                        &empty_snapshot,
-                                    )
+                                            },
+                                        )?
+                                    } else {
+                                        artifact
+                                    };
+                                    (store, artifact)
+                                }
+                            };
+                            trace_startup_phase(
+                                &path_buf,
+                                "embedded_snapshot_decode",
+                                snapshot_decode_started,
+                            );
+                            let replay_start = now_unix_millis();
+                            timings.restore_ms = Some(restore_start..replay_start);
+                            let wal_replay_started = std::time::Instant::now();
+                            for payload in
+                                crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&artifact)?
+                            {
+                                store
+                                    .apply_encoded_store_wal_action(&payload)
                                     .map_err(|err| {
-                                        format!(
-                                            "initialize empty embedded rdb snapshot {}: {err}",
-                                            path_buf.display()
-                                        )
-                                    })?
-                                } else {
-                                    artifact
-                                };
-                                (store, artifact)
+                                        format!("replay embedded rdb wal action: {err}")
+                                    })?;
                             }
-                        };
-                        trace_startup_phase(
-                            &path_buf,
-                            "embedded_snapshot_decode",
-                            snapshot_decode_started,
-                        );
-                        let replay_start = now_unix_millis();
-                        timings.restore_ms = Some(restore_start..replay_start);
-                        let wal_replay_started = std::time::Instant::now();
-                        for payload in
-                            crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&artifact)?
-                        {
-                            store
-                                .apply_encoded_store_wal_action(&payload)
-                                .map_err(|err| format!("replay embedded rdb wal action: {err}"))?;
+                            timings.wal_replay_ms = Some(replay_start..now_unix_millis());
+                            trace_startup_phase(
+                                &path_buf,
+                                "embedded_wal_replay",
+                                wal_replay_started,
+                            );
+                            Some((store, Some(path_buf.clone()), false, false, false))
                         }
-                        timings.wal_replay_ms = Some(replay_start..now_unix_millis());
-                        trace_startup_phase(&path_buf, "embedded_wal_replay", wal_replay_started);
-                        Some((store, Some(path_buf.clone()), false))
+                        Err(_) => None,
                     }
-                    Err(_) if Self::is_binary_dump(&path_buf)? => {
-                        let snapshot = std::fs::read(&path_buf).map_err(|err| {
-                            format!(
-                                "read legacy embedded snapshot {}: {err}",
-                                path_buf.display()
-                            )
-                        })?;
-                        let store = UnifiedStore::load_from_bytes_with_config(
-                            &snapshot,
-                            embedded_store_config.clone(),
-                        )
-                        .map_err(|err| format!("load legacy embedded snapshot: {err}"))?;
-                        timings.restore_ms = Some(restore_start..now_unix_millis());
-                        if !options.read_only {
-                            crate::storage::EmbeddedRdbArtifact::create_with_snapshot(
-                                &path_buf, &snapshot,
-                            )
-                            .map_err(|err| {
-                                format!("promote legacy snapshot to embedded rdb: {err}")
-                            })?;
-                        }
-                        Some((store, Some(path_buf.clone()), false))
-                    }
-                    Err(_) => None,
+                } else {
+                    None
                 }
             } else {
                 crate::bail_if!(
@@ -897,53 +1016,84 @@ impl RedDB {
                 .map_err(|err| {
                     format!("create embedded rdb artifact {}: {err}", path_buf.display())
                 })?;
-                Some((store, Some(path_buf.clone()), false))
+                Some((store, Some(path_buf.clone()), false, false, false))
             }
         } else {
             None
         };
         let embedded_writer_lock = embedded_writer_lock.filter(|_| embedded_open.is_some());
-        let (store, path, paged_mode) = if let Some(opened) = embedded_open {
-            opened
-        } else if path_buf.exists() {
-            if Self::is_binary_dump(&path_buf)? {
-                let restore_start = now_unix_millis();
-                let store = UnifiedStore::load_from_file(&path_buf)?;
-                timings.restore_ms = Some(restore_start..now_unix_millis());
-                (store, Some(path_buf), false)
-            } else if options.read_only {
-                (
-                    UnifiedStore::open_read_only_timed(&path_buf, store_config.clone(), timings)?,
-                    Some(path_buf),
-                    true,
-                )
-            } else if let Some(store) =
-                operational_store_from_embedded_artifact(&path_buf, store_config.clone(), timings)?
-            {
-                (store, Some(path_buf), true)
+        let (store, path, paged_mode, config_keys_normalized, result_cache_epoch_loaded) =
+            if let Some(opened) = embedded_open {
+                opened
+            } else if file_exists {
+                if sniffed == SniffedStoreFormat::BinaryDump {
+                    let restore_start = now_unix_millis();
+                    let store = UnifiedStore::load_from_file(&path_buf)?;
+                    timings.restore_ms = Some(restore_start..now_unix_millis());
+                    (store, Some(path_buf), false, false, true)
+                } else if options.read_only {
+                    (
+                        UnifiedStore::open_read_only_timed(
+                            &path_buf,
+                            store_config.clone(),
+                            timings,
+                        )?,
+                        Some(path_buf),
+                        true,
+                        false,
+                        true,
+                    )
+                } else if sniffed == SniffedStoreFormat::EmbeddedArtifact {
+                    if let Some(store) = operational_store_from_embedded_artifact(
+                        &path_buf,
+                        store_config.clone(),
+                        timings,
+                    )? {
+                        (store, Some(path_buf), true, true, true)
+                    } else {
+                        (
+                            UnifiedStore::open_paged_timed(
+                                &path_buf,
+                                store_config.clone(),
+                                None,
+                                timings,
+                            )?,
+                            Some(path_buf),
+                            true,
+                            true,
+                            true,
+                        )
+                    }
+                } else {
+                    (
+                        UnifiedStore::open_paged_timed(
+                            &path_buf,
+                            store_config.clone(),
+                            None,
+                            timings,
+                        )?,
+                        Some(path_buf),
+                        true,
+                        true,
+                        true,
+                    )
+                }
             } else {
-                (
-                    UnifiedStore::open_paged_timed(&path_buf, store_config.clone(), None, timings)?,
-                    Some(path_buf),
-                    true,
-                )
-            }
-        } else {
-            crate::bail_if!(
-                !options.create_if_missing,
-                format!(
-                    "database path does not exist and create_if_missing is false: {}",
-                    path_buf.display()
-                )
-                .into()
-            );
-            let store = UnifiedStore::open_paged_timed(&path_buf, store_config, None, timings)?;
-            if !options.read_only && store.list_collections().is_empty() {
-                store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
-                store.flush_paged_registry()?;
-            }
-            (store, Some(path_buf), true)
-        };
+                crate::bail_if!(
+                    !options.create_if_missing,
+                    format!(
+                        "database path does not exist and create_if_missing is false: {}",
+                        path_buf.display()
+                    )
+                    .into()
+                );
+                let store = UnifiedStore::open_paged_timed(&path_buf, store_config, None, timings)?;
+                if !options.read_only && store.list_collections().is_empty() {
+                    store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
+                    store.flush_paged_registry()?;
+                }
+                (store, Some(path_buf), true, true, true)
+            };
         Self::finish_open(
             options,
             store,
@@ -951,8 +1101,12 @@ impl RedDB {
             paged_mode,
             embedded_writer_lock,
             replica_bootstrap,
+            Some(&tuning_plan),
+            config_keys_normalized,
+            result_cache_epoch_loaded,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn finish_open(
         options: &RedDBOptions,
         store: UnifiedStore,
@@ -960,6 +1114,9 @@ impl RedDB {
         paged_mode: bool,
         embedded_writer_lock: Option<reddb_file::EmbeddedRdbWriterLock>,
         replica_bootstrap: Option<(u64, String)>,
+        tuning_plan: Option<&crate::utils::AutoTuningPlan>,
+        config_keys_normalized: bool,
+        result_cache_epoch_loaded: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if options.read_only {
             crate::bail_if!(
@@ -974,12 +1131,14 @@ impl RedDB {
             );
             store.require_normalized_red_config_keys()?;
         } else {
-            let normalized_config_keys = store.normalize_red_config_keys()?;
-            if normalized_config_keys > 0 {
-                tracing::warn!(
-                    migrated = normalized_config_keys,
-                    "normalized legacy red.config keys before database initialization"
-                );
+            if !config_keys_normalized {
+                let normalized_config_keys = store.normalize_red_config_keys()?;
+                if normalized_config_keys > 0 {
+                    tracing::warn!(
+                        migrated = normalized_config_keys,
+                        "normalized legacy red.config keys before database initialization"
+                    );
+                }
             }
             let unread = store.unread_old_settings()?;
             if !unread.is_empty() {
@@ -995,20 +1154,31 @@ impl RedDB {
         let remote_key = options.remote_key.clone();
         let store = Arc::new(store);
         if let Some(pager) = store.pager() {
-            let profile = options.storage_profile.deploy_profile;
-            if let Ok(budget) = crate::storage::memory_budget::resolve_for_boot(
-                profile,
-                options.memory_budget_bytes,
-            ) {
-                let envelope = crate::utils::HardwareEnvelope::detect(budget, None, false);
-                let plan = envelope.derive_tuning_plan(profile);
+            let plan = match tuning_plan {
+                Some(plan) => Some(*plan),
+                None => {
+                    let profile = options.storage_profile.deploy_profile;
+                    crate::storage::memory_budget::resolve_for_boot(
+                        profile,
+                        options.memory_budget_bytes,
+                    )
+                    .ok()
+                    .map(|budget| {
+                        crate::utils::HardwareEnvelope::detect(budget, None, false)
+                            .derive_tuning_plan(profile)
+                    })
+                }
+            };
+            if let Some(plan) = plan {
                 pager.configure_read_stream(plan.read_stream_config(
                     crate::storage::engine::PAGE_SIZE,
                     crate::utils::HardwareGreedMode::Balanced,
                 ));
             }
         }
-        store.load_result_cache_epoch()?;
+        if !result_cache_epoch_loaded {
+            store.load_result_cache_epoch()?;
+        }
         if let Some((snapshot_lsn, replica_id)) = &replica_bootstrap {
             store.try_set_config_tree(
                 "replication",
@@ -2924,5 +3094,153 @@ mod b73_embedded_atomicity_tests {
             rows.result.records[0].get("units"),
             Some(&Value::Integer(12))
         );
+    }
+    #[test]
+    fn single_sniff_and_boot_config_snapshot_cover_all_store_formats_and_cache_invalidation() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().expect("invariant: create tempdir");
+        // 1. Missing file
+        let missing = dir.path().join("does_not_exist.rdb");
+        assert_eq!(
+            sniff_store_format(&missing).expect("invariant: sniff missing"),
+            SniffedStoreFormat::Missing
+        );
+        // 2. Native paged database
+        let paged_path = dir.path().join("native_paged.rdb");
+        {
+            let rt = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&paged_path)
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .expect("invariant: create native paged runtime");
+            rt.exec("CREATE TABLE probe (id INT, v TEXT)");
+            rt.exec("INSERT INTO probe (id, v) VALUES (1, 'paged-ok')");
+            rt.exec("SET CONFIG app.boot_probe = 'from-snapshot'");
+            rt.graceful_shutdown(false)
+                .expect("invariant: clean checkpoint");
+        }
+        assert_eq!(
+            sniff_store_format(&paged_path).expect("invariant: sniff paged"),
+            SniffedStoreFormat::NativeOrOther
+        );
+        {
+            let db = RedDB::open_with_options(
+                &RedDBOptions::persistent(&paged_path)
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_bounded_disk_residency(true),
+            )
+            .expect("invariant: reopen native paged");
+            let snapshot = db
+                .store()
+                .load_boot_config_snapshot()
+                .expect("invariant: single-pass boot config snapshot");
+            assert_eq!(
+                snapshot.get("app.boot_probe"),
+                Some(&Value::text("from-snapshot"))
+            );
+            // Both positive and negative config lookups must hit complete RAM cache with 0 page reads.
+            let ((pos, neg), metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+                let pos = db
+                    .store()
+                    .try_get_config("app.boot_probe")
+                    .expect("invariant: cached positive lookup");
+                let neg = db
+                    .store()
+                    .try_get_config("app.definitely_absent_key")
+                    .expect("invariant: cached negative lookup");
+                (pos, neg)
+            });
+            assert_eq!(pos, Some(Value::text("from-snapshot")));
+            assert_eq!(neg, None);
+            assert_eq!(
+                metrics.logical_page_reads, 0,
+                "complete boot config cache must serve both hits and misses without page reads"
+            );
+            // Subsequent mutation must invalidate the complete cache immediately.
+            db.store()
+                .set_config_tree("app.definitely_absent_key", &crate::json!("now-present"));
+            assert_eq!(
+                db.store()
+                    .try_get_config("app.definitely_absent_key")
+                    .expect("invariant: lookup after mutation"),
+                Some(Value::text("now-present"))
+            );
+        }
+        // 3. Binary dump (RDST)
+        let dump_path = dir.path().join("legacy_dump.rdb");
+        {
+            let store = UnifiedStore::new();
+            store
+                .create_collection("dump_items")
+                .expect("invariant: create dump collection");
+            store
+                .insert(
+                    "dump_items",
+                    crate::storage::UnifiedEntity::table_row(
+                        crate::storage::EntityId::new(1),
+                        "dump_items",
+                        1,
+                        vec![Value::text("dump-ok")],
+                    ),
+                )
+                .expect("invariant: insert dump row");
+            store
+                .save_to_file(&dump_path)
+                .expect("invariant: write binary dump");
+        }
+        assert_eq!(
+            sniff_store_format(&dump_path).expect("invariant: sniff binary dump"),
+            SniffedStoreFormat::BinaryDump
+        );
+        {
+            let db = RedDB::open_with_options(&RedDBOptions::persistent(&dump_path))
+                .expect("invariant: open binary dump");
+            assert!(
+                db.store()
+                    .get("dump_items", crate::storage::EntityId::new(1))
+                    .is_some(),
+                "binary dump row must load cleanly after single magic sniff"
+            );
+        }
+        // 4. Embedded single-file artifact (healthy slot 0 AND damaged slot 0 fallback to slot 1)
+        let emb_path = dir.path().join("embedded_single.rdb");
+        {
+            let rt = crate::RedDBRuntime::with_options(
+                RedDBOptions::embedded_single_file(&emb_path).expect("invariant: embedded options"),
+            )
+            .expect("invariant: create embedded runtime");
+            rt.exec("CREATE TABLE emb_items (id INT, v TEXT)");
+            rt.exec("INSERT INTO emb_items (id, v) VALUES (1, 'emb-ok')");
+            rt.flush().expect("invariant: flush embedded");
+        }
+        assert_eq!(
+            sniff_store_format(&emb_path).expect("invariant: sniff embedded"),
+            SniffedStoreFormat::EmbeddedArtifact
+        );
+        // Zero slot 0 magic to verify slot 1 fallback on the same open file handle.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&emb_path)
+                .expect("invariant: open embedded for slot0 damage");
+            f.seek(SeekFrom::Start(0)).expect("invariant: seek 0");
+            f.write_all(&[0u8; 8]).expect("invariant: zero slot0 magic");
+            f.sync_all().expect("invariant: sync damaged slot0");
+        }
+        assert_eq!(
+            sniff_store_format(&emb_path).expect("invariant: sniff embedded slot1 fallback"),
+            SniffedStoreFormat::EmbeddedArtifact
+        );
+        {
+            let rt = crate::RedDBRuntime::with_options(
+                RedDBOptions::embedded_single_file(&emb_path).expect("invariant: embedded options"),
+            )
+            .expect("invariant: reopen embedded via slot1 fallback");
+            let res = rt.exec("SELECT v FROM emb_items WHERE id = 1");
+            assert_eq!(res.result.records.len(), 1);
+            assert_eq!(res.result.records[0].get("v"), Some(&Value::text("emb-ok")));
+        }
     }
 }

@@ -45,6 +45,10 @@ impl<P: PageStore> BTree<P> {
     pub fn has_page_proofs(&self) -> bool {
         self.pager.has_page_proofs()
     }
+    #[doc(hidden)]
+    pub fn proof_state_materialized(&self) -> bool {
+        self.pager.proof_state_materialized()
+    }
     pub fn with_verified_root(
         pager: Arc<P>,
         root_page_id: u32,
