@@ -94,8 +94,12 @@ SEARCH TEXT 'machine learning basics' IN docs LIMIT $1
 ```
 
 It searches the text columns of tables, the text in documents and JSON columns at
-any depth, the text of vectors, and the labels and text properties of graphs. It
-reads every row of the collections in `IN`, so it takes longer on large ones. Up to
+any depth, the text of vectors, and the labels and text properties of graphs. Without
+a context index, it reads every row of the collections in `IN`, so it takes longer on
+large ones. For tables created with `WITH (context_index = true)` or
+`WITH CONTEXT INDEX ON (...)`, RedDB uses an inverted index (persisted on disk across
+checkpoints and restarts on paged databases) so cold `SEARCH TEXT` queries avoid a
+full-table scan while preserving MVCC visibility, RLS and column masking. Up to
 v1.62.26, it doesn't look inside documents and JSON columns.
 
 A word also matches inside a longer one: `learn` finds `learning`.

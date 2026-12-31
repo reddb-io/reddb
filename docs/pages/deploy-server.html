@@ -43,3 +43,11 @@ curl http://127.0.0.1:5001/replication/status</code></pre>
 <p><strong>A replica that reports <code>stalled_gap</code> has stopped.</strong> It gets no more changes, and it can miss changes that the primary confirmed. The primary keeps them all. Don’t promote this replica. Make sure that the primary has free disk space, restart the primary, then build every replica again from an empty folder, in this order.</p>
 <p><strong>A replica that is gone for good keeps the replication log of the primary large.</strong> The file <code>data.rdb.logical.wal</code> holds every change that this replica did not get. An online backup with a log archive releases it when the replica was silent for 24 hours or is more than 100,000 changes behind.</p>
 <p>The primary can commit a single-row insert and its replication outbox entry together. The replica can acknowledge progress on the same bidirectional WAL stream. Older primaries use the fallback acknowledgement path.</p>
+<h2 id="startup-and-tls">Control startup initialization and reload TLS</h2>
+<h3 id="startup-policy">Choose when optional subsystems initialize</h3>
+<p>By default, the server uses <code>adaptive</code> startup initialization, preparing optional subsystems only when the database needs them. Pass <code>--startup-policy</code> or set <code>REDDB_STARTUP_POLICY</code> to <code>eager</code> to initialize them up front or <code>lazy</code> to defer them until first use.</p>
+<pre><code class="language-bash">REDDB_STARTUP_POLICY=lazy red server --path ./data/airports.rdb</code></pre>
+<p>To override individual subsystems (<code>graph</code>, <code>vector</code>, <code>ai</code> or <code>analytics</code>), set <code>startup.overrides</code> in the JSON configuration file. Unknown module names or invalid modes fail startup.</p>
+<h3 id="sighup-reload">Reload secrets and TLS certificates</h3>
+<p>On Unix, send <code>SIGHUP</code> to a running server after updating mounted secrets or rotating TLS files. Environment secrets loaded from <code>*_FILE</code> paths are re-read on next access, and registered TLS hooks reload in place without restarting the process.</p>
+<p>If any TLS reload hook fails validation, the server logs the error, records <code>config/sighup_reload</code> in the audit log and keeps the active TLS configuration intact so existing and new connections are not dropped.</p>
