@@ -8,6 +8,7 @@ use super::{
     node_id_from_identity, now_epoch_ms, ClusterPeerInfo, LiveClusterCoordinator,
     WireRangeOwnership,
 };
+use crate::api::RedDBResult;
 use crate::cluster::demand_telemetry::{
     DemandTelemetryCollector, RttMatrix, DEFAULT_RTT_SAMPLE_MAX_AGE_MS, DEFAULT_WINDOW_DURATION_MS,
     MAX_TRACKED_RANGES, RTT_OBSERVATION_MODE_PASSIVE,
@@ -17,18 +18,22 @@ use crate::cluster::ownership::{
     CollectionId, RangeId, RangeOwnership, RangeRole, ShardOwnershipCatalog,
 };
 use crate::cluster::placement_advisor::{
-    AdvisorConfig, AdvisorSimulationReport, HardPlacementConstraints, PlacementAdvisor,
-    RangePlacementState, RangePolicyConstraint, RegionCapacityView, RejectedCandidate,
-    ADVICE_MODE_DRY_RUN,
+    AdvisorConfig, AdvisorRecommendation, AdvisorSimulationReport, HardPlacementConstraints,
+    PlacementAdvisor, RangePlacementState, RangePolicyConstraint, RegionCapacityView,
+    RejectedCandidate, ADVICE_MODE_DRY_RUN,
 };
 use crate::cluster::placement_apply::{
     apply_put_placement_policy, cooldown_remaining_ms, plan_guarded_apply,
-    render_policy_store_json, sort_action_records, GuardedApplyPlanInputs, MoveHistoryEntry,
-    PlacementApplyActionKind, PlacementApplyActionOutcome, PlacementApplyActionRecord,
-    PlacementApplyError, PlacementApplyReport, PlacementApplyRequest, PlacementPolicyApiError,
-    PlannedGuardedAction, PutPlacementPolicyRequest, RangeMoveHistory,
+    render_policy_store_json, sort_action_records, GuardedApplyPlan, GuardedApplyPlanInputs,
+    MoveHistoryEntry, PlacementApplyActionKind, PlacementApplyActionOutcome,
+    PlacementApplyActionRecord, PlacementApplyError, PlacementApplyReport, PlacementApplyRequest,
+    PlacementPolicyApiError, PlannedGuardedAction, PutPlacementPolicyRequest, RangeMoveHistory,
 };
 use crate::cluster::placement_policy::{EffectivePlacementPolicy, PlacementPolicyStore};
+use crate::cluster::placement_reconciler::{
+    filter_recommendations_for_policy_mode, AutonomousPlacementConfig,
+    AutonomousPlacementReconciler, ReconcilerCycleDecision, ReconcilerCycleOutcome,
+};
 
 pub const DEFAULT_ASSUMED_MEMBER_CAPACITY_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 const DEFAULT_ESTIMATED_BYTES_PER_ROW: u64 = 256;
@@ -52,10 +57,22 @@ pub struct LivePlacementTelemetryHub {
     move_history: Mutex<RangeMoveHistory>,
     range_sizes_bytes: Mutex<BTreeMap<(String, String), u64>>,
     member_storage_bytes: Mutex<BTreeMap<String, (u64, u64)>>,
+    reconciler: AutonomousPlacementReconciler,
 }
 
 impl LivePlacementTelemetryHub {
     pub fn new(now_ms: u64) -> Self {
+        let reconciler_config = match AutonomousPlacementConfig::from_env() {
+            Ok(config) => config,
+            Err(err) => {
+                tracing::warn!(
+                    target: "reddb::cluster",
+                    error = %err,
+                    "invalid autonomous placement reconciler env config; defaulting to disabled"
+                );
+                AutonomousPlacementConfig::default()
+            }
+        };
         Self {
             rtt_matrix: RwLock::new(RttMatrix::default()),
             demand: Mutex::new(DemandTelemetryCollector::new(
@@ -65,7 +82,11 @@ impl LivePlacementTelemetryHub {
             move_history: Mutex::new(RangeMoveHistory::new()),
             range_sizes_bytes: Mutex::new(BTreeMap::new()),
             member_storage_bytes: Mutex::new(BTreeMap::new()),
+            reconciler: AutonomousPlacementReconciler::new(reconciler_config),
         }
+    }
+    pub fn reconciler(&self) -> &AutonomousPlacementReconciler {
+        &self.reconciler
     }
     pub fn record_range_move_success(&self, collection: &str, range_id: u64, now_ms: u64) {
         let range_key = format_range_id(range_id);
@@ -822,6 +843,85 @@ impl LiveClusterCoordinator {
         }))
     }
 
+    pub fn autonomous_placement_reconciler(&self) -> &AutonomousPlacementReconciler {
+        self.placement_telemetry.reconciler()
+    }
+
+    pub fn autonomous_placement_status_json(&self) -> serde_json::Value {
+        self.autonomous_placement_status_json_at(now_epoch_ms())
+    }
+
+    pub fn autonomous_placement_status_json_at(&self, now_ms: u64) -> serde_json::Value {
+        self.placement_telemetry.reconciler().status_json(now_ms)
+    }
+
+    pub async fn run_autonomous_placement_cycle(self: &Arc<Self>) -> ReconcilerCycleOutcome {
+        self.run_autonomous_placement_cycle_at(now_epoch_ms()).await
+    }
+
+    pub async fn run_autonomous_placement_cycle_at(
+        self: &Arc<Self>,
+        now_ms: u64,
+    ) -> ReconcilerCycleOutcome {
+        let _pass = self.rebalance_pass.lock().await;
+        self.sync_from_supervisor_log();
+        let is_leader = self.supervisor.is_control_leader();
+        let lease_valid = self.supervisor.has_valid_cluster_lease();
+        let admitted = self.peers.read().contains_key(&self.config.node_id);
+        let any_draining = !self.draining_peers.read().is_empty();
+        let catalog_version = self
+            .catalog_snapshot()
+            .topology_snapshot()
+            .version()
+            .value();
+        let decision = self.autonomous_placement_reconciler().plan_cycle_decision(
+            now_ms,
+            is_leader,
+            lease_valid,
+            admitted,
+            any_draining,
+            catalog_version,
+        );
+        let (request, policy_violations_only) = match decision {
+            ReconcilerCycleDecision::Skip { reason } => {
+                return ReconcilerCycleOutcome::Skipped {
+                    reason,
+                    at_ms: now_ms,
+                };
+            }
+            ReconcilerCycleDecision::Proceed {
+                request,
+                policy_violations_only,
+            } => (request, policy_violations_only),
+        };
+        match self
+            .apply_placement_advice_guarded_async_at(request, now_ms, policy_violations_only)
+            .await
+        {
+            Ok(report) => {
+                let circuit_tripped = self
+                    .autonomous_placement_reconciler()
+                    .record_cycle_result(now_ms, &report);
+                ReconcilerCycleOutcome::Executed {
+                    report,
+                    circuit_tripped,
+                    at_ms: now_ms,
+                }
+            }
+            Err(err) => {
+                let error = err.to_string();
+                let circuit_tripped = self
+                    .autonomous_placement_reconciler()
+                    .record_cycle_error(now_ms, &error);
+                ReconcilerCycleOutcome::Aborted {
+                    error,
+                    circuit_tripped,
+                    at_ms: now_ms,
+                }
+            }
+        }
+    }
+
     pub fn apply_placement_advice_guarded(
         self: &Arc<Self>,
         request: PlacementApplyRequest,
@@ -834,6 +934,90 @@ impl LiveClusterCoordinator {
         request: PlacementApplyRequest,
         now_ms: u64,
     ) -> Result<PlacementApplyReport, PlacementApplyError> {
+        let (plan, advisor_config) =
+            self.plan_live_guarded_apply(&request, now_ms, |recs, _| recs.to_vec())?;
+        if request.is_dry_run() {
+            return Ok(plan.into_dry_run_report());
+        }
+        let advisor = PlacementAdvisor::new(advisor_config);
+        let mut actions: Vec<PlacementApplyActionRecord> = plan.skipped;
+        for candidate in plan.planned {
+            let outcome = self.execute_guarded_candidate(&candidate, now_ms, &advisor);
+            actions.push(candidate.into_record(outcome));
+        }
+        sort_action_records(&mut actions);
+        let final_catalog_version = self
+            .catalog_snapshot()
+            .topology_snapshot()
+            .version()
+            .value();
+        Ok(PlacementApplyReport::from_actions(
+            final_catalog_version,
+            false,
+            actions,
+        ))
+    }
+
+    async fn apply_placement_advice_guarded_async_at(
+        self: &Arc<Self>,
+        request: PlacementApplyRequest,
+        now_ms: u64,
+        policy_violations_only: bool,
+    ) -> Result<PlacementApplyReport, PlacementApplyError> {
+        let (plan, advisor_config) =
+            self.plan_live_guarded_apply(&request, now_ms, |recs, ranges| {
+                filter_recommendations_for_policy_mode(recs, ranges, policy_violations_only)
+            })?;
+        if request.is_dry_run() {
+            return Ok(plan.into_dry_run_report());
+        }
+        let advisor = PlacementAdvisor::new(advisor_config);
+        let mut actions: Vec<PlacementApplyActionRecord> = plan.skipped;
+        for candidate in plan.planned {
+            let outcome = match self.autonomous_cycle_still_safe() {
+                Ok(()) => {
+                    self.execute_guarded_candidate_async(&candidate, now_ms, &advisor)
+                        .await
+                }
+                Err(reason) => PlacementApplyActionOutcome::Skipped { reason },
+            };
+            actions.push(candidate.into_record(outcome));
+        }
+        sort_action_records(&mut actions);
+        let final_catalog_version = self
+            .catalog_snapshot()
+            .topology_snapshot()
+            .version()
+            .value();
+        Ok(PlacementApplyReport::from_actions(
+            final_catalog_version,
+            false,
+            actions,
+        ))
+    }
+
+    fn autonomous_cycle_still_safe(&self) -> Result<(), String> {
+        if !self.supervisor.is_control_leader() {
+            return Err("lost control-plane leadership mid-cycle".to_owned());
+        }
+        if !self.supervisor.has_valid_cluster_lease() {
+            return Err("lost valid cluster quorum lease mid-cycle".to_owned());
+        }
+        if !self.draining_peers.read().is_empty() {
+            return Err("operator peer drain started mid-cycle".to_owned());
+        }
+        Ok(())
+    }
+
+    fn plan_live_guarded_apply(
+        self: &Arc<Self>,
+        request: &PlacementApplyRequest,
+        now_ms: u64,
+        filter_recommendations: impl FnOnce(
+            &[AdvisorRecommendation],
+            &[RangePlacementState],
+        ) -> Vec<AdvisorRecommendation>,
+    ) -> Result<(GuardedApplyPlan, AdvisorConfig), PlacementApplyError> {
         self.sync_from_supervisor_log();
         self.sync_passive_rtt_from_supervisor(now_ms);
         self.sync_observed_member_storage_bytes();
@@ -854,6 +1038,8 @@ impl LiveClusterCoordinator {
             &inputs.members,
             Some(advisor_config.clone()),
         );
+        let filtered_recommendations =
+            filter_recommendations(&simulation.recommendations, &inputs.ranges);
         let live_ranges: BTreeMap<(String, u64), RangePlacementState> = inputs
             .ranges
             .iter()
@@ -881,9 +1067,9 @@ impl LiveClusterCoordinator {
 
         let plan = plan_guarded_apply(&GuardedApplyPlanInputs {
             now_ms,
-            request: &request,
+            request,
             catalog_version: inputs.catalog_version,
-            recommendations: &simulation.recommendations,
+            recommendations: &filtered_recommendations,
             live_ranges: &live_ranges,
             logical_partitions: &logical_partitions,
             range_slot_widths: &range_slot_widths,
@@ -894,28 +1080,7 @@ impl LiveClusterCoordinator {
             member_layout_views: &inputs.layout_views,
             advisor_config: &advisor_config,
         })?;
-
-        if request.is_dry_run() {
-            return Ok(plan.into_dry_run_report());
-        }
-
-        let advisor = PlacementAdvisor::new(advisor_config);
-        let mut actions: Vec<PlacementApplyActionRecord> = plan.skipped;
-        for candidate in plan.planned {
-            let outcome = self.execute_guarded_candidate(&candidate, now_ms, &advisor);
-            actions.push(candidate.into_record(outcome));
-        }
-        sort_action_records(&mut actions);
-        let final_catalog_version = self
-            .catalog_snapshot()
-            .topology_snapshot()
-            .version()
-            .value();
-        Ok(PlacementApplyReport::from_actions(
-            final_catalog_version,
-            false,
-            actions,
-        ))
+        Ok((plan, advisor_config))
     }
 
     fn execute_guarded_candidate(
@@ -930,60 +1095,114 @@ impl LiveClusterCoordinator {
         }
         match candidate.action_kind {
             PlacementApplyActionKind::MoveWhole => {
-                match self.rebalance_range_online_blocking(
+                let result = self.rebalance_range_online_blocking(
                     &candidate.collection,
                     candidate.range_id,
                     &candidate.to_owner_id,
-                ) {
-                    Ok(_moved) => {
-                        self.placement_telemetry.record_range_move_success(
-                            &candidate.collection,
-                            candidate.range_id,
-                            now_ms,
-                        );
-                        PlacementApplyActionOutcome::Applied
-                    }
-                    Err(err) => {
-                        self.placement_telemetry.record_range_move_abort(
-                            &candidate.collection,
-                            candidate.range_id,
-                            now_ms,
-                        );
-                        PlacementApplyActionOutcome::Failed {
-                            error: err.to_string(),
-                        }
-                    }
-                }
+                );
+                self.finalize_move_whole_outcome(candidate, now_ms, result)
             }
             PlacementApplyActionKind::SplitAndMove => {
-                match self.split_range_online_blocking(
+                let result = self.split_range_online_blocking(
                     &candidate.collection,
                     candidate.range_id,
                     Some(&candidate.to_owner_id),
-                ) {
-                    Ok((_retained, moved)) => {
-                        self.placement_telemetry.record_range_move_success(
-                            &candidate.collection,
-                            candidate.range_id,
-                            now_ms,
-                        );
-                        self.placement_telemetry.record_range_move_success(
-                            &candidate.collection,
-                            moved.range_id,
-                            now_ms,
-                        );
-                        PlacementApplyActionOutcome::Applied
-                    }
-                    Err(err) => {
-                        self.placement_telemetry.record_range_move_abort(
-                            &candidate.collection,
-                            candidate.range_id,
-                            now_ms,
-                        );
-                        PlacementApplyActionOutcome::Failed {
-                            error: err.to_string(),
-                        }
-                    }
+                );
+                self.finalize_split_and_move_outcome(candidate, now_ms, result)
+            }
+        }
+    }
+
+    async fn execute_guarded_candidate_async(
+        self: &Arc<Self>,
+        candidate: &PlannedGuardedAction,
+        now_ms: u64,
+        advisor: &PlacementAdvisor,
+    ) -> PlacementApplyActionOutcome {
+        if let Err(reason) = self.revalidate_candidate_before_execution(candidate, now_ms, advisor)
+        {
+            return PlacementApplyActionOutcome::Skipped { reason };
+        }
+        match candidate.action_kind {
+            PlacementApplyActionKind::MoveWhole => {
+                let result = self
+                    .rebalance_range_online(
+                        &candidate.collection,
+                        candidate.range_id,
+                        &candidate.to_owner_id,
+                    )
+                    .await;
+                self.finalize_move_whole_outcome(candidate, now_ms, result)
+            }
+            PlacementApplyActionKind::SplitAndMove => {
+                let result = self
+                    .split_range_online(
+                        &candidate.collection,
+                        candidate.range_id,
+                        Some(&candidate.to_owner_id),
+                    )
+                    .await;
+                self.finalize_split_and_move_outcome(candidate, now_ms, result)
+            }
+        }
+    }
+
+    fn finalize_move_whole_outcome(
+        &self,
+        candidate: &PlannedGuardedAction,
+        now_ms: u64,
+        result: RedDBResult<WireRangeOwnership>,
+    ) -> PlacementApplyActionOutcome {
+        match result {
+            Ok(_moved) => {
+                self.placement_telemetry.record_range_move_success(
+                    &candidate.collection,
+                    candidate.range_id,
+                    now_ms,
+                );
+                PlacementApplyActionOutcome::Applied
+            }
+            Err(err) => {
+                self.placement_telemetry.record_range_move_abort(
+                    &candidate.collection,
+                    candidate.range_id,
+                    now_ms,
+                );
+                PlacementApplyActionOutcome::Failed {
+                    error: err.to_string(),
+                }
+            }
+        }
+    }
+
+    fn finalize_split_and_move_outcome(
+        &self,
+        candidate: &PlannedGuardedAction,
+        now_ms: u64,
+        result: RedDBResult<(WireRangeOwnership, WireRangeOwnership)>,
+    ) -> PlacementApplyActionOutcome {
+        match result {
+            Ok((_retained, moved)) => {
+                self.placement_telemetry.record_range_move_success(
+                    &candidate.collection,
+                    candidate.range_id,
+                    now_ms,
+                );
+                self.placement_telemetry.record_range_move_success(
+                    &candidate.collection,
+                    moved.range_id,
+                    now_ms,
+                );
+                PlacementApplyActionOutcome::Applied
+            }
+            Err(err) => {
+                self.placement_telemetry.record_range_move_abort(
+                    &candidate.collection,
+                    candidate.range_id,
+                    now_ms,
+                );
+                PlacementApplyActionOutcome::Failed {
+                    error: err.to_string(),
                 }
             }
         }
@@ -2160,5 +2379,362 @@ mod tests {
             None,
             "dry-run must not mutate range move history"
         );
+    }
+
+    async fn start_two_node_reconciler_cluster(
+        label: &str,
+    ) -> (
+        String,
+        String,
+        String,
+        Arc<LiveClusterCoordinator>,
+        Arc<LiveClusterCoordinator>,
+        Vec<tokio::task::JoinHandle<()>>,
+    ) {
+        // Keep `us_id` lexically lower than `eu_id` so `us_id` (`sups[0]`) boots as the
+        // initial ShardedCluster seed leader without hitting `eu_id`'s initial leader lease.
+        let us_id = format!("{label}-a-us-1");
+        let eu_id = format!("{label}-b-eu-1");
+        let node_ids = [us_id.clone(), eu_id.clone()];
+        let listeners: Vec<std::net::TcpListener> = (0..2)
+            .map(|_| {
+                std::net::TcpListener::bind("127.0.0.1:0")
+                    .expect("invariant: bind ephemeral loopback port")
+            })
+            .collect();
+        let addrs: Vec<String> = listeners
+            .iter()
+            .map(|listener| {
+                listener
+                    .local_addr()
+                    .expect("invariant: local addr")
+                    .to_string()
+            })
+            .collect();
+        let urls: Vec<String> = addrs.iter().map(|addr| format!("http://{addr}")).collect();
+        let domain_spec = format!("{us_id}=region=us-east:host=h1;{eu_id}=region=eu-west:host=h2");
+        let mut coords = Vec::with_capacity(2);
+        let mut sups = Vec::with_capacity(2);
+        let mut runtimes = Vec::with_capacity(2);
+        let mut servers = Vec::with_capacity(2);
+
+        for (idx, listener) in listeners.into_iter().enumerate() {
+            let rt = crate::runtime::RedDBRuntime::in_memory()
+                .expect("invariant: in-memory test runtime");
+            let mut sup_cfg =
+                crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                    &node_ids[idx],
+                    &urls[idx],
+                    vec![
+                        crate::replication::supervisor::SupervisorPeer::data(&us_id, &urls[0]),
+                        crate::replication::supervisor::SupervisorPeer::data(&eu_id, &urls[1]),
+                    ],
+                    crate::replication::FailoverProfile::AGGRESSIVE,
+                )
+                .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+            sup_cfg.lease_window_ms = 30_000;
+            sup_cfg.lease_safety_margin_ms = 30_000;
+            sup_cfg.heartbeat_interval_ms = 3_600_000;
+            sup_cfg.election_timeout_base_ms = 3_600_000;
+            let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+            let domains =
+                crate::cluster::failure_domain::FailureDomainMap::parse_cluster_env(&domain_spec)
+                    .expect("invariant: test failure domains parse");
+            let peers = vec![
+                ClusterPeerInfo::data(&us_id, &urls[0], "", ""),
+                ClusterPeerInfo::data(&eu_id, &urls[1], "", ""),
+            ];
+            let coord = LiveClusterCoordinator::new(
+                crate::cluster::live_coordinator::ClusterConfig::new(
+                    "test-autonomous-reconciler",
+                    &node_ids[idx],
+                    &urls[idx],
+                    "",
+                    "",
+                    peers,
+                )
+                .with_failure_domains(domains)
+                .with_failover_unreachable_ms(30_000),
+                Arc::clone(&sup),
+            );
+            coord
+                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                .expect("invariant: attach test runtime");
+            let server = crate::grpc::RedDBGrpcServer::with_options(
+                rt.clone(),
+                crate::grpc::GrpcServerOptions {
+                    bind_addr: addrs[idx].clone(),
+                    tls: None,
+                },
+                Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+                    require_auth: false,
+                    ..crate::auth::AuthConfig::default()
+                })),
+            )
+            .with_supervisor(Arc::clone(&sup));
+            servers.push(tokio::spawn(async move {
+                let _ = server.serve_on(listener).await;
+            }));
+            runtimes.push(rt);
+            sups.push(sup);
+            coords.push(coord);
+        }
+
+        for collection in ["orders", "sessions"] {
+            let event = super::super::ClusterCatalogEvent::EstablishCollection {
+                collection: collection.to_owned(),
+                shard_column: "id".to_owned(),
+                shard_key_mode: "hash".to_owned(),
+                ranges: vec![WireRangeOwnership {
+                    collection: collection.to_owned(),
+                    range_id: 1,
+                    slot_start: 0,
+                    slot_end: crate::cluster::slot::PRODUCTION_HASH_SLOT_COUNT,
+                    owner_id: us_id.clone(),
+                    hot_mirror_replicas: vec![eu_id.clone()],
+                    replication_factor: 2,
+                    ownership_epoch: 1,
+                    catalog_version: 1,
+                    shard_key_mode: "hash".to_owned(),
+                }],
+                time_bucket_ns: None,
+            };
+            let ddl = format!("CREATE TABLE {collection} (id INT PRIMARY KEY)");
+            for (coord, rt) in coords.iter().zip(&runtimes) {
+                coord.apply_catalog_event(event.clone());
+                let _local = super::super::LocalExecGuard::enter();
+                rt.execute_query_with_params(&ddl, &[])
+                    .expect("invariant: create test table");
+            }
+        }
+
+        tokio::task::yield_now().await;
+        let _ = sups[0].run_election_round().await;
+        assert!(sups[0].is_control_leader());
+        for _ in 0..3 {
+            sups[0].broadcast_heartbeat_once().await;
+        }
+        assert!(sups[0].has_valid_cluster_lease());
+        assert!(!sups[1].is_control_leader());
+
+        let eu_coord = coords.pop().expect("invariant: eu coordinator present");
+        let us_coord = coords.pop().expect("invariant: us coordinator present");
+        let eu_url = urls[1].clone();
+        (us_id, eu_id, eu_url, us_coord, eu_coord, servers)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_coordinator_autonomous_reconciler_enforces_gates_bounds_and_kill_circuit_trip() {
+        use crate::cluster::placement_reconciler::{CircuitBreakerState, ReconcilerSkipReason};
+
+        let (us_id, eu_id, eu_url, us_coord, eu_coord, mut servers) =
+            start_two_node_reconciler_cluster("reconciler-live").await;
+        let hub = us_coord.placement_telemetry();
+
+        let base_ms = now_epoch_ms();
+        us_coord.sync_passive_rtt_from_supervisor(base_ms);
+        let t0 = base_ms
+            .saturating_add(DEFAULT_RTT_SAMPLE_MAX_AGE_MS)
+            .saturating_add(10_000);
+        let t1 = t0.saturating_add(60_000);
+        let t2 = t0.saturating_add(120_000);
+        let eval_ms = t0.saturating_add(180_000);
+
+        for &ts in &[t0, t1, t2] {
+            hub.record_passive_peer_rtt("us-east", "eu-west", 90.0, ts, true);
+            record_dominant_eu_windows(hub, "orders", 1, &[ts]);
+            record_dominant_eu_windows(hub, "sessions", 1, &[ts]);
+        }
+        hub.record_member_volume_bytes(&us_id, 100 * GIB, 80 * GIB);
+        hub.record_member_volume_bytes(&eu_id, 100 * GIB, 80 * GIB);
+        hub.record_range_size_bytes("orders", 1, 16 * MIB);
+        hub.record_range_size_bytes("sessions", 1, 16 * MIB);
+
+        // 1. Default opt-in gate: disabled by default -> skips without moving any range.
+        let disabled_outcome = us_coord.run_autonomous_placement_cycle_at(eval_ms).await;
+        assert!(matches!(
+            disabled_outcome,
+            ReconcilerCycleOutcome::Skipped {
+                reason: ReconcilerSkipReason::Disabled,
+                ..
+            }
+        ));
+        let disabled_status = us_coord.autonomous_placement_status_json_at(eval_ms);
+        assert_eq!(
+            disabled_status
+                .get("ok")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            disabled_status
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            disabled_status
+                .get("telemetry")
+                .and_then(|t| t.get("cycles_skipped_disabled"))
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+
+        // 2. Leader gate: enabled follower skips with NotLeader.
+        eu_coord
+            .autonomous_placement_reconciler()
+            .update_config(AutonomousPlacementConfig {
+                enabled: true,
+                max_moves_per_cycle: 1,
+                ..AutonomousPlacementConfig::default()
+            });
+        let follower_outcome = eu_coord.run_autonomous_placement_cycle_at(eval_ms).await;
+        assert!(matches!(
+            follower_outcome,
+            ReconcilerCycleOutcome::Skipped {
+                reason: ReconcilerSkipReason::NotLeader,
+                ..
+            }
+        ));
+
+        // 3. Draining gate: enabled leader skips when any peer is draining.
+        us_coord
+            .autonomous_placement_reconciler()
+            .update_config(AutonomousPlacementConfig {
+                enabled: true,
+                max_moves_per_cycle: 1,
+                max_splits_per_cycle: 0,
+                max_consecutive_aborts: 1,
+                circuit_cooldown_ms: 60_000,
+                ..AutonomousPlacementConfig::default()
+            });
+        us_coord.draining_peers.write().insert(eu_id.clone());
+        let draining_outcome = us_coord.run_autonomous_placement_cycle_at(eval_ms).await;
+        assert!(matches!(
+            draining_outcome,
+            ReconcilerCycleOutcome::Skipped {
+                reason: ReconcilerSkipReason::PeerDraining,
+                ..
+            }
+        ));
+        us_coord.draining_peers.write().remove(&eu_id);
+
+        // 4. Bounded move execution: applies exactly 1 move (`orders`), skips `sessions`.
+        let executed = us_coord.run_autonomous_placement_cycle_at(eval_ms).await;
+        let report = match executed {
+            ReconcilerCycleOutcome::Executed {
+                report,
+                circuit_tripped,
+                ..
+            } => {
+                assert!(!circuit_tripped);
+                report
+            }
+            other => panic!("expected executed autonomous placement cycle, got {other:?}"),
+        };
+        assert!(report.ok);
+        assert!(!report.dry_run);
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.failed, 0);
+
+        let catalog = us_coord.catalog_snapshot();
+        let orders_coll = CollectionId::new("orders").expect("invariant: valid orders id");
+        let sessions_coll = CollectionId::new("sessions").expect("invariant: valid sessions id");
+        let orders_owner = catalog
+            .range(&orders_coll, RangeId::new(1))
+            .map(|range| node_id_from_identity(range.owner()));
+        let sessions_owner = catalog
+            .range(&sessions_coll, RangeId::new(1))
+            .map(|range| node_id_from_identity(range.owner()));
+        assert_eq!(orders_owner.as_deref(), Some(eu_id.as_str()));
+        assert_eq!(sessions_owner.as_deref(), Some(us_id.as_str()));
+
+        let active_status = us_coord.autonomous_placement_status_json_at(eval_ms);
+        assert_eq!(
+            active_status
+                .get("circuit_breaker")
+                .and_then(|cb| cb.get("state"))
+                .and_then(serde_json::Value::as_str),
+            Some("closed")
+        );
+        assert_eq!(
+            active_status
+                .get("telemetry")
+                .and_then(|t| t.get("actions_applied_total"))
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+
+        // 5. Kill peer `eu-1`: failed transfer of `sessions` trips circuit breaker open.
+        us_coord.sync_passive_rtt_from_supervisor(eval_ms);
+        let kill_ms = eval_ms.saturating_add(1_000);
+        for _ in 0..4 {
+            hub.record_passive_peer_rtt("us-east", "eu-west", 90.0, kill_ms, true);
+        }
+        let eu_server = servers.pop().expect("invariant: eu server task");
+        eu_server.abort();
+        let _ = eu_server.await;
+        // Evict the cached HTTP/2 channel so the next transfer must reconnect to the closed port.
+        us_coord.supervisor.evict_peer_channel(&eu_url);
+
+        let failed_cycle = us_coord.run_autonomous_placement_cycle_at(kill_ms).await;
+        match failed_cycle {
+            ReconcilerCycleOutcome::Executed {
+                report,
+                circuit_tripped,
+                ..
+            } => {
+                assert!(!report.ok);
+                assert_eq!(report.failed, 1);
+                assert!(circuit_tripped);
+            }
+            other => panic!("expected failed autonomous cycle tripping circuit, got {other:?}"),
+        }
+        assert!(matches!(
+            us_coord
+                .autonomous_placement_reconciler()
+                .circuit_breaker_state(),
+            CircuitBreakerState::Open { .. }
+        ));
+
+        let open_skip = us_coord
+            .run_autonomous_placement_cycle_at(kill_ms.saturating_add(5_000))
+            .await;
+        assert!(matches!(
+            open_skip,
+            ReconcilerCycleOutcome::Skipped {
+                reason: ReconcilerSkipReason::CircuitOpen { .. },
+                ..
+            }
+        ));
+        let tripped_status =
+            us_coord.autonomous_placement_status_json_at(kill_ms.saturating_add(5_000));
+        assert_eq!(
+            tripped_status
+                .get("circuit_breaker")
+                .and_then(|cb| cb.get("state"))
+                .and_then(serde_json::Value::as_str),
+            Some("open")
+        );
+        assert_eq!(
+            tripped_status
+                .get("telemetry")
+                .and_then(|t| t.get("circuit_trips_total"))
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            tripped_status
+                .get("telemetry")
+                .and_then(|t| t.get("cycles_skipped_circuit_open"))
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+
+        for server in servers {
+            server.abort();
+            let _ = server.await;
+        }
     }
 }

@@ -27,6 +27,7 @@ pub mod placement_advisor;
 pub mod placement_apply;
 pub mod placement_ddl;
 pub mod placement_policy;
+pub mod placement_reconciler;
 pub mod range_causal_wait;
 pub mod range_trace;
 pub mod regional_failover;
