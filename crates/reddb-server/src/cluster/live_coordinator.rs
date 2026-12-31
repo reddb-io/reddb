@@ -4074,16 +4074,30 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<RuntimeQueryResult> {
         let coll_id = CollectionId::new(collection)
             .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        let rid = RangeId::new(range_id);
+        let live_epoch = {
+            let catalog = self.catalog.read();
+            let range = catalog.range(&coll_id, rid).ok_or_else(|| {
+                RedDBError::Query(format!(
+                    "{OWNER_UNAVAILABLE}: missing range `{collection}:{range_id}` during 2PC commit"
+                ))
+            })?;
+            if range.role_of(&self.local_identity) != RangeRole::Owner {
+                return Err(RedDBError::Query(format!(
+                    "{OWNER_UNAVAILABLE}: local node no longer owns `{collection}:{range_id}` during 2PC commit"
+                )));
+            }
+            let epoch = range.epoch();
+            if expected_epoch != 0 && epoch.value() != expected_epoch {
+                return Err(RedDBError::Query(format!(
+                    "DIST_TXN_EPOCH_MISMATCH: range `{collection}:{range_id}` moved from epoch {expected_epoch} to {}",
+                    epoch.value()
+                )));
+            }
+            epoch
+        };
         self.execute_local_single_key(
-            &coll_id,
-            shard_key,
-            RangeId::new(range_id),
-            OwnershipEpoch::new(expected_epoch),
-            sql,
-            params,
-            None,
-            true,
-            None,
+            &coll_id, shard_key, rid, live_epoch, sql, params, None, true, None,
         )
     }
     #[allow(clippy::too_many_arguments)]
