@@ -432,6 +432,7 @@ impl RedDBRuntime {
             own_xids: HashSet::new(),
             requires_index_fallback: false,
             hidden_writers_only: false,
+            is_as_of: false,
             serializable_reader: None,
         }
     }
@@ -1993,6 +1994,7 @@ impl RedDBRuntime {
                     own_xids: self.own_transaction_xids(),
                     requires_index_fallback: true,
                     hidden_writers_only: false,
+                    is_as_of: false,
                     serializable_reader: None,
                 };
                 (Some(CurrentSnapshotGuard::install(ctx)), Some(retention))

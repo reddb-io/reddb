@@ -54,16 +54,26 @@ impl TransactionState {
         isolation: IsolationLevel,
         read_only: bool,
     ) -> Xid {
-        let xid = self.snapshot_manager.begin_transaction();
-        if isolation == IsolationLevel::Serializable {
-            self.snapshot_manager.begin_serializable(xid);
-        }
+        let (xid, snapshot) = if read_only {
+            let (xid, snapshot) = self.snapshot_manager.begin_read_only_transaction();
+            if isolation == IsolationLevel::Serializable {
+                self.snapshot_manager.begin_serializable(xid);
+            }
+            (xid, snapshot)
+        } else {
+            let xid = self.snapshot_manager.begin_transaction();
+            if isolation == IsolationLevel::Serializable {
+                self.snapshot_manager.begin_serializable(xid);
+            }
+            let snapshot = self.snapshot_manager.snapshot(xid);
+            (xid, snapshot)
+        };
         let context = TxnContext {
             xid,
             started_unix_ms: crate::clock::current_unix_ms(),
             isolation,
             read_only,
-            snapshot: self.snapshot_manager.snapshot(xid),
+            snapshot,
             savepoints: Vec::new(),
             released_sub_xids: Vec::new(),
         };
@@ -162,7 +172,11 @@ impl TransactionState {
     pub fn savepoint(&self, connection_id: u64, name: &str) -> Option<Xid> {
         let mut contexts = self.contexts.write();
         let context = contexts.get_mut(&connection_id)?;
-        let xid = self.snapshot_manager.begin_transaction();
+        let xid = if context.read_only {
+            self.snapshot_manager.begin_read_only_transaction().0
+        } else {
+            self.snapshot_manager.begin_transaction()
+        };
         context.savepoints.push((name.to_string(), xid));
         Some(xid)
     }
@@ -442,5 +456,33 @@ mod tests {
         );
         state.commit(32, |_| Ok::<_, ()>(())).expect("").expect("");
         assert_eq!(state.local_tenant(32), None);
+    }
+    #[test]
+    fn read_only_transaction_and_savepoints_leave_active_writers_idle() {
+        let state = TransactionState::new();
+        let mgr = state.snapshot_manager();
+        let ro = state.begin_with_access_mode(41, IsolationLevel::SnapshotIsolation, true);
+        assert!(state.in_transaction(41));
+        assert!(!mgr.is_active(ro));
+        assert!(mgr.is_idle_for_point_read());
+        assert!(mgr.oldest_required_xid().is_some());
+
+        let sp = state
+            .savepoint(41, "sp_ro")
+            .expect("invariant: savepoint in active tx must succeed");
+        assert!(!mgr.is_active(sp));
+        assert!(mgr.is_idle_for_point_read());
+        state
+            .rollback_to_savepoint(41, "sp_ro")
+            .expect("invariant: rollback to existing savepoint must succeed");
+        assert!(!mgr.is_aborted(sp));
+        assert!(mgr.is_idle_for_point_read());
+
+        state
+            .rollback(41)
+            .expect("invariant: rollback must return context");
+        assert!(!mgr.is_aborted(ro));
+        assert_eq!(mgr.oldest_required_xid(), None);
+        assert!(mgr.is_idle_for_point_read());
     }
 }

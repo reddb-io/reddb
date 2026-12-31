@@ -61,6 +61,7 @@ pub(crate) trait ReadFrame {
             own_xids: HashSet::new(),
             requires_index_fallback: true,
             hidden_writers_only: false,
+            is_as_of: self.as_of_floor().is_some(),
             serializable_reader: None,
         }
     }
@@ -500,6 +501,7 @@ impl StatementExecutionFrame {
                 own_xids: self.own_xids.clone(),
                 requires_index_fallback: self.requires_index_fallback,
                 hidden_writers_only: self.hidden_writers_only,
+                is_as_of: self.as_of_floor.is_some(),
                 serializable_reader: self.serializable_reader,
             }),
         }
@@ -845,6 +847,7 @@ impl ReadFrame for StatementExecutionFrame {
             own_xids: self.own_xids.clone(),
             requires_index_fallback: self.requires_index_fallback,
             hidden_writers_only: self.hidden_writers_only,
+            is_as_of: self.as_of_floor.is_some(),
             serializable_reader: self.serializable_reader,
         }
     }
@@ -915,6 +918,7 @@ impl ReadFrame for EffectiveScope {
                 own_xids: HashSet::new(),
                 requires_index_fallback: true,
                 hidden_writers_only: false,
+                is_as_of: self.as_of_floor().is_some(),
                 serializable_reader: None,
             })
     }

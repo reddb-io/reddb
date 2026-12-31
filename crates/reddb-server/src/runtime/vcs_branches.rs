@@ -687,6 +687,7 @@ impl RedDBRuntime {
             own_xids: HashSet::new(),
             requires_index_fallback: true,
             hidden_writers_only: false,
+            is_as_of: true,
             serializable_reader: None,
         })
     }

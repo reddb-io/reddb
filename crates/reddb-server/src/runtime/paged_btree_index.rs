@@ -3903,6 +3903,61 @@ fn is_committed_visible(snapshot_manager: &SnapshotManager, e: &UnifiedEntity) -
     xmin_ok && xmax_ok
 }
 
+pub(in crate::runtime) fn table_index_matches_snapshot(
+    snapshot: &SnapshotContext,
+    table: &str,
+    manager: &SegmentManager,
+) -> bool {
+    if snapshot.branch.is_some()
+        || snapshot.serializable_reader.is_some()
+        || snapshot.is_as_of
+        || snapshot.manager.replays_changes()
+    {
+        return false;
+    }
+    let others_touched = if snapshot.own_xids.is_empty() {
+        snapshot
+            .manager
+            .snapshot_hides_real_writers_of(&snapshot.snapshot, table)
+            || snapshot
+                .manager
+                .real_writer_of_began_after(&snapshot.snapshot, table)
+    } else {
+        snapshot
+            .manager
+            .others_changed(&snapshot.snapshot, &snapshot.own_xids, table)
+    };
+    if others_touched {
+        return false;
+    }
+    if snapshot
+        .own_xids
+        .iter()
+        .any(|&xid| snapshot.manager.counts_as_writer_of(xid, table))
+    {
+        return false;
+    }
+    let max_xid = manager.max_observed_xid();
+    max_xid == 0 || snapshot.snapshot.sees(max_xid, 0)
+}
+
+pub(in crate::runtime) fn snapshot_matches_table_index(
+    runtime: &RedDBRuntime,
+    snapshot: Option<&SnapshotContext>,
+    table: &str,
+    manager: &SegmentManager,
+) -> bool {
+    match snapshot {
+        Some(ctx) => table_index_matches_snapshot(ctx, table, manager),
+        None => {
+            let snap_mgr = runtime.snapshot_manager();
+            runtime.current_xid().is_none()
+                && !snap_mgr.replays_changes()
+                && !snap_mgr.has_active_real_writers_of(table)
+        }
+    }
+}
+
 impl RuntimeBtreeIndex {
     fn open_certified_base(
         &self,
@@ -4147,7 +4202,7 @@ impl IndexStore {
             || !self.has_paged_btrees.load(Ordering::Acquire)
             || !manager.has_backing()
             || manager.count() as u64 > COVERING_CERTIFY_MAX_BASE_ROWS
-            || runtime.inner.transaction_state.has_active_transactions()
+            || !table_index_matches_snapshot(snapshot, table, manager)
         {
             return Ok(CoveringCount::Candidates);
         }
@@ -4266,7 +4321,7 @@ impl IndexStore {
                 && manager.backing_revision() == revision
                 && manager.column_schema_epoch() == schema_epoch
                 && !dirty()
-                && !runtime.inner.transaction_state.has_active_transactions()
+                && table_index_matches_snapshot(snapshot, table, manager)
         };
         let base = if let Some(base) = proof.visibility {
             base
@@ -4453,7 +4508,8 @@ impl IndexStore {
         } else {
             COVERING_OVERLAY_MAX_TOUCHED_TIGHT
         };
-        if runtime.inner.transaction_state.has_active_transactions()
+        let snapshot = crate::runtime::execution_context::capture_current_snapshot();
+        if !snapshot_matches_table_index(runtime, snapshot.as_ref(), req.table, manager)
             || self.indexed_mutation_active_for(req.table)
         {
             record_covering_btree_skip(CoveringBtreeSkipReason::SafetyGate);
@@ -4506,9 +4562,10 @@ impl IndexStore {
                 let entity = manager
                     .try_get(entity_id, read_limit)
                     .map_err(crate::RedDBError::from)?;
-                let visible = entity
-                    .as_ref()
-                    .is_some_and(|e| is_committed_visible(&snapshot_manager, e));
+                let visible = entity.as_ref().is_some_and(|e| match snapshot.as_ref() {
+                    Some(ctx) => reddb_engine::transaction::read::entity_visibility_check(ctx, e),
+                    None => is_committed_visible(&snapshot_manager, e),
+                });
                 match key_opt {
                     Some(key) => {
                         let Some(entity) = entity.filter(|_| visible) else {
@@ -4546,7 +4603,16 @@ impl IndexStore {
             }
         }
         if limit == Some(0) {
-            if !self.is_subtree_linearizable(runtime, req.table, &provider, gen0, rev0, mut_gen0) {
+            if !self.is_subtree_linearizable(
+                runtime,
+                req.table,
+                manager,
+                snapshot.as_ref(),
+                &provider,
+                gen0,
+                rev0,
+                mut_gen0,
+            ) {
                 record_covering_btree_skip(CoveringBtreeSkipReason::GenerationRace);
                 return Ok(None);
             }
@@ -4870,17 +4936,29 @@ impl IndexStore {
                 results.drain(0..start);
             }
         }
-        if !self.is_subtree_linearizable(runtime, req.table, &provider, gen0, rev0, mut_gen0) {
+        if !self.is_subtree_linearizable(
+            runtime,
+            req.table,
+            manager,
+            snapshot.as_ref(),
+            &provider,
+            gen0,
+            rev0,
+            mut_gen0,
+        ) {
             record_covering_btree_skip(CoveringBtreeSkipReason::GenerationRace);
             return Ok(None);
         }
         record_covering_btree_hit(postings_visited);
         Ok(Some(results))
     }
+    #[allow(clippy::too_many_arguments)]
     fn is_subtree_linearizable(
         &self,
         runtime: &RedDBRuntime,
         table: &str,
+        manager: &SegmentManager,
+        snapshot: Option<&SnapshotContext>,
         provider: &RuntimeBtreeIndex,
         gen0: u64,
         rev0: u64,
@@ -4888,8 +4966,9 @@ impl IndexStore {
     ) -> bool {
         provider.generation.load(Ordering::Acquire) == gen0
             && provider.overlay.read().revision == rev0
+            && !self.indexed_mutation_active_for(table)
             && self.indexed_mutation_generation_for(table) == mut_gen0
-            && !runtime.inner.transaction_state.has_active_transactions()
+            && snapshot_matches_table_index(runtime, snapshot, table, manager)
     }
     fn select_subtree_provider(
         &self,
@@ -4933,26 +5012,35 @@ impl IndexStore {
         &self,
         runtime: &RedDBRuntime,
         table: &str,
+        snapshot: Option<&SnapshotContext>,
         provider: &Arc<RuntimeBtreeIndex>,
         agg_col_pos: usize,
         config: subtree_summary::SubtreeSummaryConfig,
         cancel: &QueryCancellationHandle,
     ) -> crate::RedDBResult<
         Result<
-            (SecondaryIndexRead, u64, u64, u32, u64, usize),
+            (
+                Arc<SegmentManager>,
+                SecondaryIndexRead,
+                u64,
+                u64,
+                u32,
+                u64,
+                usize,
+            ),
             subtree_summary::SubtreeFallbackReason,
         >,
     > {
         use subtree_summary::{BasePriorKey, SubtreeFallbackReason, SubtreeSummaryTree};
-        if runtime.inner.transaction_state.has_active_transactions()
-            || self.indexed_mutation_active_for(table)
-        {
-            return Ok(Err(SubtreeFallbackReason::ActiveTransaction));
-        }
         let store = runtime.db().store();
         let Some(manager) = store.get_collection(table) else {
             return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
         };
+        if !snapshot_matches_table_index(runtime, snapshot, table, &manager)
+            || self.indexed_mutation_active_for(table)
+        {
+            return Ok(Err(SubtreeFallbackReason::ActiveTransaction));
+        }
         let mut_gen0 = self.indexed_mutation_generation_for(table);
         let gen0 = provider.generation.load(Ordering::Acquire);
         let (index, read_limit, snapshot_manager) =
@@ -5068,6 +5156,11 @@ impl IndexStore {
                     *guard = None;
                     return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
                 }
+                if !self.is_subtree_linearizable(
+                    runtime, table, &manager, snapshot, provider, gen0, rev0, mut_gen0,
+                ) {
+                    return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+                }
                 match tree.apply_repair_batch(rev0, &deltas) {
                     Ok(repaired) => (rev0, repaired),
                     Err(reason) => {
@@ -5098,14 +5191,24 @@ impl IndexStore {
                 else {
                     return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
                 };
-                if provider.generation.load(Ordering::Acquire) != gen0 {
+                if !self.is_subtree_linearizable(
+                    runtime, table, &manager, snapshot, provider, gen0, rev0, mut_gen0,
+                ) {
                     return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
                 }
                 *provider.subtree_summary.lock() = Some(built);
                 (rev0, 0)
             }
         };
-        Ok(Ok((index, mut_gen0, gen0, index_root, rev0, repaired_rows)))
+        Ok(Ok((
+            manager,
+            index,
+            mut_gen0,
+            gen0,
+            index_root,
+            rev0,
+            repaired_rows,
+        )))
     }
     pub(crate) fn paged_btree_subtree_range_agg(
         &self,
@@ -5143,10 +5246,12 @@ impl IndexStore {
         else {
             return record_err(SubtreeFallbackReason::IncompleteCoverage);
         };
-        let (index, mut_gen0, gen0, index_root, rev0, repaired_rows) = match self
+        let snapshot = crate::runtime::execution_context::capture_current_snapshot();
+        let (manager, index, mut_gen0, gen0, index_root, rev0, repaired_rows) = match self
             .prepare_subtree_summary_provider(
                 runtime,
                 req.table,
+                snapshot.as_ref(),
                 &provider,
                 agg_col_pos,
                 req.config,
@@ -5188,7 +5293,16 @@ impl IndexStore {
             };
             res
         };
-        if !self.is_subtree_linearizable(runtime, req.table, &provider, gen0, rev0, mut_gen0) {
+        if !self.is_subtree_linearizable(
+            runtime,
+            req.table,
+            &manager,
+            snapshot.as_ref(),
+            &provider,
+            gen0,
+            rev0,
+            mut_gen0,
+        ) {
             return record_err(SubtreeFallbackReason::GenerationMismatch);
         }
         if result.telemetry.used_summary {
@@ -5230,10 +5344,12 @@ impl IndexStore {
         else {
             return record_err(SubtreeFallbackReason::IncompleteCoverage);
         };
-        let (index, mut_gen0, gen0, index_root, rev0, repaired_rows) = match self
+        let snapshot = crate::runtime::execution_context::capture_current_snapshot();
+        let (manager, index, mut_gen0, gen0, index_root, rev0, repaired_rows) = match self
             .prepare_subtree_summary_provider(
                 runtime,
                 req.table,
+                snapshot.as_ref(),
                 &provider,
                 agg_col_pos,
                 req.config,
@@ -5268,7 +5384,16 @@ impl IndexStore {
                 Err(reason) => return record_err(reason),
             }
         };
-        if !self.is_subtree_linearizable(runtime, req.table, &provider, gen0, rev0, mut_gen0) {
+        if !self.is_subtree_linearizable(
+            runtime,
+            req.table,
+            &manager,
+            snapshot.as_ref(),
+            &provider,
+            gen0,
+            rev0,
+            mut_gen0,
+        ) {
             return record_err(SubtreeFallbackReason::GenerationMismatch);
         }
         if result.telemetry.used_summary {

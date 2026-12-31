@@ -119,6 +119,7 @@ impl<'a> UpdatePreImages<'a> {
             own_xids: base.own_xids.clone(),
             requires_index_fallback: true,
             hidden_writers_only: false,
+            is_as_of: false,
             serializable_reader: base.serializable_reader,
         };
         Ok(Some(TableRowMvccReadResolver::captured(Some(ctx))))

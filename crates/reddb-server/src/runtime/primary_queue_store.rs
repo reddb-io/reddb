@@ -2174,6 +2174,7 @@ impl PrimaryQueueStore {
                 own_xids: HashSet::new(),
                 requires_index_fallback: true,
                 hidden_writers_only: false,
+                is_as_of: false,
                 serializable_reader: None,
             });
         let (leaving, free): (Vec<_>, Vec<_>) = self
@@ -4662,6 +4663,7 @@ mod tests {
                         own_xids: Default::default(),
                         requires_index_fallback: true,
                         hidden_writers_only: false,
+                        is_as_of: false,
                         serializable_reader: None,
                     });
                     let ps = PrimaryQueueStore::new(rt.clone());

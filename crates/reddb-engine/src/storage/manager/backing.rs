@@ -3452,6 +3452,7 @@ impl SegmentManager {
         expected_backing_rev: u64,
     ) -> Result<(), SegmentError> {
         let entity_id = entity.id;
+        self.note_observed_xid(entity.xmin.max(entity.xmax));
         if self.get_with(entity_id, |_| ()).is_some() {
             return self.update(entity);
         }

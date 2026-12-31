@@ -512,6 +512,7 @@ fn shared_entity_reads_use_native_persisted_rows_and_timestamps() {
             own_xids: HashSet::new(),
             requires_index_fallback: false,
             hidden_writers_only: false,
+            is_as_of: false,
             serializable_reader: None,
         };
         let store = runtime.db().store();
@@ -554,6 +555,7 @@ fn native_moderation_gate_stays_ahead_of_shared_mvcc_reads() {
         own_xids: HashSet::new(),
         requires_index_fallback: false,
         hidden_writers_only: false,
+        is_as_of: false,
         serializable_reader: None,
     };
     for status in ["pending", "rejected", ""] {

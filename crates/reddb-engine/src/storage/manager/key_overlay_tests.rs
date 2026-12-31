@@ -88,6 +88,7 @@ fn see_everything() -> SnapshotContext {
         own_xids: Default::default(),
         requires_index_fallback: false,
         hidden_writers_only: false,
+        is_as_of: false,
         serializable_reader: None,
     }
 }

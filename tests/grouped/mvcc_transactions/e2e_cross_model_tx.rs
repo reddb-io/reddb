@@ -18,6 +18,7 @@ fn visible_entities(rt: &RedDBRuntime, collection: &str) -> usize {
         own_xids: rt.current_txn_own_xids(),
         requires_index_fallback: false,
         hidden_writers_only: false,
+        is_as_of: false,
         serializable_reader: None,
     };
     mgr.query_all(move |e| entity_visible_with_context(Some(&ctx), e))
@@ -103,6 +104,7 @@ fn cross_model_atomic_rollback() {
                 own_xids: rt.current_txn_own_xids(),
                 requires_index_fallback: false,
                 hidden_writers_only: false,
+                is_as_of: false,
                 serializable_reader: None,
             };
             mgr.query_all(move |e| {

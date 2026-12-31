@@ -688,6 +688,7 @@ fn context(manager: &Arc<SnapshotManager>) -> SnapshotContext {
         own_xids: Default::default(),
         requires_index_fallback: true,
         hidden_writers_only: false,
+        is_as_of: false,
         serializable_reader: None,
     }
 }
