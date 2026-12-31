@@ -130,6 +130,8 @@ jobs:
         run: python -B -m unittest discover -s tests/tooling -p test_no_auth_ports.py -v
       - name: Verify performance gate contract
         run: python -m unittest discover -s tests/tooling -p test_perf_gate.py -v
+      - name: Test the server startup benchmark offline
+        run: python -B -m unittest discover -s tests/tooling -p test_server_startup.py -v
       - name: Check benchmark comparisons and pod cleanup offline
         run: python -B -m unittest discover -s bench/lab -p test_lab.py -v
       - name: Verify normalized line counting on fixture trees
