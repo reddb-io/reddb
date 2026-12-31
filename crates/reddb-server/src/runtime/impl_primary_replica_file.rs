@@ -13,8 +13,8 @@ use reddb_wire::replication::BaseBackupChunk;
 const DEFAULT_REPLICA_RELAY_MAX_SEGMENTS: usize = 64;
 const COALESCED_RELAY_MAX_RECORDS: usize = 8;
 const COALESCED_RELAY_MAX_BYTES: usize = 16 * 1024;
-const STAGE_RELAY_SEAL_RECORDS: u64 = 2_048;
-const STAGE_RELAY_SEAL_BYTES: u64 = 1024 * 1024;
+const STAGE_RELAY_SEAL_RECORDS: u64 = 16_384;
+const STAGE_RELAY_SEAL_BYTES: u64 = 8 * 1024 * 1024;
 const STAGE_RELAY_BOOKMARK_MAGIC: &[u8; 4] = b"RRP1";
 const STAGE_RELAY_BOOKMARK_LEN: usize = 56;
 const REPLICA_STAGE_WAL_MAGIC: &[u8; 4] = b"RRW1";
@@ -26,8 +26,8 @@ pub(super) fn staged_len(record: &[u8]) -> u64 {
     (REPLICA_STAGE_WAL_HEADER_LEN + record.len()) as u64
 }
 
-const REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES: u64 = 4 * 1024 * 1024;
-const REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+const REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES: u64 = 8 * 1024 * 1024;
+const REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]

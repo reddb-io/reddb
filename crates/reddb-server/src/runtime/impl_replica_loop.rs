@@ -921,10 +921,23 @@ impl ApplyWorkerLoop {
                 Some(&mut publish_progress as &mut ReplicaProgressPublisher<'_>),
             )
             .map_err(|err| err.to_string())?;
-        for change in wave_changes {
-            sync_replicated_change_aux_state(&self.runtime, change);
+        let skip_aux_sync = wave_changes.first().is_some_and(|first| {
+            let col = first.collection.as_str();
+            wave_changes.iter().all(|c| {
+                c.collection == col
+                    && c.entity_kind == "row"
+                    && matches!(
+                        c.operation,
+                        ChangeOperation::Insert | ChangeOperation::Update
+                    )
+            }) && !self.runtime.collection_needs_row_aux_sync(col)
+        });
+        if !skip_aux_sync {
+            for change in wave_changes {
+                sync_replicated_change_aux_state(&self.runtime, change);
+            }
+            self.runtime.drop_own_sketch_rows(wave_changes);
         }
-        self.runtime.drop_own_sketch_rows(wave_changes);
         *wm_guard = final_watermark;
         drop((wm_guard, applier_guard));
         if last_lsn > self.current_applied {
@@ -975,7 +988,11 @@ impl ApplyWorkerLoop {
                     while !self.failed && changes.len() < MAX_COALESCED_RECORDS {
                         match rx.try_recv() {
                             Ok(StageApplyMsg::Batch(more)) => {
-                                if more.stage_start_offset != batch.stage_end_offset {
+                                if more.stage_start_offset != batch.stage_end_offset
+                                    || (!changes.is_empty()
+                                        && changes.len().saturating_add(more.raw_records.len())
+                                            > MAX_COALESCED_RECORDS)
+                                {
                                     deferred_msg = Some(StageApplyMsg::Batch(more));
                                     break;
                                 }
