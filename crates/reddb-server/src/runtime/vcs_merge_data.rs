@@ -260,7 +260,7 @@ impl Plan {
                 entity.id = store.next_entity_id();
                 entity.set_logical_id(logical_id);
                 entity.xmin = xid;
-                entity.xmax = 0;
+                entity.set_xmax(0);
                 entity.set_branch_origin(epoch);
                 entity.field_bloom = compute_entity_field_bloom(&entity.data);
                 publication.inserts.push((

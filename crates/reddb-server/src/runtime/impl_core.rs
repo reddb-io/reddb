@@ -1207,6 +1207,9 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         try_early!(self.change_setting(key, &json_val));
         update_current_config_value(key, value.clone());
+        if key == "runtime.mvcc.follower_read_retention_ms" {
+            store.set_hlc_stamping_enabled(self.mvcc_follower_read_retention_ms() > 0);
+        }
         if login_settings {
             self.reload_login_settings();
         }

@@ -338,6 +338,7 @@ pub struct UnifiedStore {
     embedded_commit_session: std::sync::OnceLock<crate::storage::embedded::EmbeddedCommitSession>,
     disk_room: disk_room::DiskRoom,
     write_hlc: reddb_engine::hlc::HybridLogicalClock,
+    hlc_stamping_enabled: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) test_fail_deferred_wal_append: std::sync::atomic::AtomicBool,
     #[cfg(test)]

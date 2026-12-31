@@ -1194,6 +1194,14 @@ impl RedDBRuntime {
         }
         runtime.apply_execution_admission_reserve_config();
         runtime.apply_dashboard_dedupe_config();
+        if runtime.mvcc_follower_read_retention_ms() > 0 {
+            runtime
+                .inner
+                .db
+                .snapshot()
+                .store()
+                .set_hlc_stamping_enabled(true);
+        }
         runtime.use_saved_durability()?;
         {
             let store = runtime.inner.db.snapshot().store();

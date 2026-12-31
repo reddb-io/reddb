@@ -414,7 +414,7 @@ impl ResidentStore {
                         .to_mut()
                         .retain_branch_deletions(|xid| !excluded_xids.contains(&xid));
                     if excluded_xids.contains(&entity.xmax) {
-                        entity.to_mut().xmax = 0;
+                        entity.to_mut().set_xmax(0);
                     }
                 }
                 if entity.cross_refs().iter().any(|r| {

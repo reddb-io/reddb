@@ -1211,6 +1211,18 @@ impl UnifiedStore {
         }])?;
         Ok(())
     }
+    pub fn set_hlc_stamping_enabled(&self, enabled: bool) {
+        self.hlc_stamping_enabled.store(enabled, Ordering::Release);
+    }
+    #[inline]
+    pub fn hlc_stamping_enabled(&self) -> bool {
+        self.hlc_stamping_enabled.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub(crate) fn should_stamp_write_hlc(&self) -> bool {
+        self.hlc_stamping_enabled()
+            && self.format_version() >= reddb_file::native_store::STORE_VERSION_V14
+    }
     pub(crate) fn next_write_hlc(&self) -> reddb_engine::hlc::HlcTimestamp {
         match self.write_hlc.now() {
             Ok(ts) => ts,
@@ -1231,7 +1243,8 @@ impl UnifiedStore {
     fn ensure_commit_hlc(&self, entity: &mut UnifiedEntity) {
         match entity.commit_hlc() {
             Some(ts) => self.observe_write_hlc(ts),
-            None => entity.set_commit_hlc(self.next_write_hlc()),
+            None if self.should_stamp_write_hlc() => entity.set_commit_hlc(self.next_write_hlc()),
+            None => {}
         }
     }
     pub fn insert(&self, collection: &str, entity: UnifiedEntity) -> Result<EntityId, StoreError> {
@@ -1372,6 +1385,7 @@ impl UnifiedStore {
         } else {
             0..0
         };
+        let stamp_hlc = self.should_stamp_write_hlc();
         let mut batch_hlc: Option<reddb_engine::hlc::HlcTimestamp> = None;
         for entity in &mut entities {
             if entity.id.raw() == 0 {
@@ -1394,10 +1408,11 @@ impl UnifiedStore {
             entity.ensure_table_logical_id();
             match entity.commit_hlc() {
                 Some(ts) => self.observe_write_hlc(ts),
-                None => {
+                None if stamp_hlc => {
                     let ts = *batch_hlc.get_or_insert_with(|| self.next_write_hlc());
                     entity.set_commit_hlc(ts);
                 }
+                None => {}
             }
         }
         let t_assign_ids = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
@@ -2481,32 +2496,37 @@ impl UnifiedStore {
         super::config_keys::validate_config_entity(collection, &new_version)?;
         self.ensure_entity_replicable(&new_version)?;
         super::secret_guard::ensure_update_protected(collection, &old_version, &new_version)?;
-        let prev_commit = old_version.commit_hlc();
-        let update_hlc = match new_version.commit_hlc() {
-            Some(ts) if prev_commit.is_none_or(|prev| ts > prev) => {
-                self.observe_write_hlc(ts);
-                ts
-            }
-            _ => {
-                let mut ts = self.next_write_hlc();
-                if let Some(prev) = prev_commit {
-                    if ts <= prev {
-                        ts = prev.next_logical().unwrap_or_else(|| {
-                            reddb_engine::hlc::HlcTimestamp::new(
-                                prev.physical_ms.saturating_add(1),
-                                0,
-                            )
-                        });
-                        self.observe_write_hlc(ts);
-                    }
-                }
-                new_version.set_commit_hlc(ts);
-                ts
-            }
-        };
         new_version.clear_delete_hlc();
-        if old_version.xmax != 0 {
-            old_version.set_delete_hlc(update_hlc);
+        if self.should_stamp_write_hlc()
+            || old_version.commit_hlc().is_some()
+            || new_version.commit_hlc().is_some()
+        {
+            let prev_commit = old_version.commit_hlc();
+            let update_hlc = match new_version.commit_hlc() {
+                Some(ts) if prev_commit.is_none_or(|prev| ts > prev) => {
+                    self.observe_write_hlc(ts);
+                    ts
+                }
+                _ => {
+                    let mut ts = self.next_write_hlc();
+                    if let Some(prev) = prev_commit {
+                        if ts <= prev {
+                            ts = prev.next_logical().unwrap_or_else(|| {
+                                reddb_engine::hlc::HlcTimestamp::new(
+                                    prev.physical_ms.saturating_add(1),
+                                    0,
+                                )
+                            });
+                            self.observe_write_hlc(ts);
+                        }
+                    }
+                    new_version.set_commit_hlc(ts);
+                    ts
+                }
+            };
+            if old_version.xmax != 0 {
+                old_version.set_delete_hlc(update_hlc);
+            }
         }
         let manager = self
             .get_collection(collection)

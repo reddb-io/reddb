@@ -2051,7 +2051,7 @@ fn without_excluded_deletions(e: &UnifiedEntity, excl: &HashSet<u64>) -> Option<
     (on_main || on_br).then(|| {
         let mut norm = e.clone();
         if on_main {
-            norm.xmax = 0;
+            norm.set_xmax(0);
         }
         norm.retain_branch_deletions(|x| !excl.contains(&x));
         norm

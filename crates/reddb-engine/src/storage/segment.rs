@@ -1127,15 +1127,13 @@ impl GrowingSegment {
         }
         if stamp == 0 {
             slot.clear_delete_hlc();
-        } else {
+        } else if let Some(commit) = slot.commit_hlc() {
             let now_ms = u64::try_from(crate::clock::current_unix_ms()).unwrap_or(0);
             let mut ts = crate::hlc::HlcTimestamp::new(now_ms, 0);
-            if let Some(commit) = slot.commit_hlc() {
-                if ts <= commit {
-                    ts = commit.next_logical().unwrap_or_else(|| {
-                        crate::hlc::HlcTimestamp::new(commit.physical_ms.saturating_add(1), 0)
-                    });
-                }
+            if ts <= commit {
+                ts = commit.next_logical().unwrap_or_else(|| {
+                    crate::hlc::HlcTimestamp::new(commit.physical_ms.saturating_add(1), 0)
+                });
             }
             slot.set_delete_hlc(ts);
         }

@@ -731,6 +731,9 @@ impl UnifiedEntity {
     #[inline]
     pub fn set_xmax(&mut self, xid: u64) {
         self.xmax = xid;
+        if xid == 0 {
+            self.clear_delete_hlc();
+        }
     }
     pub fn branch_version(&self) -> Option<&BranchVersion> {
         self.aux.as_deref()?.branch.as_ref()
@@ -1276,6 +1279,14 @@ mod tests {
         assert_eq!(entity.delete_hlc(), Some(del_ts));
         assert!(entity.has_aux());
         entity.clear_delete_hlc();
+        assert_eq!(entity.delete_hlc(), None);
+        assert!(!entity.has_aux());
+
+        entity.set_xmax(42);
+        entity.set_delete_hlc(del_ts);
+        assert_eq!(entity.delete_hlc(), Some(del_ts));
+        entity.set_xmax(0);
+        assert_eq!(entity.xmax, 0);
         assert_eq!(entity.delete_hlc(), None);
         assert!(!entity.has_aux());
     }

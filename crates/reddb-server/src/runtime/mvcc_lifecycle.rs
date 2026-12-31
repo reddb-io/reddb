@@ -2067,10 +2067,10 @@ impl RedDBRuntime {
         if let Some(configured) = self.configured_follower_read_retention_ms() {
             return configured;
         }
-        let is_cluster_or_replicated = self.db().options().storage_profile.deploy_profile
-            == crate::storage::DeployProfile::Cluster
-            || self.replication_role() != crate::replication::ReplicationRole::Standalone;
-        if is_cluster_or_replicated {
+        let is_replicated_or_hlc = self.replication_role()
+            != crate::replication::ReplicationRole::Standalone
+            || self.inner.db.snapshot().store().hlc_stamping_enabled();
+        if is_replicated_or_hlc {
             crate::cluster::follower_read::DEFAULT_FOLLOWER_READ_RETENTION_MS
         } else {
             0

@@ -1716,8 +1716,10 @@ impl LogicalChangeApplier {
                     if can_close(tomb.xmax) {
                         note_contested(&tomb);
                         tomb.set_xmax(tx_xid.unwrap_or_else(|| s.allocate_replayed_xid()));
-                        let del_hlc = mirror_event_hlc(&st, rec.timestamp, tomb.commit_hlc());
-                        tomb.set_delete_hlc(del_hlc);
+                        if st.should_stamp_write_hlc() || tomb.commit_hlc().is_some() {
+                            let del_hlc = mirror_event_hlc(&st, rec.timestamp, tomb.commit_hlc());
+                            tomb.set_delete_hlc(del_hlc);
+                        }
                         persist_updated(&st, c, &[tomb])?;
                     }
                     Ok(true)
@@ -1770,16 +1772,18 @@ impl LogicalChangeApplier {
             Op::Insert | Op::Update => {
                 let mut e = if has_idx { inc.clone() } else { inc.take() }
                     .ok_or_else(|| err_int("replication record missing entity payload"))?;
+                let stamp_hlc = st.should_stamp_write_hlc();
                 let commit_hlc = match e.commit_hlc() {
                     Some(ts) => {
                         st.observe_write_hlc(ts);
-                        ts
+                        Some(ts)
                     }
-                    None => {
+                    None if stamp_hlc => {
                         let ts = mirror_event_hlc(&st, rec.timestamp, None);
                         e.set_commit_hlc(ts);
-                        ts
+                        Some(ts)
                     }
+                    None => None,
                 };
                 if let Some(xid) = tx_xid {
                     let ex = prev.iter().find(|o| o.id == e.id && live_xid(o.xmin));
@@ -1818,18 +1822,23 @@ impl LogicalChangeApplier {
                             }
                             note_contested(v);
                             v.set_xmax(sup_xid);
-                            let sup_hlc = match v.commit_hlc() {
-                                Some(vc) if commit_hlc <= vc => {
-                                    vc.next_logical().unwrap_or_else(|| {
-                                        reddb_engine::hlc::HlcTimestamp::new(
-                                            vc.physical_ms.saturating_add(1),
-                                            0,
-                                        )
-                                    })
-                                }
-                                _ => commit_hlc,
-                            };
-                            v.set_delete_hlc(sup_hlc);
+                            if let Some(commit_hlc) = commit_hlc {
+                                let sup_hlc = match v.commit_hlc() {
+                                    Some(vc) if commit_hlc <= vc => {
+                                        vc.next_logical().unwrap_or_else(|| {
+                                            reddb_engine::hlc::HlcTimestamp::new(
+                                                vc.physical_ms.saturating_add(1),
+                                                0,
+                                            )
+                                        })
+                                    }
+                                    _ => commit_hlc,
+                                };
+                                v.set_delete_hlc(sup_hlc);
+                            } else if v.commit_hlc().is_some() {
+                                let sup_hlc = mirror_event_hlc(&st, rec.timestamp, v.commit_hlc());
+                                v.set_delete_hlc(sup_hlc);
+                            }
                         }
                         persist_updated(&st, c, &stale)?;
                     }

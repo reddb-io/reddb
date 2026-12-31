@@ -557,6 +557,9 @@ impl DeletePublicationScope {
 }
 
 fn stamp_delete_hlc(store: &crate::storage::UnifiedStore, entity: &mut UnifiedEntity) {
+    if !store.should_stamp_write_hlc() && entity.commit_hlc().is_none() {
+        return;
+    }
     let mut ts = store.next_write_hlc();
     if let Some(commit) = entity.commit_hlc() {
         if ts <= commit {
