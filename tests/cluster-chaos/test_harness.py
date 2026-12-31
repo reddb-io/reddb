@@ -1,10 +1,12 @@
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import random
 import signal
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -44,7 +46,8 @@ from harness.runner import (
     select_scenarios,
 )
 import owner_loss
-from scenarios import step02_process_pause_fencing
+import qualify
+from scenarios import step02_process_pause_fencing, step04_mtls_rotation_and_rolling_upgrade
 QUALIFY_PY = _CHAOS_DIR / "qualify.py"
 OWNER_LOSS_PY = _CHAOS_DIR / "owner_loss.py"
 class _EchoHandler(socketserver.BaseRequestHandler):
@@ -871,5 +874,334 @@ class LinearizabilityCheckerTest(unittest.TestCase):
         budget_res = check_linearizability(ops_budget, max_steps_per_key=1)
         self.assertFalse(budget_res.ok)
         self.assertIn("budget exhausted", budget_res.violation)
+
+
+class Step04MtlsAndRollingUpgradeTest(unittest.TestCase):
+    def test_discovers_step04_scenarios_without_changing_ci_default(self):
+        scenarios = discover_scenarios()
+        names = [s.name for s in scenarios]
+        self.assertIn("step04.mtls_rotation", names)
+        self.assertIn("step04.rolling_upgrade", names)
+
+        step04 = select_scenarios(scenarios, suites=["step04"])
+        self.assertEqual(
+            [s.name for s in step04],
+            ["step04.mtls_rotation", "step04.rolling_upgrade"],
+        )
+        for item in step04:
+            self.assertEqual(item.suite, "step04")
+            self.assertFalse(item.ci)
+
+        # Default --ci suite MUST stay step01.* only.
+        ci_only = select_scenarios(scenarios, ci_only=True)
+        self.assertEqual(
+            [s.name for s in ci_only],
+            ["step01.old", "step01.blank", "step01.partition"],
+        )
+
+        proc = subprocess.run(
+            [sys.executable, "-B", str(QUALIFY_PY), "--list", "--json", "--suite", "step04"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        parsed = json.loads(proc.stdout)
+        self.assertEqual(
+            [item["name"] for item in parsed],
+            ["step04.mtls_rotation", "step04.rolling_upgrade"],
+        )
+        self.assertTrue(all(item["ci"] is False for item in parsed))
+
+    def test_qualify_old_binary_cli_flag_parsing_and_env_scoping(self):
+        parser = qualify.build_parser()
+        parsed_default = parser.parse_args(["--list"])
+        self.assertIsNone(parsed_default.old_binary)
+
+        parsed_opt = parser.parse_args(["--old-binary", "/opt/reddb-old/red", "--list"])
+        self.assertEqual(parsed_opt.old_binary, Path("/opt/reddb-old/red"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_bin = root / "red-old"
+            new_bin = root / "red-new"
+            out_dir = root / "out"
+            old_bin.write_text("old", encoding="utf-8")
+            new_bin.write_text("new", encoding="utf-8")
+
+            observed_env = []
+
+            def _fake_run_scenarios(selected, binary, output, **kwargs):
+                observed_env.append(
+                    os.environ.get(step04_mtls_rotation_and_rolling_upgrade.OLD_BINARY_ENV)
+                )
+                return {
+                    "binary": str(binary),
+                    "output": str(output),
+                    "passed": True,
+                    "scenarios": [],
+                }
+
+            prior = os.environ.get(step04_mtls_rotation_and_rolling_upgrade.OLD_BINARY_ENV)
+            with mock.patch.object(qualify, "run_scenarios", side_effect=_fake_run_scenarios):
+                rc = qualify.main(
+                    [
+                        "--binary",
+                        str(new_bin),
+                        "--output",
+                        str(out_dir),
+                        "--old-binary",
+                        str(old_bin),
+                        "--scenario",
+                        "step04.rolling_upgrade",
+                        "--no-lock",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(observed_env, [str(old_bin.resolve())])
+            self.assertEqual(
+                os.environ.get(step04_mtls_rotation_and_rolling_upgrade.OLD_BINARY_ENV),
+                prior,
+            )
+
+    def test_step04_mtls_rotation_returns_explicit_skip_bundle_when_prereqs_missing(self):
+        mod = step04_mtls_rotation_and_rolling_upgrade
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Missing SIGHUP -> structured skipped EvidenceBundle.
+            sighup_dir = root / "no-sighup"
+            sighup_dir.mkdir()
+            with mock.patch.object(mod, "supports_sighup", return_value=False):
+                bundle = mod.run_step04_mtls_rotation(
+                    Path(sys.executable), sighup_dir, seed=11, commit="deadbeef"
+                )
+            self.assertTrue(bundle.passed)
+            self.assertTrue(bundle.metrics.get("skipped"))
+            self.assertIn("SIGHUP", bundle.metrics.get("skip_reason", ""))
+            evidence = json.loads((sighup_dir / "evidence.json").read_text(encoding="utf-8"))
+            self.assertTrue(evidence["metrics"]["skipped"])
+            self.assertEqual(evidence["scenario"], "step04.mtls_rotation")
+
+            # 2. Missing openssl CLI -> structured skipped EvidenceBundle.
+            openssl_dir = root / "no-openssl"
+            openssl_dir.mkdir()
+            with (
+                mock.patch.object(mod, "supports_sighup", return_value=True),
+                mock.patch.object(mod, "find_openssl", return_value=None),
+            ):
+                bundle2 = mod.run_step04_mtls_rotation(
+                    Path(sys.executable), openssl_dir, seed=12, commit="deadbeef"
+                )
+            self.assertTrue(bundle2.passed)
+            self.assertTrue(bundle2.metrics.get("skipped"))
+            self.assertIn("openssl", bundle2.metrics.get("skip_reason", ""))
+
+            # 3. On Windows (or any platform without SIGHUP), CLI execution exits 0 with skipped summary.
+            if not mod.supports_sighup():
+                cli_out = root / "qualify-step04-skip"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(QUALIFY_PY),
+                        str(sys.executable),
+                        str(cli_out),
+                        "--scenario",
+                        "step04.mtls_rotation",
+                        "--no-lock",
+                        "--json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                summary = json.loads((cli_out / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(summary["scenarios"]), 1)
+                self.assertTrue(summary["scenarios"][0].get("skipped"))
+                self.assertIn("SIGHUP", summary["scenarios"][0].get("skip_reason", ""))
+
+    def test_step04_rolling_upgrade_helpers_resolve_binaries_and_plan_order(self):
+        mod = step04_mtls_rotation_and_rolling_upgrade
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_new = root / "red-new"
+            bin_env = root / "red-env-old"
+            bin_arg = root / "red-arg-old"
+            for p in (bin_new, bin_env, bin_arg):
+                p.write_text("bin", encoding="utf-8")
+
+            # Fallback to N->N self-upgrade when neither arg nor env is set.
+            start, cross = mod.resolve_old_binary(bin_new, environ={})
+            self.assertEqual(start, bin_new.resolve())
+            self.assertFalse(cross)
+
+            # Env REDDB_CHAOS_OLD_BINARY selects cross-version starting binary.
+            start, cross = mod.resolve_old_binary(
+                bin_new, environ={mod.OLD_BINARY_ENV: str(bin_env)}
+            )
+            self.assertEqual(start, bin_env.resolve())
+            self.assertTrue(cross)
+
+            # Explicit old_binary arg takes precedence over env.
+            start, cross = mod.resolve_old_binary(
+                bin_new,
+                old_binary=bin_arg,
+                environ={mod.OLD_BINARY_ENV: str(bin_env)},
+            )
+            self.assertEqual(start, bin_arg.resolve())
+            self.assertTrue(cross)
+
+            # Missing explicit old binary fails closed.
+            with self.assertRaises(FileNotFoundError):
+                mod.resolve_old_binary(bin_new, old_binary=root / "missing-red", environ={})
+
+        # Rolling upgrade plan puts followers first and leader last.
+        self.assertEqual(
+            mod.plan_rolling_upgrade_order(("node-1", "node-2", "node-3"), "node-1"),
+            ("node-2", "node-3", "node-1"),
+        )
+        self.assertEqual(
+            mod.plan_rolling_upgrade_order(("node-1", "node-2", "node-3"), "node-2"),
+            ("node-1", "node-3", "node-2"),
+        )
+        self.assertEqual(
+            mod.plan_rolling_upgrade_order(("node-1", "node-2", "node-3"), "node-3"),
+            ("node-1", "node-2", "node-3"),
+        )
+        self.assertEqual(
+            mod.plan_rolling_upgrade_order(("node-1", "node-2", "node-3"), None),
+            ("node-1", "node-2", "node-3"),
+        )
+
+    def test_step04_mtls_env_sighup_and_openssl_cert_rotation_handshake(self):
+        mod = step04_mtls_rotation_and_rolling_upgrade
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Verify per-node mTLS env mapping.
+            env = mod.build_mtls_node_env(
+                "node-1",
+                ca_cert=root / "ca.pem",
+                node_cert=root / "node-1.pem",
+                node_key=root / "node-1.key",
+                grpc_tls_port=15051,
+                http_tls_port=15080,
+            )
+            self.assertEqual(env["REDDB_GRPC_TLS_BIND"], "127.0.0.1:15051")
+            self.assertEqual(env["REDDB_HTTP_TLS_BIND"], "127.0.0.1:15080")
+            self.assertEqual(env["REDDB_GRPC_CLIENT_CA"], str(root / "ca.pem"))
+            self.assertEqual(env["REDDB_GRPC_CLIENT_CERT"], str(root / "node-1.pem"))
+            self.assertEqual(env["REDDB_GRPC_CLIENT_KEY"], str(root / "node-1.key"))
+            self.assertEqual(env["REDDB_GRPC_TLS_CLIENT_CA"], str(root / "ca.pem"))
+            self.assertEqual(env["REDDB_HTTP_TLS_CLIENT_CA"], str(root / "ca.pem"))
+
+            # 2. Verify send_sighup dispatches signal.SIGHUP and journals the event.
+            fake_hup = getattr(signal, "SIGHUP", 1)
+
+            class _FakeChild:
+                def __init__(self):
+                    self.pid = 7777
+                    self.signals = []
+
+                def poll(self):
+                    return None
+
+                def send_signal(self, sig):
+                    self.signals.append(sig)
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+            c_root = root / "c"
+            c_root.mkdir()
+            with (
+                mock.patch.object(mod, "supports_sighup", return_value=True),
+                mock.patch.object(signal, "SIGHUP", fake_hup, create=True),
+            ):
+                with ExitStack() as stack:
+                    cluster = Cluster(Path(sys.executable), c_root, stack, nodes=("node-1",))
+                    fake = _FakeChild()
+                    cluster.children["node-1"] = fake
+                    mod.send_sighup(cluster, "node-1")
+                    self.assertEqual(fake.signals, [fake_hup])
+                    self.assertTrue(
+                        any(
+                            ev.get("stage") == "sighup_sent" and ev.get("node") == "node-1"
+                            for ev in cluster.journal.fault_timeline
+                        )
+                    )
+                    cluster.children.clear()
+
+            # 3. Real OpenSSL CA + leaf rotation + live loopback mTLS handshake verification.
+            openssl_bin = mod.find_openssl()
+            if openssl_bin:
+                pki_dir = root / "pki"
+                ca_cert, ca_key = mod.generate_ephemeral_ca(pki_dir, openssl_bin=openssl_bin)
+                self.assertTrue(ca_cert.is_file() and ca_key.is_file())
+
+                client_cert, client_key, _ = mod.issue_leaf_cert(
+                    pki_dir, ca_cert, ca_key, "client-1", generation=1, openssl_bin=openssl_bin
+                )
+                node_cert, node_key, fp1 = mod.issue_leaf_cert(
+                    pki_dir, ca_cert, ca_key, "node-1", generation=1, openssl_bin=openssl_bin
+                )
+                self.assertEqual(len(fp1), 64)
+
+                # Rotate node-1 cert atomically on disk to generation 2.
+                node_cert2, node_key2, fp2 = mod.issue_leaf_cert(
+                    pki_dir, ca_cert, ca_key, "node-1", generation=2, openssl_bin=openssl_bin
+                )
+                self.assertEqual(node_cert2, node_cert)
+                self.assertEqual(node_key2, node_key)
+                self.assertNotEqual(fp1, fp2)
+                self.assertEqual(mod.cert_pem_sha256(node_cert2), fp2)
+
+                # Verify zero leftover temporary CSR/CNF/tmp files after atomic install.
+                leftovers = [p.name for p in pki_dir.iterdir() if p.name.startswith(".")]
+                self.assertEqual(leftovers, [])
+
+                # Spin up a real stdlib mTLS server with the rotated leaf cert and probe it.
+                server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                server_ctx.load_cert_chain(certfile=str(node_cert2), keyfile=str(node_key2))
+                server_ctx.load_verify_locations(cafile=str(ca_cert))
+                server_ctx.verify_mode = ssl.CERT_REQUIRED
+
+                srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv_sock.bind(("127.0.0.1", 0))
+                srv_sock.listen(1)
+                tls_port = srv_sock.getsockname()[1]
+
+                server_err = []
+
+                def _accept_once():
+                    try:
+                        conn, _ = srv_sock.accept()
+                        with conn:
+                            with server_ctx.wrap_socket(conn, server_side=True) as tls_conn:
+                                tls_conn.recv(16)
+                    except BaseException as exc:
+                        server_err.append(exc)
+                    finally:
+                        srv_sock.close()
+
+                t = threading.Thread(target=_accept_once, daemon=True)
+                t.start()
+                observed_fp = mod.probe_mtls_tls_endpoint(
+                    "127.0.0.1",
+                    tls_port,
+                    ca_cert=ca_cert,
+                    client_cert=client_cert,
+                    client_key=client_key,
+                )
+                t.join(timeout=5.0)
+                self.assertEqual(server_err, [])
+                self.assertEqual(observed_fp, fp2)
+
+
 if __name__ == "__main__":
     unittest.main()

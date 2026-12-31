@@ -3,6 +3,7 @@
 import argparse
 import importlib
 import json
+import os
 from pathlib import Path
 import sys
 _CHAOS_DIR = str(Path(__file__).resolve().parent)
@@ -17,6 +18,7 @@ from harness.runner import (
 REGISTERED_CHAOS_MODULES = (
     "scenarios.step02_process_pause_fencing",
     "scenarios.step03_linearizability_partition",
+    "scenarios.step04_mtls_rotation_and_rolling_upgrade",
 )
 
 
@@ -76,7 +78,7 @@ def build_parser():
     parser.add_argument(
         "--suite",
         action="append",
-        help="Qualification suite to run (e.g. step01, step02, step03). Repeatable or comma-separated.",
+        help="Qualification suite to run (e.g. step01, step02, step03, step04). Repeatable or comma-separated.",
     )
     parser.add_argument(
         "--scenario",
@@ -85,7 +87,17 @@ def build_parser():
         action="append",
         help=(
             "Specific scenario name or case (e.g. step01.old, step02.pause_owner, "
-            "step03.linearizability_partition). Repeatable."
+            "step03.linearizability_partition, step04.mtls_rotation, step04.rolling_upgrade). Repeatable."
+        ),
+    )
+    parser.add_argument(
+        "--old-binary",
+        dest="old_binary",
+        type=Path,
+        default=None,
+        help=(
+            "Optional starting red executable for rolling-upgrade scenarios "
+            "(exported via REDDB_CHAOS_OLD_BINARY; defaults to --binary for N->N self-upgrade)."
         ),
     )
     parser.add_argument(
@@ -163,16 +175,26 @@ def main(argv=None):
         parser.error("running scenarios requires binary and output (or pass --list)")
     if not selected:
         parser.error("no scenarios matched the requested filters")
-    summary = run_scenarios(
-        selected,
-        binary,
-        output,
-        seed=args.seed,
-        commit=args.commit,
-        lock_file=args.lock_file,
-        use_lock=not args.no_lock,
-        lock_timeout=args.lock_timeout,
-    )
+    previous_old_binary = os.environ.get("REDDB_CHAOS_OLD_BINARY")
+    if args.old_binary is not None:
+        os.environ["REDDB_CHAOS_OLD_BINARY"] = str(args.old_binary.resolve(strict=True))
+    try:
+        summary = run_scenarios(
+            selected,
+            binary,
+            output,
+            seed=args.seed,
+            commit=args.commit,
+            lock_file=args.lock_file,
+            use_lock=not args.no_lock,
+            lock_timeout=args.lock_timeout,
+        )
+    finally:
+        if args.old_binary is not None:
+            if previous_old_binary is None:
+                os.environ.pop("REDDB_CHAOS_OLD_BINARY", None)
+            else:
+                os.environ["REDDB_CHAOS_OLD_BINARY"] = previous_old_binary
     summary = _annotate_skipped_results(summary, output)
     if args.json:
         print(json.dumps(summary, indent=2))

@@ -36,6 +36,9 @@ use tonic::Request;
 
 use crate::cluster::live_coordinator::{parse_cluster_peers, ClusterPeerInfo};
 use crate::replication::supervisor::{answer_too_large, is_message_too_large, supervisor_client};
+use crate::server::tls_reload::{
+    register_tls_reload_hook, ReloadableGrpcClientTls, TlsReloadGuard,
+};
 use ::serde_json::{self, json, Value as JsonValue};
 
 const DEFAULT_TOPOLOGY_POLL_MS: u64 = 2_000;
@@ -814,11 +817,19 @@ fn inventory_prefix(inventory: Option<&str>) -> &str {
     }
 }
 
+#[derive(Clone)]
+struct CachedPeerChannel {
+    channel: Channel,
+    tls_generation: u64,
+}
+
 pub struct StatelessRouterNode {
     config: StatelessRouterConfig,
     topology: RwLock<Option<CachedTopology>>,
     discovered_inventory_id: RwLock<Option<String>>,
-    channels: Mutex<HashMap<String, Channel>>,
+    channels: Arc<Mutex<HashMap<String, CachedPeerChannel>>>,
+    client_tls: Option<Arc<ReloadableGrpcClientTls>>,
+    _tls_reload_guard: Option<TlsReloadGuard>,
     rr: AtomicUsize,
     ready: AtomicBool,
     metrics: RouterMetrics,
@@ -827,15 +838,72 @@ pub struct StatelessRouterNode {
 impl StatelessRouterNode {
     pub fn new(config: StatelessRouterConfig) -> Result<Arc<Self>, String> {
         config.validate()?;
+        let client_tls = ReloadableGrpcClientTls::from_env()?.map(Arc::new);
+        Self::new_with_optional_client_tls(config, client_tls)
+    }
+    pub fn with_client_tls(
+        config: StatelessRouterConfig,
+        client_tls: Arc<ReloadableGrpcClientTls>,
+    ) -> Result<Arc<Self>, String> {
+        config.validate()?;
+        Self::new_with_optional_client_tls(config, Some(client_tls))
+    }
+    fn new_with_optional_client_tls(
+        config: StatelessRouterConfig,
+        client_tls: Option<Arc<ReloadableGrpcClientTls>>,
+    ) -> Result<Arc<Self>, String> {
+        let channels = Arc::new(Mutex::new(HashMap::new()));
+        let tls_reload_guard = client_tls.as_ref().map(|tls| {
+            let hook_name = router_tls_reload_hook_name(&config.node_id);
+            let tls_for_hook = Arc::clone(tls);
+            let channels_for_hook = Arc::clone(&channels);
+            let node_id_for_hook = config.node_id.clone();
+            tracing::info!(
+                target: "reddb::cluster::stateless_router",
+                node_id = %config.node_id,
+                ca = %tls.files().ca_cert_path.display(),
+                mtls = tls.files().client_cert_path.is_some(),
+                generation = tls.generation(),
+                "stateless router enabled outbound gRPC client TLS with SIGHUP reload hook"
+            );
+            register_tls_reload_hook(hook_name, move || {
+                let generation = tls_for_hook.reload()?;
+                let evicted = {
+                    let mut map = channels_for_hook.lock();
+                    let count = map.len();
+                    map.clear();
+                    count
+                };
+                tracing::info!(
+                    target: "reddb::cluster::stateless_router",
+                    node_id = %node_id_for_hook,
+                    generation,
+                    evicted_channels = evicted,
+                    "stateless router reloaded outbound gRPC TLS config and evicted cached peer channels"
+                );
+                Ok(())
+            })
+        });
         Ok(Arc::new(Self {
             config,
             topology: RwLock::new(None),
             discovered_inventory_id: RwLock::new(None),
-            channels: Mutex::new(HashMap::new()),
+            channels,
+            client_tls,
+            _tls_reload_guard: tls_reload_guard,
             rr: AtomicUsize::new(0),
             ready: AtomicBool::new(false),
             metrics: RouterMetrics::default(),
         }))
+    }
+    pub fn client_tls(&self) -> Option<&Arc<ReloadableGrpcClientTls>> {
+        self.client_tls.as_ref()
+    }
+    pub fn cached_channel_count(&self) -> usize {
+        self.channels.lock().len()
+    }
+    fn normalize_peer_addr(&self, raw: &str) -> String {
+        normalize_grpc_addr_with_tls(raw, self.client_tls.is_some())
     }
     pub fn config(&self) -> &StatelessRouterConfig {
         &self.config
@@ -1006,6 +1074,22 @@ impl StatelessRouterNode {
             out,
             "reddb_router_topology_refresh_total{{outcome=\"error\"}} {refresh_err}"
         );
+        if let Some(tls) = &self.client_tls {
+            let tls_generation = tls.generation();
+            let tls_failures = tls.reload_failures_total();
+            let _ = writeln!(
+                out,
+                "# HELP reddb_router_tls_reload_generation Monotonic generation of the stateless router's active outbound gRPC TLS configuration."
+            );
+            let _ = writeln!(out, "# TYPE reddb_router_tls_reload_generation gauge");
+            let _ = writeln!(out, "reddb_router_tls_reload_generation {tls_generation}");
+            let _ = writeln!(
+                out,
+                "# HELP reddb_router_tls_reload_failures_total Total failed outbound gRPC TLS reload attempts on the stateless router."
+            );
+            let _ = writeln!(out, "# TYPE reddb_router_tls_reload_failures_total counter");
+            let _ = writeln!(out, "reddb_router_tls_reload_failures_total {tls_failures}");
+        }
         out
     }
     pub fn topology_snapshot(&self) -> Option<ClusterTopologyReply> {
@@ -1201,19 +1285,50 @@ impl StatelessRouterNode {
         Ok(Some(digest))
     }
     async fn peer_channel(&self, raw_addr: &str) -> Result<Channel, String> {
-        let addr = normalize_grpc_addr(raw_addr);
-        if let Some(existing) = self.channels.lock().get(&addr).cloned() {
-            return Ok(existing);
+        let addr = self.normalize_peer_addr(raw_addr);
+        let tls_generation = self
+            .client_tls
+            .as_deref()
+            .map_or(0, ReloadableGrpcClientTls::generation);
+        if let Some(existing) = self
+            .channels
+            .lock()
+            .get(&addr)
+            .filter(|entry| entry.tls_generation == tls_generation)
+        {
+            return Ok(existing.channel.clone());
         }
-        let endpoint = Endpoint::from_shared(addr.clone())
+        let mut endpoint = Endpoint::from_shared(addr.clone())
             .map_err(|err| format!("invalid peer gRPC address '{addr}': {err}"))?
             .connect_timeout(self.config.rpc_timeout)
             .timeout(self.config.rpc_timeout);
+        if let Some(tls) = self
+            .client_tls
+            .as_ref()
+            .filter(|_| is_https_grpc_addr(&addr))
+        {
+            endpoint = endpoint
+                .tls_config(tls.current_config())
+                .map_err(|err| format!("configure peer gRPC TLS '{addr}': {err}"))?;
+        }
         let channel = endpoint
             .connect()
             .await
             .map_err(|err| format!("connect peer gRPC '{addr}': {err}"))?;
-        self.channels.lock().insert(addr, channel.clone());
+        let mut cache = self.channels.lock();
+        let current_tls_generation = self
+            .client_tls
+            .as_deref()
+            .map_or(0, ReloadableGrpcClientTls::generation);
+        if current_tls_generation == tls_generation {
+            cache.insert(
+                addr,
+                CachedPeerChannel {
+                    channel: channel.clone(),
+                    tls_generation,
+                },
+            );
+        }
         Ok(channel)
     }
     async fn authenticate(&self, token: Option<&str>) -> Result<Caller, StatelessRouterError> {
@@ -1298,7 +1413,7 @@ impl StatelessRouterNode {
         Ok(caller)
     }
     fn evict_channel(&self, raw_addr: &str) {
-        let addr = normalize_grpc_addr(raw_addr);
+        let addr = self.normalize_peer_addr(raw_addr);
         self.channels.lock().remove(&addr);
     }
     fn store_topology_reply(&self, reply: ClusterTopologyReply) -> ClusterTopologyReply {
@@ -1330,7 +1445,7 @@ impl StatelessRouterNode {
         if let Some(current) = self.topology.read().as_ref() {
             for peer in &current.reply.peers {
                 if !peer.is_witness && !peer.grpc_addr.trim().is_empty() {
-                    let norm = normalize_grpc_addr(&peer.grpc_addr);
+                    let norm = self.normalize_peer_addr(&peer.grpc_addr);
                     if !candidates.contains(&norm) {
                         candidates.push(norm);
                     }
@@ -1339,7 +1454,7 @@ impl StatelessRouterNode {
         }
         for seed in &self.config.seed_peers {
             if !seed.is_witness && !seed.grpc_addr.trim().is_empty() {
-                let norm = normalize_grpc_addr(&seed.grpc_addr);
+                let norm = self.normalize_peer_addr(&seed.grpc_addr);
                 if !candidates.contains(&norm) {
                     candidates.push(norm);
                 }
@@ -1569,7 +1684,7 @@ impl StatelessRouterNode {
                         });
                         candidates.push(RankedMirrorCandidate {
                             node_id: mirror.node_id.clone(),
-                            grpc_addr: normalize_grpc_addr(&mirror.grpc_addr),
+                            grpc_addr: self.normalize_peer_addr(&mirror.grpc_addr),
                             is_local_region,
                             bookmark_satisfied,
                             lag_ms: mirror.lag_ms,
@@ -1603,14 +1718,14 @@ impl StatelessRouterNode {
             .peers
             .iter()
             .filter(|p| !p.is_witness && !p.grpc_addr.trim().is_empty())
-            .map(|p| (p.node_id.clone(), normalize_grpc_addr(&p.grpc_addr)))
+            .map(|p| (p.node_id.clone(), self.normalize_peer_addr(&p.grpc_addr)))
             .collect();
         crate::bail_if!(
             data_peers.is_empty(),
             StatelessRouterError::Unavailable("no live data peers in cluster topology".to_string(),)
         );
         if !read_only && !snapshot.supervisor_leader_addr.trim().is_empty() {
-            let leader_addr = normalize_grpc_addr(&snapshot.supervisor_leader_addr);
+            let leader_addr = self.normalize_peer_addr(&snapshot.supervisor_leader_addr);
             if let Some((node_id, grpc_addr)) = data_peers
                 .iter()
                 .find(|(id, addr)| id == &snapshot.supervisor_leader_id || addr == &leader_addr)
@@ -1667,7 +1782,7 @@ impl StatelessRouterNode {
                 })
                 .map(|m| RankedMirrorCandidate {
                     node_id: m.node_id.clone(),
-                    grpc_addr: normalize_grpc_addr(&m.grpc_addr),
+                    grpc_addr: self.normalize_peer_addr(&m.grpc_addr),
                     is_local_region: local_region.is_some_and(|local| {
                         peer_region(&snapshot.peers, &m.node_id) == Some(local)
                     }),
@@ -1695,13 +1810,13 @@ impl StatelessRouterNode {
                 )));
         }
         let owner_addr = if !range.owner_grpc_addr.trim().is_empty() {
-            normalize_grpc_addr(&range.owner_grpc_addr)
+            self.normalize_peer_addr(&range.owner_grpc_addr)
         } else if let Some(peer) = snapshot
             .peers
             .iter()
             .find(|p| p.node_id == range.owner_id && !p.grpc_addr.trim().is_empty())
         {
-            normalize_grpc_addr(&peer.grpc_addr)
+            self.normalize_peer_addr(&peer.grpc_addr)
         } else {
             return Err(StatelessRouterError::Unavailable(format!(
                 "owner '{}' for collection '{}' range {} has no gRPC address",
@@ -2053,13 +2168,28 @@ fn is_inventory_mismatch_status(status: &tonic::Status) -> bool {
         && status.message().contains("cluster inventory mismatch")
 }
 
-fn normalize_grpc_addr(raw: &str) -> String {
+fn router_tls_reload_hook_name(node_id: &str) -> String {
+    format!("stateless-router-grpc-client-tls:{node_id}")
+}
+
+fn normalize_grpc_addr_with_tls(raw: &str, tls_enabled: bool) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.contains("://") {
-        trimmed.to_string()
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if tls_enabled && scheme.eq_ignore_ascii_case("http") {
+            format!("https://{rest}")
+        } else {
+            trimmed.to_string()
+        }
+    } else if tls_enabled {
+        format!("https://{trimmed}")
     } else {
         format!("http://{trimmed}")
     }
+}
+
+fn is_https_grpc_addr(addr: &str) -> bool {
+    addr.split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
 }
 
 fn is_read_only_allowed_sql(sql: &str) -> bool {
@@ -3212,6 +3342,7 @@ mod tests {
         topology: Arc<RwLock<ClusterTopologyReply>>,
         recorded_forwards: Arc<Mutex<Vec<ClusterForwardRequest>>>,
         recorded_forward_inventories: Arc<Mutex<Vec<Option<String>>>>,
+        observed_client_certs: Arc<Mutex<Vec<Vec<u8>>>>,
         discover_calls: Arc<AtomicUsize>,
         moved_reason: Option<String>,
         killed: Arc<AtomicBool>,
@@ -3227,6 +3358,13 @@ mod tests {
                 self.killed.load(Ordering::Acquire),
                 Status::unavailable("mock node killed")
             );
+            if let Some(certs) = req.peer_certs() {
+                if let Some(leaf) = certs.first() {
+                    self.observed_client_certs
+                        .lock()
+                        .push(leaf.as_ref().to_vec());
+                }
+            }
             if let Some(expected_inv) = &self.expected_inventory {
                 let presented = req
                     .metadata()
@@ -3256,6 +3394,13 @@ mod tests {
                 self.killed.load(Ordering::Acquire),
                 Status::unavailable("mock node killed")
             );
+            if let Some(certs) = req.peer_certs() {
+                if let Some(leaf) = certs.first() {
+                    self.observed_client_certs
+                        .lock()
+                        .push(leaf.as_ref().to_vec());
+                }
+            }
             let presented_inv = req
                 .metadata()
                 .get("x-reddb-inventory")
@@ -3494,6 +3639,7 @@ mod tests {
             topology,
             recorded_forwards: Arc::clone(&forwards),
             recorded_forward_inventories: Arc::new(Mutex::new(Vec::new())),
+            observed_client_certs: Arc::new(Mutex::new(Vec::new())),
             discover_calls: Arc::new(AtomicUsize::new(0)),
             moved_reason,
             killed: Arc::clone(&killed),
@@ -4501,6 +4647,7 @@ mod tests {
             topology,
             recorded_forwards: Arc::clone(&forwards),
             recorded_forward_inventories: Arc::clone(&forward_inventories),
+            observed_client_certs: Arc::new(Mutex::new(Vec::new())),
             discover_calls: Arc::clone(&discover_calls),
             moved_reason: None,
             killed: Arc::new(AtomicBool::new(false)),
@@ -5742,6 +5889,7 @@ mod tests {
             topology,
             recorded_forwards: Arc::clone(&forwards),
             recorded_forward_inventories: Arc::new(Mutex::new(Vec::new())),
+            observed_client_certs: Arc::new(Mutex::new(Vec::new())),
             discover_calls: Arc::new(AtomicUsize::new(0)),
             moved_reason: None,
             killed: Arc::clone(&killed),
@@ -6016,5 +6164,445 @@ mod tests {
                 body
             );
         }
+    }
+
+    fn global_tls_reload_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    struct TestMtlsPki {
+        ca_pem: String,
+        server_cert_pem: String,
+        server_key_pem: String,
+        issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    }
+
+    impl TestMtlsPki {
+        fn generate() -> Self {
+            let mut ca_params = rcgen::CertificateParams::new(Vec::new()).expect("ca params");
+            ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            ca_params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::CrlSign,
+            ];
+            ca_params.distinguished_name = rcgen::DistinguishedName::new();
+            ca_params.distinguished_name.push(
+                rcgen::DnType::CommonName,
+                rcgen::DnValue::Utf8String("reddb-router-test-ca".to_string()),
+            );
+            let ca_key = rcgen::KeyPair::generate().expect("ca key");
+            let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign ca");
+            let ca_pem = ca_cert.pem();
+            let issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+            let mut server_params =
+                rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".into()])
+                    .expect("server params");
+            server_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+            server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            let server_key = rcgen::KeyPair::generate().expect("server key");
+            let server_cert = server_params
+                .signed_by(&server_key, &issuer)
+                .expect("sign server cert");
+
+            Self {
+                ca_pem,
+                server_cert_pem: server_cert.pem(),
+                server_key_pem: server_key.serialize_pem(),
+                issuer,
+            }
+        }
+
+        fn issue_client(&self, cn: &str) -> (String, String, Vec<u8>) {
+            let mut client_params =
+                rcgen::CertificateParams::new(Vec::new()).expect("client params");
+            client_params.distinguished_name = rcgen::DistinguishedName::new();
+            client_params.distinguished_name.push(
+                rcgen::DnType::CommonName,
+                rcgen::DnValue::Utf8String(cn.to_string()),
+            );
+            client_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+            client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+            let client_key = rcgen::KeyPair::generate().expect("client key");
+            let client_cert = client_params
+                .signed_by(&client_key, &self.issuer)
+                .expect("sign client cert");
+            (
+                client_cert.pem(),
+                client_key.serialize_pem(),
+                client_cert.der().as_ref().to_vec(),
+            )
+        }
+    }
+
+    async fn spawn_mtls_mock_data_node(
+        node_id: &str,
+        secret: &str,
+        topology: Arc<RwLock<ClusterTopologyReply>>,
+        pki: &TestMtlsPki,
+    ) -> (
+        String,
+        String,
+        Arc<Mutex<Vec<Vec<u8>>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mTLS mock data node");
+        let local_addr = listener.local_addr().expect("mTLS mock local addr");
+        let bare_addr = local_addr.to_string();
+        let https_addr = format!("https://{local_addr}");
+        let observed_certs = Arc::new(Mutex::new(Vec::new()));
+        let svc = MockDataNode {
+            node_id: node_id.to_string(),
+            expected_secret: secret.to_string(),
+            expected_inventory: None,
+            topology,
+            recorded_forwards: Arc::new(Mutex::new(Vec::new())),
+            recorded_forward_inventories: Arc::new(Mutex::new(Vec::new())),
+            observed_client_certs: Arc::clone(&observed_certs),
+            discover_calls: Arc::new(AtomicUsize::new(0)),
+            moved_reason: None,
+            killed: Arc::new(AtomicBool::new(false)),
+        };
+        let tls_cfg = tonic::transport::ServerTlsConfig::new()
+            .identity(tonic::transport::Identity::from_pem(
+                &pki.server_cert_pem,
+                &pki.server_key_pem,
+            ))
+            .client_ca_root(tonic::transport::Certificate::from_pem(&pki.ca_pem));
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .tls_config(tls_cfg)
+                .expect("configure mTLS mock server")
+                .add_service(RedDbSupervisorServer::new(svc))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (https_addr, bare_addr, observed_certs, handle)
+    }
+
+    fn single_owner_mtls_topology(owner_id: &str, owner_grpc_addr: &str) -> ClusterTopologyReply {
+        ClusterTopologyReply {
+            cluster_id: "mtls-router-cluster".into(),
+            supervisor_term: 1,
+            catalog_version: 1,
+            supervisor_leader_id: owner_id.into(),
+            supervisor_leader_addr: owner_grpc_addr.into(),
+            peers: vec![ClusterPeerEndpoint {
+                node_id: owner_id.into(),
+                grpc_addr: owner_grpc_addr.into(),
+                ..Default::default()
+            }],
+            ranges: vec![ClusterTopologyRange {
+                collection: "orders".into(),
+                range_id: 1,
+                shard_key_mode: "hash".into(),
+                slot_start: 0,
+                slot_end: u32::from(HASH_SLOT_COUNT),
+                owner_id: owner_id.into(),
+                owner_grpc_addr: owner_grpc_addr.into(),
+                ownership_epoch: 1,
+                catalog_version: 1,
+                shard_column: "id".into(),
+                owner_applied_lsn: 10,
+                ..Default::default()
+            }],
+        }
+    }
+
+    #[test]
+    fn router_mtls_addr_normalization_respects_explicit_schemes() {
+        assert_eq!(
+            normalize_grpc_addr_with_tls("127.0.0.1:55055", false),
+            "http://127.0.0.1:55055"
+        );
+        assert_eq!(
+            normalize_grpc_addr_with_tls("127.0.0.1:55055", true),
+            "https://127.0.0.1:55055"
+        );
+        assert_eq!(
+            normalize_grpc_addr_with_tls("https://node-1:55055/", true),
+            "https://node-1:55055"
+        );
+        assert_eq!(
+            normalize_grpc_addr_with_tls("http://node-1:55055/", true),
+            "https://node-1:55055"
+        );
+        assert_eq!(
+            normalize_grpc_addr_with_tls("https://node-1:55055/", false),
+            "https://node-1:55055"
+        );
+        assert!(is_https_grpc_addr("https://node-1:55055"));
+        assert!(is_https_grpc_addr("HTTPS://node-1:55055"));
+        assert!(!is_https_grpc_addr("http://node-1:55055"));
+    }
+
+    #[tokio::test]
+    async fn router_mtls_sighup_reload_evicts_channels_and_rotates_client_cert_and_metrics() {
+        use crate::server::tls_reload::{trigger_global_tls_reload, GrpcClientTlsFiles};
+
+        let _lock = global_tls_reload_test_lock().lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("router.pem");
+        let key_path = dir.path().join("router.key");
+
+        let pki = TestMtlsPki::generate();
+        let (cert1_pem, key1_pem, cert1_der) = pki.issue_client("router-mtls-1");
+        std::fs::write(&ca_path, &pki.ca_pem).expect("write ca");
+        std::fs::write(&cert_path, &cert1_pem).expect("write cert1");
+        std::fs::write(&key_path, &key1_pem).expect("write key1");
+
+        let secret = "router-mtls-reload-secret";
+        let shared_topo = Arc::new(RwLock::new(ClusterTopologyReply::default()));
+        let (_https_addr, bare_addr, observed_certs, server_task) =
+            spawn_mtls_mock_data_node("node-mtls-a", secret, Arc::clone(&shared_topo), &pki).await;
+        // Pass schemeless host:port so router promotes omitted scheme to https:// under client_tls.
+        *shared_topo.write() = single_owner_mtls_topology("node-mtls-a", &bare_addr);
+
+        let client_tls = Arc::new(
+            ReloadableGrpcClientTls::load(GrpcClientTlsFiles {
+                ca_cert_path: ca_path,
+                client_cert_path: Some(cert_path.clone()),
+                client_key_path: Some(key_path.clone()),
+                domain_name: Some("localhost".to_string()),
+            })
+            .expect("load initial router client tls"),
+        );
+        let router = StatelessRouterNode::with_client_tls(
+            StatelessRouterConfig {
+                node_id: "router-mtls-1".into(),
+                seed_peers: vec![ClusterPeerInfo::data("node-mtls-a", &bare_addr, "", "")],
+                shared_secret: Some(secret.to_string()),
+                inventory_id: None,
+                region: None,
+                http_bind_addr: "127.0.0.1:0".into(),
+                wire_bind_addr: "127.0.0.1:0".into(),
+                topology_poll_interval: Duration::from_secs(10),
+                rpc_timeout: Duration::from_secs(5),
+            },
+            Arc::clone(&client_tls),
+        )
+        .expect("build mTLS stateless router");
+
+        assert!(router.client_tls().is_some());
+        router
+            .refresh_topology()
+            .await
+            .expect("mTLS topology refresh succeeds with cert1");
+        router
+            .forward_sql(
+                &Caller::default(),
+                "SELECT * FROM orders WHERE id = 1",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"1"),
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect("mTLS forward succeeds with cert1");
+        assert_eq!(router.cached_channel_count(), 1);
+        assert_eq!(
+            observed_certs.lock().last().map(Vec::as_slice),
+            Some(cert1_der.as_slice())
+        );
+
+        let metrics_before = router.render_prometheus_metrics();
+        assert!(metrics_before.contains("reddb_router_tls_reload_generation 1\n"));
+        assert!(metrics_before.contains("reddb_router_tls_reload_failures_total 0\n"));
+
+        // Rotate client leaf cert/key on disk and trigger SIGHUP reload registry.
+        let (cert2_pem, key2_pem, cert2_der) = pki.issue_client("router-mtls-1");
+        assert_ne!(cert1_der, cert2_der);
+        std::fs::write(&cert_path, &cert2_pem).expect("write cert2");
+        std::fs::write(&key_path, &key2_pem).expect("write key2");
+
+        let report = trigger_global_tls_reload();
+        let expected_hook = router_tls_reload_hook_name("router-mtls-1");
+        assert!(
+            report.succeeded.contains(&expected_hook),
+            "expected hook {expected_hook} in succeeded: {report:?}"
+        );
+        assert_eq!(client_tls.generation(), 2);
+        assert_eq!(client_tls.reload_failures_total(), 0);
+        assert_eq!(
+            router.cached_channel_count(),
+            0,
+            "SIGHUP reload must immediately evict cached peer channels"
+        );
+
+        let metrics_after = router.render_prometheus_metrics();
+        assert!(metrics_after.contains("reddb_router_tls_reload_generation 2\n"));
+        assert!(metrics_after.contains("reddb_router_tls_reload_failures_total 0\n"));
+
+        // Subsequent RPC transparently reconnects using the rotated client certificate.
+        router
+            .forward_sql(
+                &Caller::default(),
+                "SELECT * FROM orders WHERE id = 2",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"2"),
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect("mTLS forward transparently reconnects with cert2");
+        assert_eq!(router.cached_channel_count(), 1);
+        assert_eq!(
+            observed_certs.lock().last().map(Vec::as_slice),
+            Some(cert2_der.as_slice())
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn router_mtls_kill_corrupted_cert_reload_preserves_channels_and_metrics() {
+        use crate::server::tls_reload::{trigger_global_tls_reload, GrpcClientTlsFiles};
+
+        let _lock = global_tls_reload_test_lock().lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("router-kill.pem");
+        let key_path = dir.path().join("router-kill.key");
+
+        let pki = TestMtlsPki::generate();
+        let (cert1_pem, key1_pem, cert1_der) = pki.issue_client("router-mtls-kill");
+        std::fs::write(&ca_path, &pki.ca_pem).expect("write ca");
+        std::fs::write(&cert_path, &cert1_pem).expect("write cert1");
+        std::fs::write(&key_path, &key1_pem).expect("write key1");
+
+        let secret = "router-mtls-kill-secret";
+        let shared_topo = Arc::new(RwLock::new(ClusterTopologyReply::default()));
+        let (https_addr, _bare_addr, observed_certs, server_task) =
+            spawn_mtls_mock_data_node("node-mtls-kill", secret, Arc::clone(&shared_topo), &pki)
+                .await;
+        *shared_topo.write() = single_owner_mtls_topology("node-mtls-kill", &https_addr);
+
+        let client_tls = Arc::new(
+            ReloadableGrpcClientTls::load(GrpcClientTlsFiles {
+                ca_cert_path: ca_path,
+                client_cert_path: Some(cert_path.clone()),
+                client_key_path: Some(key_path.clone()),
+                domain_name: Some("localhost".to_string()),
+            })
+            .expect("load initial client tls"),
+        );
+        let router = StatelessRouterNode::with_client_tls(
+            StatelessRouterConfig {
+                node_id: "router-mtls-kill".into(),
+                seed_peers: vec![ClusterPeerInfo::data("node-mtls-kill", &https_addr, "", "")],
+                shared_secret: Some(secret.to_string()),
+                inventory_id: None,
+                region: None,
+                http_bind_addr: "127.0.0.1:0".into(),
+                wire_bind_addr: "127.0.0.1:0".into(),
+                topology_poll_interval: Duration::from_secs(10),
+                rpc_timeout: Duration::from_secs(5),
+            },
+            Arc::clone(&client_tls),
+        )
+        .expect("build kill-test mTLS router");
+
+        router
+            .refresh_topology()
+            .await
+            .expect("initial mTLS topology refresh succeeds");
+        assert_eq!(router.cached_channel_count(), 1);
+
+        // Simulate crash/kill mid-rotation leaving truncated corrupted PEMs on disk.
+        std::fs::write(&cert_path, b"-----BEGIN CERTIFICATE-----\ntruncated")
+            .expect("corrupt cert");
+        std::fs::write(&key_path, b"-----BEGIN PRIVATE KEY-----\ntruncated").expect("corrupt key");
+
+        let failed_report = trigger_global_tls_reload();
+        let expected_hook = router_tls_reload_hook_name("router-mtls-kill");
+        assert!(
+            failed_report
+                .failed
+                .iter()
+                .any(|(name, _)| name == &expected_hook),
+            "corrupted PEM reload must report hook failure: {failed_report:?}"
+        );
+        assert_eq!(client_tls.generation(), 1);
+        assert_eq!(client_tls.reload_failures_total(), 1);
+        assert_eq!(
+            router.cached_channel_count(),
+            1,
+            "failed TLS reload must preserve active cached peer channels"
+        );
+
+        let metrics_corrupt = router.render_prometheus_metrics();
+        assert!(metrics_corrupt.contains("reddb_router_tls_reload_generation 1\n"));
+        assert!(metrics_corrupt.contains("reddb_router_tls_reload_failures_total 1\n"));
+
+        // Live queries continue succeeding over the preserved channel + active cert1.
+        router
+            .forward_sql(
+                &Caller::default(),
+                "SELECT * FROM orders WHERE id = 7",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"7"),
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect("forward continues working after failed TLS reload");
+        assert_eq!(
+            observed_certs.lock().last().map(Vec::as_slice),
+            Some(cert1_der.as_slice())
+        );
+
+        // Atomic recovery with valid rotated cert2 succeeds, bumps generation, and evicts channel.
+        let (cert2_pem, key2_pem, cert2_der) = pki.issue_client("router-mtls-kill");
+        std::fs::write(&cert_path, &cert2_pem).expect("write valid cert2");
+        std::fs::write(&key_path, &key2_pem).expect("write valid key2");
+
+        let recovered_report = trigger_global_tls_reload();
+        assert!(
+            recovered_report.succeeded.contains(&expected_hook),
+            "recovery reload must succeed: {recovered_report:?}"
+        );
+        assert_eq!(client_tls.generation(), 2);
+        assert_eq!(client_tls.reload_failures_total(), 1);
+        assert_eq!(router.cached_channel_count(), 0);
+
+        let metrics_recovered = router.render_prometheus_metrics();
+        assert!(metrics_recovered.contains("reddb_router_tls_reload_generation 2\n"));
+        assert!(metrics_recovered.contains("reddb_router_tls_reload_failures_total 1\n"));
+
+        router
+            .forward_sql(
+                &Caller::default(),
+                "SELECT * FROM orders WHERE id = 8",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"8"),
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect("forward succeeds with rotated cert2 after recovery");
+        assert_eq!(
+            observed_certs.lock().last().map(Vec::as_slice),
+            Some(cert2_der.as_slice())
+        );
+
+        server_task.abort();
     }
 }
