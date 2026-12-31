@@ -59,7 +59,7 @@ snap = "1"
 # iterates the archive entries. Both are already transitive in Cargo.lock;
 # made explicit here so the UI bundle resolver can import them directly.
 flate2 = "1"
-tar = "0.4"
+tar = { version = "0.4", optional = true }
 roaring = "0.11"
 parking_lot = { version = "0.12", features = ["arc_lock"] }
 # crossbeam-queue::SegQueue powers the lock-free WAL append path
@@ -105,24 +105,24 @@ argon2 = "0.6.0"
 zeroize = "1"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-reddb-grpc-proto = { workspace = true }
-reddb-topology = { workspace = true, features = ["x509"] }
-tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "net", "io-util"] }
-tokio-stream = { version = "0.1", features = ["net", "sync"] }
-tonic = { workspace = true, features = ["transport", "codegen", "router", "gzip", "zstd", "tls-ring"] }
+reddb-grpc-proto = { workspace = true, optional = true }
+reddb-topology = { workspace = true }
+tokio = { version = "1.53.3", default-features = false, features = ["sync", "time", "macros", "rt"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"], optional = true }
+tonic = { workspace = true, features = ["transport", "codegen", "router", "gzip", "zstd", "tls-ring"], optional = true }
 ureq = { version = "3.3", default-features = false, features = ["rustls"] }
 fs2 = "0.4"
-tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging", "ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging", "ring"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
 # webpki system trust roots for the `red ui` outbound TLS connection to a
 # `reds://` remote RedWire target (issue #1044). Already in the lock via
 # the wider rustls graph; pinned here so the bridge connector can seed its
 # RootCertStore with public CAs without an explicit `--tls-ca`.
-webpki-roots = "1"
-x509-parser = "0.18"
-rcgen = "0.14"
-tracing-appender = "0.2"
+webpki-roots = { version = "1", optional = true }
+x509-parser = { version = "0.18", optional = true }
+rcgen = { version = "0.14", optional = true }
+tracing-appender = { version = "0.2", optional = true }
 # Async HTTP edge (issue #931, PRD #930, ADR 0036) — the HTTP transport
 # moved off thread-per-connection onto an axum/hyper service on tokio.
 # All four crates already resolved in Cargo.lock via the tonic/tower
@@ -134,21 +134,43 @@ tracing-appender = "0.2"
 # RedWire-over-WSS browser endpoint (issue #935, ADR 0036). It pulls
 # tokio-tungstenite, which terminates the WS protocol; the binary data
 # channel is bridged into the transport-agnostic RedWire session (#932).
-axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
-http-body-util = "0.1"
-tower = { version = "0.5", features = ["util"] }
-hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "ws"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 reddb-topology = { workspace = true }
-tonic = { workspace = true }
 ureq = { version = "3.3", default-features = false }
 tokio = { version = "1.53.3", default-features = false, features = ["sync", "time", "macros", "rt"] }
 
 [features]
-default = []
-http-tls-pq = ["rustls/aws_lc_rs"]
+default = ["server"]
+server = [
+    "dep:reddb-grpc-proto",
+    "dep:tonic",
+    "dep:tokio-stream",
+    "dep:tokio-rustls",
+    "dep:rustls",
+    "dep:rustls-pemfile",
+    "dep:webpki-roots",
+    "dep:x509-parser",
+    "dep:rcgen",
+    "dep:tracing-appender",
+    "dep:axum",
+    "dep:http-body-util",
+    "dep:tower",
+    "dep:hyper-util",
+    "dep:tar",
+    "reddb-topology/x509",
+    "tokio/rt-multi-thread",
+    "tokio/signal",
+    "tokio/fs",
+    "tokio/net",
+    "tokio/io-util",
+]
+http-tls-pq = ["server", "rustls/aws_lc_rs"]
 backend-s3 = []
 backend-turso = []
 backend-d1 = []

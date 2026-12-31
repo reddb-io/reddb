@@ -6,12 +6,14 @@ use std::sync::{Arc, Mutex, RwLock};
 use napi::bindgen_prelude::*;
 use napi::ScopedTask;
 use napi_derive::napi;
-use reddb::api::RedDBOptions;
-use reddb::operational_bootstrap::{resolve_operational_bootstrap, OperationalBootstrapInput};
-use reddb::rpc_stdio::EmbeddedRpcSession;
-use reddb::runtime::mvcc::{current_connection_id, set_current_connection_id};
-use reddb::runtime::query_request::PreparedRegistry;
-use reddb::RedDBRuntime;
+use reddb_server::api::RedDBOptions;
+use reddb_server::operational_bootstrap::{
+    resolve_operational_bootstrap, OperationalBootstrapInput,
+};
+use reddb_server::rpc_stdio::EmbeddedRpcSession;
+use reddb_server::runtime::mvcc::{current_connection_id, set_current_connection_id};
+use reddb_server::runtime::query_request::PreparedRegistry;
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 #[doc(hidden)]

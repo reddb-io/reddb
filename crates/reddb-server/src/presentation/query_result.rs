@@ -6,7 +6,7 @@ use crate::runtime::ai::ask_response_envelope::{Validation, ValidationError, Val
 use reddb_types::encoding::hex;
 use std::fmt::Write;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::grpc::proto::QueryReply;
 use crate::json::{Map, Value as JsonValue};
 use crate::runtime::RuntimeQueryResult;
@@ -55,7 +55,7 @@ pub(crate) fn summary_frame(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) fn proto_reply(
     result: RuntimeQueryResult,
     entity_types: &Option<Vec<String>>,
@@ -64,7 +64,7 @@ pub(crate) fn proto_reply(
     proto_reply_view(std::borrow::Cow::Owned(result), entity_types, capabilities)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) fn owned_proto_reply(
     result: crate::runtime::OwnedQueryResult,
     entity_types: &Option<Vec<String>>,
@@ -73,7 +73,7 @@ pub(crate) fn owned_proto_reply(
     result.render(|value| proto_reply_view(value, entity_types, capabilities))
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn proto_reply_view(
     value: std::borrow::Cow<'_, RuntimeQueryResult>,
     entity_types: &Option<Vec<String>>,

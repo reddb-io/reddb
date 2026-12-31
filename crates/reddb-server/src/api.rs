@@ -1049,7 +1049,7 @@ mod client_facing_message_tests {
             client_facing_message(&err)
         });
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn grpc_status_logs_hidden_details_only_on_its_own_target() {
         check_error_log("reddb::grpc", "reddb::wire", |err| {

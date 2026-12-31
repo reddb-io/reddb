@@ -110,7 +110,7 @@ pub struct OperationalBootstrapPlan {
     pub config_file_path: String,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub fn without_role_default(
     mut flags: Vec<crate::cli::types::FlagSchema>,
 ) -> Vec<crate::cli::types::FlagSchema> {

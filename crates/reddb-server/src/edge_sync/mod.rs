@@ -13,7 +13,7 @@ pub use custody::{
 pub use durable_store::{
     RedDbEdgeStore, EDGE_AUTHORITY_COLLECTION, EDGE_SAMPLES_COLLECTION, EDGE_STREAM_META_COLLECTION,
 };
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) use http_coordinator::apply_edge_sync_config_from_env;
 pub use http_coordinator::{
     EdgeCoordinatorError, EdgeHttpReply, EdgeNodeRole, EdgeSyncServerConfig, EdgeSyncService,

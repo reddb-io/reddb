@@ -3,6 +3,7 @@ use crate::replication::cdc::ChangeOperation;
 use crate::replication::logical::{ApplyMode, LogicalChangeApplier, ReplicaProgressPublisher};
 use crate::replication::primary::PrimaryReplication;
 use crate::replication::replica::ReplicaBootstrapper;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::replication::request_auth::ReplicaRequestAuth;
 use crate::storage::unified::store::StoreWalAction;
 use crate::storage::unified::{DeferredStoreWalActions, UnifiedStoreConfig};
@@ -29,7 +30,7 @@ pub(super) fn staged_len(record: &[u8]) -> u64 {
 const REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES: u64 = 4 * 1024 * 1024;
 const REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 #[derive(Debug)]
 pub(crate) enum NewCopyError {
     NeedsUpdate(u32),
@@ -37,7 +38,7 @@ pub(crate) enum NewCopyError {
     Failed(RedDBError),
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl std::fmt::Display for NewCopyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -53,7 +54,7 @@ impl std::fmt::Display for NewCopyError {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl From<RedDBError> for NewCopyError {
     fn from(err: RedDBError) -> Self {
         Self::Failed(err)
@@ -846,7 +847,7 @@ impl RedDBRuntime {
             )
         });
         let waves = std::iter::once(0..changes.len());
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         let waves = if all_plain {
             super::replica_saves::waves(&changes)
         } else {
@@ -1347,7 +1348,7 @@ impl RedDBRuntime {
         let data_path = db.options().data_path.as_ref()?;
         Some(reddb_file::layout::rebootstrap_pending_path(data_path))
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub(crate) async fn stage_primary_replica_rebootstrap_from_snapshot(
         &self,
         client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
@@ -1364,7 +1365,7 @@ impl RedDBRuntime {
         }
         staged
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     async fn fetch_and_stage_new_copy(
         &self,
         client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
@@ -2870,7 +2871,7 @@ mod tests {
         );
         assert_eq!(std::fs::metadata(&stage_path).expect("").len(), 0);
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn staged_recovery_commits_only_complete_waves_before_a_gap_and_resumes_on_reopen() {
         use crate::replication::cdc::{change_record_from_entity, ChangeOperation};

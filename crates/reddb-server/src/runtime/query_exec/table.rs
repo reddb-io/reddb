@@ -39,12 +39,12 @@ fn record_segment_scan_stats(stats: SegmentScanStats) {
 
 macro_rules! scatter_fn {
     ($vis:vis fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)? = $target:ident | $wasm:expr) => {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         #[inline]
         $vis fn $name($($arg: $ty),*) $(-> $ret)? {
             crate::cluster::live_coordinator::$target($($arg),*)
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
         #[inline]
         $vis fn $name($($arg: $ty),*) $(-> $ret)? {
             $(let _ = $arg;)*

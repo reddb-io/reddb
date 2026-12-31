@@ -15,17 +15,17 @@ use crate::runtime::query_request::{
 };
 use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::unified::UnifiedRecord;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use reddb_grpc_proto::RedDBClient;
 use reddb_types::Value as SchemaValue;
 
 enum Backend<'a> {
     Local(&'a RedDBRuntime),
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     Remote(Box<RemoteBackend<'a>>),
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct RemoteBackend<'a> {
     client: AsyncMutex<RedDBClient>,
     tokio_rt: &'a tokio::runtime::Runtime,
@@ -340,7 +340,7 @@ pub fn run(runtime: &RedDBRuntime) -> i32 {
     run_with_io(runtime, std::io::stdin(), &mut std::io::stdout())
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub fn run_remote(endpoint: &str, token: Option<String>) -> i32 {
     let tokio_rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -479,7 +479,7 @@ fn handle_line(backend: &Backend<'_>, session: &mut Session, line: &str) -> Stri
                 format!("unknown method: {method}"),
             )
         );
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if let Some(entry) = entry {
             crate::bail_if!(
                 crate::server::command_catalog()
@@ -496,7 +496,7 @@ fn handle_line(backend: &Backend<'_>, session: &mut Session, line: &str) -> Stri
         }
         match backend {
             Backend::Local(rt) => dispatch_method(rt, session, &method, &params),
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             Backend::Remote(remote) => match entry.map(|entry| entry.remote) {
                 Some(StdioRemoteDisposition::Unsupported { error_code }) => Err((
                     error_code,
@@ -1148,7 +1148,7 @@ fn schema_value_to_json(v: &SchemaValue) -> Value {
     crate::presentation::query_result::tagged_value(v)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn dispatch_method_remote(
     client: &AsyncMutex<RedDBClient>,
     tokio_rt: &tokio::runtime::Runtime,

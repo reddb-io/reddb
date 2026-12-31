@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 use tracing_subscriber::prelude::*;
@@ -77,13 +77,13 @@ impl Default for TelemetryConfig {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub struct TelemetryGuard {
     _stderr_worker: Option<WorkerGuard>,
     _file_worker: Option<WorkerGuard>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub fn log_while_opening(cfg: &TelemetryConfig) -> Option<tracing::subscriber::DefaultGuard> {
     if tracing::dispatcher::has_been_set() {
         return None;
@@ -100,7 +100,7 @@ pub fn log_while_opening(cfg: &TelemetryConfig) -> Option<tracing::subscriber::D
     })
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub fn init(cfg: TelemetryConfig) -> Option<TelemetryGuard> {
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.level_filter));

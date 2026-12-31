@@ -371,7 +371,7 @@ mod tests {
             .map(|_| ())
             .map_err(|error| error.to_string()),
         );
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         {
             let server = crate::server::RedDBServer::new(runtime.clone());
             let (parent, field) = key.rsplit_once('.').expect("");
@@ -878,7 +878,7 @@ mod tests {
             limit: None,
             offset: 0,
         };
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         let server = crate::server::RedDBServer::new(runtime.clone());
         let read = |user: User| {
             let mut seen = vec![
@@ -893,7 +893,7 @@ mod tests {
                     .expect(""),
                 ),
             ];
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             seen.push((
                 "GET /config",
                 String::from_utf8_lossy(&act(user, || server.handle_config_export()).body)
@@ -918,7 +918,7 @@ mod tests {
                 };
                 let found = act(user, || runtime.execute_config_command("GET CONFIG", &get));
                 assert!(found.map_or(true, |found| found.result.records.is_empty()));
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 assert_eq!(act(user, || server.handle_config_get_key(key)).status, 404);
                 assert!(!act(user, || {
                     crate::runtime::execution_context::config_read_permitted(key)

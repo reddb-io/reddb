@@ -1,3 +1,4 @@
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::replication::request_auth::ReplicaRequestAuth;
 use reddb_wire::replication::BaseBackupChunk;
 use reddb_wire::replication::ReplicationPayloadError;
@@ -121,13 +122,13 @@ pub fn recover_staged_basebackup_chunks(
         .map_err(Into::into)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 const FIRST_COPY_PIECE_BYTES: usize = 4 * 1024 * 1024;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 const FIRST_COPY_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) async fn fetch_first_copy(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
     replica_id: &str,
@@ -207,7 +208,7 @@ pub(crate) async fn fetch_first_copy(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 async fn fetch_first_copy_at_once(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
     replica_id: &str,

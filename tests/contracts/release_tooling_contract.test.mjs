@@ -12,10 +12,19 @@ function read(relativePath) {
 test("gRPC uses a single upstream runtime and fixed compression bindings", () => {
   for (const lockfile of ["Cargo.lock", "drivers/node/Cargo.lock", "drivers/python/Cargo.lock"]) {
     const packages = read(lockfile).split("[[package]]");
+    const expectsGrpc = lockfile !== "drivers/node/Cargo.lock";
     for (const name of ["tonic", "tonic-prost"]) {
       const matches = packages.filter(entry => entry.includes(`name = "${name}"\n`));
-      assert.equal(matches.length, 1, `${lockfile} must resolve one ${name}`);
-      assert.match(matches[0], /^source = "registry\+/m);
+      if (expectsGrpc) {
+        assert.equal(matches.length, 1, `${lockfile} must resolve one ${name}`);
+        assert.match(matches[0], /^source = "registry\+/m);
+      } else {
+        assert.equal(
+          matches.length,
+          0,
+          `${lockfile} must stay free of server gRPC crate ${name}`,
+        );
+      }
     }
     assert.doesNotMatch(read(lockfile), /^name = "reddb-io-tonic(-prost)?"$/m);
     for (const entry of packages) {

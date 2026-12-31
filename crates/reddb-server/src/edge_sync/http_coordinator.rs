@@ -237,7 +237,7 @@ impl EdgeSyncServerConfig {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) fn apply_edge_sync_config_from_env(
     server: &mut crate::server::RedDBServer,
 ) -> Result<(), String> {
@@ -1522,7 +1522,7 @@ mod tests {
         )]))
         .is_err());
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn apply_edge_sync_config_from_env_wires_default_server_cleanly() {
         let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");

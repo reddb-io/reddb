@@ -44,7 +44,7 @@ pub(super) fn block_on_provider<F: std::future::Future>(future: F) -> Option<F::
 
 #[cfg(not(target_os = "wasi"))]
 pub(super) fn block_on_provider<F: std::future::Future>(future: F) -> Option<F::Output> {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     {
         let handle = tokio::runtime::Handle::try_current().ok()?;
         if matches!(
@@ -63,7 +63,7 @@ where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         if matches!(
             handle.runtime_flavor(),
@@ -84,14 +84,18 @@ where
             .join()
             .map_err(|_| crate::RedDBError::query("AI runtime thread panicked"))?;
     }
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err(crate::RedDBError::query(
             "cannot block an active single-threaded AI runtime",
         ));
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
+    builder.enable_all();
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+    builder.enable_time();
+    let runtime = builder
         .build()
         .map_err(|err| crate::err!(Query, "failed to start AI runtime: {err}"))?;
     Ok(runtime.block_on(future))

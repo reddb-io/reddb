@@ -3,6 +3,7 @@ use crate::application::SearchContextInput;
 use crate::catalog::CollectionModel;
 use crate::json;
 use crate::physical::CollectionContract;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::replication::request_auth::ReplicaRequestAuth;
 use crate::runtime::agent_tools::{RedToolCall, RedToolExecutor, ToolExecutionProfile};
 use crate::runtime::ai::answer_cache_key::{self, Scope, TtlParseError};
@@ -3816,13 +3817,13 @@ impl RedDBRuntime {
             }
         }
     }
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
     fn forward_ask_side_effects_to_primary(&self, _payload: json::Value) -> RedDBResult<()> {
         Err(RedDBError::invalid_config(
             "ASK forwarding requires a server transport",
         ))
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn forward_ask_side_effects_to_primary(&self, payload: json::Value) -> RedDBResult<()> {
         let endpoint = self.ask_primary_sync_endpoint().ok_or_else(|| {
             RedDBError::internal("ASK primary-sync requested outside replica role")
@@ -4401,7 +4402,7 @@ fn storage_value_i128(value: &Value) -> Option<i128> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn ask_primary_refusal(status: tonic::Status) -> RedDBError {
     if status.code() == tonic::Code::ResourceExhausted
         && status
