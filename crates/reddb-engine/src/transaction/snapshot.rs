@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::IsolationLevel;
+use crate::hlc::{HlcTimestamp, DEFAULT_MAX_CLOCK_OFFSET_MS};
 use crate::storage::entity_id::EntityId;
 
 pub(crate) const AUTOCOMMIT_POOL_BATCH: u64 = 16;
@@ -13,6 +14,80 @@ pub(crate) const AUTOCOMMIT_POOL_BATCH: u64 = 16;
 pub type Xid = u64;
 
 pub const XID_NONE: Xid = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HlcReadSnapshot {
+    pub read_ts: HlcTimestamp,
+    pub max_offset_ms: u64,
+}
+
+impl HlcReadSnapshot {
+    pub const fn new(read_ts: HlcTimestamp, max_offset_ms: u64) -> Self {
+        Self {
+            read_ts,
+            max_offset_ms,
+        }
+    }
+    pub const fn with_default_offset(read_ts: HlcTimestamp) -> Self {
+        Self {
+            read_ts,
+            max_offset_ms: DEFAULT_MAX_CLOCK_OFFSET_MS,
+        }
+    }
+    #[inline]
+    pub const fn uncertainty_upper_bound_ms(self) -> u64 {
+        self.read_ts.physical_ms.saturating_add(self.max_offset_ms)
+    }
+    #[inline]
+    pub fn bump_for_uncertainty(&mut self, version_ts: HlcTimestamp) {
+        if version_ts > self.read_ts {
+            self.read_ts = version_ts;
+        }
+    }
+    #[inline]
+    pub fn restarted_at(mut self, version_ts: HlcTimestamp) -> Self {
+        self.bump_for_uncertainty(version_ts);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlcVisibilityOutcome {
+    Visible,
+    Invisible,
+    Uncertain { version_ts: HlcTimestamp },
+}
+
+impl HlcVisibilityOutcome {
+    #[inline]
+    pub const fn is_visible(self) -> bool {
+        matches!(self, Self::Visible)
+    }
+    #[inline]
+    pub const fn is_uncertain(self) -> bool {
+        matches!(self, Self::Uncertain { .. })
+    }
+}
+
+#[inline]
+pub const fn evaluate_hlc_visibility(
+    commit_hlc: Option<HlcTimestamp>,
+    hlc_snap: &HlcReadSnapshot,
+) -> HlcVisibilityOutcome {
+    let Some(version_ts) = commit_hlc else {
+        return HlcVisibilityOutcome::Visible;
+    };
+    let is_at_or_before = version_ts.physical_ms < hlc_snap.read_ts.physical_ms
+        || (version_ts.physical_ms == hlc_snap.read_ts.physical_ms
+            && version_ts.logical <= hlc_snap.read_ts.logical);
+    if is_at_or_before {
+        return HlcVisibilityOutcome::Visible;
+    }
+    if version_ts.within_uncertainty(hlc_snap.read_ts, hlc_snap.max_offset_ms) {
+        return HlcVisibilityOutcome::Uncertain { version_ts };
+    }
+    HlcVisibilityOutcome::Invisible
+}
 
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -23,6 +98,57 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn sees(&self, xmin: Xid, xmax: Xid) -> bool {
         super::visibility::is_visible(xmin, xmax, self.xid, &self.in_progress, &HashSet::new())
+    }
+    pub fn sees_with_hlc(
+        &self,
+        xmin: Xid,
+        xmax: Xid,
+        commit_hlc: Option<HlcTimestamp>,
+        hlc_read: Option<&HlcReadSnapshot>,
+    ) -> HlcVisibilityOutcome {
+        if !self.sees(xmin, xmax) {
+            return HlcVisibilityOutcome::Invisible;
+        }
+        match hlc_read {
+            Some(hlc_snap) => evaluate_hlc_visibility(commit_hlc, hlc_snap),
+            None => HlcVisibilityOutcome::Visible,
+        }
+    }
+    pub fn with_hlc_read(self, hlc_read: HlcReadSnapshot) -> HlcSnapshot {
+        HlcSnapshot {
+            snapshot: self,
+            hlc_read: Some(hlc_read),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HlcSnapshot {
+    pub snapshot: Snapshot,
+    pub hlc_read: Option<HlcReadSnapshot>,
+}
+
+impl HlcSnapshot {
+    pub fn from_snapshot(snapshot: Snapshot) -> Self {
+        Self {
+            snapshot,
+            hlc_read: None,
+        }
+    }
+    pub fn with_hlc(snapshot: Snapshot, hlc_read: HlcReadSnapshot) -> Self {
+        Self {
+            snapshot,
+            hlc_read: Some(hlc_read),
+        }
+    }
+    pub fn sees(
+        &self,
+        xmin: Xid,
+        xmax: Xid,
+        commit_hlc: Option<HlcTimestamp>,
+    ) -> HlcVisibilityOutcome {
+        self.snapshot
+            .sees_with_hlc(xmin, xmax, commit_hlc, self.hlc_read.as_ref())
     }
 }
 
@@ -2013,5 +2139,100 @@ mod tests {
         mgr.prune_aborted(active + 1);
         assert!(!mgr.is_aborted(active));
         assert!(mgr.row_reserves_unique_key(c1, XID_NONE, &empty_own));
+    }
+    #[test]
+    fn hlc_visibility_handles_before_within_uncertainty_beyond_restart_and_legacy() {
+        let read_ts = HlcTimestamp::new(10_000, 5);
+        let hlc_snap = HlcReadSnapshot::new(read_ts, 500);
+        assert_eq!(hlc_snap.uncertainty_upper_bound_ms(), 10_500);
+
+        // Before and equal to read_ts -> Visible.
+        assert_eq!(
+            evaluate_hlc_visibility(Some(HlcTimestamp::new(9_999, 99)), &hlc_snap),
+            HlcVisibilityOutcome::Visible
+        );
+        assert_eq!(
+            evaluate_hlc_visibility(Some(read_ts), &hlc_snap),
+            HlcVisibilityOutcome::Visible
+        );
+
+        // Strictly inside (read_ts, read_ts + max_offset_ms] -> Uncertain { version_ts }.
+        let inside_logical = HlcTimestamp::new(10_000, 6);
+        assert_eq!(
+            evaluate_hlc_visibility(Some(inside_logical), &hlc_snap),
+            HlcVisibilityOutcome::Uncertain {
+                version_ts: inside_logical
+            }
+        );
+        let inside_mid = HlcTimestamp::new(10_250, 2);
+        let outcome = evaluate_hlc_visibility(Some(inside_mid), &hlc_snap);
+        assert_eq!(
+            outcome,
+            HlcVisibilityOutcome::Uncertain {
+                version_ts: inside_mid
+            }
+        );
+        assert!(outcome.is_uncertain());
+        assert!(!outcome.is_visible());
+
+        let at_upper_bound = HlcTimestamp::new(10_500, u32::MAX);
+        assert_eq!(
+            evaluate_hlc_visibility(Some(at_upper_bound), &hlc_snap),
+            HlcVisibilityOutcome::Uncertain {
+                version_ts: at_upper_bound
+            }
+        );
+
+        // Restarting the read snapshot at version_ts makes the version Visible.
+        let restarted = hlc_snap.restarted_at(inside_mid);
+        assert_eq!(restarted.read_ts, inside_mid);
+        assert_eq!(
+            evaluate_hlc_visibility(Some(inside_mid), &restarted),
+            HlcVisibilityOutcome::Visible
+        );
+
+        // Strictly beyond read_ts + max_offset_ms -> Invisible.
+        assert_eq!(
+            evaluate_hlc_visibility(Some(HlcTimestamp::new(10_501, 0)), &hlc_snap),
+            HlcVisibilityOutcome::Invisible
+        );
+
+        // Legacy local-only versions without commit_hlc fall back to Xid visibility.
+        assert_eq!(
+            evaluate_hlc_visibility(None, &hlc_snap),
+            HlcVisibilityOutcome::Visible
+        );
+
+        // Combined Snapshot + HlcReadSnapshot respects both Xid and HLC bounds.
+        let m = SnapshotManager::new();
+        let committed = m.begin();
+        m.commit(committed);
+        let in_progress = m.begin();
+        let hlc_snapshot = m
+            .fresh_read_snapshot()
+            .with_hlc_read(HlcReadSnapshot::with_default_offset(read_ts));
+        assert_eq!(
+            hlc_snapshot.sees(committed, XID_NONE, Some(HlcTimestamp::new(9_900, 0))),
+            HlcVisibilityOutcome::Visible
+        );
+        assert_eq!(
+            hlc_snapshot.sees(committed, XID_NONE, Some(inside_mid)),
+            HlcVisibilityOutcome::Uncertain {
+                version_ts: inside_mid
+            }
+        );
+        assert_eq!(
+            hlc_snapshot.sees(committed, XID_NONE, Some(HlcTimestamp::new(10_600, 0))),
+            HlcVisibilityOutcome::Invisible
+        );
+        assert_eq!(
+            hlc_snapshot.sees(committed, XID_NONE, None),
+            HlcVisibilityOutcome::Visible
+        );
+        // Uncommitted writer stays Invisible regardless of HLC.
+        assert_eq!(
+            hlc_snapshot.sees(in_progress, XID_NONE, Some(HlcTimestamp::new(9_000, 0))),
+            HlcVisibilityOutcome::Invisible
+        );
     }
 }
