@@ -173,6 +173,12 @@ impl EcRegistry {
         self.replace_settings(Self::read_settings(store)?);
         Ok(())
     }
+    pub(crate) fn load_from_boot_config(
+        &self,
+        boot_config: &crate::storage::unified::store::BootConfigSnapshot,
+    ) {
+        self.replace_settings(Self::read_settings_from_snapshot(boot_config));
+    }
     pub(crate) fn replace_settings(&self, settings: Vec<EcFieldConfig>) {
         let mut fields = self.fields.write().unwrap_or_else(|err| err.into_inner());
         fields.retain(|_, field| field.direct);
@@ -184,37 +190,17 @@ impl EcRegistry {
             });
         }
     }
-    pub(crate) fn read_settings(
-        store: &crate::storage::unified::store::UnifiedStore,
-    ) -> Result<Vec<EcFieldConfig>, crate::storage::StoreError> {
+    pub(crate) fn read_settings_from_snapshot(
+        boot_config: &crate::storage::unified::store::BootConfigSnapshot,
+    ) -> Vec<EcFieldConfig> {
         use reddb_types::Value;
-        let Some(manager) = store.get_collection("red.config") else {
-            return Ok(Vec::new());
-        };
-        let mut settings = HashMap::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
-            let Some(row) = entity.data.as_row() else {
-                return true;
-            };
-            let Some(key) = row
-                .get_field("key")
-                .and_then(Value::as_text)
-                .and_then(|key| key.strip_prefix("ec."))
-            else {
-                return true;
-            };
-            if let Some(value) = row.get_field("value") {
-                let entry = settings
-                    .entry(key.to_owned())
-                    .or_insert_with(|| (entity.id, value.clone()));
-                if entity.id > entry.0 {
-                    *entry = (entity.id, value.clone());
-                }
-            }
-            true
-        })?;
+        let settings: HashMap<&str, &Value> = boot_config
+            .entries()
+            .iter()
+            .filter_map(|(key, (_, value))| Some((key.strip_prefix("ec.")?, value.as_ref()?)))
+            .collect();
         let mut fields = Vec::new();
-        for (key, (_, value)) in &settings {
+        for (key, value) in &settings {
             let (Some(collection), Some(names)) = (key.strip_suffix(".fields"), value.as_text())
             else {
                 continue;
@@ -227,8 +213,8 @@ impl EcRegistry {
                 let mut config = EcFieldConfig::new(collection, field);
                 let setting = |name: &str| {
                     settings
-                        .get(&format!("{collection}.{field}.{name}"))
-                        .map(|(_, value)| value)
+                        .get(format!("{collection}.{field}.{name}").as_str())
+                        .copied()
                 };
                 if let Some(reducer) = setting("reducer").and_then(Value::as_text) {
                     config.reducer = EcReducer::from_str(reducer);
@@ -247,6 +233,12 @@ impl EcRegistry {
                 fields.push(config);
             }
         }
-        Ok(fields)
+        fields
+    }
+    pub(crate) fn read_settings(
+        store: &crate::storage::unified::store::UnifiedStore,
+    ) -> Result<Vec<EcFieldConfig>, crate::storage::StoreError> {
+        let snapshot = store.load_boot_config_snapshot()?;
+        Ok(Self::read_settings_from_snapshot(&snapshot))
     }
 }

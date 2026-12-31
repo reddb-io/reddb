@@ -462,12 +462,14 @@ impl RedDB {
         let mut boot_metadata = None;
         if self.options.mode == StorageMode::Persistent {
             let internal_metadata = self.load_internal_physical_metadata()?;
-            match self.load_or_bootstrap_physical_metadata(false) {
-                Ok(metadata) => {
+            let had_internal = internal_metadata.is_some();
+            match self.load_or_bootstrap_physical_metadata_with_internal(false, internal_metadata) {
+                Ok((metadata, original_internal)) => {
                     crate::reserved_fields::validate_physical_metadata_contracts(&metadata)
                         .map_err(|err| err.to_string())?;
-                    if let Some(internal) = &internal_metadata {
-                        self.recover_stale_native_summaries(internal)?;
+                    if had_internal {
+                        let stale_source = original_internal.as_ref().unwrap_or(&metadata);
+                        self.recover_stale_native_summaries(stale_source)?;
                     } else if !self.options.read_only {
                         self.persist_physical_metadata_record(&metadata)?;
                     }
@@ -729,6 +731,19 @@ impl RedDB {
         &self,
         persist_bootstrapped: bool,
     ) -> Result<PhysicalMetadataFile, Box<dyn std::error::Error>> {
+        let internal_metadata = self.load_internal_physical_metadata()?;
+        self.load_or_bootstrap_physical_metadata_with_internal(
+            persist_bootstrapped,
+            internal_metadata,
+        )
+        .map(|(metadata, _)| metadata)
+    }
+    fn load_or_bootstrap_physical_metadata_with_internal(
+        &self,
+        persist_bootstrapped: bool,
+        preloaded_internal: Option<PhysicalMetadataFile>,
+    ) -> Result<(PhysicalMetadataFile, Option<PhysicalMetadataFile>), Box<dyn std::error::Error>>
+    {
         if self.options.mode != StorageMode::Persistent {
             return Err("physical metadata requires persistent mode".into());
         }
@@ -736,10 +751,10 @@ impl RedDB {
             return Err("database path is not available".into());
         };
         let _publication = self.store.vault_publication_lock.lock();
-        let internal_metadata = match self.load_internal_physical_metadata()? {
+        let internal_metadata = match preloaded_internal {
             Some(metadata) => {
                 if !Self::native_header_is_ahead(self.store.physical_file_header(), &metadata) {
-                    return Ok(metadata);
+                    return Ok((metadata, None));
                 }
                 Some(metadata)
             }
@@ -765,10 +780,10 @@ impl RedDB {
                         if persist_bootstrapped && !self.options.read_only {
                             self.persist_native_physical_header(&bootstrapped)?;
                         }
-                        return Ok(bootstrapped);
+                        return Ok((bootstrapped, Some(metadata)));
                     }
                 }
-                Ok(metadata)
+                Ok((metadata, None))
             }
             Err(err) => {
                 if crate::physical::is_collection_contract_decode_error(&err)
@@ -788,7 +803,7 @@ impl RedDB {
                 if persist_bootstrapped && !self.options.read_only {
                     self.persist_native_physical_header(&metadata)?;
                 }
-                Ok(metadata)
+                Ok((metadata, None))
             }
         }
     }

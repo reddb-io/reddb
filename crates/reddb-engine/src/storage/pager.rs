@@ -218,6 +218,7 @@ pub struct Pager<F: VfsFile, W: WalBarrier> {
     unpublished_write_buf: parking_lot::Mutex<Vec<u8>>,
     read_only_recovery: RwLock<std::collections::HashMap<u32, Page>>,
     freelist: RwLock<FreeList>,
+    deferred_reclamation_enabled: std::sync::atomic::AtomicBool,
     deferred_reclamation: Mutex<DeferredPageReclamation>,
     evictions_written: AtomicU64,
     ownership_mutations: parking_lot::ReentrantMutex<()>,
@@ -287,6 +288,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             unpublished_write_buf: parking_lot::Mutex::new(Vec::new()),
             read_only_recovery: RwLock::new(std::collections::HashMap::new()),
             freelist: RwLock::new(FreeList::new()),
+            deferred_reclamation_enabled: std::sync::atomic::AtomicBool::new(false),
             deferred_reclamation: Mutex::new(DeferredPageReclamation::default()),
             evictions_written: AtomicU64::new(0),
             ownership_mutations: parking_lot::ReentrantMutex::new(()),
@@ -304,9 +306,16 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if create {
             pager.initialize()?;
         } else {
-            pager.ensure_phase3_dwb_zone_layout()?;
-            pager.recover_from_dwb()?;
-            pager.load_header()?;
+            let (_, image) = pager.newest_superblock()?;
+            let header = reddb_file::decode_published_database_header(&image)
+                .map_err(|err| PagerError::InvalidDatabase(err.to_string()))?;
+            pager.ensure_phase3_dwb_zone_layout_for_header(&header)?;
+            let superblock_changed = pager.recover_from_dwb_with_superblock(&image, &header)?;
+            pager.load_header_with_decoded(if superblock_changed {
+                None
+            } else {
+                Some(header)
+            })?;
         }
         Ok(pager)
     }
@@ -472,10 +481,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         image.copy_from_slice(&zone[start..start + SUPERBLOCK_SLOT_SIZE]);
         Ok((selection, image))
     }
-    fn ensure_phase3_dwb_zone_layout(&self) -> Result<(), PagerError> {
-        let (_, image) = self.newest_superblock()?;
-        let header = reddb_file::decode_published_database_header(&image)
-            .map_err(|err| PagerError::InvalidDatabase(err.to_string()))?;
+    fn ensure_phase3_dwb_zone_layout_for_header(
+        &self,
+        header: &DatabaseHeader,
+    ) -> Result<(), PagerError> {
         crate::bail_if!(
             header.is_recovery_read_only() && !self.config.read_only,
             PagerError::InvalidDatabase(
@@ -716,10 +725,15 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         result
     }
-    fn load_header(&self) -> Result<(), PagerError> {
-        let (_, image) = self.newest_superblock()?;
-        let mut decoded_header = reddb_file::decode_published_database_header(&image)
-            .map_err(|err| PagerError::InvalidDatabase(err.to_string()))?;
+    fn load_header_with_decoded(&self, decoded: Option<DatabaseHeader>) -> Result<(), PagerError> {
+        let mut decoded_header = match decoded {
+            Some(header) => header,
+            None => {
+                let (_, image) = self.newest_superblock()?;
+                reddb_file::decode_published_database_header(&image)
+                    .map_err(|err| PagerError::InvalidDatabase(err.to_string()))?
+            }
+        };
         let physical_pages = self.file_read()?.file_len()?.div_ceil(PAGE_SIZE as u64);
         let mut physical_pages = u32::try_from(physical_pages).map_err(|_| {
             PagerError::InvalidDatabase("data file exceeds the page address space".into())
@@ -1653,11 +1667,19 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok(())
     }
     pub fn enable_deferred_reclamation(&self) -> Result<(), PagerError> {
+        if self
+            .deferred_reclamation_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
         let _ownership = self.lock_ownership_mutations();
         self.deferred_reclamation
             .lock()
             .map_err(|_| PagerError::LockPoisoned)?
             .enabled = true;
+        self.deferred_reclamation_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
     pub fn deferred_reclamation_pages(&self) -> Result<(Vec<u32>, Vec<u32>), PagerError> {
@@ -2531,23 +2553,29 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         result
     }
-    fn recover_from_dwb(&self) -> Result<(), PagerError> {
+    fn recover_from_dwb_with_superblock(
+        &self,
+        image: &[u8; SUPERBLOCK_SLOT_SIZE],
+        header: &DatabaseHeader,
+    ) -> Result<bool, PagerError> {
         let mut file = self.file_write()?;
         crate::bail_if!(
             !self.config.read_only
                 && !self.dwb_enabled
-                && pager_io::requires_dwb_publication(&mut *file)?,
+                && pager_io::header_requires_dwb_publication(header),
             PagerError::InvalidDatabase(
                 "DWB generation authority requires protected page writes".into(),
             )
         );
         if self.config.read_only {
-            for (id, page) in pager_io::read_dwb_pages(&mut *file)? {
+            for (id, page) in pager_io::read_dwb_pages_with_superblock(&mut *file, image, header)? {
                 self.install_read_only_page(id, page)?;
             }
-            return Ok(());
+            return Ok(false);
         }
-        Ok(pager_io::recover_from_dwb(&mut *file)?)
+        Ok(pager_io::recover_from_dwb_with_superblock(
+            &mut *file, image, header,
+        )?)
     }
     pub fn restore_read_only_page(&self, page_id: u32, page: Page) -> Result<(), PagerError> {
         crate::bail_if!(
@@ -3139,6 +3167,93 @@ mod positional_io_tests {
                 .expect("verified btree get")
                 .expect("row must exist after reopen");
             assert_eq!(&got, expected_v, "payload mismatch on reopen");
+        }
+    }
+    #[test]
+    fn open_owned_reads_superblock_zone_once_on_clean_dwb_protected_reopen() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        struct CountingSuperblockMemFile {
+            inner: FallbackMemoryFile,
+            superblock_reads: Arc<AtomicUsize>,
+        }
+        impl VfsFile for CountingSuperblockMemFile {
+            fn try_clone(&self) -> io::Result<Self> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn file_len(&self) -> io::Result<u64> {
+                self.inner.file_len()
+            }
+            fn set_len(&self, len: u64) -> io::Result<()> {
+                self.inner.set_len(len)
+            }
+            fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+                self.inner.write_all(buf)
+            }
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.inner.position < SUPERBLOCK_ZONE_SIZE as u64 && !buf.is_empty() {
+                    self.superblock_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner.read(buf)
+            }
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+            fn sync_all(&self) -> io::Result<()> {
+                self.inner.sync_all()
+            }
+        }
+        let mem = FallbackMemoryFile::default();
+        let pager = Pager::open_owned(
+            mem,
+            PathBuf::from("single_sb_open.rdb"),
+            PagerConfig {
+                cache_size: 16,
+                double_write: true,
+                read_only: false,
+                ..Default::default()
+            },
+            NoWal,
+            true,
+        )
+        .expect("invariant: create pager");
+        pager
+            .fence_required_capabilities(reddb_file::file_format::FILE_CAPABILITY_DWB_PUBLICATION)
+            .expect("invariant: enable DWB publication capability");
+        pager.sync().expect("invariant: sync clean pager");
+        let snapshot_bytes = pager.into_inner().bytes.into_inner();
+        for read_only in [false, true] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counting = CountingSuperblockMemFile {
+                inner: FallbackMemoryFile {
+                    bytes: std::cell::RefCell::new(snapshot_bytes.clone()),
+                    position: 0,
+                },
+                superblock_reads: Arc::clone(&reads),
+            };
+            let pager = Pager::open_owned(
+                counting,
+                PathBuf::from("single_sb_open.rdb"),
+                PagerConfig {
+                    cache_size: 16,
+                    double_write: !read_only,
+                    read_only,
+                    ..Default::default()
+                },
+                NoWal,
+                false,
+            )
+            .expect("invariant: clean DWB-protected reopen succeeds");
+            assert_eq!(
+                reads.load(Ordering::Relaxed),
+                1,
+                "clean open (read_only={read_only}) must read superblock zone exactly once"
+            );
+            assert_ne!(
+                pager.required_capabilities()
+                    & reddb_file::file_format::FILE_CAPABILITY_DWB_PUBLICATION,
+                0
+            );
         }
     }
 }

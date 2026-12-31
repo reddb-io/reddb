@@ -6159,4 +6159,126 @@ mod checkpoint_work_tests {
             Value::text("post-reopen")
         );
     }
+    #[test]
+    fn lazy_tree_proofs_stay_unmaterialized_across_untouched_checkpoint_and_reopen() {
+        let dir = tempfile::tempdir().expect("invariant: create tempdir");
+        let path = dir.path().join("lazy_proofs_passthrough.rdb");
+        let config = || UnifiedStoreConfig {
+            resident_memory_bytes_max: Some(64 * 1024 * 1024),
+            ..UnifiedStoreConfig::default()
+        };
+        const COLLECTIONS: usize = 6;
+        const ROWS: u64 = 16;
+        {
+            let store = UnifiedStore::open_with_config(&path, config())
+                .expect("invariant: create paged store");
+            for c in 0..COLLECTIONS {
+                let col = format!("lazy_col_{c}");
+                store
+                    .create_collection(col.clone())
+                    .expect("invariant: create collection");
+                for i in 1..=ROWS {
+                    store
+                        .insert(
+                            &col,
+                            UnifiedEntity::table_row(
+                                EntityId::new(i),
+                                col.clone(),
+                                i,
+                                vec![Value::Integer(i as i64), Value::text(format!("{col}-{i}"))],
+                            ),
+                        )
+                        .expect("invariant: seed row");
+                }
+            }
+            store
+                .register_count_indices_deferred(
+                    &(0..COLLECTIONS)
+                        .map(|c| format!("lazy_col_{c}"))
+                        .collect::<Vec<_>>(),
+                )
+                .expect("invariant: batch register deferred count indices");
+            store.persist().expect("invariant: initial checkpoint");
+        }
+        let reopened =
+            UnifiedStore::open_with_config(&path, config()).expect("invariant: cold reopen");
+        {
+            let trees = reopened.btree_indices.read();
+            let keys = reopened.key_indices.read();
+            for c in 0..COLLECTIONS {
+                let col = format!("lazy_col_{c}");
+                let tree = trees
+                    .get(&col)
+                    .expect("invariant: collection tree restored");
+                assert!(
+                    !tree.proof_state_materialized(),
+                    "cold open must keep {col} primary tree proof state unmaterialized"
+                );
+                if let Some(key_index) = keys.get(&col) {
+                    assert!(
+                        !key_index.tree.proof_state_materialized(),
+                        "cold open must keep {col} key index proof state unmaterialized"
+                    );
+                    for (idx_name, sec) in &key_index.secondary {
+                        assert!(
+                            !sec.tree.proof_state_materialized(),
+                            "cold open must keep {col}/{idx_name} secondary proof state unmaterialized"
+                        );
+                    }
+                }
+            }
+        }
+        // Mutate only lazy_col_0 and checkpoint; untouched collections must pass through
+        // without materializing their heavy ProofRwLock / ShardedKnownDigests state.
+        let extra_id = ROWS + 1;
+        reopened
+            .insert(
+                "lazy_col_0",
+                UnifiedEntity::table_row(
+                    EntityId::new(extra_id),
+                    "lazy_col_0",
+                    extra_id,
+                    vec![Value::Integer(extra_id as i64), Value::text("mutated-0")],
+                ),
+            )
+            .expect("invariant: mutate lazy_col_0");
+        reopened
+            .persist()
+            .expect("invariant: checkpoint with untouched collections");
+        {
+            let trees = reopened.btree_indices.read();
+            for c in 1..COLLECTIONS {
+                let col = format!("lazy_col_{c}");
+                let tree = trees
+                    .get(&col)
+                    .expect("invariant: untouched collection tree still published");
+                assert!(
+                    !tree.proof_state_materialized(),
+                    "checkpoint of lazy_col_0 must leave untouched {col} proof state unmaterialized"
+                );
+            }
+        }
+        drop(reopened);
+        let reopened2 =
+            UnifiedStore::open_with_config(&path, config()).expect("invariant: second reopen");
+        assert_eq!(col_count(&reopened2, "lazy_col_0"), (ROWS + 1) as usize);
+        let extra = reopened2
+            .get("lazy_col_0", EntityId::new(extra_id))
+            .expect("invariant: mutated row persisted");
+        assert_eq!(
+            extra.data.as_row().expect("invariant: row entity").columns[1],
+            Value::text("mutated-0")
+        );
+        for c in 1..COLLECTIONS {
+            let col = format!("lazy_col_{c}");
+            assert_eq!(col_count(&reopened2, &col), ROWS as usize);
+            let sample = reopened2
+                .get(&col, EntityId::new(ROWS))
+                .expect("invariant: untouched row readable after checkpoint passthrough");
+            assert_eq!(
+                sample.data.as_row().expect("invariant: row entity").columns[1],
+                Value::text(format!("{col}-{ROWS}"))
+            );
+        }
+    }
 }

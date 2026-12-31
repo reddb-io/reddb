@@ -32,17 +32,49 @@ pub(super) fn identity(schema: Option<&[String]>) -> SecondaryIndexIdentity {
     }
 }
 
-fn predecessors(schema: Option<&[String]>) -> Vec<SecondaryIndexIdentity> {
+fn identity_and_predecessors(
+    schema: Option<&[String]>,
+) -> (SecondaryIndexIdentity, Vec<SecondaryIndexIdentity>) {
     use reddb_engine::storage::visibility::MODERATION_STATUS_FIELD;
+    let mut digest = Sha256::new();
+    digest.update(b"reddb:count:xmin-be64:xmax-be64:moderation-u8:v1");
+    digest.update([u8::from(schema.is_some())]);
     let Some(schema) = schema else {
-        return Vec::new();
+        return (
+            SecondaryIndexIdentity {
+                codec_version: 1,
+                definition: digest.finalize().into(),
+            },
+            Vec::new(),
+        );
     };
-    let marked = |columns: &[String]| columns.iter().any(|name| name == MODERATION_STATUS_FIELD);
-    (1..schema.len())
-        .map(|columns| &schema[..columns])
-        .filter(|prefix| marked(prefix) == marked(schema))
-        .map(|prefix| identity(Some(prefix)))
-        .collect()
+    let full_marked = schema.iter().any(|name| name == MODERATION_STATUS_FIELD);
+    let mut prefix_marked = false;
+    let mut preds = Vec::with_capacity(schema.len().saturating_sub(1));
+    for (idx, name) in schema.iter().enumerate() {
+        if name == MODERATION_STATUS_FIELD {
+            prefix_marked = true;
+        }
+        digest.update((name.len() as u64).to_be_bytes());
+        digest.update(name.as_bytes());
+        if idx + 1 < schema.len() && prefix_marked == full_marked {
+            preds.push(SecondaryIndexIdentity {
+                codec_version: 1,
+                definition: digest.clone().finalize().into(),
+            });
+        }
+    }
+    (
+        SecondaryIndexIdentity {
+            codec_version: 1,
+            definition: digest.finalize().into(),
+        },
+        preds,
+    )
+}
+
+fn predecessors(schema: Option<&[String]>) -> Vec<SecondaryIndexIdentity> {
+    identity_and_predecessors(schema).1
 }
 
 pub(super) struct VisibilityProjection {
@@ -551,30 +583,64 @@ impl UnifiedStore {
         let schema = self
             .get_collection(collection)
             .and_then(|manager| manager.column_schema());
+        let (ident, preds) = identity_and_predecessors(schema.as_deref().map(Vec::as_slice));
         self.register_secondary_index_after(
             collection,
             NAME,
-            identity(schema.as_deref().map(Vec::as_slice)),
-            predecessors(schema.as_deref().map(Vec::as_slice)),
+            ident,
+            preds,
             Arc::new(VisibilityProjection { schema }),
         )
     }
     pub(crate) fn register_count_index_deferred(&self, collection: &str) -> Result<(), StoreError> {
+        self.register_count_indices_deferred(std::slice::from_ref(&collection.to_owned()))
+    }
+    pub(crate) fn register_count_indices_deferred(
+        &self,
+        collections: &[String],
+    ) -> Result<(), StoreError> {
+        if collections.is_empty() {
+            return Ok(());
+        }
         let _publication = self.vault_publication_lock.lock();
-        self.register_count_index(collection)?;
-        let collection = Self::canonical_collection(collection);
-        let manager = self
-            .get_collection(collection)
-            .expect("registered collection");
-        let historical = manager
-            .backing_root_page()
-            .is_some_and(|root| manager.backing_count_at_root(root) != Some(0));
-        self.secondary_index_specs
-            .write()
-            .get_mut(collection)
-            .and_then(|specs| specs.get_mut(NAME))
-            .expect("registered count projection")
-            .deferred = historical;
+        crate::bail_if!(
+            self.config.resident_memory_bytes_max.is_none()
+                || (self.commit.is_none() && !self.is_read_only()),
+            StoreError::Serialization(
+                "secondary trees require disk residency and durable page ownership".into(),
+            )
+        );
+        let resident_cols = self.resident.collections.read();
+        let mut specs = self.secondary_index_specs.write();
+        for raw_name in collections {
+            let collection = Self::canonical_collection(raw_name);
+            let Some(manager) = resident_cols.get(collection) else {
+                return Err(StoreError::CollectionNotFound(collection.into()));
+            };
+            let schema = manager.column_schema();
+            let (ident, preds) = identity_and_predecessors(schema.as_deref().map(Vec::as_slice));
+            let historical = manager
+                .backing_root_page()
+                .is_some_and(|root| manager.backing_count_at_root(root) != Some(0));
+            let indices = specs.entry(collection.to_owned()).or_default();
+            crate::bail_if!(
+                !indices.contains_key(NAME) && indices.len() >= 4096,
+                StoreError::Serialization("too many secondary indexes".into(),)
+            );
+            indices.insert(
+                NAME.to_owned(),
+                super::secondary_index::SecondaryIndexSpec {
+                    identity: ident,
+                    predecessors: preds,
+                    projector: Arc::new(VisibilityProjection { schema }),
+                    deferred: historical,
+                    optional: false,
+                },
+            );
+        }
+        drop(specs);
+        drop(resident_cols);
+        super::secondary_index::bump_secondary_index_mutation_epoch();
         Ok(())
     }
     pub(crate) fn try_resident_row_count(

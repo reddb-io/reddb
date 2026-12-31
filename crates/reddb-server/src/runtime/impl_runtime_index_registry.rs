@@ -641,6 +641,9 @@ impl RedDBRuntime {
         let _lifecycle = self.inner.index_store.lifecycle_transition();
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(RUNTIME_INDEX_REGISTRY_COLLECTION) else {
+            if store.config().resident_memory_bytes_max.is_some() {
+                store.checkpoint_missing_secondary_indices()?;
+            }
             self.refresh_runtime_index_queryability();
             return Ok(());
         };

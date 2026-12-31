@@ -447,7 +447,29 @@ impl UnifiedStore {
 #[derive(Default)]
 struct ConfigReads {
     stamp: Option<ConfigStamp>,
+    complete: bool,
     values: HashMap<String, Option<reddb_types::Value>>,
+}
+
+impl ConfigReads {
+    fn clear(&mut self) {
+        self.complete = false;
+        self.values.clear();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BootConfigSnapshot {
+    entries: HashMap<String, (u64, Option<reddb_types::Value>)>,
+}
+
+impl BootConfigSnapshot {
+    pub(crate) fn entries(&self) -> &HashMap<String, (u64, Option<reddb_types::Value>)> {
+        &self.entries
+    }
+    pub(crate) fn get(&self, key: &str) -> Option<&reddb_types::Value> {
+        self.entries.get(key).and_then(|(_, value)| value.as_ref())
+    }
 }
 mod impl_vault_import;
 mod key_index;

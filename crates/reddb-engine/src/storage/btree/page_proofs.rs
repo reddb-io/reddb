@@ -95,9 +95,40 @@ impl<T> ProofRwLock<T> {
     }
 }
 
+struct LazyProof {
+    initial_root: PageProofRoot,
+    state: OnceLock<Box<ProofRwLock<ProofState>>>,
+}
+
+impl LazyProof {
+    fn new(root: PageProofRoot) -> Self {
+        Self {
+            initial_root: root,
+            state: OnceLock::new(),
+        }
+    }
+    #[inline]
+    fn get_or_init(&self) -> &ProofRwLock<ProofState> {
+        self.state
+            .get_or_init(|| Box::new(ProofRwLock::new(ProofState::new(self.initial_root))))
+    }
+    #[inline]
+    fn is_materialized(&self) -> bool {
+        self.state.get().is_some()
+    }
+    #[inline]
+    fn read(&self) -> ProofRwLockReadGuard<'_, ProofState> {
+        self.get_or_init().read()
+    }
+    #[inline]
+    fn write(&self) -> ProofRwLockWriteGuard<'_, ProofState> {
+        self.get_or_init().write()
+    }
+}
+
 pub(super) struct TreePageStore<P: PageStore> {
     inner: Arc<P>,
-    proof: Option<ProofRwLock<ProofState>>,
+    proof: Option<LazyProof>,
     failed: AtomicBool,
     writes: AtomicUsize,
 }
@@ -634,12 +665,25 @@ impl ProofState {
 
 impl<P: PageStore> TreePageStore<P> {
     pub(super) fn sealed_digest(&self) -> Option<[u8; 32]> {
-        let proof = self.proof.as_ref()?.read();
-        (proof.sealed && !self.failed.load(AtomicOrdering::Acquire))
-            .then_some(proof.root.reference.digest)
+        let proof = self.proof.as_ref()?;
+        if self.failed.load(AtomicOrdering::Acquire) {
+            return None;
+        }
+        match proof.state.get() {
+            Some(state) => {
+                let state = state.read();
+                (state.sealed && !self.failed.load(AtomicOrdering::Acquire))
+                    .then_some(state.root.reference.digest)
+            }
+            None => Some(proof.initial_root.reference.digest),
+        }
     }
     pub(super) fn has_page_proofs(&self) -> bool {
         self.proof.is_some()
+    }
+    #[doc(hidden)]
+    pub(super) fn proof_state_materialized(&self) -> bool {
+        self.proof.as_ref().is_some_and(LazyProof::is_materialized)
     }
     pub(super) fn legacy(inner: Arc<P>) -> Self {
         Self {
@@ -658,7 +702,7 @@ impl<P: PageStore> TreePageStore<P> {
         inner.enable_deferred_reclamation()?;
         Ok(Self {
             inner,
-            proof: Some(ProofRwLock::new(ProofState::new(root))),
+            proof: Some(LazyProof::new(root)),
             failed: AtomicBool::new(false),
             writes: AtomicUsize::new(0),
         })
@@ -716,6 +760,10 @@ impl<P: PageStore> TreePageStore<P> {
             return Ok(None);
         };
         let _ownership = self.inner.ownership_guard();
+        if proof.state.get().is_none() {
+            self.available()?;
+            return Ok(Some(proof.initial_root));
+        }
         let mut state = proof.write();
         self.available()?;
         let written = state.write_pending(self.inner.as_ref());
@@ -781,6 +829,12 @@ impl<P: PageStore> TreePageStore<P> {
             return Ok(None);
         };
         let _ownership = self.inner.ownership_guard();
+        if proof.state.get().is_none() && proof.initial_root.reference.page_id == 0 {
+            if !include_data {
+                self.available()?;
+            }
+            return Ok(Some(Vec::new()));
+        }
         let state = proof.read();
         if include_data {
             crate::bail_if!(
@@ -1594,5 +1648,63 @@ mod tests {
                 .expect("");
             assert_eq!(got, (1000 + i) as u32);
         }
+    }
+    #[test]
+    fn lazy_proof_state_stays_unmaterialized_across_sealed_passthrough_and_verifies_on_read() {
+        let (pages, root, proof) = sealed_tree();
+        let reopened = BTree::with_verified_root(Arc::clone(&pages), root, proof)
+            .expect("invariant: valid verified root opens lazily");
+        assert!(
+            !reopened.proof_state_materialized(),
+            "cold verified tree must not allocate ProofRwLock/ShardedKnownDigests on open"
+        );
+        assert_eq!(
+            reopened.sealed_primary_image(),
+            Some((root, proof.reference.digest))
+        );
+        assert!(
+            !reopened.proof_state_materialized(),
+            "sealed_primary_image must not materialize lazy proof state"
+        );
+        let passthrough = reopened
+            .seal_page_proofs()
+            .expect("invariant: untouched tree seals cleanly")
+            .expect("invariant: verified tree returns proof root");
+        assert_eq!(passthrough, (root, proof));
+        assert!(
+            !reopened.proof_state_materialized(),
+            "untouched checkpoint seal must pass proof root through without materializing"
+        );
+        let value = reopened
+            .get(&key(42))
+            .expect("invariant: verified read succeeds")
+            .expect("invariant: seeded key exists");
+        assert_eq!(value, vec![7; 40]);
+        assert!(
+            reopened.proof_state_materialized(),
+            "first page read must materialize lazy proof state"
+        );
+        // Verify corruption detection still fires on first read of a lazily opened tree.
+        let tampered = Arc::new(Pages {
+            next: AtomicU32::new(pages.next.load(AtomicOrdering::Relaxed)),
+            pages: Mutex::new(pages.pages.lock().expect("invariant: lock pages").clone()),
+            ..Default::default()
+        });
+        {
+            let mut map = tampered.pages.lock().expect("invariant: lock pages");
+            let root_page = map.get_mut(&root).expect("invariant: root page exists");
+            root_page.content_mut()[0] ^= 0xFF;
+            root_page.update_checksum();
+        }
+        let corrupt_tree = BTree::with_verified_root(tampered, root, proof)
+            .expect("invariant: lazy open defers data page read");
+        assert!(!corrupt_tree.proof_state_materialized());
+        let err = corrupt_tree
+            .get(&key(42))
+            .expect_err("tampered page must still be rejected on first read");
+        assert!(
+            err.to_string().contains("published generation"),
+            "unexpected corruption error: {err}"
+        );
     }
 }

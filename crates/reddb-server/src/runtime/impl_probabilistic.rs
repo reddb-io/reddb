@@ -132,9 +132,25 @@ const MAX_FILTER_CAPACITY: usize = MAX_PROBABILISTIC_STATE_BYTES / 2;
 
 impl RedDBRuntime {
     pub(crate) fn load_probabilistic_state(&self) -> RedDBResult<()> {
-        let reject_legacy_hex = self.probabilistic_raw_encoding_marker()?;
+        let snapshot = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .load_boot_config_snapshot()?;
+        self.load_probabilistic_state_with_config(&snapshot)
+    }
+    pub(crate) fn load_probabilistic_state_with_config(
+        &self,
+        boot_config: &crate::storage::unified::store::BootConfigSnapshot,
+    ) -> RedDBResult<()> {
+        let reject_legacy_hex = matches!(
+            boot_config.get(PROB_ENCODING_MARKER_KEY),
+            Some(Value::Text(value)) if value.as_ref() == PROB_ENCODING_RAW_V1
+        );
         {
-            let entries = self.latest_probabilistic_state_entries(
+            let entries = Self::probabilistic_state_entries_from_snapshot(
+                boot_config,
                 PROB_HLL_STATE_PREFIX,
                 "HLL",
                 reject_legacy_hex,
@@ -150,7 +166,8 @@ impl RedDBRuntime {
             }
         }
         {
-            let entries = self.latest_probabilistic_state_entries(
+            let entries = Self::probabilistic_state_entries_from_snapshot(
+                boot_config,
                 PROB_SKETCH_STATE_PREFIX,
                 "SKETCH",
                 reject_legacy_hex,
@@ -172,7 +189,8 @@ impl RedDBRuntime {
             }
         }
         {
-            let entries = self.latest_probabilistic_state_entries(
+            let entries = Self::probabilistic_state_entries_from_snapshot(
+                boot_config,
                 PROB_FILTER_STATE_PREFIX,
                 "FILTER",
                 reject_legacy_hex,
@@ -553,60 +571,34 @@ impl RedDBRuntime {
         }
         false
     }
-    fn latest_probabilistic_state_entries(
-        &self,
+    fn probabilistic_state_entries_from_snapshot(
+        boot_config: &crate::storage::unified::store::BootConfigSnapshot,
         prefix: &str,
         kind: &str,
         reject_legacy_hex: bool,
     ) -> RedDBResult<Vec<ProbabilisticStateEntry>> {
-        let Some(manager) = self
-            .inner
-            .db
-            .snapshot()
-            .store()
-            .get_collection("red.config")
-        else {
-            return Ok(Vec::new());
-        };
-        let mut latest: std::collections::HashMap<String, (u64, Option<Value>)> = HashMap::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
-            let EntityData::Row(row) = &entity.data else {
-                return true;
-            };
-            let Some(Value::Text(key)) = row.get_field("key") else {
-                return true;
-            };
-            let Some(encoded_name) = key.strip_prefix(prefix) else {
-                return true;
-            };
-            let value = match row.get_field("value") {
-                Some(Value::Blob(value)) => Some(Value::Blob(value.clone())),
-                Some(Value::Text(value)) => Some(Value::Text(value.clone())),
-                Some(Value::Null) => None,
-                _ => return true,
-            };
-            let entity_id = entity.id.raw();
-            match latest.get(encoded_name) {
-                Some((existing_id, _)) if *existing_id > entity_id => {}
-                _ => {
-                    latest.insert(encoded_name.to_string(), (entity_id, value));
-                }
-            }
-            true
-        })?;
         let mut entries = Vec::new();
-        for (encoded_name, (_, value)) in latest {
-            let Some(value) = value else {
+        for (key, (_, value)) in boot_config.entries() {
+            let Some(encoded_name) = key.strip_prefix(prefix) else {
                 continue;
             };
-            let Some(name) = hex::decode(&encoded_name)
+            let Some(value) = value.as_ref() else {
+                continue;
+            };
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            let Some(name) = hex::decode(encoded_name)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
             else {
                 continue;
             };
             match value {
-                Value::Blob(bytes) => entries.push(ProbabilisticStateEntry { name, bytes }),
+                Value::Blob(bytes) => entries.push(ProbabilisticStateEntry {
+                    name,
+                    bytes: bytes.clone(),
+                }),
                 Value::Text(_) if reject_legacy_hex => {
                     crate::bail!(Internal, "legacy hex-encoded {kind} state for '{name}' is rejected after probabilistic state migrated to raw bytes");
                 }
@@ -623,40 +615,6 @@ impl RedDBRuntime {
             }
         }
         Ok(entries)
-    }
-    fn probabilistic_raw_encoding_marker(&self) -> RedDBResult<bool> {
-        let Some(manager) = self
-            .inner
-            .db
-            .snapshot()
-            .store()
-            .get_collection("red.config")
-        else {
-            return Ok(false);
-        };
-        let mut latest: Option<(u64, bool)> = None;
-        manager.try_for_each_entity(usize::MAX, |entity| {
-            let EntityData::Row(row) = &entity.data else {
-                return true;
-            };
-            let Some(Value::Text(key)) = row.get_field("key") else {
-                return true;
-            };
-            if key.as_ref() != PROB_ENCODING_MARKER_KEY {
-                return true;
-            }
-            let is_raw = matches!(
-                row.get_field("value"),
-                Some(Value::Text(value)) if value.as_ref() == PROB_ENCODING_RAW_V1
-            );
-            let entity_id = entity.id.raw();
-            match latest {
-                Some((existing_id, _)) if existing_id > entity_id => {}
-                _ => latest = Some((entity_id, is_raw)),
-            }
-            true
-        })?;
-        Ok(latest.map(|(_, is_raw)| is_raw).unwrap_or(false))
     }
     fn persist_probabilistic_blob(
         &self,

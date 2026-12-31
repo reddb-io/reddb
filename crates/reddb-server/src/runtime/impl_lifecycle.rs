@@ -376,12 +376,12 @@ impl RedDBRuntime {
             claim_scratch()?
         };
         let mut timings = RecoveryTimings::default();
-        let mut raw_db = RedDB::open_with_timings(&options, &mut timings).map_err(|err| {
-            match err.downcast::<crate::storage::StoreError>() {
-                Ok(store_err) => RedDBError::from(*store_err),
-                Err(err) => RedDBError::Internal(err.to_string()),
-            }
-        })?;
+        let mut raw_db =
+            RedDB::open_with_timings_and_plan(&options, &mut timings, Some(auto_tuning_plan))
+                .map_err(|err| match err.downcast::<crate::storage::StoreError>() {
+                    Ok(store_err) => RedDBError::from(*store_err),
+                    Err(err) => RedDBError::Internal(err.to_string()),
+                })?;
         if let Some(restore) = timings.restore_ms {
             lifecycle.set_restore_started_at_ms(restore.start);
             lifecycle.set_restore_ready_at_ms(restore.end);
@@ -402,6 +402,7 @@ impl RedDBRuntime {
         }
         let initial_quorum = raw_db.quorum.take();
         let db = Arc::new(raw_db);
+        let boot_config = db.store().load_boot_config_snapshot()?;
         let env_config_overrides = crate::runtime::config_overlay::collect_env_overrides();
         let cache_l1_share = memory_shares.blob_cache_l1_bytes();
         let cache_l1_default = u64::try_from(cache_l1_share).unwrap_or(u64::MAX);
@@ -893,23 +894,11 @@ impl RedDBRuntime {
         super::queue_storage_index::prepare(&runtime)?;
         super::stream_storage_index::prepare(&runtime)?;
         runtime.rehydrate_runtime_index_registry()?;
-        if runtime
-            .db()
-            .store()
-            .config()
-            .resident_memory_bytes_max
-            .is_some()
-        {
-            runtime
-                .db()
-                .store()
-                .checkpoint_missing_secondary_indices()?;
-        }
         runtime.rehydrate_kv_tags()?;
         runtime
-            .load_probabilistic_state()
+            .load_probabilistic_state_with_config(&boot_config)
             .map_err(|err| crate::err!(Internal, "load probabilistic state: {err}"))?;
-        runtime.rehydrate_tenant_tables()?;
+        runtime.rehydrate_tenant_tables_with_config(&boot_config)?;
         runtime.warn_about_foreign_key_tenancy();
         runtime.rehydrate_primary_key_indexes();
         runtime
@@ -937,7 +926,7 @@ impl RedDBRuntime {
                 runtime.validate_replica_relay_history(&replica_id)?;
             }
         }
-        {
+        let overlay_written = {
             let store = runtime.inner.db.snapshot().store();
             let config_already_seeded = store
                 .get_collection("red.config")
@@ -946,30 +935,30 @@ impl RedDBRuntime {
                 > 10;
             let write_system_info = !embedded_single_file
                 || !config_already_seeded
-                || store.try_get_config("system.os").ok().flatten().is_none();
-            let _ = store.with_non_data_publication(|| {
-                store.with_batched_config_seed(|| {
-                    if write_system_info {
-                        let sys = SystemInfo::collect();
-                        store.set_config_tree(
-                            "system",
-                            &crate::serde_json::json!({
-                                "pid": sys.pid,
-                                "cpu_cores": sys.cpu_cores,
-                                "total_memory_bytes": sys.total_memory_bytes,
-                                "available_memory_bytes": sys.available_memory_bytes,
-                                "os": sys.os,
-                                "arch": sys.arch,
-                                "hostname": sys.hostname,
-                                "started_at": SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_millis() as u64
-                            }),
-                        );
-                    }
-                if !config_already_seeded
-                {
+                || boot_config.get("system.os").is_none();
+            let written = store
+                .with_non_data_publication(|| {
+                    store.with_batched_config_seed(|| {
+                        if write_system_info {
+                            let sys = SystemInfo::collect();
+                            store.set_config_tree(
+                                "system",
+                                &crate::serde_json::json!({
+                                    "pid": sys.pid,
+                                    "cpu_cores": sys.cpu_cores,
+                                    "total_memory_bytes": sys.total_memory_bytes,
+                                    "available_memory_bytes": sys.available_memory_bytes,
+                                    "os": sys.os,
+                                    "arch": sys.arch,
+                                    "hostname": sys.hostname,
+                                    "started_at": SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_millis() as u64
+                                }),
+                            );
+                        }
+                        if !config_already_seeded {
                     store.set_config_tree("ai", &crate::json!({
                         "default": crate::json!({
                             "provider": "openai",
@@ -1118,23 +1107,23 @@ impl RedDBRuntime {
                     let sel = options.storage_profile;
                     let str_eq = |key: &str, expected: &str| {
                         matches!(
-                            store.try_get_config(key).ok().flatten(),
+                            boot_config.get(key),
                             Some(reddb_types::Value::Text(ref v)) if v.as_ref() == expected
                         )
                     };
                     let int_eq = |key: &str, expected: u64| {
                         matches!(
-                            store.try_get_config(key).ok().flatten(),
-                            Some(reddb_types::Value::UnsignedInteger(v)) if v == expected
+                            boot_config.get(key),
+                            Some(reddb_types::Value::UnsignedInteger(v)) if *v == expected
                         ) || matches!(
-                            store.try_get_config(key).ok().flatten(),
-                            Some(reddb_types::Value::Integer(v)) if u64::try_from(v).ok() == Some(expected)
+                            boot_config.get(key),
+                            Some(reddb_types::Value::Integer(v)) if u64::try_from(*v).ok() == Some(expected)
                         )
                     };
                     let bool_eq = |key: &str, expected: bool| {
                         matches!(
-                            store.try_get_config(key).ok().flatten(),
-                            Some(reddb_types::Value::Boolean(v)) if v == expected
+                            boot_config.get(key),
+                            Some(reddb_types::Value::Boolean(v)) if *v == expected
                         )
                     };
                     str_eq("storage.deploy.profile", sel.deploy_profile.as_str())
@@ -1147,11 +1136,7 @@ impl RedDBRuntime {
                 if !deploy_matches {
                     seed_storage_deploy_config(store.as_ref(), options.storage_profile);
                 }
-                let vcs_seeded = store
-                    .try_get_config("vcs.default_branch")
-                    .ok()
-                    .flatten()
-                    .is_some();
+                let vcs_seeded = boot_config.get("vcs.default_branch").is_some();
                 if !vcs_seeded {
                     store.set_config_tree(
                         crate::application::vcs_collections::CONFIG_NAMESPACE,
@@ -1174,14 +1159,23 @@ impl RedDBRuntime {
                     );
                 }
                 let overlay_path = crate::runtime::config_overlay::config_file_path();
-                let _ = crate::runtime::config_overlay::apply_config_file(
+                let overlay_written = crate::runtime::config_overlay::apply_config_file(
                     store.as_ref(),
                     &overlay_path,
                     !config_already_seeded,
                 );
-                crate::runtime::config_matrix::heal_critical_keys(store.as_ref());
+                if config_already_seeded && deploy_matches && vcs_seeded && overlay_written == 0 {
+                    crate::runtime::config_matrix::heal_critical_keys_with_snapshot(
+                        store.as_ref(),
+                        &boot_config,
+                    );
+                } else {
+                    crate::runtime::config_matrix::heal_critical_keys(store.as_ref());
+                }
+                overlay_written
                 })
-            });
+            })
+            .unwrap_or(0);
             let lehman_yao = runtime.config_bool("storage.btree.lehman_yao", true);
             crate::storage::engine::btree::lehman_yao::set_enabled(lehman_yao);
             if lehman_yao {
@@ -1189,7 +1183,8 @@ impl RedDBRuntime {
                     "storage.btree.lehman_yao=true — lock-free concurrent descent enabled"
                 );
             }
-        }
+            written
+        };
         if let Err(err) = runtime.apply_control_events_retention() {
             tracing::warn!(
                 target: "reddb::control_events",
@@ -1409,10 +1404,17 @@ impl RedDBRuntime {
         runtime.apply_backup_schedule();
         {
             let cutover = runtime.inner.replication_state.swap_cutover_lock.write();
-            runtime
-                .inner
-                .ec_registry
-                .try_load_from_config_store(runtime.inner.db.snapshot().store().as_ref())?;
+            if overlay_written == 0 {
+                runtime
+                    .inner
+                    .ec_registry
+                    .load_from_boot_config(&boot_config);
+            } else {
+                runtime
+                    .inner
+                    .ec_registry
+                    .try_load_from_config_store(runtime.inner.db.snapshot().store().as_ref())?;
+            }
             runtime.start_ec_worker_if_needed(&cutover);
         }
         #[cfg(not(target_family = "wasm"))]

@@ -17,6 +17,10 @@ pub(crate) fn requires_dwb_publication<F: VfsFile>(file: &mut F) -> Result<bool,
     dwb_publication::enabled(file)
 }
 
+pub(crate) fn header_requires_dwb_publication(header: &reddb_file::DatabaseHeader) -> bool {
+    dwb_publication::enabled_for_header(header)
+}
+
 pub const DWB_ZONE_START_PAGE: u32 = 3;
 pub const DWB_ZONE_PAGES: u32 = 64;
 pub const DWB_ZONE_BYTES: usize = DWB_ZONE_PAGES as usize * PAGE_SIZE;
@@ -312,6 +316,21 @@ pub fn write_pages<F: VfsFile, P: std::borrow::Borrow<Page>>(
     Ok(())
 }
 
+fn has_complete_dwb_zone_for_publication<F: VfsFile>(
+    file: &mut F,
+    dwb_publication_enabled: bool,
+) -> Result<bool, PagerIoError> {
+    if file.file_len()? >= dwb_zone_offset() + DWB_ZONE_BYTES as u64 {
+        return Ok(true);
+    }
+    if dwb_publication_enabled {
+        return Err(PagerIoError::InvalidDatabase(
+            "DWB generation authority: reserved zone is truncated".into(),
+        ));
+    }
+    Ok(false)
+}
+
 fn has_complete_dwb_zone<F: VfsFile>(file: &mut F) -> Result<bool, PagerIoError> {
     if file.file_len()? >= dwb_zone_offset() + DWB_ZONE_BYTES as u64 {
         return Ok(true);
@@ -322,6 +341,41 @@ fn has_complete_dwb_zone<F: VfsFile>(file: &mut F) -> Result<bool, PagerIoError>
         ));
     }
     Ok(false)
+}
+
+pub(crate) fn recover_from_dwb_with_superblock<F: VfsFile>(
+    file: &mut F,
+    image: &[u8; PAGED_SUPERBLOCK_SLOT_SIZE],
+    header: &reddb_file::DatabaseHeader,
+) -> Result<bool, PagerIoError> {
+    let dwb_publication_enabled = dwb_publication::enabled_for_header(header);
+    if !has_complete_dwb_zone_for_publication(file, dwb_publication_enabled)? {
+        return Ok(false);
+    }
+    if !dwb_publication_enabled {
+        staging::recover(file)?;
+        return Ok(true);
+    }
+    let buffer = read_guarded_dwb_zone(file)?;
+    let plan = dwb_publication::plan_from_image(image, &buffer)?;
+    let authority = match plan {
+        dwb_publication::Recovery::Unchanged => return Ok(false),
+        dwb_publication::Recovery::Discard(authority) => authority,
+        dwb_publication::Recovery::Apply(authority) => {
+            let mut ready = authority;
+            ready.phase = reddb_file::file_format::DwbPhase::Ready;
+            dwb_publication::publish(file, ready)?;
+            let entries = reddb_file::decode_paged_dwb_frame(&buffer)
+                .map_err(|error| PagerIoError::InvalidDatabase(error.to_string()))?;
+            for entry in entries {
+                write_page(file, entry.page_id, &Page::from_bytes(entry.page))?;
+            }
+            file.sync_all()?;
+            authority
+        }
+    };
+    dwb_publication::consume(file, authority, DWB_ZONE_PAGES)?;
+    Ok(true)
 }
 
 pub fn recover_from_dwb<F: VfsFile>(file: &mut F) -> Result<(), PagerIoError> {
@@ -352,6 +406,30 @@ pub fn recover_from_dwb<F: VfsFile>(file: &mut F) -> Result<(), PagerIoError> {
         }
     };
     dwb_publication::consume(file, authority, DWB_ZONE_PAGES)
+}
+
+pub(crate) fn read_dwb_pages_with_superblock<F: VfsFile>(
+    file: &mut F,
+    image: &[u8; PAGED_SUPERBLOCK_SLOT_SIZE],
+    header: &reddb_file::DatabaseHeader,
+) -> Result<Vec<(u32, Page)>, PagerIoError> {
+    let dwb_publication_enabled = dwb_publication::enabled_for_header(header);
+    if !has_complete_dwb_zone_for_publication(file, dwb_publication_enabled)? {
+        return Ok(Vec::new());
+    }
+    if !dwb_publication_enabled {
+        return staging::read_pages(file);
+    }
+    let buffer = read_guarded_dwb_zone(file)?;
+    let plan = dwb_publication::plan_from_image(image, &buffer)?;
+    if !matches!(plan, dwb_publication::Recovery::Apply(_)) {
+        return Ok(Vec::new());
+    }
+    Ok(reddb_file::decode_paged_dwb_frame(&buffer)
+        .map_err(|error| PagerIoError::InvalidDatabase(error.to_string()))?
+        .into_iter()
+        .map(|entry| (entry.page_id, Page::from_bytes(entry.page)))
+        .collect())
 }
 
 pub fn read_dwb_pages<F: VfsFile>(file: &mut F) -> Result<Vec<(u32, Page)>, PagerIoError> {

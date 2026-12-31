@@ -42,32 +42,33 @@ impl RedDBRuntime {
         Ok(())
     }
     pub(crate) fn rehydrate_tenant_tables(&self) -> RedDBResult<()> {
+        let snapshot = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .load_boot_config_snapshot()?;
+        self.rehydrate_tenant_tables_with_config(&snapshot)
+    }
+    pub(crate) fn rehydrate_tenant_tables_with_config(
+        &self,
+        boot_config: &crate::storage::unified::store::BootConfigSnapshot,
+    ) -> RedDBResult<()> {
         use reddb_types::Value;
         let store = self.inner.db.snapshot().store();
-        let Some(manager) = store.get_collection("red.config") else {
-            return Ok(());
-        };
-        let mut markers = std::collections::BTreeMap::new();
-        manager.try_for_each_entity(usize::MAX, |entity| {
-            let Some(row) = entity.data.as_row() else {
-                return true;
-            };
-            let Some(Value::Text(key)) = row.get_field("key") else {
-                return true;
-            };
-            if key.starts_with("tenant_tables.")
-                || key.starts_with("rls.enabled.")
-                || key.starts_with("rls.required.")
-                || key.starts_with("durability.collection.")
-            {
-                let marker = markers.entry(key.clone()).or_insert((0, None));
-                if entity.id.raw() >= marker.0 {
-                    *marker = (entity.id.raw(), row.get_field("value").cloned());
-                }
-            }
-            true
-        })?;
-        for (key, (_, value)) in markers {
+        let mut markers: Vec<(&str, Option<&Value>)> = boot_config
+            .entries()
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with("tenant_tables.")
+                    || key.starts_with("rls.enabled.")
+                    || key.starts_with("rls.required.")
+                    || key.starts_with("durability.collection.")
+            })
+            .map(|(key, (_, value))| (key.as_str(), value.as_ref()))
+            .collect();
+        markers.sort_unstable_by_key(|(key, _)| *key);
+        for (key, value) in markers {
             if matches!(value, Some(Value::Null)) {
                 continue;
             }
@@ -76,7 +77,7 @@ impl RedDBRuntime {
                 .and_then(|s| s.strip_suffix(".column"))
             {
                 if let Some(Value::Text(column)) = value {
-                    self.register_tenant_table(table, &column);
+                    self.register_tenant_table(table, column);
                     continue;
                 }
             } else if let Some(table) = key.strip_prefix("rls.enabled.") {
@@ -99,7 +100,7 @@ impl RedDBRuntime {
             } else if let Some(table) = key.strip_prefix("durability.collection.") {
                 if let Some(Value::Text(spec)) = value {
                     if let Some((crate::api::DurabilityMode::Async, window_ms)) =
-                        crate::api::DurabilityMode::parse_spec(&spec)
+                        crate::api::DurabilityMode::parse_spec(spec)
                     {
                         store.set_collection_async_window_ms(
                             table,

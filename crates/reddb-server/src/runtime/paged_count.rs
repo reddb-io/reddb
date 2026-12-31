@@ -4,9 +4,8 @@ impl super::RedDBRuntime {
         if store.config().resident_memory_bytes_max.is_none() {
             return Ok(());
         }
-        for collection in store.list_collections() {
-            store.register_count_index_deferred(&collection)?;
-        }
+        let collections = store.list_collections();
+        store.register_count_indices_deferred(&collections)?;
         Ok(())
     }
     #[cfg(not(test))]
@@ -17,7 +16,7 @@ impl super::RedDBRuntime {
             std::thread::Builder::new().name("reddb-count-projection".into()),
             move |stopped| {
                 let mut build = None;
-                let mut delay = std::time::Duration::from_millis(1);
+                let mut delay = std::time::Duration::from_millis(250);
                 loop {
                     std::thread::park_timeout(delay);
                     if stopped.load(Ordering::Acquire) { break; }

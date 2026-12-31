@@ -140,6 +140,21 @@ pub fn heal_critical_keys(store: &UnifiedStore) {
     }
 }
 
+pub(crate) fn heal_critical_keys_with_snapshot(
+    store: &UnifiedStore,
+    snapshot: &crate::storage::unified::store::BootConfigSnapshot,
+) {
+    for entry in MATRIX {
+        if entry.tier != Tier::Critical {
+            continue;
+        }
+        if snapshot.get(entry.key).is_some() {
+            continue;
+        }
+        store.set_config_tree(entry.key, &(entry.default)());
+    }
+}
+
 fn is_key_present(store: &UnifiedStore, key: &str) -> bool {
     match store.try_get_config(key) {
         Ok(value) => value.is_some(),

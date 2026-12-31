@@ -764,7 +764,7 @@ impl UnifiedStore {
         }
         self.try_set_key_value_tree("red.config", "replication", config, Some(&mut rows))?;
         let result = self.publish_control_rows(rows, replay_wal);
-        self.config_reads.write().values.clear();
+        self.config_reads.write().clear();
         result
     }
     pub(crate) fn publish_replica_control_values_with_wal(
@@ -785,7 +785,7 @@ impl UnifiedStore {
         }
         self.try_set_key_value_tree("red.config", "replication", config, Some(&mut rows))?;
         let result = self.publish_control_rows(rows, replay_wal);
-        self.config_reads.write().values.clear();
+        self.config_reads.write().clear();
         result
     }
     fn try_set_key_value_tree(
@@ -909,7 +909,7 @@ impl UnifiedStore {
                         .ok_or(StoreError::EntityNotFound(*existing_id))?;
                     self.persist_entities_to_pager_wal_only(collection, &[canonical])?;
                     if Self::canonical_collection(collection) == "red.config" {
-                        self.config_reads.write().values.clear();
+                        self.config_reads.write().clear();
                     }
                     saved += 1;
                     continue;
@@ -969,6 +969,9 @@ impl UnifiedStore {
                 if let Some(value) = cached.values.get(key) {
                     return Ok(value.clone());
                 }
+                if cached.complete {
+                    return Ok(None);
+                }
             }
         }
         let read = Self::newest_with_key(&manager, key).ok();
@@ -979,11 +982,62 @@ impl UnifiedStore {
         let value = entity.and_then(Self::key_value_of);
         let mut cached = self.config_reads.write();
         if cached.stamp.as_ref() != Some(&stamp) {
-            cached.values.clear();
+            cached.clear();
             cached.stamp = Some(stamp);
         }
         cached.values.insert(key.to_string(), value.clone());
         Ok(value)
+    }
+    pub(crate) fn load_boot_config_snapshot(&self) -> Result<BootConfigSnapshot, StoreError> {
+        let Some(manager) = self.get_collection("red.config") else {
+            return Ok(BootConfigSnapshot::default());
+        };
+        let stamp = Self::collection_stamp(&manager);
+        let mut entries: HashMap<String, (u64, Option<reddb_types::Value>)> = HashMap::new();
+        let mut latest_values: HashMap<String, (u64, reddb_types::Value)> = HashMap::new();
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            let Some(row) = entity.data.as_row() else {
+                return true;
+            };
+            let Some(reddb_types::Value::Text(key)) = row.get_field("key") else {
+                return true;
+            };
+            let id = entity.id.raw();
+            let value = row.get_field("value").cloned();
+            match entries.get_mut(key.as_ref()) {
+                Some(existing) => {
+                    if id >= existing.0 {
+                        *existing = (id, value.clone());
+                    }
+                }
+                None => {
+                    entries.insert(key.to_string(), (id, value.clone()));
+                }
+            }
+            if let Some(val) = value {
+                match latest_values.get_mut(key.as_ref()) {
+                    Some(existing) => {
+                        if id >= existing.0 {
+                            *existing = (id, val);
+                        }
+                    }
+                    None => {
+                        latest_values.insert(key.to_string(), (id, val));
+                    }
+                }
+            }
+            true
+        })?;
+        if Self::collection_stamp(&manager) == stamp {
+            let mut cached = self.config_reads.write();
+            cached.stamp = Some(stamp);
+            cached.complete = true;
+            cached.values = latest_values
+                .into_iter()
+                .map(|(k, (_, v))| (k, Some(v)))
+                .collect();
+        }
+        Ok(BootConfigSnapshot { entries })
     }
     pub(crate) fn try_get_config_entity(
         &self,
