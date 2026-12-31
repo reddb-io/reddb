@@ -500,7 +500,16 @@ impl CacheEntry {
 
 const CACHE_LINE: usize = 64;
 
-const TAG_EMPTY: u32 = u32::MAX;
+const TAG_EMPTY: u32 = 0;
+
+#[inline]
+const fn encode_tag(page_id: u32) -> u32 {
+    assert!(
+        page_id != u32::MAX,
+        "invariant: page_id u32::MAX is reserved and cannot be cached"
+    );
+    page_id + 1
+}
 
 #[repr(align(64))]
 struct VisitedLine([AtomicBool; CACHE_LINE]);
@@ -525,6 +534,37 @@ const fn pack_slot_state(tag: u32, visited: bool, generation: u64) -> u64 {
 #[repr(align(128))]
 struct SlotStateLine([AtomicU64; SLOT_STATES_PER_LINE]);
 
+const _: () = {
+    assert!(pack_slot_state(TAG_EMPTY, false, 0) == 0);
+    assert!(std::mem::size_of::<VisitedLine>() == CACHE_LINE);
+    assert!(std::mem::align_of::<VisitedLine>() == CACHE_LINE);
+    assert!(std::mem::size_of::<TagLine>() == CACHE_LINE);
+    assert!(std::mem::align_of::<TagLine>() == CACHE_LINE);
+    assert!(std::mem::size_of::<SlotStateLine>() == SLOT_STATES_PER_LINE * 8);
+    assert!(std::mem::align_of::<SlotStateLine>() == 128);
+};
+
+// Back-of-the-envelope: 4M cache slots * 13 B/slot = 52 MiB metadata -> ~13K OS page
+// faults (~40 ms) when filled eagerly vs 0 boot-time faults with OS demand-zeroed alloc.
+/// # Safety
+/// Every all-zero bit pattern must represent a valid value of `T`.
+unsafe fn alloc_zeroed_boxed_slice<T>(len: usize) -> Box<[T]> {
+    if len == 0 || std::mem::size_of::<T>() == 0 {
+        return Box::from([]);
+    }
+    let layout = std::alloc::Layout::array::<T>(len)
+        .expect("invariant: ShardMeta allocation layout overflow");
+    // SAFETY: `layout.size() > 0` because `len > 0` and `size_of::<T>() > 0`.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    let slice = std::ptr::slice_from_raw_parts_mut(ptr.cast::<T>(), len);
+    // SAFETY: `ptr` was allocated with the global allocator using `Layout::array::<T>(len)`
+    // and caller guarantees all-zero bytes form valid `T` instances.
+    unsafe { Box::from_raw(slice) }
+}
+
 struct ShardMeta {
     visited: Box<[VisitedLine]>,
     tag: Box<[TagLine]>,
@@ -534,22 +574,12 @@ struct ShardMeta {
 
 impl ShardMeta {
     fn new(capacity: usize) -> Self {
-        let visited = (0..capacity.div_ceil(CACHE_LINE))
-            .map(|_| VisitedLine(std::array::from_fn(|_| AtomicBool::new(false))))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let tag = (0..capacity.div_ceil(TAGS_PER_LINE))
-            .map(|_| TagLine(std::array::from_fn(|_| AtomicU32::new(TAG_EMPTY))))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let slot_state = (0..capacity.div_ceil(SLOT_STATES_PER_LINE))
-            .map(|_| {
-                SlotStateLine(std::array::from_fn(|_| {
-                    AtomicU64::new(pack_slot_state(TAG_EMPTY, false, 0))
-                }))
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        // SAFETY: `AtomicBool` (false = 0), `AtomicU32` (TAG_EMPTY = 0), and
+        // `AtomicU64` (pack_slot_state(TAG_EMPTY, false, 0) = 0) are all valid when zeroed.
+        let visited = unsafe { alloc_zeroed_boxed_slice(capacity.div_ceil(CACHE_LINE)) };
+        let tag = unsafe { alloc_zeroed_boxed_slice(capacity.div_ceil(TAGS_PER_LINE)) };
+        let slot_state =
+            unsafe { alloc_zeroed_boxed_slice(capacity.div_ceil(SLOT_STATES_PER_LINE)) };
         Self {
             visited,
             tag,
@@ -578,11 +608,14 @@ impl ShardMeta {
     }
     #[inline]
     fn mark_visited_if_tagged(&self, slot: usize, page_id: u32) -> bool {
+        let Some(expected_tag) = page_id.checked_add(1) else {
+            return false;
+        };
         let Some(cell) = self.slot_state_cell(slot) else {
             return false;
         };
         let cur = cell.load(Ordering::Relaxed);
-        if (cur as u32) != page_id {
+        if (cur as u32) != expected_tag {
             return false;
         }
         if (cur & STATE_VISITED_BIT) != 0 {
@@ -646,8 +679,9 @@ impl ShardMeta {
     }
     #[inline]
     fn occupy(&self, slot: usize, page_id: u32) {
+        let tag = encode_tag(page_id);
         if let Some(t) = self.tag_slot(slot) {
-            t.store(page_id, Ordering::Relaxed);
+            t.store(tag, Ordering::Relaxed);
         }
         if let Some(b) = self.visited_bit(slot) {
             b.store(false, Ordering::Relaxed);
@@ -655,7 +689,7 @@ impl ShardMeta {
         if let Some(cell) = self.slot_state_cell(slot) {
             let prev_gen = (cell.load(Ordering::Relaxed) >> STATE_GEN_SHIFT) & STATE_GEN_MASK;
             let next_gen = prev_gen.wrapping_add(1) & STATE_GEN_MASK;
-            cell.store(pack_slot_state(page_id, false, next_gen), Ordering::Relaxed);
+            cell.store(pack_slot_state(tag, false, next_gen), Ordering::Relaxed);
         }
     }
     #[inline]
@@ -2347,7 +2381,7 @@ mod tests {
         assert_eq!(meta.visited.len(), 200usize.div_ceil(64));
         assert_eq!(meta.tag.len(), 200usize.div_ceil(16));
         meta.occupy(5, 42);
-        assert_eq!(meta.tag(5), 42);
+        assert_eq!(meta.tag(5), encode_tag(42));
         assert!(!meta.is_visited(5));
         meta.mark_visited(5);
         assert!(meta.is_visited(5));
@@ -3310,5 +3344,104 @@ mod tests {
         assert_exact(&cache);
         assert_eq!(cache.len(), 0);
         assert!(cache.is_empty());
+    }
+    #[test]
+    fn page_cache_handles_page_id_zero_one_and_max_minus_one_with_zero_empty_tag() {
+        assert_eq!(TAG_EMPTY, 0);
+        assert_eq!(encode_tag(0), 1);
+        assert_eq!(encode_tag(1), 2);
+        assert_eq!(encode_tag(u32::MAX - 1), u32::MAX);
+
+        let meta = ShardMeta::new(64);
+        for slot in [0usize, 1, 15, 63] {
+            assert_eq!(meta.tag(slot), TAG_EMPTY);
+            assert!(!meta.is_visited(slot));
+            meta.mark_visited(slot);
+            assert_eq!(
+                meta.slot_state_cell(slot)
+                    .expect("invariant: slot in bounds")
+                    .load(Ordering::Relaxed)
+                    & STATE_VISITED_BIT,
+                0,
+                "mark_visited must not set STATE_VISITED_BIT on an empty slot"
+            );
+            meta.clear_visited(slot);
+            assert!(
+                !meta.mark_visited_if_tagged(slot, 0),
+                "empty slot must never match page_id 0"
+            );
+            assert!(
+                !meta.mark_visited_if_tagged(slot, u32::MAX),
+                "reserved page_id u32::MAX must never match"
+            );
+        }
+
+        for (slot, page_id) in [(0usize, 0u32), (1, 1), (2, u32::MAX - 1)] {
+            meta.occupy(slot, page_id);
+            assert_eq!(meta.tag(slot), encode_tag(page_id));
+            assert!(!meta.is_visited(slot));
+            assert!(!meta.mark_visited_if_tagged(slot, page_id ^ 1));
+            assert!(meta.mark_visited_if_tagged(slot, page_id));
+            assert!(meta.is_visited(slot));
+            assert!(!meta.mark_visited_if_tagged(slot, page_id));
+            meta.vacate(slot);
+            assert_eq!(meta.tag(slot), TAG_EMPTY);
+            assert!(!meta.is_visited(slot));
+            assert!(!meta.mark_visited_if_tagged(slot, page_id));
+        }
+
+        let shard = PageCacheShard::new(3);
+        let boundary_ids = [0u32, 1u32, u32::MAX - 1];
+        for &id in &boundary_ids {
+            let mut page = make_page(id);
+            page.set_lsn(u64::from(id) ^ 0x5A5A);
+            assert!(shard.insert(id, page).is_none());
+        }
+        assert_eq!(shard.len(), 3);
+        for &id in &boundary_ids {
+            let retrieved = shard
+                .get(id)
+                .expect("invariant: inserted boundary page_id must be cached");
+            assert_eq!(retrieved.page_id(), id);
+            assert_eq!(retrieved.lsn(), u64::from(id) ^ 0x5A5A);
+            assert_eq!(shard.with_page(id, Page::page_id), Some(id));
+        }
+
+        // Fresh shard to test SIEVE visited protection for page_id 0 and u32::MAX - 1.
+        let sieve = PageCacheShard::new(3);
+        for &id in &boundary_ids {
+            assert!(sieve.insert(id, make_page(id)).is_none());
+        }
+        assert!(sieve.get(0).is_some());
+        assert!(sieve.get(u32::MAX - 1).is_some());
+        // Evicting one slot must evict unvisited page_id 1 while keeping 0 and u32::MAX - 1.
+        assert!(sieve.insert(7, make_page(7)).is_none());
+        assert!(sieve.contains(0));
+        assert!(sieve.contains(u32::MAX - 1));
+        assert!(sieve.contains(7));
+        assert!(!sieve.contains(1));
+
+        // Verify clear() + reuse on sharded PageCache for boundary page IDs.
+        let cache = PageCache::new(64);
+        for &id in &boundary_ids {
+            assert!(cache.insert_dirty(id, make_page(id)).is_none());
+            assert!(cache.pin(id));
+            assert_eq!(cache.with_page(id, Page::page_id), Some(id));
+            assert!(cache.unpin(id));
+        }
+        assert_eq!(cache.dirty_count(), 3);
+        cache.clear();
+        assert!(cache.is_empty());
+        for &id in &boundary_ids {
+            assert!(cache.get(id).is_none());
+            assert!(cache.insert(id, make_page(id)).is_none());
+            assert_eq!(cache.with_page(id, Page::page_id), Some(id));
+        }
+    }
+    #[test]
+    #[should_panic(expected = "reserved")]
+    fn page_cache_rejects_reserved_u32_max_page_id() {
+        let shard = PageCacheShard::new(4);
+        let _ = shard.insert(u32::MAX, make_page(u32::MAX));
     }
 }

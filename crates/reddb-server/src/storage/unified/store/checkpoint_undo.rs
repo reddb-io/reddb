@@ -24,6 +24,9 @@ fn page_image(page_id: u32, bytes: &[u8]) -> io::Result<Page> {
 
 impl StoreCommitCoordinator {
     pub(crate) fn restore_checkpoint_page_images(&self, store: &UnifiedStore) -> io::Result<()> {
+        if self.primary_wal_clean_empty() {
+            return Ok(());
+        }
         Self::restore_checkpoint_page_images_from_path(store, &self.wal_path)
     }
     pub(crate) fn restore_checkpoint_page_images_from_path(

@@ -240,17 +240,24 @@ pub(super) fn prepare(runtime: &RedDBRuntime) -> RedDBResult<()> {
     if !enabled(runtime) {
         return Ok(());
     }
-    if runtime
-        .db()
-        .store()
-        .get_collection(META_COLLECTION)
-        .is_some()
-    {
-        prepare_meta(runtime)?;
+    let db = runtime.db();
+    let store = db.store();
+    if store.get_collection(META_COLLECTION).is_some() {
+        prepare_meta_store(store.as_ref())?;
     }
-    for collection in runtime.db().catalog_model_snapshot().collections {
-        if collection.model == CollectionModel::Queue {
-            prepare_queue(runtime, &collection.name)?;
+    let contracts = db.contract_cache_map();
+    for name in store.list_collections() {
+        let is_queue = match contracts.get(&name) {
+            Some(contract) => contract.declared_model == CollectionModel::Queue,
+            None => match store.get_collection(&name) {
+                Some(manager) => {
+                    crate::catalog::try_observed_model(&manager)? == CollectionModel::Queue
+                }
+                None => false,
+            },
+        };
+        if is_queue {
+            prepare_queue_store(store.as_ref(), &name)?;
         }
     }
     Ok(())

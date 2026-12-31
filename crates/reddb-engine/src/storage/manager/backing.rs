@@ -113,11 +113,23 @@ pub(super) struct BackingRead {
     pub source: Arc<dyn CollectionRead + Send + Sync>,
     pub root_page: u32,
     pub total_entities: u64,
-    pub max_entity_id: Option<u64>,
+    // Computed lazily on first tail-scan or duplicate check so cold open()
+    // with CatalogResume does not descend every collection's verified B-tree.
+    // Back-of-the-envelope: C collections * ~4 proof/tree levels = 4C cold random reads -> 0.
+    max_entity_id: std::sync::OnceLock<Option<u64>>,
     pub format_version: u32,
     pub read_bytes_max: usize,
     pub removed: HashSet<EntityId>,
     logged_removals: HashSet<EntityId>,
+}
+
+impl BackingRead {
+    #[inline]
+    pub(super) fn max_entity_id(&self) -> Option<u64> {
+        *self
+            .max_entity_id
+            .get_or_init(|| self.source.max_entity_id().map(|id| id.raw()))
+    }
 }
 
 pub struct PinnedBackingView<'a> {
@@ -423,7 +435,7 @@ impl SegmentManager {
         };
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
         let mut sealed_cache = Some(SealedBlockCache::default());
-        let mut end = backing.max_entity_id.map_or(0, |id| id.saturating_add(1));
+        let mut end = backing.max_entity_id().map_or(0, |id| id.saturating_add(1));
         let mut width = count as u64;
         let mut left = count;
         while left > 0 && end > 0 {
@@ -968,12 +980,11 @@ impl SegmentManager {
             self.total_entities_atomic
                 .store(total_entities, Ordering::Relaxed);
         }
-        let max_entity_id = source.max_entity_id().map(|id| id.raw());
         *backing = Some(BackingRead {
             source,
             root_page,
             total_entities,
-            max_entity_id,
+            max_entity_id: std::sync::OnceLock::new(),
             format_version,
             read_bytes_max,
             removed: HashSet::new(),
@@ -1047,7 +1058,7 @@ impl SegmentManager {
         if let Some((root_page, total_entities)) = published {
             backing.root_page = root_page;
             backing.total_entities = total_entities;
-            backing.max_entity_id = backing.source.max_entity_id().map(|id| id.raw());
+            backing.max_entity_id = std::sync::OnceLock::new();
             backing.removed.clear();
             backing.logged_removals.clear();
             self.unconfirmed_removals.lock().clear();
@@ -3280,7 +3291,7 @@ impl SegmentManager {
             return Ok(());
         };
         if backing
-            .max_entity_id
+            .max_entity_id()
             .is_some_and(|max_id| id.raw() > max_id)
         {
             return Ok(());
@@ -3306,13 +3317,11 @@ impl SegmentManager {
         let Some(backing) = backing.as_ref() else {
             return Ok(());
         };
-        if backing
-            .max_entity_id
-            .is_some_and(|max_id| min_explicit_id > max_id)
-        {
+        let max_entity_id = backing.max_entity_id();
+        if max_entity_id.is_some_and(|max_id| min_explicit_id > max_id) {
             return Ok(());
         }
-        let max_id = backing.max_entity_id.unwrap_or(u64::MAX);
+        let max_id = max_entity_id.unwrap_or(u64::MAX);
         if strictly_ascending {
             if let Some(mut probe) = backing.source.sorted_record_probe() {
                 for entity in entities {

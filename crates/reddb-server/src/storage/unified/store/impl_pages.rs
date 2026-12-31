@@ -2412,9 +2412,6 @@ impl UnifiedStore {
             }
             if root_page > 0 || counters.is_some() {
                 let btree = restore_published_tree(pager, root_page, proofs.as_ref())?;
-                let mut cursor = btree
-                    .cursor_first_frozen()
-                    .map_err(|e| col_err(root_page, &name, e))?;
                 let hydrate_ro =
                     self.is_read_only() && self.config.resident_memory_bytes_max.is_none();
                 let mut persisted_entities = if hydrate_ro {
@@ -2422,68 +2419,71 @@ impl UnifiedStore {
                 } else {
                     counters.map_or(0, |s| s.entities)
                 };
-                let budget = self
-                    .config
-                    .resident_memory_bytes_max
-                    .map_or(usize::MAX, limit_usize);
-                while counters.is_none() || hydrate_ro {
-                    let Some((key, value)) = cursor
+                if counters.is_none() || hydrate_ro {
+                    let mut cursor = btree
+                        .cursor_first_frozen()
+                        .map_err(|e| col_err(root_page, &name, e))?;
+                    let budget = self
+                        .config
+                        .resident_memory_bytes_max
+                        .map_or(usize::MAX, limit_usize);
+                    while let Some((key, value)) = cursor
                         .next_with_budget(budget)
                         .map_err(|e| col_err(root_page, &name, e))?
-                    else {
-                        break;
-                    };
-                    persisted_entities += 1;
-                    let key_bytes: [u8; 8] = key.as_slice().try_into().map_err(|_| {
-                        col_err(
-                            root_page,
-                            &name,
-                            "physical entity key must contain eight bytes",
-                        )
-                    })?;
-                    let record = EncodedRecord {
-                        id: EntityId::new(u64::from_be_bytes(key_bytes)),
-                        bytes: value,
-                    };
-                    let decoded = if self.config.resident_memory_bytes_max.is_some() {
-                        record.decode_with_budget(self.format_version(), budget)
-                    } else {
-                        record.decode(self.format_version())
-                    };
-                    let (entity, metadata) = decoded.map_err(|e| col_err(root_page, &name, e))?;
-                    scanned_xid_high_water_mark =
-                        scanned_xid_high_water_mark.max(entity.max_transaction_id());
-                    if let Some(seed) = count_seed.as_mut() {
-                        if !seed
-                            .push(&entity)
-                            .map_err(|e| col_err(root_page, &name, e))?
-                        {
-                            count_seed = None;
+                    {
+                        persisted_entities += 1;
+                        let key_bytes: [u8; 8] = key.as_slice().try_into().map_err(|_| {
+                            col_err(
+                                root_page,
+                                &name,
+                                "physical entity key must contain eight bytes",
+                            )
+                        })?;
+                        let record = EncodedRecord {
+                            id: EntityId::new(u64::from_be_bytes(key_bytes)),
+                            bytes: value,
+                        };
+                        let decoded = if self.config.resident_memory_bytes_max.is_some() {
+                            record.decode_with_budget(self.format_version(), budget)
+                        } else {
+                            record.decode(self.format_version())
+                        };
+                        let (entity, metadata) =
+                            decoded.map_err(|e| col_err(root_page, &name, e))?;
+                        scanned_xid_high_water_mark =
+                            scanned_xid_high_water_mark.max(entity.max_transaction_id());
+                        if let Some(seed) = count_seed.as_mut() {
+                            if !seed
+                                .push(&entity)
+                                .map_err(|e| col_err(root_page, &name, e))?
+                            {
+                                count_seed = None;
+                            }
                         }
-                    }
-                    if let Some(m) = &manager {
-                        let id = entity.id;
-                        if let EntityKind::TableRow { row_id, .. } = &entity.kind {
-                            m.register_row_id(*row_id);
-                        }
-                        if self.config.resident_memory_bytes_max.is_some() {
-                            m.restore_metadata_expiry(&entity, metadata.as_ref());
+                        if let Some(m) = &manager {
+                            let id = entity.id;
+                            if let EntityKind::TableRow { row_id, .. } = &entity.kind {
+                                m.register_row_id(*row_id);
+                            }
+                            if self.config.resident_memory_bytes_max.is_some() {
+                                m.restore_metadata_expiry(&entity, metadata.as_ref());
+                                self.register_entity_id(id);
+                                m.restore_sequence_id_next(entity.sequence_id.saturating_add(1));
+                                m.restore_identity_counters(
+                                    id.raw().saturating_add(1),
+                                    m.identity_counters().1,
+                                );
+                                continue;
+                            }
+                            self.resident.context_index.index_entity(&name, &entity);
                             self.register_entity_id(id);
-                            m.restore_sequence_id_next(entity.sequence_id.saturating_add(1));
-                            m.restore_identity_counters(
-                                id.raw().saturating_add(1),
-                                m.identity_counters().1,
-                            );
-                            continue;
-                        }
-                        self.resident.context_index.index_entity(&name, &entity);
-                        self.register_entity_id(id);
-                        if self.config.auto_index_refs {
-                            self.index_cross_refs(&entity, &name)?;
-                        }
-                        m.restore_snapshot_entity(entity)?;
-                        if let Some(metadata) = metadata {
-                            let _ = m.set_metadata(id, metadata);
+                            if self.config.auto_index_refs {
+                                self.index_cross_refs(&entity, &name)?;
+                            }
+                            m.restore_snapshot_entity(entity)?;
+                            if let Some(metadata) = metadata {
+                                let _ = m.set_metadata(id, metadata);
+                            }
                         }
                     }
                 }
@@ -6028,6 +6028,124 @@ mod checkpoint_work_tests {
         assert_eq!(
             rt.rows("SELECT COUNT(*) AS n FROM legacy_ts")[0].get("n"),
             Some(&Value::Integer(1))
+        );
+    }
+    #[test]
+    fn cold_open_with_catalog_resume_skips_btree_cursor_and_preserves_reads_and_writes() {
+        const COLLECTIONS: usize = 12;
+        const ROWS_PER_COLLECTION: u64 = 120;
+        let (_dir, path) = tmp_path("cold_resume_skip_cursor.rdb");
+        let config = || UnifiedStoreConfig {
+            resident_memory_bytes_max: Some(256 * 1024),
+            page_cache_slots: Some(64),
+            ..UnifiedStoreConfig::default()
+        };
+        {
+            let store = UnifiedStore::open_with_config(&path, config())
+                .expect("invariant: initial disk-resident store opens");
+            for c in 0..COLLECTIONS {
+                let col = format!("resume_col_{c}");
+                store
+                    .create_collection(&col)
+                    .expect("invariant: create collection succeeds");
+                for id in 1..=ROWS_PER_COLLECTION {
+                    let payload = format!("col-{c}-row-{id}-{}", "x".repeat(128));
+                    let entity = UnifiedEntity::table_row(
+                        EntityId::new(id),
+                        col.as_str(),
+                        id,
+                        vec![Value::Integer(id as i64), Value::text(payload)],
+                    );
+                    store
+                        .insert(&col, entity)
+                        .expect("invariant: insert succeeds");
+                }
+            }
+            store
+                .persist()
+                .expect("invariant: checkpoint writes CatalogResume and truncates WAL");
+        }
+        // Remove any `.warmup` sidecar written on close so reopen exercises a true cold open.
+        let _ = fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
+            &path,
+        ));
+        let (reopened, open_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+            UnifiedStore::open_with_config(&path, config())
+                .expect("invariant: cold reopen with CatalogResume succeeds")
+        });
+        assert!(
+            reopened
+                .commit
+                .as_ref()
+                .expect("invariant: paged store has commit coordinator")
+                .all_lanes_clean_empty(),
+            "clean checkpoint reopen must report all WAL lanes clean empty"
+        );
+        // With CatalogResume, cold open reads only the manifest page and skips both
+        // cursor_first_frozen() and eager max_entity_id() B-tree descents.
+        assert!(
+            open_metrics.logical_page_reads <= 2 && open_metrics.file_page_reads <= 2,
+            "cold open with CatalogResume must not descend collection B-trees (logical={}, file={})",
+            open_metrics.logical_page_reads,
+            open_metrics.file_page_reads
+        );
+        let pager = reopened.pager().expect("invariant: paged store has pager");
+        for c in 0..COLLECTIONS {
+            let col = format!("resume_col_{c}");
+            let root = reopened
+                .collection_root_page(&col)
+                .expect("invariant: collection has published root page");
+            assert!(
+                !pager.page_is_cached(root),
+                "cold open must leave collection {col} root page {root} uncached"
+            );
+        }
+        for c in 0..COLLECTIONS {
+            let col = format!("resume_col_{c}");
+            assert_eq!(
+                col_count(&reopened, &col),
+                ROWS_PER_COLLECTION as usize,
+                "collection {col} row count preserved after cold open"
+            );
+            for probe_id in [1u64, ROWS_PER_COLLECTION / 2, ROWS_PER_COLLECTION] {
+                let entity = reopened
+                    .get(&col, EntityId::new(probe_id))
+                    .expect("invariant: persisted row readable on demand");
+                assert_eq!(
+                    entity.data.as_row().expect("invariant: row entity").columns[0],
+                    Value::Integer(probe_id as i64)
+                );
+            }
+        }
+        // Verify subsequent writes + checkpoint + reopen remain intact.
+        let extra_id = ROWS_PER_COLLECTION + 1;
+        reopened
+            .insert(
+                "resume_col_0",
+                UnifiedEntity::table_row(
+                    EntityId::new(extra_id),
+                    "resume_col_0",
+                    extra_id,
+                    vec![Value::Integer(extra_id as i64), Value::text("post-reopen")],
+                ),
+            )
+            .expect("invariant: post-reopen write succeeds");
+        reopened
+            .persist()
+            .expect("invariant: post-reopen checkpoint succeeds");
+        drop(reopened);
+        let reopened_again = UnifiedStore::open_with_config(&path, config())
+            .expect("invariant: second reopen succeeds");
+        assert_eq!(
+            col_count(&reopened_again, "resume_col_0"),
+            (ROWS_PER_COLLECTION + 1) as usize
+        );
+        let extra = reopened_again
+            .get("resume_col_0", EntityId::new(extra_id))
+            .expect("invariant: post-reopen row persisted across second reopen");
+        assert_eq!(
+            extra.data.as_row().expect("invariant: row entity").columns[1],
+            Value::text("post-reopen")
         );
     }
 }

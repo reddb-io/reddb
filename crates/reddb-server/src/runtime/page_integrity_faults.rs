@@ -14,17 +14,32 @@ mod resident_generation_faults;
 #[path = "legacy_generation_faults.rs"]
 mod legacy_generation_faults;
 
-fn open(path: &Path) -> RedDBResult<RedDBRuntime> {
+fn persistent_options(path: &Path, read_only: bool) -> RedDBOptions {
+    let options = RedDBOptions::persistent(path)
+        .with_memory_budget(64 * 1024 * 1024)
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+        .expect("invariant: valid PrimaryReplicaDev preset");
+    if read_only {
+        options.with_read_only(true)
+    } else {
+        options
+    }
+}
+
+fn open_with_access(path: &Path, read_only: bool) -> RedDBResult<RedDBRuntime> {
     let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-        RedDBRuntime::with_options(
-            RedDBOptions::persistent(path)
-                .with_memory_budget(64 * 1024 * 1024)
-                .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect(""),
-        )
+        RedDBRuntime::with_options(persistent_options(path, read_only))
     })?;
-    runtime.background_tasks.as_ref().expect("").shutdown();
+    runtime
+        .background_tasks
+        .as_ref()
+        .expect("invariant: runtime owns background tasks")
+        .shutdown();
     Ok(runtime)
+}
+
+fn open(path: &Path) -> RedDBResult<RedDBRuntime> {
+    open_with_access(path, false)
 }
 
 fn seed(path: &Path) {
@@ -116,22 +131,82 @@ fn authorize_current_dwb(path: &Path, frame: &[u8]) {
 }
 
 fn assert_authoritative_read_rejected(path: &Path, reason: &str) {
-    let before = std::fs::read(path).expect("");
+    let before = std::fs::read(path).expect("invariant: preserve source evidence");
     let wal_path = reddb_file::layout::unified_wal_path(path);
-    let wal_before = std::fs::read(&wal_path).expect("");
-    let error = match open(path) {
+    let wal_before = std::fs::read(&wal_path).expect("invariant: preserve WAL evidence");
+    let store_error = match crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+        crate::storage::RedDB::open_with_options(&persistent_options(path, false))
+    }) {
+        Err(error) => error.to_string(),
+        Ok(db) => {
+            let manager = db
+                .store()
+                .get_collection("records")
+                .expect("invariant: records collection present");
+            match manager.try_for_each_entity(usize::MAX, |_| true) {
+                Err(error) => error.to_string(),
+                Ok(()) => panic!("storage layer accepted {reason} page"),
+            }
+        }
+    };
+    assert!(
+        store_error.contains(reason),
+        "expected {reason:?} on storage rejection, got: {store_error}"
+    );
+    assert!(
+        std::fs::read(path).expect("invariant: unchanged corrupt source") == before,
+        "storage rejection of {reason} page changed source evidence"
+    );
+    assert_eq!(
+        std::fs::read(&wal_path).expect("invariant: unchanged WAL after storage rejection"),
+        wal_before
+    );
+    let ro_error = match open_with_access(path, true) {
         Err(error) => error,
         Ok(runtime) => match runtime.execute_query("SELECT id, payload FROM records ORDER BY id") {
             Err(error) => error,
+            Ok(result) => panic!(
+                "read-only runtime accepted {reason} page as authoritative rows: {:?}",
+                result.result.records
+            ),
+        },
+    };
+    assert!(
+        ro_error.to_string().contains(reason),
+        "expected {reason:?} on read-only rejection, got: {ro_error}"
+    );
+    assert!(
+        std::fs::read(path).expect("invariant: unchanged corrupt source") == before,
+        "read-only rejection of {reason} page changed source evidence"
+    );
+    assert_eq!(
+        std::fs::read(&wal_path).expect("invariant: unchanged WAL after read-only rejection"),
+        wal_before
+    );
+    let (opened, error) = match open(path) {
+        Err(error) => (false, error),
+        Ok(runtime) => match runtime.execute_query("SELECT id, payload FROM records ORDER BY id") {
+            Err(error) => (true, error),
             Ok(result) => panic!(
                 "accepted {reason} page as authoritative rows: {:?}",
                 result.result.records
             ),
         },
     };
-    assert!(error.to_string().contains(reason));
-    assert!(std::fs::read(path).expect("") == before);
-    assert_eq!(std::fs::read(wal_path).expect(""), wal_before);
+    assert!(
+        error.to_string().contains(reason),
+        "expected {reason:?}, got: {error}"
+    );
+    assert!(
+        std::fs::read(path).expect("invariant: unchanged corrupt source") == before,
+        "rejected {reason} recovery changed source evidence"
+    );
+    if !opened {
+        assert_eq!(
+            std::fs::read(&wal_path).expect("invariant: unchanged WAL on rejected open"),
+            wal_before
+        );
+    }
 }
 
 fn assert_healthy_rows(runtime: &RedDBRuntime) {

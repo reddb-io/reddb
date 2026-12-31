@@ -331,6 +331,8 @@ pub struct WalWriter<V: Vfs = StdVfs> {
     io_uring: Option<reddb_file::IoUringWalHandle>,
     buffered_async: Option<V::File>,
     has_unsynced_buffered_writes: bool,
+    opened_clean_empty: bool,
+    open_sync_pending: bool,
     pub(crate) failed_wave_may_replay: bool,
     #[cfg(target_os = "linux")]
     direct_dsync: Option<std::fs::File>,
@@ -461,65 +463,80 @@ impl<V: Vfs> WalWriter<V> {
             drop(raw);
             raw = vfs.open(path, OpenMode::create_keep())?;
         }
+        let header_len = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         let mut header_marked = false;
         let mut scanned = None;
-        let (current_lsn, preallocated_v4, synced_vdl_len) = if let Some(decoded) = header {
-            if decoded.version == reddb_file::WAL_FILE_VERSION_V4 {
-                header_marked = decoded.marked;
-                let found = Self::scan_v4(&mut raw, decoded, existing_len)?;
-                if found.missing > 0 {
-                    tracing::warn!(
-                        path = %path.display(),
-                        byte = found.records_end,
-                        missing_bytes = found.missing,
-                        "the log file ends before its last write does; the rest of this write \
-                         is dropped, although it can have been confirmed"
-                    );
-                }
-                if let Some(start) = found.last_wave_start.filter(|_| !fs_profile.is_volatile) {
-                    Self::write_again(&mut raw, start, found.end)
-                        .map_err(|error| refused_at_a_start(path, &error))?;
-                }
-                let logical_end = if found.incomplete_tail {
-                    found.records_end
+        let (current_lsn, preallocated_v4, synced_vdl_len, opened_clean_empty, defer_open_sync) =
+            if let Some(decoded) = header {
+                if decoded.version == reddb_file::WAL_FILE_VERSION_V4 {
+                    header_marked = decoded.marked;
+                    let found = Self::scan_v4(&mut raw, decoded, existing_len)?;
+                    if found.missing > 0 {
+                        tracing::warn!(
+                            path = %path.display(),
+                            byte = found.records_end,
+                            missing_bytes = found.missing,
+                            "the log file ends before its last write does; the rest of this write \
+                             is dropped, although it can have been confirmed"
+                        );
+                    }
+                    if let Some(start) = found.last_wave_start.filter(|_| !fs_profile.is_volatile) {
+                        Self::write_again(&mut raw, start, found.end)
+                            .map_err(|error| refused_at_a_start(path, &error))?;
+                    }
+                    let logical_end = if found.incomplete_tail {
+                        found.records_end
+                    } else {
+                        found.end
+                    };
+                    raw.seek(SeekFrom::Start(logical_end))?;
+                    let clean_empty = decoded.marked
+                        && found.records_end == header_len
+                        && found.end == header_len
+                        && found.last_wave_start.is_none()
+                        && !found.incomplete_tail
+                        && !found.dropped_end
+                        && found.missing == 0;
+                    scanned = Some(found);
+                    (logical_end, true, existing_len, clean_empty, clean_empty)
                 } else {
-                    found.end
-                };
-                raw.seek(SeekFrom::Start(logical_end))?;
-                scanned = Some(found);
-                (logical_end, true, existing_len)
+                    let end = raw.seek(SeekFrom::End(0))?;
+                    let clean_empty = end == header_len;
+                    (end, false, end, clean_empty, clean_empty)
+                }
+            } else if prefer_v4 {
+                header_marked = true;
+                raw.write_all(&reddb_file::encode_marked_wal_file_header())?;
+                if !fs_profile.is_volatile {
+                    raw.sync_all()?;
+                }
+                let target = reddb_file::PREALLOC_WAL_INITIAL_BYTES;
+                Self::zero_fill_range(&mut raw, header_len, target)?;
+                if !fs_profile.is_volatile {
+                    raw.sync_all()?;
+                }
+                raw.seek(SeekFrom::Start(header_len))?;
+                (header_len, true, target, true, false)
             } else {
-                let end = raw.seek(SeekFrom::End(0))?;
-                (end, false, end)
+                raw.write_all(&reddb_file::encode_wal_file_header())?;
+                if !fs_profile.is_volatile {
+                    raw.sync_all()?;
+                }
+                (header_len, false, header_len, true, false)
+            };
+        // Back-of-the-envelope: skipping 1 fsync (~2-15 ms) + 2 redundant 64-256 KiB
+        // WAL scans on clean empty reopen; defer full sync until the first write.
+        let open_sync_pending = if existing_len > 0 && !fs_profile.is_volatile {
+            if defer_open_sync {
+                true
+            } else {
+                raw.sync_all()
+                    .map_err(|error| refused_at_a_start(path, &error))?;
+                false
             }
-        } else if prefer_v4 {
-            header_marked = true;
-            raw.write_all(&reddb_file::encode_marked_wal_file_header())?;
-            if !fs_profile.is_volatile {
-                raw.sync_all()?;
-            }
-            let target = reddb_file::PREALLOC_WAL_INITIAL_BYTES;
-            Self::zero_fill_range(&mut raw, reddb_file::WAL_FILE_HEADER_BYTES as u64, target)?;
-            if !fs_profile.is_volatile {
-                raw.sync_all()?;
-            }
-            raw.seek(SeekFrom::Start(reddb_file::WAL_FILE_HEADER_BYTES as u64))?;
-            (reddb_file::WAL_FILE_HEADER_BYTES as u64, true, target)
         } else {
-            raw.write_all(&reddb_file::encode_wal_file_header())?;
-            if !fs_profile.is_volatile {
-                raw.sync_all()?;
-            }
-            (
-                reddb_file::WAL_FILE_HEADER_BYTES as u64,
-                false,
-                reddb_file::WAL_FILE_HEADER_BYTES as u64,
-            )
+            false
         };
-        if existing_len > 0 && !fs_profile.is_volatile {
-            raw.sync_all()
-                .map_err(|error| refused_at_a_start(path, &error))?;
-        }
         let sync_handle = Arc::new(raw.try_clone()?);
         let io_uring = if !fs_profile.is_volatile {
             #[cfg(target_os = "linux")]
@@ -572,6 +589,8 @@ impl<V: Vfs> WalWriter<V> {
             io_uring,
             buffered_async: None,
             has_unsynced_buffered_writes: false,
+            opened_clean_empty,
+            open_sync_pending,
             failed_wave_may_replay: false,
             #[cfg(target_os = "linux")]
             direct_dsync,
@@ -641,6 +660,11 @@ impl<V: Vfs> WalWriter<V> {
     }
     pub(crate) fn takes_marks(&self) -> bool {
         self.preallocated_v4
+    }
+    pub(crate) fn opened_clean_empty(&self) -> bool {
+        self.opened_clean_empty
+            && self.current_lsn == reddb_file::WAL_FILE_HEADER_BYTES as u64
+            && !self.has_unsynced_buffered_writes
     }
     pub(crate) fn sector_align_bytes(&self) -> usize {
         #[cfg(target_os = "linux")]
@@ -747,6 +771,7 @@ impl<V: Vfs> WalWriter<V> {
         self.synced_vdl_len = target;
         self.preallocated_to = target;
         self.last_synced_size = target;
+        self.open_sync_pending = false;
         self.cursor_desynced = false;
         Ok(())
     }
@@ -773,6 +798,7 @@ impl<V: Vfs> WalWriter<V> {
         Ok(())
     }
     pub fn append(&mut self, record: &WalRecord) -> io::Result<u64> {
+        self.opened_clean_empty = false;
         let bytes = record.encode();
         self.ensure_v4_capacity(self.current_lsn.saturating_add(bytes.len() as u64))?;
         self.resync_cursor_if_needed()?;
@@ -783,6 +809,9 @@ impl<V: Vfs> WalWriter<V> {
         Ok(record_lsn)
     }
     pub fn append_bytes(&mut self, bytes: &[u8]) -> io::Result<u64> {
+        if !bytes.is_empty() {
+            self.opened_clean_empty = false;
+        }
         let record_lsn = self.current_lsn;
         let needed_end = record_lsn.saturating_add(bytes.len() as u64);
         if self.preallocated_v4
@@ -816,6 +845,7 @@ impl<V: Vfs> WalWriter<V> {
                 self.preallocated_to = target;
                 self.last_synced_size = target;
                 self.prealloc_metadata_dirty = false;
+                self.open_sync_pending = false;
                 self.cursor_desynced = false;
                 return Ok(record_lsn);
             }
@@ -833,6 +863,7 @@ impl<V: Vfs> WalWriter<V> {
         if bytes.is_empty() {
             return Ok(record_lsn);
         }
+        self.opened_clean_empty = false;
         let needed_end = record_lsn.saturating_add(bytes.len() as u64);
         self.ensure_v4_capacity(needed_end)?;
         self.file.flush()?;
@@ -867,6 +898,7 @@ impl<V: Vfs> WalWriter<V> {
             self.sync()?;
             return Ok(self.current_lsn);
         }
+        self.opened_clean_empty = false;
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::FileExt;
@@ -883,6 +915,7 @@ impl<V: Vfs> WalWriter<V> {
             let direct_align = self.direct_sector_bytes;
             if self.direct_dsync.is_some()
                 && direct_align > 0
+                && !self.open_sync_pending
                 && !self.has_unsynced_buffered_writes
                 && !use_large_v4_shortcut
                 && !fault_armed
@@ -1008,6 +1041,7 @@ impl<V: Vfs> WalWriter<V> {
             ));
         }
         self.file.flush()?;
+        self.opened_clean_empty = false;
         if self.preallocated_v4 {
             return self.truncate_v4_to(valid_lsn, self.synced_vdl_len);
         }
@@ -1020,6 +1054,7 @@ impl<V: Vfs> WalWriter<V> {
         self.current_lsn = valid_lsn;
         self.durable_lsn = valid_lsn;
         self.has_unsynced_buffered_writes = false;
+        self.open_sync_pending = false;
         self.last_synced_size = self.preallocated_to.max(valid_lsn);
         self.prealloc_metadata_dirty = false;
         self.cursor_desynced = false;
@@ -1060,6 +1095,8 @@ impl<V: Vfs> WalWriter<V> {
     fn next_sync_method_for_end(&self, end_lsn: u64) -> WalSyncMethod {
         if self.fs_profile.is_volatile {
             WalSyncMethod::WriteThrough
+        } else if self.open_sync_pending {
+            WalSyncMethod::All
         } else if self.has_unsynced_buffered_writes {
             if !self.prealloc_metadata_dirty
                 && (end_lsn <= self.last_synced_size
@@ -1092,6 +1129,7 @@ impl<V: Vfs> WalWriter<V> {
             WalSyncMethod::All => {
                 self.last_synced_size = self.preallocated_to.max(lsn);
                 self.prealloc_metadata_dirty = false;
+                self.open_sync_pending = false;
                 if lsn >= self.current_lsn {
                     self.has_unsynced_buffered_writes = false;
                 }
@@ -1125,6 +1163,7 @@ impl<V: Vfs> WalWriter<V> {
     }
     pub fn truncate(&mut self) -> io::Result<()> {
         self.file.flush()?;
+        self.opened_clean_empty = false;
         if self.preallocated_v4 {
             let header_len = reddb_file::WAL_FILE_HEADER_BYTES as u64;
             let final_vdl = if self.current_lsn <= WAL_BUFFER_BYTES as u64 {
@@ -1147,6 +1186,7 @@ impl<V: Vfs> WalWriter<V> {
         self.current_lsn = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         self.durable_lsn = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         self.has_unsynced_buffered_writes = false;
+        self.open_sync_pending = false;
         self.last_synced_size = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         self.prealloc_metadata_dirty = false;
         self.cursor_desynced = false;
