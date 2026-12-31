@@ -90,6 +90,8 @@ use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::storage::unified::store::RangeCursor;
 use crate::storage::{EntityId, UnifiedStore};
 
+mod admission_and_shipper;
+pub use admission_and_shipper::MirrorShipperBackpressureSnapshot;
 mod batch_insert;
 pub(crate) use batch_insert::{capture_insert_ids, record_insert_ids, record_skipped_row};
 #[cfg(test)]
@@ -1478,7 +1480,7 @@ impl Drop for ClusterWrite<'_> {
     }
 }
 
-struct LocalExecGuard {
+pub(crate) struct LocalExecGuard {
     prev: bool,
 }
 
@@ -1497,6 +1499,10 @@ impl Drop for LocalExecGuard {
     fn drop(&mut self) {
         IN_CLUSTER_LOCAL_EXEC.with(|flag| flag.set(self.prev));
     }
+}
+
+pub(crate) fn enter_cluster_local_exec() -> LocalExecGuard {
+    LocalExecGuard::enter()
 }
 
 pub(crate) fn in_cluster_local_exec() -> bool {
@@ -3493,6 +3499,7 @@ pub struct LiveClusterCoordinator {
     routing_policy: RwLock<RoutingPolicy>,
     forward_coordinator: ForwardCoordinator,
     applied_cp_index: AtomicU64,
+    ever_admitted: AtomicBool,
     apply_cp_lock: Mutex<()>,
     catalog_applied: tokio::sync::Notify,
     active_writes: Arc<AtomicU64>,
@@ -3505,7 +3512,10 @@ pub struct LiveClusterCoordinator {
     recovery_wal: Mutex<wal_recovery::RecoveryWal>,
     mirror_base: Mutex<Option<Arc<wal_recovery::MirrorBase>>>,
     paged_proof_scan: Mutex<()>,
-    mirror_shippers: RwLock<HashMap<String, tokio::sync::mpsc::UnboundedSender<MirrorShipItem>>>,
+    mirror_shippers: RwLock<
+        HashMap<String, tokio::sync::mpsc::Sender<admission_and_shipper::BoundedMirrorShipItem>>,
+    >,
+    mirror_shipper_backpressure: Arc<admission_and_shipper::MirrorShipperBackpressure>,
     mirror_frame_share_cache: Arc<MirrorFrameShareCache>,
     distributed_agg_prune_metrics: DistributedAggPruneMetrics,
     document_direct_partial_agg_legs_total: AtomicU64,
@@ -3620,6 +3630,11 @@ impl LiveClusterCoordinator {
         let snapshot_apply_limit = snapshot_throttle_cfg.clamped_max_concurrent_applies();
         let snapshot_send_limiter = Arc::new(SnapshotBandwidthLimiter::new(snapshot_throttle_cfg));
         let snapshot_recv_limiter = Arc::new(SnapshotBandwidthLimiter::new(snapshot_throttle_cfg));
+        let mirror_shipper_cfg =
+            crate::replication::mirror_shipper::MirrorShipperConfig::from_env();
+        let mirror_shipper_backpressure = Arc::new(
+            admission_and_shipper::MirrorShipperBackpressure::from_config(&mirror_shipper_cfg),
+        );
         let hlc = Arc::new(reddb_engine::hlc::HybridLogicalClock::new());
         let hlc_safe_time = Arc::new(crate::cluster::range_causal_wait::HlcSafeTimeTracker::new());
         let dist_txn_participant = Arc::new(dist_txn_participant::DistTxnParticipantEngine::new());
@@ -3660,6 +3675,7 @@ impl LiveClusterCoordinator {
             routing_policy,
             forward_coordinator,
             applied_cp_index: AtomicU64::new(0),
+            ever_admitted: AtomicBool::new(false),
             apply_cp_lock: Mutex::new(()),
             catalog_applied: tokio::sync::Notify::new(),
             active_writes: Arc::new(AtomicU64::new(0)),
@@ -3673,6 +3689,7 @@ impl LiveClusterCoordinator {
             mirror_base: Default::default(),
             paged_proof_scan: Default::default(),
             mirror_shippers: RwLock::new(HashMap::new()),
+            mirror_shipper_backpressure,
             mirror_frame_share_cache: Arc::new(MirrorFrameShareCache::new()),
             distributed_agg_prune_metrics: DistributedAggPruneMetrics::default(),
             document_direct_partial_agg_legs_total: AtomicU64::new(0),
@@ -3778,6 +3795,7 @@ impl LiveClusterCoordinator {
             )
         };
         let incomplete_snapshot_installs = self.snapshot_installs.incomplete_count();
+        let _ = self.is_admitted_and_leased();
         ClusterReadinessSnapshot {
             node_id: self.config.node_id.clone(),
             has_quorum_lease: self.supervisor.has_valid_cluster_lease(),
@@ -3823,10 +3841,14 @@ impl LiveClusterCoordinator {
             .supervisor
             .cached_control_plane_commit_index()
             .max(control_plane_applied_index);
+        let lease_valid = self.supervisor.has_valid_cluster_lease();
+        if admitted && lease_valid && !self.supervisor.is_stopped() {
+            self.ever_admitted.store(true, Ordering::Release);
+        }
         ClusterPrometheusMetrics {
             supervisor_term: self.supervisor.current_term(),
             is_leader: self.supervisor.is_control_leader(),
-            lease_valid: self.supervisor.has_valid_cluster_lease(),
+            lease_valid,
             admitted,
             control_plane_commit_index,
             control_plane_applied_index,
@@ -3864,7 +3886,10 @@ impl LiveClusterCoordinator {
             self.restore_handoff_fences(path)?;
         }
         let tag = self.effective_entity_id_node_tag();
-        runtime.db().store().set_cluster_entity_id_prefix(tag);
+        {
+            use crate::cluster::storage_port::{RangeStoragePort as _, RuntimeStoragePort};
+            RuntimeStoragePort::new(runtime.clone()).set_cluster_entity_id_prefix(tag);
+        }
         if self.config.snapshot_throttle.max_concurrent_applies
             == snapshot_throttle::DEFAULT_SNAPSHOT_MAX_CONCURRENT_APPLIES
             && std::env::var_os(snapshot_throttle::ENV_SNAPSHOT_MAX_CONCURRENT_APPLIES).is_none()
@@ -3941,6 +3966,12 @@ impl LiveClusterCoordinator {
     }
     pub fn supervisor(&self) -> &Arc<SupervisorNode> {
         &self.supervisor
+    }
+    pub fn storage_port(&self) -> Option<crate::cluster::storage_port::RuntimeStoragePort> {
+        self.runtime
+            .get()
+            .cloned()
+            .map(crate::cluster::storage_port::RuntimeStoragePort::new)
     }
     pub fn strict_writes(
         &self,
@@ -5885,6 +5916,7 @@ impl LiveClusterCoordinator {
             }
             self.catalog_applied.notify_waiters();
         }
+        let _ = self.is_admitted_and_leased();
     }
     fn apply_catalog_event(&self, event: ClusterCatalogEvent) {
         let mut evictions = Evictions::new();
@@ -13672,7 +13704,7 @@ impl LiveClusterCoordinator {
             ))
         .then(|| Instant::now() + Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS));
         if !local_only {
-            self.wait_for_admission(deadline)?;
+            self.wait_for_admission_bounded(deadline)?;
         }
         match classified {
             ClusterStatement::LocalOnly => {
@@ -14273,7 +14305,7 @@ impl LiveClusterCoordinator {
                         }
                         skip_retry_sleep = false;
                         self.sync_from_supervisor_log();
-                        self.wait_for_admission(deadline)?;
+                        self.wait_for_admission_bounded(deadline)?;
                     }
                     attempt += 1;
                     let decision = {
@@ -23031,7 +23063,7 @@ impl LiveClusterCoordinator {
             return Ok(0);
         }
         self.sync_from_supervisor_log();
-        self.wait_for_admission(None)?;
+        self.wait_for_admission_bounded(None)?;
         let runtime = self.runtime_ref()?;
         runtime.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &collection)?;
         runtime.check_insert_columns(&collection, columns.iter().map(String::as_str))?;
@@ -26231,9 +26263,6 @@ impl LiveClusterCoordinator {
         expected_peers: u8,
         ack_tx: Option<MirrorAckSender>,
     ) -> bool {
-        let Some(handle) = self.tokio_handle.get() else {
-            return false;
-        };
         let item = MirrorShipItem {
             collection: collection.to_string(),
             range_id,
@@ -26246,63 +26275,7 @@ impl LiveClusterCoordinator {
             expected_peers,
             ack_tx,
         };
-        let recovered_item = {
-            let shippers = self.mirror_shippers.read();
-            if let Some(tx) = shippers.get(peer_addr) {
-                match tx.send(item) {
-                    Ok(()) => return true,
-                    Err(send_err) => send_err.0,
-                }
-            } else {
-                item
-            }
-        };
-        let key = peer_addr.to_string();
-        let peer_node_id = self
-            .node_id_for_grpc_addr(&key)
-            .unwrap_or_else(|| key.clone());
-        let mut shippers = self.mirror_shippers.write();
-        if let Some(tx) = shippers.get(&key) {
-            match tx.send(recovered_item) {
-                Ok(()) => return true,
-                Err(send_err) => {
-                    shippers.remove(&key);
-                    let recovered = send_err.0;
-                    let (new_tx, rx) = tokio::sync::mpsc::unbounded_channel::<MirrorShipItem>();
-                    let _ = new_tx.send(recovered);
-                    shippers.insert(key.clone(), new_tx);
-                    Self::spawn_peer_mirror_stream_task(
-                        handle,
-                        Arc::clone(&self.supervisor),
-                        Arc::clone(&self.mirror_frame_share_cache),
-                        Arc::clone(&self.range_watermarks),
-                        Arc::clone(&self.range_lsn_counters),
-                        Arc::clone(&self.owner_issued_lsns),
-                        key,
-                        peer_node_id,
-                        self.config.node_id.clone(),
-                        rx,
-                    );
-                    return true;
-                }
-            }
-        }
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<MirrorShipItem>();
-        let _ = tx.send(recovered_item);
-        shippers.insert(key.clone(), tx);
-        Self::spawn_peer_mirror_stream_task(
-            handle,
-            Arc::clone(&self.supervisor),
-            Arc::clone(&self.mirror_frame_share_cache),
-            Arc::clone(&self.range_watermarks),
-            Arc::clone(&self.range_lsn_counters),
-            Arc::clone(&self.owner_issued_lsns),
-            key,
-            peer_node_id,
-            self.config.node_id.clone(),
-            rx,
-        );
-        true
+        self.enqueue_mirror_batch_bounded(peer_addr, item)
     }
     #[allow(clippy::too_many_arguments)]
     fn spawn_peer_mirror_stream_task(
@@ -26315,7 +26288,7 @@ impl LiveClusterCoordinator {
         addr: String,
         peer_node_id: String,
         owner_id: String,
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
+        mut rx: tokio::sync::mpsc::Receiver<admission_and_shipper::BoundedMirrorShipItem>,
     ) {
         const MAX_INFLIGHT_STREAM_FRAMES: usize = 64;
         struct InflightBatch {
@@ -26324,6 +26297,7 @@ impl LiveClusterCoordinator {
             term: u64,
             ownership_epoch: u64,
             waiters: Vec<MirrorAckSender>,
+            _permits: Vec<crate::replication::mirror_shipper::InflightPermit>,
         }
         struct ActivePeerStream {
             out_tx: tokio::sync::mpsc::Sender<ClusterRangeStreamFrame>,
@@ -26401,10 +26375,10 @@ impl LiveClusterCoordinator {
             }
         }
         fn drain_and_merge(
-            first: MirrorShipItem,
-            rx: &mut tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
-        ) -> Vec<MergedFrame> {
-            e2e_wiring::drain_and_merge_mirror_items(first, rx)
+            first: admission_and_shipper::BoundedMirrorShipItem,
+            rx: &mut tokio::sync::mpsc::Receiver<admission_and_shipper::BoundedMirrorShipItem>,
+        ) -> Vec<admission_and_shipper::BoundedMergedFrame> {
+            admission_and_shipper::drain_and_merge_bounded_mirror_items(first, rx)
         }
         async fn frame_merged(
             batch: &MergedFrame,
@@ -26555,7 +26529,7 @@ impl LiveClusterCoordinator {
                     },
                 };
                 if sup.is_stopped() {
-                    if let Some(tx) = first.ack_tx {
+                    if let Some(tx) = first.item.ack_tx {
                         tx.send_outcome(MirrorAckOutcome::Failed("node stopped".into()));
                     }
                     break;
@@ -26563,6 +26537,7 @@ impl LiveClusterCoordinator {
                 let batches = drain_and_merge(first, &mut rx);
                 if use_unary_fallback {
                     for batch in batches {
+                        let permits = batch.permits;
                         flush_unary(
                             &sup,
                             &range_watermarks,
@@ -26571,12 +26546,13 @@ impl LiveClusterCoordinator {
                             &addr,
                             &peer_node_id,
                             &owner_id,
-                            batch,
+                            batch.frame,
                             &mut encoder,
                             &share_cache,
                             peer_hash,
                         )
                         .await;
+                        drop(permits);
                     }
                     continue;
                 }
@@ -26655,6 +26631,7 @@ impl LiveClusterCoordinator {
                         Err(status) if status.code() == tonic::Code::Unimplemented => {
                             use_unary_fallback = true;
                             for batch in batches {
+                                let permits = batch.permits;
                                 flush_unary(
                                     &sup,
                                     &range_watermarks,
@@ -26663,19 +26640,20 @@ impl LiveClusterCoordinator {
                                     &addr,
                                     &peer_node_id,
                                     &owner_id,
-                                    batch,
+                                    batch.frame,
                                     &mut encoder,
                                     &share_cache,
                                     peer_hash,
                                 )
                                 .await;
+                                drop(permits);
                             }
                             continue;
                         }
                         Err(status) => {
                             let err = status.to_string();
                             for batch in batches {
-                                for tx in batch.waiters {
+                                for tx in batch.frame.waiters {
                                     tx.send_outcome(MirrorAckOutcome::Failed(err.clone()));
                                 }
                             }
@@ -26686,6 +26664,8 @@ impl LiveClusterCoordinator {
                 let mut stream_broken = false;
                 let mut broken_reason = String::new();
                 for batch in batches {
+                    let permits = batch.permits;
+                    let batch = batch.frame;
                     if stream_broken {
                         for tx in batch.waiters {
                             tx.send_outcome(MirrorAckOutcome::Failed(broken_reason.clone()));
@@ -26759,6 +26739,7 @@ impl LiveClusterCoordinator {
                             term,
                             ownership_epoch,
                             waiters: batch.waiters,
+                            _permits: permits,
                         },
                     );
                     if stream.out_tx.send(frame).await.is_err() {
