@@ -2386,12 +2386,15 @@ mod tests {
     ) -> (
         String,
         String,
+        String,
         Arc<LiveClusterCoordinator>,
         Arc<LiveClusterCoordinator>,
         Vec<tokio::task::JoinHandle<()>>,
     ) {
-        let us_id = format!("{label}-us-1");
-        let eu_id = format!("{label}-eu-1");
+        // Keep `us_id` lexically lower than `eu_id` so `us_id` (`sups[0]`) boots as the
+        // initial ShardedCluster seed leader without hitting `eu_id`'s initial leader lease.
+        let us_id = format!("{label}-a-us-1");
+        let eu_id = format!("{label}-b-eu-1");
         let node_ids = [us_id.clone(), eu_id.clone()];
         let listeners: Vec<std::net::TcpListener> = (0..2)
             .map(|_| {
@@ -2505,6 +2508,7 @@ mod tests {
             }
         }
 
+        tokio::task::yield_now().await;
         let _ = sups[0].run_election_round().await;
         assert!(sups[0].is_control_leader());
         for _ in 0..3 {
@@ -2515,14 +2519,15 @@ mod tests {
 
         let eu_coord = coords.pop().expect("invariant: eu coordinator present");
         let us_coord = coords.pop().expect("invariant: us coordinator present");
-        (us_id, eu_id, us_coord, eu_coord, servers)
+        let eu_url = urls[1].clone();
+        (us_id, eu_id, eu_url, us_coord, eu_coord, servers)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_coordinator_autonomous_reconciler_enforces_gates_bounds_and_kill_circuit_trip() {
         use crate::cluster::placement_reconciler::{CircuitBreakerState, ReconcilerSkipReason};
 
-        let (us_id, eu_id, us_coord, eu_coord, mut servers) =
+        let (us_id, eu_id, eu_url, us_coord, eu_coord, mut servers) =
             start_two_node_reconciler_cluster("reconciler-live").await;
         let hub = us_coord.placement_telemetry();
 
@@ -2670,6 +2675,8 @@ mod tests {
         let eu_server = servers.pop().expect("invariant: eu server task");
         eu_server.abort();
         let _ = eu_server.await;
+        // Evict the cached HTTP/2 channel so the next transfer must reconnect to the closed port.
+        us_coord.supervisor.evict_peer_channel(&eu_url);
 
         let failed_cycle = us_coord.run_autonomous_placement_cycle_at(kill_ms).await;
         match failed_cycle {
