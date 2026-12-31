@@ -101,6 +101,24 @@ impl WriteTransactionPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistributedWriteParticipant {
+    pub collection: String,
+    pub range_id: RangeId,
+    pub owner: NodeIdentity,
+    pub epoch: u64,
+    pub targets: Vec<KeyTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistributedWritePlan {
+    pub anchor_collection: String,
+    pub anchor_range_id: RangeId,
+    pub anchor_owner: NodeIdentity,
+    pub participants: Vec<DistributedWriteParticipant>,
+    pub is_single_range_fast_path: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExactClaimPlan {
     participation: WriterParticipation,
 }
@@ -563,6 +581,44 @@ impl ShardOwnershipCatalog {
                     .collect(),
             })
         }
+    }
+    pub fn plan_distributed_write_transaction(
+        &self,
+        targets: &[KeyTarget],
+    ) -> Result<DistributedWritePlan, WriteTransactionReject> {
+        crate::bail_if!(targets.is_empty(), WriteTransactionReject::Empty);
+        let resolved = self
+            .resolve_targets(targets)
+            .map_err(|(collection, key)| WriteTransactionReject::Unroutable { collection, key })?;
+        let mut by_range: BTreeMap<(String, RangeId), DistributedWriteParticipant> =
+            BTreeMap::new();
+        for target in resolved {
+            let collection_name = target.collection().as_str().to_string();
+            let range_id = target.range_id();
+            let key_target = KeyTarget::new(target.collection().clone(), target.key().to_vec());
+            by_range
+                .entry((collection_name.clone(), range_id))
+                .and_modify(|participant| participant.targets.push(key_target.clone()))
+                .or_insert_with(|| DistributedWriteParticipant {
+                    collection: collection_name,
+                    range_id,
+                    owner: target.owner().clone(),
+                    epoch: target.epoch().value(),
+                    targets: vec![key_target],
+                });
+        }
+        let participants: Vec<DistributedWriteParticipant> = by_range.into_values().collect();
+        let anchor = participants
+            .first()
+            .expect("invariant: non-empty targets produce at least one participant");
+        let is_single_range_fast_path = participants.len() == 1;
+        Ok(DistributedWritePlan {
+            anchor_collection: anchor.collection.clone(),
+            anchor_range_id: anchor.range_id,
+            anchor_owner: anchor.owner.clone(),
+            participants,
+            is_single_range_fast_path,
+        })
     }
     pub fn plan_exact_claim(
         &self,
@@ -1097,5 +1153,83 @@ mod tests {
         }
         assert!(err.to_string().contains("cross-owner exact claim"));
         assert!(err.to_string().contains("first cluster contract"));
+    }
+    #[test]
+    fn distributed_write_plan_marks_single_range_fast_path() {
+        let (catalog, orders) = two_range_catalog();
+        let plan = catalog
+            .plan_distributed_write_transaction(&[
+                target(&orders, b"alice"),
+                target(&orders, b"bob"),
+            ])
+            .expect("single-range distributed plan succeeds");
+        assert!(plan.is_single_range_fast_path);
+        assert_eq!(plan.anchor_collection, "orders");
+        assert_eq!(plan.anchor_range_id, RangeId::new(1));
+        assert_eq!(plan.anchor_owner, ident("CN=node-a"));
+        assert_eq!(plan.participants.len(), 1);
+        assert_eq!(plan.participants[0].targets.len(), 2);
+        assert_eq!(
+            plan.participants[0].epoch,
+            OwnershipEpoch::initial().value()
+        );
+    }
+    #[test]
+    fn distributed_write_plan_groups_multi_range_and_picks_lexicographic_anchor() {
+        let accounts = collection("accounts");
+        let orders = collection("orders");
+        let mut catalog = ShardOwnershipCatalog::new();
+        catalog
+            .apply_update(range(&orders, 2, bounds(b"a", b"m"), "CN=node-b"))
+            .expect("add orders/2");
+        catalog
+            .apply_update(range(
+                &orders,
+                3,
+                RangeBounds::new(RangeBound::key(b"m"), RangeBound::Max).expect("bounds"),
+                "CN=node-c",
+            ))
+            .expect("add orders/3");
+        catalog
+            .apply_update(range(&accounts, 5, bounds(b"a", b"z"), "CN=node-a"))
+            .expect("add accounts/5");
+        let plan = catalog
+            .plan_distributed_write_transaction(&[
+                target(&orders, b"zeb"),
+                target(&orders, b"alice"),
+                target(&accounts, b"carol"),
+                target(&orders, b"bob"),
+            ])
+            .expect("multi-range distributed plan succeeds");
+        assert!(!plan.is_single_range_fast_path);
+        assert_eq!(plan.anchor_collection, "accounts");
+        assert_eq!(plan.anchor_range_id, RangeId::new(5));
+        assert_eq!(plan.anchor_owner, ident("CN=node-a"));
+        assert_eq!(plan.participants.len(), 3);
+        assert_eq!(plan.participants[0].collection, "accounts");
+        assert_eq!(plan.participants[0].range_id, RangeId::new(5));
+        assert_eq!(plan.participants[0].targets.len(), 1);
+        assert_eq!(plan.participants[1].collection, "orders");
+        assert_eq!(plan.participants[1].range_id, RangeId::new(2));
+        assert_eq!(plan.participants[1].targets.len(), 2);
+        assert_eq!(plan.participants[2].collection, "orders");
+        assert_eq!(plan.participants[2].range_id, RangeId::new(3));
+        assert_eq!(plan.participants[2].targets.len(), 1);
+    }
+    #[test]
+    fn distributed_write_plan_rejects_empty_and_unroutable() {
+        let catalog = ShardOwnershipCatalog::new();
+        assert_eq!(
+            catalog.plan_distributed_write_transaction(&[]),
+            Err(WriteTransactionReject::Empty)
+        );
+        let orders = collection("orders");
+        assert_eq!(
+            catalog.plan_distributed_write_transaction(&[target(&orders, b"missing")]),
+            Err(WriteTransactionReject::Unroutable {
+                collection: orders,
+                key: b"missing".to_vec(),
+            })
+        );
     }
 }

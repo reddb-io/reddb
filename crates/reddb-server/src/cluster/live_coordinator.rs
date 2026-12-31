@@ -101,9 +101,21 @@ pub mod dist_txn_client;
 pub use dist_txn_client::{DistTxnClientError, DistTxnRpcClient};
 pub mod dist_txn_participant;
 pub use dist_txn_participant::{
-    AnchorRecordError, AnchorTxnRecordTable, CommitRangeOutcome, DistTxnParticipantEngine,
-    FinalizedRangeDecision, PrepareRollbackToken, PreparedIntentBatch, RangeAuthorityContext,
-    RangeIntentTable, RangeReplicationStamp,
+    AnchorRecordError, AnchorTxnRecordTable, BlockingIntentOutcome, CommitRangeOutcome,
+    DistTxnParticipantEngine, FinalizedRangeDecision, InDoubtTxnSummary, PrepareRollbackToken,
+    PreparedIntentBatch, RangeAuthorityContext, RangeIntentTable, RangeReplicationStamp,
+    RehydratedRangeSummary,
+};
+pub mod dist_txn_coordinator;
+pub use dist_txn_coordinator::{
+    ActiveDistTxn, BufferedDistWriteLeg, BufferedDistWritePayload, DistTxnCommitOutcome,
+    DistTxnCoordinator, DistTxnState,
+};
+pub mod dist_txn_recovery;
+pub use dist_txn_recovery::{
+    rehydrate_participant_from_change_records, resolve_blocking_intent_if_decided,
+    resolve_single_in_doubt_txn, spawn_dist_txn_recovery_loop, sweep_in_doubt_intents,
+    DistTxnRecoveryConfig, InDoubtResolution, RecoverySweepStats, RehydrationSummary,
 };
 mod drain_member;
 pub use drain_member::LiveDrainReport;
@@ -1577,6 +1589,7 @@ pub struct ClusterConfig {
     pub failure_domains: BTreeMap<String, crate::cluster::failure_domain::FailureDomainMap>,
     pub regional_failover: crate::cluster::regional_failover::RegionalFailoverConfig,
     pub snapshot_throttle: SnapshotThrottleConfig,
+    pub enable_distributed_txn: bool,
 }
 
 impl ClusterConfig {
@@ -1609,6 +1622,7 @@ impl ClusterConfig {
             failure_domains: BTreeMap::new(),
             regional_failover: crate::cluster::regional_failover::RegionalFailoverConfig::default(),
             snapshot_throttle: SnapshotThrottleConfig::default(),
+            enable_distributed_txn: false,
         }
     }
     pub fn with_replication_factor(mut self, rf: usize) -> Self {
@@ -1663,6 +1677,10 @@ impl ClusterConfig {
     }
     pub fn with_snapshot_throttle(mut self, snapshot_throttle: SnapshotThrottleConfig) -> Self {
         self.snapshot_throttle = snapshot_throttle;
+        self
+    }
+    pub fn with_distributed_txn(mut self, enabled: bool) -> Self {
+        self.enable_distributed_txn = enabled;
         self
     }
     pub fn validate_layout(&self, voters: Option<&BTreeSet<String>>) -> Result<(), String> {
@@ -1858,6 +1876,20 @@ impl ClusterConfig {
                     _ => {
                         return Err(format!(
                             "REDDB_CLUSTER_ALLOW_SINGLE_NODE_DEV: invalid boolean `{trimmed}`"
+                        ));
+                    }
+                };
+            }
+        }
+        if let Ok(raw) = std::env::var("REDDB_CLUSTER_DISTRIBUTED_TXN") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.enable_distributed_txn = match trimmed.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => true,
+                    "0" | "false" | "no" | "off" => false,
+                    _ => {
+                        return Err(format!(
+                            "REDDB_CLUSTER_DISTRIBUTED_TXN: invalid boolean `{trimmed}`"
                         ));
                     }
                 };
@@ -3478,7 +3510,6 @@ pub struct LiveClusterCoordinator {
     strict_writes: strict_write::StrictWriteRegistry,
     op_dedup: strict_write::LiveOpDedupCoordinator,
     single_range_txns: single_range_txn::SingleRangeTxnRegistry,
-    txn_targets: Mutex<HashMap<u64, Vec<KeyTarget>>>,
     txn_aborted: Mutex<HashSet<u64>>,
     txn_bound_ranges: Mutex<HashMap<u64, BTreeMap<String, (RangeId, OwnershipEpoch)>>>,
     txn_begin_sqls: Mutex<HashMap<u64, String>>,
@@ -3514,6 +3545,7 @@ pub struct LiveClusterCoordinator {
     hlc: Arc<reddb_engine::hlc::HybridLogicalClock>,
     dist_txn_participant: Arc<dist_txn_participant::DistTxnParticipantEngine>,
     dist_txn_client: Arc<dist_txn_client::DistTxnRpcClient>,
+    dist_txn_coordinator: Arc<dist_txn_coordinator::DistTxnCoordinator>,
     booted_at: Instant,
     #[cfg(test)]
     sim_hook: Mutex<Option<Arc<deterministic_sim::CoordinatorSimHook>>>,
@@ -3578,6 +3610,9 @@ impl LiveClusterCoordinator {
         let dist_txn_client = Arc::new(dist_txn_client::DistTxnRpcClient::from_supervisor(
             &supervisor,
             Arc::clone(&hlc),
+        ));
+        let dist_txn_coordinator = Arc::new(dist_txn_coordinator::DistTxnCoordinator::new(
+            &config.node_id,
         ));
         let coord = Arc::new(Self {
             config,
@@ -3644,7 +3679,6 @@ impl LiveClusterCoordinator {
             strict_writes: strict_write::StrictWriteRegistry::new(),
             op_dedup: strict_write::LiveOpDedupCoordinator::new(),
             single_range_txns: single_range_txn::SingleRangeTxnRegistry::new(),
-            txn_targets: Mutex::new(HashMap::new()),
             txn_aborted: Mutex::new(HashSet::new()),
             txn_bound_ranges: Mutex::new(HashMap::new()),
             txn_begin_sqls: Mutex::new(HashMap::new()),
@@ -3682,6 +3716,7 @@ impl LiveClusterCoordinator {
             hlc,
             dist_txn_participant,
             dist_txn_client,
+            dist_txn_coordinator,
             booted_at: Instant::now(),
             #[cfg(test)]
             sim_hook: Mutex::new(None),
@@ -3824,6 +3859,7 @@ impl LiveClusterCoordinator {
                 ));
         }
         let _ = self.runtime.set(runtime.clone());
+        let recovery_handle = handle.clone();
         let _ = self.tokio_handle.set(handle);
         self.causal_range_watermarks
             .set_index_provider(Some(Arc::new(RuntimeIndexStoreProvider {
@@ -3865,6 +3901,13 @@ impl LiveClusterCoordinator {
             }
         }
         runtime.attach_cluster_coordinator(Arc::clone(self));
+        if self.config.enable_distributed_txn {
+            let _ = dist_txn_recovery::spawn_dist_txn_recovery_loop_on(
+                &recovery_handle,
+                Arc::downgrade(self),
+                dist_txn_recovery::DistTxnRecoveryConfig::default(),
+            );
+        }
         Ok(())
     }
     pub fn config(&self) -> &ClusterConfig {
@@ -3906,6 +3949,29 @@ impl LiveClusterCoordinator {
     pub fn dist_txn_client(&self) -> &Arc<dist_txn_client::DistTxnRpcClient> {
         &self.dist_txn_client
     }
+    pub fn dist_txn_coordinator(&self) -> &Arc<dist_txn_coordinator::DistTxnCoordinator> {
+        &self.dist_txn_coordinator
+    }
+    pub fn has_attached_runtime(&self) -> bool {
+        self.runtime.get().is_some()
+    }
+    pub async fn run_dist_txn_recovery_sweep(&self) -> dist_txn_recovery::RecoverySweepStats {
+        dist_txn_recovery::sweep_in_doubt_intents(self, now_epoch_ms()).await
+    }
+    pub async fn run_dist_txn_recovery_sweep_at(
+        &self,
+        now_ms: u64,
+    ) -> dist_txn_recovery::RecoverySweepStats {
+        dist_txn_recovery::sweep_in_doubt_intents(self, now_ms).await
+    }
+    fn range_has_hot_mirrors(&self, collection: &str, range_id: u64) -> bool {
+        CollectionId::new(collection).ok().is_some_and(|coll_id| {
+            let catalog = self.catalog.read();
+            catalog
+                .range(&coll_id, RangeId::new(range_id))
+                .is_some_and(|range| !range.hot_mirror_replicas().is_empty())
+        })
+    }
     pub fn observe_inbound_hlc(
         &self,
         sender_hlc: Option<&reddb_grpc_proto::dist_txn::HlcTimestampProto>,
@@ -3946,10 +4012,242 @@ impl LiveClusterCoordinator {
     ) -> reddb_grpc_proto::dist_txn::PrepareRangeReply {
         let authority = self.dist_txn_range_authority(&req.collection, req.range_id);
         let term = self.supervisor.current_term().max(1);
-        let (reply, _staged) = self
+        let (reply, staged) = self
             .dist_txn_participant
             .prepare_range(req, authority, &self.hlc, term);
+        if let Some((batch, rollback)) = staged {
+            if self.range_has_hot_mirrors(&batch.collection, batch.range_id) {
+                let replicated = self
+                    .block_on_cluster(self.replicate_prepared_intent_batch(&batch))
+                    .and_then(|res| res);
+                if let Err(err) = replicated {
+                    self.dist_txn_participant.rollback_staged_prepare(rollback);
+                    return reddb_grpc_proto::dist_txn::PrepareRangeReply {
+                        prepared: false,
+                        prepare_hlc: None,
+                        responder_hlc: Some(dist_txn_participant::hlc_to_proto(self.hlc.current())),
+                        error_code: dist_txn_participant::ERR_CODE_LEASE_INVALID.to_string(),
+                        error_message: format!("prepare mirror replication failed: {err}"),
+                        current_epoch: authority.current_epoch,
+                        current_lsn: authority.current_lsn,
+                    };
+                }
+            }
+        }
         reply
+    }
+    pub async fn dist_txn_prepare_range_async(
+        &self,
+        req: reddb_grpc_proto::dist_txn::PrepareRangeRequest,
+    ) -> reddb_grpc_proto::dist_txn::PrepareRangeReply {
+        let authority = self.dist_txn_range_authority(&req.collection, req.range_id);
+        let term = self.supervisor.current_term().max(1);
+        let (reply, staged) = self
+            .dist_txn_participant
+            .prepare_range(req, authority, &self.hlc, term);
+        if let Some((batch, rollback)) = staged {
+            if self.range_has_hot_mirrors(&batch.collection, batch.range_id) {
+                if let Err(err) = self.replicate_prepared_intent_batch(&batch).await {
+                    self.dist_txn_participant.rollback_staged_prepare(rollback);
+                    return reddb_grpc_proto::dist_txn::PrepareRangeReply {
+                        prepared: false,
+                        prepare_hlc: None,
+                        responder_hlc: Some(dist_txn_participant::hlc_to_proto(self.hlc.current())),
+                        error_code: dist_txn_participant::ERR_CODE_LEASE_INVALID.to_string(),
+                        error_message: format!("prepare mirror replication failed: {err}"),
+                        current_epoch: authority.current_epoch,
+                        current_lsn: authority.current_lsn,
+                    };
+                }
+            }
+        }
+        reply
+    }
+    pub(super) fn execute_dist_txn_local_sql_leg(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        expected_epoch: u64,
+        shard_key: &[u8],
+        sql: &str,
+        params: &[Value],
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let coll_id = CollectionId::new(collection)
+            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        self.execute_local_single_key(
+            &coll_id,
+            shard_key,
+            RangeId::new(range_id),
+            OwnershipEpoch::new(expected_epoch),
+            sql,
+            params,
+            None,
+            true,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn execute_dist_txn_remote_sql_leg(
+        &self,
+        owner_id: &str,
+        collection: &str,
+        range_id: u64,
+        expected_epoch: u64,
+        sql: &str,
+        params: &[Value],
+        fwd_snap: &ForwardedIdentitySnapshot,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let owner_peer = self.peer_info(owner_id).ok_or_else(|| {
+            RedDBError::Query(format!(
+                "{OWNER_UNAVAILABLE}: unknown range owner peer `{owner_id}`"
+            ))
+        })?;
+        let params_json = encode_values_json(params)?;
+        let mut req = ClusterForwardRequest {
+            sql: sql.to_string(),
+            params_json,
+            commit_policy: self.config.default_commit_policy.detail_label().to_string(),
+            hop: 1,
+            collection: collection.to_string(),
+            expected_range_id: range_id,
+            expected_epoch,
+            local_only: false,
+            ..Default::default()
+        };
+        fwd_snap.apply_to(&mut req);
+        self.forwarded_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        let reply = self
+            .supervisor
+            .send_forward_query_rpc(
+                &owner_peer.grpc_addr,
+                req,
+                Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+            )
+            .await
+            .map_err(|err| {
+                RedDBError::Internal(format!("dist txn forward SQL RPC to {owner_id}: {err}"))
+            })?;
+        if !reply.ok {
+            return Err(RedDBError::InvalidOperation(reply.error));
+        }
+        decode_forward_reply_to_runtime_result(sql, reply)
+    }
+    fn apply_dist_txn_mirror_record(
+        &self,
+        state: &mut RangeMirrorState,
+        rec: &ChangeRecord,
+        authority: &RangeAuthority,
+    ) -> Result<(), LogicalApplyError> {
+        authority
+            .admit(rec)
+            .map_err(|reason| LogicalApplyError::RangeFenced {
+                range_id: authority.range_id,
+                lsn: rec.lsn,
+                reason,
+            })?;
+        let summary = self
+            .dist_txn_participant
+            .rehydrate_range_intents(std::slice::from_ref(rec));
+        if summary.decode_errors > 0 {
+            return Err(LogicalApplyError::Apply {
+                lsn: rec.lsn,
+                source: RedDBError::InvalidOperation(
+                    "invalid replicated distributed transaction record".to_string(),
+                ),
+            });
+        }
+        let next_term = rec.term.max(state.applier.last_applied_term());
+        let next_lsn = rec.lsn.max(state.applier.last_applied_lsn());
+        state.applier.set_snapshot_watermark(next_term, next_lsn);
+        Ok(())
+    }
+    fn apply_range_batch_with_dist_txn(
+        &self,
+        state: &mut RangeMirrorState,
+        db: &crate::storage::RedDB,
+        ready_batch: &[ChangeRecord],
+        authority: &RangeAuthority,
+    ) -> Result<(), LogicalApplyError> {
+        if !ready_batch
+            .iter()
+            .any(|rec| rec.is_write_intent() || rec.is_dist_txn_record())
+        {
+            let _ = state
+                .applier
+                .apply_range_batch(db, ready_batch, authority)?;
+            return Ok(());
+        }
+        let mut idx = 0usize;
+        while idx < ready_batch.len() {
+            let start = idx;
+            while idx < ready_batch.len()
+                && !ready_batch[idx].is_write_intent()
+                && !ready_batch[idx].is_dist_txn_record()
+            {
+                idx += 1;
+            }
+            if idx > start {
+                let _ = state
+                    .applier
+                    .apply_range_batch(db, &ready_batch[start..idx], authority)?;
+            }
+            while idx < ready_batch.len()
+                && (ready_batch[idx].is_write_intent() || ready_batch[idx].is_dist_txn_record())
+            {
+                self.apply_dist_txn_mirror_record(state, &ready_batch[idx], authority)?;
+                idx += 1;
+            }
+        }
+        Ok(())
+    }
+    fn apply_range_batch_staged_with_dist_txn(
+        &self,
+        state: &mut RangeMirrorState,
+        db: &crate::storage::RedDB,
+        ready_batch: &[ChangeRecord],
+        authority: &RangeAuthority,
+    ) -> Result<Option<PendingRangeAppliedPublish>, LogicalApplyError> {
+        if !ready_batch
+            .iter()
+            .any(|rec| rec.is_write_intent() || rec.is_dist_txn_record())
+        {
+            let (_, pending) =
+                state
+                    .applier
+                    .apply_range_batch_staged(db, ready_batch, authority)?;
+            return Ok(pending);
+        }
+        let mut idx = 0usize;
+        while idx < ready_batch.len() {
+            let start = idx;
+            while idx < ready_batch.len()
+                && !ready_batch[idx].is_write_intent()
+                && !ready_batch[idx].is_dist_txn_record()
+            {
+                idx += 1;
+            }
+            if idx > start {
+                if idx == ready_batch.len() {
+                    let (_, pending) = state.applier.apply_range_batch_staged(
+                        db,
+                        &ready_batch[start..idx],
+                        authority,
+                    )?;
+                    return Ok(pending);
+                }
+                let _ = state
+                    .applier
+                    .apply_range_batch(db, &ready_batch[start..idx], authority)?;
+            }
+            while idx < ready_batch.len()
+                && (ready_batch[idx].is_write_intent() || ready_batch[idx].is_dist_txn_record())
+            {
+                self.apply_dist_txn_mirror_record(state, &ready_batch[idx], authority)?;
+                idx += 1;
+            }
+        }
+        Ok(None)
     }
     pub fn dist_txn_commit_range(
         &self,
@@ -13421,6 +13719,13 @@ impl LiveClusterCoordinator {
             }
             ClusterStatement::TxnEnd { is_commit } => {
                 if !is_commit {
+                    if self.dist_txn_coordinator.has_active_txn(connection_id) {
+                        let _ = self.block_on_cluster(self.dist_txn_coordinator.abort_active_txn(
+                            self,
+                            connection_id,
+                            "client_rollback",
+                        ));
+                    }
                     let remote_session = self.remote_txn_sessions.lock().remove(&connection_id);
                     if let Some(session) = remote_session {
                         if let Err(err) = self.forward_remote_txn_statement(
@@ -13451,6 +13756,28 @@ impl LiveClusterCoordinator {
                         "current cluster transaction is aborted, commands ignored until end of transaction block — issue ROLLBACK"
                             .to_string(),
                     ));
+                }
+                if self.config.enable_distributed_txn {
+                    if let Some(active_txn) =
+                        self.dist_txn_coordinator.take_active_txn(connection_id)
+                    {
+                        self.rollback_local_runtime_txn(runtime);
+                        let outcome = self.block_on_cluster(
+                            dist_txn_coordinator::execute_2pc_commit(self, active_txn),
+                        )?;
+                        self.clear_local_txn_tracking(connection_id);
+                        return match outcome {
+                            Ok(committed) => Ok(Some(RuntimeQueryResult::ok_message(
+                                sql.to_string(),
+                                &format!(
+                                    "COMMIT (2PC txn={} commit_hlc={})",
+                                    committed.txn_id, committed.commit_hlc
+                                ),
+                                "commit",
+                            ))),
+                            Err(err) => Err(RedDBError::InvalidOperation(err)),
+                        };
+                    }
                 }
                 self.commit_cluster_single_range_txn(
                     connection_id,
@@ -14174,6 +14501,62 @@ impl LiveClusterCoordinator {
                 }
                 if in_transaction {
                     let grouped = self.group_insert(&coll_id, &shard_keys, 0..shard_keys.len())?;
+                    if self.config.enable_distributed_txn
+                        && !local_only
+                        && (grouped.len() != 1
+                            || self.dist_txn_coordinator.has_active_txn(connection_id))
+                    {
+                        if !self.dist_txn_coordinator.has_active_txn(connection_id) {
+                            self.upgrade_txn_to_distributed_2pc(
+                                connection_id,
+                                runtime,
+                                incoming_hops,
+                            )?;
+                        }
+                        let conflict = batch_insert::retry_key(
+                            parsed_expr.as_ref(),
+                            &self.shard_column_for(&collection),
+                            &rows,
+                        )?;
+                        for ((owner, range_id, epoch), indices) in grouped {
+                            let mut sub_sql = build_sub_insert_sql(
+                                &collection,
+                                entity_type,
+                                &columns,
+                                &rows,
+                                &indices,
+                            );
+                            if let Some(key) = conflict {
+                                sub_sql.push_str(" ON CONFLICT (\"");
+                                sub_sql.push_str(&key.replace('"', "\"\""));
+                                sub_sql.push_str("\") DO NOTHING");
+                            }
+                            let leg = dist_txn_coordinator::BufferedDistWriteLeg::sql(
+                                collection.clone(),
+                                range_id.value(),
+                                epoch.value(),
+                                node_id_from_identity(&owner),
+                                shard_keys[indices[0]].clone(),
+                                crate::cluster::dist_txn::IntentOpKind::Put,
+                                sub_sql,
+                                Vec::new(),
+                            );
+                            if let Err(err) = self
+                                .dist_txn_coordinator
+                                .stage_write_leg(connection_id, leg)
+                            {
+                                self.txn_aborted.lock().insert(connection_id);
+                                return Err(RedDBError::InvalidOperation(err));
+                            }
+                        }
+                        let affected = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+                        return Ok(Some(RuntimeQueryResult::dml_result(
+                            sql.to_string(),
+                            affected,
+                            "insert",
+                            "cluster-2pc",
+                        )));
+                    }
                     if grouped.len() != 1 {
                         self.txn_aborted.lock().insert(connection_id);
                         return Err(RedDBError::InvalidOperation(format!(
@@ -15631,11 +16014,51 @@ impl LiveClusterCoordinator {
     }
     fn clear_local_txn_tracking(&self, connection_id: u64) {
         self.txn_aborted.lock().remove(&connection_id);
-        self.txn_targets.lock().remove(&connection_id);
         self.txn_bound_ranges.lock().remove(&connection_id);
         self.txn_begin_sqls.lock().remove(&connection_id);
         self.remote_txn_sessions.lock().remove(&connection_id);
         self.single_range_txns.commit_or_rollback(connection_id);
+        let _ = self.dist_txn_coordinator.take_active_txn(connection_id);
+    }
+    fn upgrade_txn_to_distributed_2pc(
+        &self,
+        connection_id: u64,
+        runtime: &RedDBRuntime,
+        incoming_hops: u8,
+    ) -> RedDBResult<crate::cluster::dist_txn::DistTxnId> {
+        if let Some(session) = self.remote_txn_sessions.lock().remove(&connection_id) {
+            let _ = self.forward_remote_txn_statement(
+                &session.owner_id,
+                session.remote_conn_id,
+                "ROLLBACK",
+                &[],
+                "",
+                0,
+                0,
+                None,
+                incoming_hops,
+            );
+        }
+        let begin_sql = self
+            .txn_begin_sqls
+            .lock()
+            .get(&connection_id)
+            .cloned()
+            .unwrap_or_else(|| "BEGIN".to_owned());
+        self.rollback_local_runtime_txn(runtime);
+        {
+            let _guard = LocalExecGuard::enter();
+            runtime.execute_query_with_params(&begin_sql, &[])?;
+        }
+        self.single_range_txns.commit_or_rollback(connection_id);
+        self.txn_bound_ranges.lock().remove(&connection_id);
+        let start_hlc = self
+            .hlc
+            .now()
+            .map_err(|err| RedDBError::Internal(format!("dist txn HLC error: {err}")))?;
+        Ok(self
+            .dist_txn_coordinator
+            .begin_or_upgrade_txn(connection_id, start_hlc))
     }
     #[allow(clippy::too_many_arguments)]
     fn forward_remote_txn_statement(
@@ -15736,6 +16159,44 @@ impl LiveClusterCoordinator {
             return Ok(None);
         };
         let owner_id = node_id_from_identity(range.owner());
+        let range_id_val = range.range_id().value();
+        let range_epoch_val = range.epoch().value();
+        let stmt_type = classify_write_statement_type(sql, parsed_expr.as_ref());
+        let op_kind = if stmt_type == "delete" {
+            crate::cluster::dist_txn::IntentOpKind::Delete
+        } else {
+            crate::cluster::dist_txn::IntentOpKind::Put
+        };
+        let build_leg = |owner: &str| {
+            dist_txn_coordinator::BufferedDistWriteLeg::sql(
+                collection,
+                range_id_val,
+                range_epoch_val,
+                owner,
+                shard_key.to_vec(),
+                op_kind,
+                sql,
+                params.to_vec(),
+            )
+        };
+        if self.config.enable_distributed_txn
+            && !local_only
+            && self.dist_txn_coordinator.has_active_txn(connection_id)
+        {
+            if let Err(err) = self
+                .dist_txn_coordinator
+                .stage_write_leg(connection_id, build_leg(&owner_id))
+            {
+                self.txn_aborted.lock().insert(connection_id);
+                return Err(RedDBError::InvalidOperation(err));
+            }
+            return Ok(Some(RuntimeQueryResult::dml_result(
+                sql.to_string(),
+                1,
+                stmt_type,
+                "cluster-2pc",
+            )));
+        }
         let decision = {
             let policy_store = self.placement_policies.read();
             self.single_range_txns.admit_target(
@@ -15747,6 +16208,30 @@ impl LiveClusterCoordinator {
             )
         };
         if !decision.is_allowed() {
+            let can_upgrade = self.config.enable_distributed_txn
+                && !local_only
+                && matches!(
+                    decision,
+                    single_range_txn::SingleRangeTxnDecision::RejectCrossRange { .. }
+                        | single_range_txn::SingleRangeTxnDecision::RejectNotOwner { .. }
+                        | single_range_txn::SingleRangeTxnDecision::RejectNotColocated { .. }
+                );
+            if can_upgrade {
+                self.upgrade_txn_to_distributed_2pc(connection_id, runtime, incoming_hops)?;
+                if let Err(err) = self
+                    .dist_txn_coordinator
+                    .stage_write_leg(connection_id, build_leg(&owner_id))
+                {
+                    self.txn_aborted.lock().insert(connection_id);
+                    return Err(RedDBError::InvalidOperation(err));
+                }
+                return Ok(Some(RuntimeQueryResult::dml_result(
+                    sql.to_string(),
+                    1,
+                    stmt_type,
+                    "cluster-2pc",
+                )));
+            }
             self.txn_aborted.lock().insert(connection_id);
             return Err(RedDBError::InvalidOperation(decision.to_string()));
         }
@@ -15802,6 +16287,10 @@ impl LiveClusterCoordinator {
             };
             match res {
                 Ok(result) => {
+                    if self.config.enable_distributed_txn && !local_only {
+                        self.dist_txn_coordinator
+                            .record_single_range_shadow_leg(connection_id, build_leg(&owner_id));
+                    }
                     if incoming_hops == 0 && !local_only {
                         self.local_handled_requests_total
                             .fetch_add(1, Ordering::Relaxed);
@@ -15894,7 +16383,10 @@ impl LiveClusterCoordinator {
                 requested_commit_policy,
                 incoming_hops,
             );
-            if res.is_err() {
+            if res.is_ok() && self.config.enable_distributed_txn {
+                self.dist_txn_coordinator
+                    .record_single_range_shadow_leg(connection_id, build_leg(&owner_id));
+            } else if res.is_err() {
                 self.txn_aborted.lock().insert(connection_id);
             }
             res.map(Some)
@@ -24232,10 +24724,12 @@ impl LiveClusterCoordinator {
             }
             let progressed = if !ready_batch.is_empty() {
                 let max_rec_term = ready_batch.iter().map(|r| r.term).max().unwrap_or(0);
-                match state
-                    .applier
-                    .apply_range_batch(&db, &ready_batch, &authority)
-                {
+                match self.apply_range_batch_with_dist_txn(
+                    &mut state,
+                    &db,
+                    &ready_batch,
+                    &authority,
+                ) {
                     Ok(_) => {
                         for rec in &ready_batch {
                             if rec.is_op_dedup() || rec.operation == ChangeOperation::Transaction {
@@ -24700,11 +25194,13 @@ impl LiveClusterCoordinator {
                         continue;
                     }
                     let max_rec_term = ready_batch.iter().map(|r| r.term).max().unwrap_or(0);
-                    match state
-                        .applier
-                        .apply_range_batch_staged(&db, &ready_batch, &authority)
-                    {
-                        Ok((_, pending_publish)) => {
+                    match self.apply_range_batch_staged_with_dist_txn(
+                        &mut state,
+                        &db,
+                        &ready_batch,
+                        &authority,
+                    ) {
+                        Ok(pending_publish) => {
                             let mut wake_queue = false;
                             let mut has_op_dedup = false;
                             for rec in &ready_batch {
