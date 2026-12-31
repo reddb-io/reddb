@@ -508,7 +508,7 @@ pub(crate) fn render_command_coverage_matrix(catalog: &CommandCatalog) -> String
     let mcp_ids = transport_surface::mcp_command_ids();
     let redwire_ids = transport_surface::redwire_command_ids();
     let mut commands: Vec<_> = catalog.commands().collect();
-    commands.sort_by_key(|command| command.id);
+    commands.sort_unstable_by_key(|command| command.id);
     let mut matrix = String::from(
         "# Command coverage matrix\n\n\
          `undeclared` is a coverage gap, not an explicit unsupported decision.\n\n",

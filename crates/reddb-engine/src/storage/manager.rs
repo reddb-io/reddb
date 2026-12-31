@@ -1737,10 +1737,18 @@ impl SegmentManager {
         None
     }
     #[doc(hidden)]
+    #[inline(always)]
     pub fn graph_node_logical_id(
         &self,
         id: EntityId,
         mut before_segment: impl FnMut() -> bool,
+    ) -> Result<Option<(EntityId, u64, u64)>, crate::storage::error::StoreError> {
+        self.graph_node_logical_id_dyn(id, &mut before_segment)
+    }
+    fn graph_node_logical_id_dyn(
+        &self,
+        id: EntityId,
+        before_segment: &mut dyn FnMut() -> bool,
     ) -> Result<Option<(EntityId, u64, u64)>, crate::storage::error::StoreError> {
         let identity = |entity: &UnifiedEntity| {
             matches!(entity.kind, EntityKind::GraphNode(_))
@@ -1879,10 +1887,14 @@ impl SegmentManager {
         self.restore_owned_row_schemas(out.iter_mut().flatten());
         out
     }
+    #[inline(always)]
     pub fn for_each_id<F>(&self, ids: &[EntityId], mut f: F)
     where
         F: FnMut(usize, &UnifiedEntity),
     {
+        self.for_each_id_dyn(ids, &mut f);
+    }
+    fn for_each_id_dyn(&self, ids: &[EntityId], f: &mut dyn FnMut(usize, &UnifiedEntity)) {
         thread_local! {
             static REMAINING_SCRATCH: std::cell::Cell<Vec<usize>> =
                 const { std::cell::Cell::new(Vec::new()) };
@@ -2486,11 +2498,15 @@ impl SegmentManager {
         }
         self.sealed.read().iter().find_map(|s| probe(&s.read()))
     }
-    pub fn for_each_entity<F>(&self, callback: F)
+    #[inline(always)]
+    pub fn for_each_entity<F>(&self, mut callback: F)
     where
         F: FnMut(&UnifiedEntity) -> bool,
     {
-        self.for_each_entity_in_segments(|_| true, || true, callback);
+        self.for_each_entity_dyn(&mut callback);
+    }
+    fn for_each_entity_dyn(&self, callback: &mut dyn FnMut(&UnifiedEntity) -> bool) {
+        self.for_each_entity_in_segments(&|_| true, &mut || true, callback);
     }
     pub fn resident_row_count(
         &self,
@@ -2650,15 +2666,19 @@ impl SegmentManager {
         (self.opening, self.checkpoint_revisions())
     }
     #[doc(hidden)]
+    #[inline(always)]
     pub fn for_each_entity_in_id_order(&self, mut visit: impl FnMut(&UnifiedEntity) -> bool) {
-        self.for_each_entity_source_in_id_order(|_, entity| visit(entity));
+        self.for_each_entity_in_id_order_dyn(&mut visit);
+    }
+    fn for_each_entity_in_id_order_dyn(&self, visit: &mut dyn FnMut(&UnifiedEntity) -> bool) {
+        self.for_each_entity_source_in_id_order(&mut |_, entity| visit(entity));
     }
     #[doc(hidden)]
     pub fn page_in_id_order(&self, offset: usize, limit: usize) -> (usize, Vec<UnifiedEntity>) {
         let end = offset.saturating_add(limit);
         let mut total = 0;
         let mut items = Vec::with_capacity(limit.min(self.count()));
-        self.for_each_entity_in_id_order(|entity| {
+        self.for_each_entity_in_id_order_dyn(&mut |entity| {
             if total >= offset && total < end {
                 items.push(entity.clone());
             }
@@ -2669,17 +2689,24 @@ impl SegmentManager {
         (total, items)
     }
     #[doc(hidden)]
+    #[inline(always)]
     pub fn for_each_entity_with_metadata_in_id_order(
         &self,
         mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
     ) {
-        self.for_each_entity_source_in_id_order(|segment, entity| {
+        self.for_each_entity_with_metadata_in_id_order_dyn(&mut visit);
+    }
+    fn for_each_entity_with_metadata_in_id_order_dyn(
+        &self,
+        visit: &mut dyn FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
+    ) {
+        self.for_each_entity_source_in_id_order(&mut |segment, entity| {
             visit(entity, segment.get_metadata(entity.id))
         });
     }
     fn for_each_entity_source_in_id_order(
         &self,
-        mut visit: impl FnMut(&GrowingSegment, &UnifiedEntity) -> bool,
+        visit: &mut dyn FnMut(&GrowingSegment, &UnifiedEntity) -> bool,
     ) {
         let (segments, order) = self.rows_in_id_order();
         for (id, source) in order {
@@ -2713,11 +2740,18 @@ impl SegmentManager {
         (segments, order)
     }
     #[doc(hidden)]
+    #[inline(always)]
     pub fn for_each_entity_with_metadata(
         &self,
         mut callback: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
     ) {
-        self.for_each_entity_source(|segment, entity| {
+        self.for_each_entity_with_metadata_dyn(&mut callback);
+    }
+    fn for_each_entity_with_metadata_dyn(
+        &self,
+        callback: &mut dyn FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
+    ) {
+        self.for_each_entity_source(&mut |segment, entity| {
             callback(entity, segment.get_metadata(entity.id))
         });
     }
@@ -2734,7 +2768,7 @@ impl SegmentManager {
     }
     fn for_each_entity_source(
         &self,
-        mut callback: impl FnMut(&GrowingSegment, &UnifiedEntity) -> bool,
+        callback: &mut dyn FnMut(&GrowingSegment, &UnifiedEntity) -> bool,
     ) {
         let (growing, sealed) = self.segments_at_once();
         for segment_arc in growing.iter().chain(sealed.iter()) {
@@ -2744,21 +2778,19 @@ impl SegmentManager {
             }
         }
     }
-    fn for_each_entity_in_segments<F>(
+    fn for_each_entity_in_segments(
         &self,
-        segment_filter: impl Fn(&GrowingSegment) -> bool,
-        mut before_segment: impl FnMut() -> bool,
-        mut callback: F,
-    ) where
-        F: FnMut(&UnifiedEntity) -> bool,
-    {
+        segment_filter: &dyn Fn(&GrowingSegment) -> bool,
+        before_segment: &mut dyn FnMut() -> bool,
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) {
         let (growing, sealed) = self.segments_at_once();
         for segment_arc in growing.iter().chain(sealed.iter()) {
             if !before_segment() {
                 return;
             }
             let segment = segment_arc.read_fast();
-            if segment_filter(&segment) && !segment.for_each_fast(&mut callback) {
+            if segment_filter(&segment) && !segment.for_each_fast(&mut *callback) {
                 return;
             }
         }
@@ -2889,12 +2921,14 @@ impl SegmentManager {
         let sealed_acc = partials.fold(init(), &reduce);
         reduce(acc, sealed_acc)
     }
+    #[inline(always)]
     pub fn for_each_entity_zoned<F>(&self, zone_preds: &[(&str, ZoneColPred<'_>)], mut callback: F)
     where
         F: FnMut(&UnifiedEntity) -> bool,
     {
-        let _ = self.for_each_entity_zoned_with_stats(zone_preds, &mut callback);
+        let _ = self.for_each_entity_zoned_with_stats_dyn(zone_preds, &mut callback);
     }
+    #[inline(always)]
     pub fn for_each_entity_zoned_with_stats<F>(
         &self,
         zone_preds: &[(&str, ZoneColPred<'_>)],
@@ -2903,12 +2937,19 @@ impl SegmentManager {
     where
         F: FnMut(&UnifiedEntity) -> bool,
     {
+        self.for_each_entity_zoned_with_stats_dyn(zone_preds, &mut callback)
+    }
+    fn for_each_entity_zoned_with_stats_dyn(
+        &self,
+        zone_preds: &[(&str, ZoneColPred<'_>)],
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) -> SegmentScanStats {
         let mut scan_stats = SegmentScanStats::default();
         let (growing, sealed) = self.segments_at_once();
         if let Some(growing_arc) = growing {
             scan_stats.segments_total += 1;
             scan_stats.segments_scanned += 1;
-            if !growing_arc.read_fast().for_each_fast(&mut callback) {
+            if !growing_arc.read_fast().for_each_fast(&mut *callback) {
                 return scan_stats;
             }
         }
@@ -2920,12 +2961,13 @@ impl SegmentManager {
                 continue;
             }
             scan_stats.segments_scanned += 1;
-            if !segment.for_each_fast(&mut callback) {
+            if !segment.for_each_fast(&mut *callback) {
                 return scan_stats;
             }
         }
         scan_stats
     }
+    #[inline(always)]
     pub fn query_all_zoned<F>(
         &self,
         zone_preds: &[(&str, ZoneColPred<'_>)],
@@ -2934,8 +2976,9 @@ impl SegmentManager {
     where
         F: Fn(&UnifiedEntity) -> bool + Sync,
     {
-        self.query_all_zoned_with_stats(zone_preds, filter).0
+        self.query_all_zoned_with_stats_dyn(zone_preds, &filter).0
     }
+    #[inline(always)]
     pub fn query_all_zoned_with_stats<F>(
         &self,
         zone_preds: &[(&str, ZoneColPred<'_>)],
@@ -2944,6 +2987,13 @@ impl SegmentManager {
     where
         F: Fn(&UnifiedEntity) -> bool + Sync,
     {
+        self.query_all_zoned_with_stats_dyn(zone_preds, &filter)
+    }
+    fn query_all_zoned_with_stats_dyn(
+        &self,
+        zone_preds: &[(&str, ZoneColPred<'_>)],
+        filter: &(dyn Fn(&UnifiedEntity) -> bool + Sync),
+    ) -> (Vec<UnifiedEntity>, SegmentScanStats) {
         self.project_all_zoned_with_stats(zone_preds, usize::MAX, |entity| {
             filter(entity).then(|| entity.clone())
         })
@@ -3042,13 +3092,22 @@ impl SegmentManager {
             }
         }
     }
+    #[inline(always)]
     pub fn scan<F>(&self, snapshot: Option<&SnapshotContext>, filter: F) -> Vec<UnifiedEntity>
     where
         F: Fn(&UnifiedEntity) -> bool + Sync,
     {
-        self.query_all(|entity| Self::scan_entity_visible(snapshot, entity) && filter(entity))
+        self.scan_dyn(snapshot, &filter)
+    }
+    pub(super) fn scan_dyn(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        filter: &(dyn Fn(&UnifiedEntity) -> bool + Sync),
+    ) -> Vec<UnifiedEntity> {
+        self.query_all_dyn(&|entity| Self::scan_entity_visible(snapshot, entity) && filter(entity))
     }
     #[doc(hidden)]
+    #[inline(always)]
     pub fn project_key_entity<T>(
         &self,
         key: &str,
@@ -3059,6 +3118,7 @@ impl SegmentManager {
         self.project_key_entity_with_metadata(key, snapshot, versioned, |entity, _| project(entity))
     }
     #[doc(hidden)]
+    #[inline(always)]
     pub fn project_key_entity_with_metadata<T>(
         &self,
         key: &str,
@@ -3066,31 +3126,47 @@ impl SegmentManager {
         versioned: bool,
         mut project: impl FnMut(&UnifiedEntity, Option<&Metadata>) -> T,
     ) -> Option<T> {
-        let mut probe = |segment: &GrowingSegment, best: &mut Option<((u64, u64), T)>| {
+        let mut best = None;
+        self.visit_best_key_entity_with_metadata_dyn(
+            key,
+            snapshot,
+            versioned,
+            &mut |entity, metadata| {
+                best = Some(project(entity, metadata));
+            },
+        );
+        best
+    }
+    fn visit_best_key_entity_with_metadata_dyn(
+        &self,
+        key: &str,
+        snapshot: Option<&SnapshotContext>,
+        versioned: bool,
+        on_new_best: &mut dyn FnMut(&UnifiedEntity, Option<&Metadata>),
+    ) -> Option<(u64, u64)> {
+        let mut best_rank: Option<(u64, u64)> = None;
+        let mut probe = |segment: &GrowingSegment, best_rank: &mut Option<(u64, u64)>| {
             if let Some(entity) = segment.find_key_entity(key, versioned, &mut |entity| {
                 !versioned || Self::scan_entity_visible(snapshot, entity)
             }) {
                 let rank = (entity.xmin, entity.id.raw());
-                if best
-                    .as_ref()
-                    .is_none_or(|(best_rank, _)| rank >= *best_rank)
-                {
+                if best_rank.is_none_or(|current| rank >= current) {
                     let metadata = segment.get_metadata(entity.id);
-                    *best = Some((rank, project(entity, metadata.as_ref())));
+                    *best_rank = Some(rank);
+                    on_new_best(entity, metadata.as_ref());
                 }
             }
         };
-        let mut best = None;
         if let Some(growing) = self.growing.read().as_ref() {
-            probe(&growing.read(), &mut best);
+            probe(&growing.read(), &mut best_rank);
         }
         for segment in self.sealed.read().iter() {
-            if !versioned && best.is_some() {
+            if !versioned && best_rank.is_some() {
                 break;
             }
-            probe(&segment.read(), &mut best);
+            probe(&segment.read(), &mut best_rank);
         }
-        best.map(|(_, projected)| projected)
+        best_rank
     }
     fn resident_key_entities(
         &self,
@@ -3111,6 +3187,7 @@ impl SegmentManager {
         rows
     }
     #[doc(hidden)]
+    #[inline(always)]
     pub fn visit_queue_dedup(
         &self,
         queue: &str,
@@ -3118,6 +3195,16 @@ impl SegmentManager {
         now: u64,
         snapshot: Option<&SnapshotContext>,
         mut visit: impl FnMut(&UnifiedEntity) -> bool,
+    ) {
+        self.visit_queue_dedup_dyn(queue, key, now, snapshot, &mut visit);
+    }
+    fn visit_queue_dedup_dyn(
+        &self,
+        queue: &str,
+        key: Option<&str>,
+        now: u64,
+        snapshot: Option<&SnapshotContext>,
+        visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) {
         let mut visible = |entity: &UnifiedEntity| {
             (key.is_some() && !Self::scan_entity_visible(snapshot, entity)) || visit(entity)
@@ -3138,16 +3225,15 @@ impl SegmentManager {
         snapshot: Option<&SnapshotContext>,
         kind: GraphEntityKind,
     ) -> Vec<UnifiedEntity> {
-        self.query_all_in_segments(
-            |segment| segment.may_contain_graph_kind(kind),
-            |entity| Self::scan_entity_visible(snapshot, entity) && kind.matches(&entity.kind),
-        )
+        self.query_all_in_segments(&|segment| segment.may_contain_graph_kind(kind), &|entity| {
+            Self::scan_entity_visible(snapshot, entity) && kind.matches(&entity.kind)
+        })
     }
     fn scan_segment_batches(
         &self,
-        seg_filter: impl Fn(&GrowingSegment) -> bool,
-        mut before_work: impl FnMut() -> bool,
-        mut on_batch: impl FnMut(&[EntityId], &mut dyn FnMut() -> bool) -> bool,
+        seg_filter: &dyn Fn(&GrowingSegment) -> bool,
+        mut before_work: &mut dyn FnMut() -> bool,
+        on_batch: &mut dyn FnMut(&[EntityId], &mut dyn FnMut() -> bool) -> bool,
     ) -> bool {
         let segments = {
             let growing = self.growing.read();
@@ -3177,7 +3263,7 @@ impl SegmentManager {
                         return false;
                     }
                 }
-                if !before_work() || !on_batch(&ids[..count], &mut before_work) {
+                if !before_work() || !on_batch(&ids[..count], before_work) {
                     return false;
                 }
             }
@@ -3185,19 +3271,29 @@ impl SegmentManager {
         true
     }
     #[doc(hidden)]
+    #[inline(always)]
     pub fn scan_graph_batches(
         &self,
         snapshot: Option<&SnapshotContext>,
         kind: GraphEntityKind,
-        before_work: impl FnMut() -> bool,
+        mut before_work: impl FnMut() -> bool,
         mut consume: impl FnMut(Vec<UnifiedEntity>) -> bool,
     ) -> bool {
+        self.scan_graph_batches_dyn(snapshot, kind, &mut before_work, &mut consume)
+    }
+    fn scan_graph_batches_dyn(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        kind: GraphEntityKind,
+        before_work: &mut dyn FnMut() -> bool,
+        consume: &mut dyn FnMut(Vec<UnifiedEntity>) -> bool,
+    ) -> bool {
         self.scan_segment_batches(
-            |seg| seg.may_contain_graph_kind(kind),
+            &|seg| seg.may_contain_graph_kind(kind),
             before_work,
-            |ids, before_work| {
+            &mut |ids, before_work| {
                 let mut batch = vec![None; ids.len()];
-                self.for_each_id(ids, |pos, entity| {
+                self.for_each_id_dyn(ids, &mut |pos, entity| {
                     if kind.matches(&entity.kind) && Self::scan_entity_visible(snapshot, entity) {
                         batch[pos] = Some(entity.clone());
                     }
@@ -3207,37 +3303,59 @@ impl SegmentManager {
         )
     }
     #[doc(hidden)]
+    #[inline(always)]
     pub fn scan_graph_candidates_for_each<F>(
         &self,
         snapshot: Option<&SnapshotContext>,
         kind: GraphEntityKind,
-        before_segment: impl FnMut() -> bool,
+        mut before_segment: impl FnMut() -> bool,
         mut callback: F,
     ) where
         F: FnMut(&UnifiedEntity) -> bool,
     {
+        self.scan_graph_candidates_for_each_dyn(snapshot, kind, &mut before_segment, &mut callback);
+    }
+    fn scan_graph_candidates_for_each_dyn(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        kind: GraphEntityKind,
+        before_segment: &mut dyn FnMut() -> bool,
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) {
         self.for_each_entity_in_segments(
-            |segment| segment.may_contain_graph_kind(kind),
+            &|segment| segment.may_contain_graph_kind(kind),
             before_segment,
-            |entity| !Self::scan_entity_visible(snapshot, entity) || callback(entity),
+            &mut |entity| !Self::scan_entity_visible(snapshot, entity) || callback(entity),
         );
     }
     #[doc(hidden)]
-    pub fn for_each_entity_near_graph(&self, callback: impl FnMut(&UnifiedEntity) -> bool) {
+    #[inline(always)]
+    pub fn for_each_entity_near_graph(&self, mut callback: impl FnMut(&UnifiedEntity) -> bool) {
+        self.for_each_entity_near_graph_dyn(&mut callback);
+    }
+    fn for_each_entity_near_graph_dyn(&self, callback: &mut dyn FnMut(&UnifiedEntity) -> bool) {
         self.for_each_entity_in_segments(
-            |segment| {
+            &|segment| {
                 segment.may_contain_graph_kind(GraphEntityKind::Node)
                     || segment.may_contain_graph_kind(GraphEntityKind::Edge)
             },
-            || true,
+            &mut || true,
             callback,
         );
     }
+    #[inline(always)]
     pub fn scan_for_each<F>(&self, snapshot: Option<&SnapshotContext>, mut callback: F)
     where
         F: FnMut(&UnifiedEntity) -> bool,
     {
-        self.for_each_entity(|entity| {
+        self.scan_for_each_dyn(snapshot, &mut callback);
+    }
+    fn scan_for_each_dyn(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) {
+        self.for_each_entity_dyn(&mut |entity| {
             !Self::scan_entity_visible(snapshot, entity) || callback(entity)
         });
     }
@@ -3289,47 +3407,45 @@ impl SegmentManager {
         ids
     }
     #[doc(hidden)]
+    #[inline(always)]
     pub fn scan_batches(
         &self,
         snapshot: Option<&SnapshotContext>,
-        before_work: impl FnMut() -> bool,
-        consume: impl FnMut(&[UnifiedEntity]) -> bool,
+        mut before_work: impl FnMut() -> bool,
+        mut consume: impl FnMut(&[UnifiedEntity]) -> bool,
     ) -> bool {
         self.scan_batches_where(
-            |entity| Self::scan_entity_visible(snapshot, entity),
-            before_work,
-            consume,
+            &|entity| Self::scan_entity_visible(snapshot, entity),
+            &mut before_work,
+            &mut consume,
         )
     }
     #[doc(hidden)]
+    #[inline(always)]
     pub fn scan_physical_batches(
         &self,
-        before_work: impl FnMut() -> bool,
-        consume: impl FnMut(&[UnifiedEntity]) -> bool,
+        mut before_work: impl FnMut() -> bool,
+        mut consume: impl FnMut(&[UnifiedEntity]) -> bool,
     ) -> bool {
-        self.scan_batches_where(|_| true, before_work, consume)
+        self.scan_batches_where(&|_| true, &mut before_work, &mut consume)
     }
     fn scan_batches_where(
         &self,
-        keep: impl Fn(&UnifiedEntity) -> bool,
-        before_work: impl FnMut() -> bool,
-        mut consume: impl FnMut(&[UnifiedEntity]) -> bool,
+        keep: &dyn Fn(&UnifiedEntity) -> bool,
+        before_work: &mut dyn FnMut() -> bool,
+        consume: &mut dyn FnMut(&[UnifiedEntity]) -> bool,
     ) -> bool {
         let mut batch = Vec::new();
-        self.scan_segment_batches(
-            |_| true,
-            before_work,
-            |ids, before_work| {
-                batch.clear();
-                batch.reserve(ids.len());
-                self.for_each_id(ids, |_, entity| {
-                    if keep(entity) {
-                        batch.push(entity.clone());
-                    }
-                });
-                before_work() && consume(&batch)
-            },
-        )
+        self.scan_segment_batches(&|_| true, before_work, &mut |ids, before_work| {
+            batch.clear();
+            batch.reserve(ids.len());
+            self.for_each_id_dyn(ids, &mut |_, entity| {
+                if keep(entity) {
+                    batch.push(entity.clone());
+                }
+            });
+            before_work() && consume(&batch)
+        })
     }
     pub fn scan_fold_parallel<T, FInit, FFold, FReduce>(
         &self,
@@ -3433,21 +3549,30 @@ impl SegmentManager {
         }
         scan(&segments)
     }
+    #[inline(always)]
     pub fn scan_resident_if_all_visible(
         &self,
         snapshot: Option<&SnapshotContext>,
         mut visit: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Option<SegmentScanStats> {
+        self.scan_resident_if_all_visible_dyn(snapshot, &mut visit)
+    }
+    fn scan_resident_if_all_visible_dyn(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) -> Option<SegmentScanStats> {
         if self.has_backing() {
             return None;
         }
         let mut complete = true;
-        let stats = self.for_each_entity_zoned_with_stats(&[], |entity| {
+        let stats = self.for_each_entity_zoned_with_stats_dyn(&[], &mut |entity| {
             complete = Self::scan_entity_visible(snapshot, entity) && visit(entity);
             complete
         });
         (complete && !self.has_backing()).then_some(stats)
     }
+    #[inline(always)]
     pub fn scan_for_each_zoned_with_stats<F>(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -3457,10 +3582,19 @@ impl SegmentManager {
     where
         F: FnMut(&UnifiedEntity) -> bool,
     {
-        self.for_each_entity_zoned_with_stats(zone_preds, |entity| {
+        self.scan_for_each_zoned_with_stats_dyn(snapshot, zone_preds, &mut callback)
+    }
+    fn scan_for_each_zoned_with_stats_dyn(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        zone_preds: &[(&str, ZoneColPred<'_>)],
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) -> SegmentScanStats {
+        self.for_each_entity_zoned_with_stats_dyn(zone_preds, &mut |entity| {
             !Self::scan_entity_visible(snapshot, entity) || callback(entity)
         })
     }
+    #[inline(always)]
     pub fn scan_zoned_with_stats<F>(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -3470,7 +3604,15 @@ impl SegmentManager {
     where
         F: Fn(&UnifiedEntity) -> bool + Sync,
     {
-        self.query_all_zoned_with_stats(zone_preds, |entity| {
+        self.scan_zoned_with_stats_dyn(snapshot, zone_preds, &filter)
+    }
+    fn scan_zoned_with_stats_dyn(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        zone_preds: &[(&str, ZoneColPred<'_>)],
+        filter: &(dyn Fn(&UnifiedEntity) -> bool + Sync),
+    ) -> (Vec<UnifiedEntity>, SegmentScanStats) {
+        self.query_all_zoned_with_stats_dyn(zone_preds, &|entity| {
             Self::scan_entity_visible(snapshot, entity) && filter(entity)
         })
     }
@@ -3492,22 +3634,26 @@ impl SegmentManager {
             }
         })
     }
+    #[inline(always)]
     pub fn query_all<F>(&self, filter: F) -> Vec<UnifiedEntity>
     where
         F: Fn(&UnifiedEntity) -> bool + Sync,
     {
-        let mut entities = self.query_all_in_segments(|_| true, filter);
+        self.query_all_dyn(&filter)
+    }
+    pub(super) fn query_all_dyn(
+        &self,
+        filter: &(dyn Fn(&UnifiedEntity) -> bool + Sync),
+    ) -> Vec<UnifiedEntity> {
+        let mut entities = self.query_all_in_segments(&|_| true, filter);
         self.restore_owned_row_schemas(entities.iter_mut());
         entities
     }
-    fn query_all_in_segments<F>(
+    fn query_all_in_segments(
         &self,
-        segment_filter: impl Fn(&GrowingSegment) -> bool + Sync,
-        filter: F,
-    ) -> Vec<UnifiedEntity>
-    where
-        F: Fn(&UnifiedEntity) -> bool + Sync,
-    {
+        segment_filter: &(dyn Fn(&GrowingSegment) -> bool + Sync),
+        filter: &(dyn Fn(&UnifiedEntity) -> bool + Sync),
+    ) -> Vec<UnifiedEntity> {
         let (growing, sealed) = self.segments_at_once();
         let sealed_refs: Vec<_> = sealed.iter().collect();
         Self::collect_segments(growing, &sealed_refs, false, usize::MAX, |seg, out| {
@@ -3553,7 +3699,7 @@ impl SegmentManager {
         wait: Duration,
         clear_checkpoint_mutations: bool,
     ) -> usize {
-        let compact = |segment: &mut GrowingSegment, may_move_rows| {
+        let mut compact = |segment: &mut GrowingSegment, may_move_rows| {
             if may_move_rows || !segment.has_deleted_rows() {
                 segment.compact_dead_tombstones(clear_checkpoint_mutations);
             } else if clear_checkpoint_mutations {
@@ -3561,10 +3707,10 @@ impl SegmentManager {
             }
             false
         };
-        self.for_each_segment_to_compact(wait, compact, || {})
+        self.for_each_segment_to_compact(wait, &mut compact, &|| {})
     }
     pub fn free_deleted_rows(&self, only_empty: bool, freed: impl Fn()) {
-        let free = |segment: &mut GrowingSegment, may_move_rows| {
+        let mut free = |segment: &mut GrowingSegment, may_move_rows| {
             let frees = may_move_rows
                 && segment.has_deleted_rows()
                 && (!only_empty || segment.live_entity_count() == 0);
@@ -3573,7 +3719,7 @@ impl SegmentManager {
             }
             frees
         };
-        self.for_each_segment_to_compact(Duration::ZERO, free, freed);
+        self.for_each_segment_to_compact(Duration::ZERO, &mut free, &freed);
     }
     pub fn has_deleted_rows(&self) -> bool {
         let (growing, sealed) = self.segments_at_once();
@@ -3585,8 +3731,8 @@ impl SegmentManager {
     fn for_each_segment_to_compact(
         &self,
         wait: Duration,
-        mut visit: impl FnMut(&mut GrowingSegment, bool) -> bool,
-        freed: impl Fn(),
+        visit: &mut dyn FnMut(&mut GrowingSegment, bool) -> bool,
+        freed: &dyn Fn(),
     ) -> usize {
         let give_up = Instant::now() + wait;
         let segments: Vec<Weak<ShardedRwLock<GrowingSegment>>> = {
@@ -5559,21 +5705,17 @@ mod tests {
             }
             let mut maint = m.physical_scan_cursor();
             let (mut found, mut batches, mut left) = (Vec::new(), 0, 0);
-            let done = m.scan_batches_where(
-                |_| true,
-                || true,
-                |batch| {
-                    found.extend(raw_ids(batch));
-                    batches += 1;
-                    if batches == 1 {
-                        for id in 1..=100 {
-                            m.delete(eid(id)).unwrap();
-                        }
-                        left = m.compact_resident_tombstones(false);
+            let done = m.scan_batches_where(&|_| true, &mut || true, &mut |batch| {
+                found.extend(raw_ids(batch));
+                batches += 1;
+                if batches == 1 {
+                    for id in 1..=100 {
+                        m.delete(eid(id)).unwrap();
                     }
-                    true
-                },
-            );
+                    left = m.compact_resident_tombstones(false);
+                }
+                true
+            });
             assert!(done && batches > 1);
             assert_eq!(found, (1..=2_000).collect::<Vec<_>>());
             assert_eq!(left, 1);
@@ -5595,27 +5737,23 @@ mod tests {
         let mut batches = 0;
         thread::scope(|s| {
             let mut vacuum = None;
-            m.scan_batches_where(
-                |_| true,
-                || true,
-                |_| {
-                    batches += 1;
-                    if batches > 1 {
-                        return true;
-                    }
-                    let waiting = vacuum.insert(s.spawn(|| {
-                        m.compact_resident_tombstones_within(Duration::from_secs(600), false)
-                    }));
-                    for id in 5_000..5_100 {
-                        m.insert(tbl("users", id, vec![])).unwrap();
-                        assert!(m.delete(eid(id - 2_990)).unwrap());
-                        assert!(m.get(eid(id)).is_some());
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    assert!(!waiting.is_finished());
-                    true
-                },
-            );
+            m.scan_batches_where(&|_| true, &mut || true, &mut |_| {
+                batches += 1;
+                if batches > 1 {
+                    return true;
+                }
+                let waiting = vacuum.insert(s.spawn(|| {
+                    m.compact_resident_tombstones_within(Duration::from_secs(600), false)
+                }));
+                for id in 5_000..5_100 {
+                    m.insert(tbl("users", id, vec![])).unwrap();
+                    assert!(m.delete(eid(id - 2_990)).unwrap());
+                    assert!(m.get(eid(id)).is_some());
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(!waiting.is_finished());
+                true
+            });
             assert_eq!(vacuum.unwrap().join().unwrap(), 0);
         });
         assert!(!m.has_deleted_rows());

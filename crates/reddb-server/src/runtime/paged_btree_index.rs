@@ -3156,7 +3156,7 @@ impl IndexStore {
                 }
             }
         }
-        candidates.sort_by(|left, right| {
+        candidates.sort_unstable_by(|left, right| {
             left.rank()
                 .cmp_with_name(left.name(), right.rank(), right.name())
         });
@@ -4329,7 +4329,7 @@ impl IndexStore {
                     Some((Arc::clone(provider), positions))
                 })
                 .collect();
-            candidates.sort_by(|(l, _), (r, _)| {
+            candidates.sort_unstable_by(|(l, _), (r, _)| {
                 l.projection
                     .columns
                     .len()
@@ -4831,7 +4831,7 @@ impl IndexStore {
                 Some((Arc::clone(provider), pos))
             })
             .collect();
-        candidates.sort_by(|(l, _), (r, _)| {
+        candidates.sort_unstable_by(|(l, _), (r, _)| {
             l.projection
                 .columns
                 .len()

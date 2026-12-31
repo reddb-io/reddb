@@ -19,6 +19,16 @@ pub struct HybridExecutor {
     vector: VectorExecutor,
 }
 
+fn cmp_scored_record_f32(
+    a: &(String, UnifiedRecord, f32),
+    b: &(String, UnifiedRecord, f32),
+) -> std::cmp::Ordering {
+    match b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal) {
+        std::cmp::Ordering::Equal => a.0.cmp(&b.0),
+        ordering => ordering,
+    }
+}
+
 impl HybridExecutor {
     pub fn new(
         graph: Arc<GraphStore>,
@@ -80,12 +90,7 @@ impl HybridExecutor {
                 (self.record_to_key(&record), record, combined)
             })
             .collect();
-        scored.sort_by(
-            |a, b| match b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal) {
-                std::cmp::Ordering::Equal => a.0.cmp(&b.0),
-                ordering => ordering,
-            },
-        );
+        scored.sort_unstable_by(cmp_scored_record_f32);
         let mut result = UnifiedResult::with_columns(structured_result.columns);
         result.stats = structured_result.stats;
         for (_key, mut record, score) in scored {
@@ -215,7 +220,7 @@ impl HybridExecutor {
                 (key, struct_contrib + vector_contrib)
             })
             .collect();
-        rrf_scores.sort_by(|a, b| {
+        rrf_scores.sort_unstable_by(|a, b| {
             match b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal) {
                 std::cmp::Ordering::Equal => a.0.cmp(&b.0),
                 ordering => ordering,
@@ -296,12 +301,7 @@ impl HybridExecutor {
             .into_iter()
             .map(|(key, (record, score))| (key, record, score))
             .collect();
-        sorted.sort_by(
-            |a, b| match b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal) {
-                std::cmp::Ordering::Equal => a.0.cmp(&b.0),
-                ordering => ordering,
-            },
-        );
+        sorted.sort_unstable_by(cmp_scored_record_f32);
         let mut columns = structured_result.columns.clone();
         for col in &vector_result.columns {
             if !columns.contains(col) {
@@ -419,12 +419,7 @@ impl InMemoryHybridExecutor {
             let key = self.record_to_key_in_memory(&record);
             scored.push((key, record, combined));
         }
-        scored.sort_by(
-            |a, b| match b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal) {
-                std::cmp::Ordering::Equal => a.0.cmp(&b.0),
-                ordering => ordering,
-            },
-        );
+        scored.sort_unstable_by(cmp_scored_record_f32);
         let mut result = UnifiedResult::with_columns(vec!["id".to_string()]);
         for (_key, mut record, score) in scored {
             record.set_arc(Arc::from("_hybrid_score"), Value::Float(score as f64));
@@ -482,12 +477,12 @@ impl InMemoryHybridExecutor {
             let key = self.record_to_key_in_memory(&record);
             scored.push((key, record, rrf_score));
         }
-        scored.sort_by(
-            |a, b| match b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal) {
+        scored.sort_unstable_by(|a, b| {
+            match b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal) {
                 std::cmp::Ordering::Equal => a.0.cmp(&b.0),
                 ordering => ordering,
-            },
-        );
+            }
+        });
         let mut result =
             UnifiedResult::with_columns(vec!["id".to_string(), "distance".to_string()]);
         for (_key, mut record, score) in scored {

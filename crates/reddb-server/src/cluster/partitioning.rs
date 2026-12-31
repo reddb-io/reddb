@@ -1091,6 +1091,22 @@ pub fn range_bounds_for_binding(
     RangeBounds::new(lo, hi)
 }
 
+fn cmp_partition_range_mapping(
+    left: &PartitionRangeMapping,
+    right: &PartitionRangeMapping,
+) -> std::cmp::Ordering {
+    left.range_bounds
+        .cmp(&right.range_bounds)
+        .then_with(|| left.range_id.cmp(&right.range_id))
+}
+
+fn cmp_physical_range_binding(
+    left: &PhysicalRangeBinding,
+    right: &PhysicalRangeBinding,
+) -> std::cmp::Ordering {
+    (left.slot_start, left.slot_end).cmp(&(right.slot_start, right.slot_end))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionCatalog {
     scheme: CompositePartitionScheme,
@@ -1140,11 +1156,7 @@ impl PartitionCatalog {
         }
         spec.validate()
             .map_err(|err| PartitionRouteError::InvalidPartition(err.to_string()))?;
-        ranges.sort_by(|left, right| {
-            left.range_bounds
-                .cmp(&right.range_bounds)
-                .then_with(|| left.range_id.cmp(&right.range_id))
-        });
+        ranges.sort_unstable_by(cmp_partition_range_mapping);
         validate_collection_ranges(&spec, &ranges)?;
         self.collections.insert(
             trimmed.to_owned(),
@@ -1202,11 +1214,7 @@ impl PartitionCatalog {
                 )?);
             }
         }
-        ranges.sort_by(|left, right| {
-            left.range_bounds
-                .cmp(&right.range_bounds)
-                .then_with(|| left.range_id.cmp(&right.range_id))
-        });
+        ranges.sort_unstable_by(cmp_partition_range_mapping);
         Ok(CollectionPartitionRegistration {
             spec: PartitionSpec::from_composite(self.scheme.clone()),
             ranges,
@@ -1251,7 +1259,7 @@ impl PartitionCatalog {
                 "{logical_partition_id:?} duplicates prefix of {existing:?}"
             )));
         }
-        ranges.sort_by_key(|b| (b.slot_start, b.slot_end));
+        ranges.sort_unstable_by(cmp_physical_range_binding);
         validate_contiguous_range_tiling(&ranges)?;
         for b in &ranges {
             if self.used_range_ids.contains(&b.range_id) {
@@ -1533,7 +1541,7 @@ fn verify_bindings_colocation(
 ) -> Result<(), ColocationMismatch> {
     let sort_and_check = |ranges: &[PhysicalRangeBinding], side: &'static str| {
         let mut sorted = ranges.to_vec();
-        sorted.sort_by_key(|b| (b.slot_start, b.slot_end));
+        sorted.sort_unstable_by(cmp_physical_range_binding);
         validate_contiguous_range_tiling(&sorted)
             .map(|()| sorted)
             .map_err(|e| ColocationMismatch::InvalidRangeTiling {
@@ -1836,7 +1844,7 @@ fn validate_collection_ranges(
                     slot_end,
                 });
             }
-            bindings.sort_by_key(|b| (b.slot_start, b.slot_end));
+            bindings.sort_unstable_by(cmp_physical_range_binding);
             validate_contiguous_range_tiling(&bindings)?;
         }
         PartitionSpec::Range {
@@ -2098,11 +2106,7 @@ fn plan_pruned_scatter_for_registration(
     for idx in eval.matched {
         targets.push(reg.ranges[idx].clone());
     }
-    targets.sort_by(|left, right| {
-        left.range_bounds
-            .cmp(&right.range_bounds)
-            .then_with(|| left.range_id.cmp(&right.range_id))
-    });
+    targets.sort_unstable_by(cmp_partition_range_mapping);
     let target_range_ids: Vec<u64> = targets.iter().map(|r| r.range_id).collect();
     let pruned_ranges = total_ranges.saturating_sub(targets.len());
     let is_full_scatter = eval.used_full_scatter;

@@ -88,7 +88,7 @@ impl IntegratedIndexManager {
                 }
             })
             .collect();
-        results.sort_by(|a, b| {
+        results.sort_unstable_by(|a, b| {
             b.similarity
                 .partial_cmp(&a.similarity)
                 .unwrap_or(std::cmp::Ordering::Equal)

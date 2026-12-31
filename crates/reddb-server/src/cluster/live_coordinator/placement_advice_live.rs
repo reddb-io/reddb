@@ -142,7 +142,7 @@ impl LivePlacementTelemetryHub {
             .filter(|range| normalized_filter.is_none_or(|filter| range.collection == filter))
             .cloned()
             .collect();
-        filtered_ranges.sort_by(|left, right| {
+        filtered_ranges.sort_unstable_by(|left, right| {
             left.collection
                 .cmp(&right.collection)
                 .then_with(|| left.range_id.cmp(&right.range_id))
@@ -248,7 +248,7 @@ pub(super) fn build_range_placement_states(
             policy,
         });
     }
-    states.sort_by(|left, right| {
+    states.sort_unstable_by(|left, right| {
         left.collection
             .cmp(&right.collection)
             .then_with(|| left.range_id.cmp(&right.range_id))
@@ -284,7 +284,7 @@ pub(super) fn build_region_capacity_views(
             is_draining,
         });
     }
-    views.sort_by(|left, right| {
+    views.sort_unstable_by(|left, right| {
         left.region
             .cmp(&right.region)
             .then_with(|| left.member_id.cmp(&right.member_id))
@@ -308,7 +308,7 @@ fn assemble_advice_payload(inputs: AdvicePayloadInputs<'_>) -> serde_json::Value
         panic!("invariant: PlacementAdviceReport always serializes to a JSON object");
     };
     let mut rejected = inputs.rejected;
-    rejected.sort_by(|left, right| {
+    rejected.sort_unstable_by(|left, right| {
         left.collection
             .cmp(&right.collection)
             .then_with(|| left.range_id.cmp(&right.range_id))

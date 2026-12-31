@@ -246,7 +246,7 @@ impl RedDBRuntime {
                     .map_err(failure)?,
             );
         }
-        forks.sort_by(|left, right| left.name.cmp(&right.name));
+        forks.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         Ok(forks)
     }
     pub fn fork_store_path(&self, name: &str) -> RedDBResult<Option<PathBuf>> {

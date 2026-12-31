@@ -12,7 +12,7 @@ use axum::Router;
 use parking_lot::{Mutex, RwLock};
 use reddb_grpc_proto::supervisor::{
     ClusterForwardReply, ClusterForwardRequest, ClusterTopologyMirror, ClusterTopologyRange,
-    ClusterTopologyReply, ClusterTopologyRequest,
+    ClusterTopologyReply, ClusterTopologyRequest, SupervisorStatusRequest,
 };
 use reddb_rql::ast::{BinOp, CompareOp, Expr, FieldRef, Filter, KvCommand, QueryExpr};
 use reddb_types::Value;
@@ -41,6 +41,7 @@ const DEFAULT_TOPOLOGY_POLL_MS: u64 = 2_000;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 10_000;
 const ROUTER_REDWIRE_FEATURES: u32 = FEATURE_PARAMS | FEATURE_READ_ONLY;
 const DEFAULT_SHARD_KEY_MODE: &str = "hash";
+const INVENTORY_DIGEST_HEX_LEN: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct StatelessRouterConfig {
@@ -435,14 +436,14 @@ fn parse_optional_bound_hex(raw: &JsonValue, field: &str) -> Result<Option<Vec<u
 
 fn sort_cached_router_ranges(routes: &mut [CachedRouterRange]) {
     if routes.first().is_some_and(CachedRouterRange::is_ordered) {
-        routes.sort_by(|a, b| {
+        routes.sort_unstable_by(|a, b| {
             a.lower_bound
                 .as_deref()
                 .cmp(&b.lower_bound.as_deref())
                 .then_with(|| a.range_id.cmp(&b.range_id))
         });
     } else {
-        routes.sort_by_key(|r| (r.slot_start, r.range_id));
+        routes.sort_unstable_by_key(|r| (r.slot_start, r.range_id));
     }
 }
 
@@ -557,6 +558,7 @@ impl Caller {
 pub struct StatelessRouterNode {
     config: StatelessRouterConfig,
     topology: RwLock<Option<CachedTopology>>,
+    discovered_inventory_id: RwLock<Option<String>>,
     channels: Mutex<HashMap<String, Channel>>,
     rr: AtomicUsize,
     ready: AtomicBool,
@@ -568,6 +570,7 @@ impl StatelessRouterNode {
         Ok(Arc::new(Self {
             config,
             topology: RwLock::new(None),
+            discovered_inventory_id: RwLock::new(None),
             channels: Mutex::new(HashMap::new()),
             rr: AtomicUsize::new(0),
             ready: AtomicBool::new(false),
@@ -661,13 +664,7 @@ impl StatelessRouterNode {
             .filter(|_| self.is_ready())
             .map(cached_topology_to_json)
     }
-    fn decorate_outbound<T>(&self, message: T) -> Request<T> {
-        let mut req = Request::new(message);
-        if let Some(id) = &self.config.inventory_id {
-            if let Ok(val) = MetadataValue::try_from(id.as_str()) {
-                req.metadata_mut().insert("x-reddb-inventory", val);
-            }
-        }
+    fn decorate_auth_and_node_id<T>(&self, req: &mut Request<T>) {
         if let Some(secret) = &self.config.shared_secret {
             if let Ok(mut val) = MetadataValue::try_from(format!("Bearer {secret}")) {
                 val.set_sensitive(true);
@@ -677,7 +674,88 @@ impl StatelessRouterNode {
         if let Ok(node_val) = MetadataValue::try_from(self.config.node_id.as_str()) {
             req.metadata_mut().insert("x-reddb-node-id", node_val);
         }
+    }
+    fn decorate_outbound<T>(&self, message: T) -> Request<T> {
+        let mut req = Request::new(message);
+        let inventory_header = match self.config.inventory_id.as_deref() {
+            Some(id) => MetadataValue::try_from(id).ok(),
+            None => self
+                .discovered_inventory_id
+                .read()
+                .as_deref()
+                .and_then(|id| MetadataValue::try_from(id).ok()),
+        };
+        if let Some(val) = inventory_header {
+            req.metadata_mut().insert("x-reddb-inventory", val);
+        }
+        self.decorate_auth_and_node_id(&mut req);
         req
+    }
+    async fn discover_inventory_id(
+        &self,
+        addr: &str,
+        channel: Channel,
+    ) -> Result<Option<String>, String> {
+        if self.config.inventory_id.is_some() {
+            return Ok(None);
+        }
+        let mut req = Request::new(SupervisorStatusRequest {});
+        self.decorate_auth_and_node_id(&mut req);
+        req.metadata_mut().insert(
+            "x-reddb-inventory-only",
+            MetadataValue::try_from("1").expect("invariant: static ASCII metadata value"),
+        );
+        req.metadata_mut().insert(
+            "x-reddb-router-discover",
+            MetadataValue::try_from("1").expect("invariant: static ASCII metadata value"),
+        );
+        assert!(
+            req.metadata().get("x-reddb-inventory").is_none(),
+            "invariant: inventory discovery request must not carry x-reddb-inventory"
+        );
+        let mut client = supervisor_client(channel);
+        let resp = match tokio::time::timeout(
+            self.config.rpc_timeout,
+            client.supervisor_status(req),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(status)) => {
+                return Err(format!(
+                    "{addr}: supervisor_status inventory discovery failed: {status}"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "{addr}: supervisor_status inventory discovery timed out"
+                ));
+            }
+        };
+        let Some(raw_digest) = resp.metadata().get("x-reddb-inventory") else {
+            return Ok(None);
+        };
+        let digest = raw_digest
+            .to_str()
+            .map_err(|_| format!("{addr}: invalid x-reddb-inventory metadata encoding"))?;
+        if !is_valid_inventory_digest(digest) {
+            return Err(format!(
+                "{addr}: invalid discovered x-reddb-inventory digest"
+            ));
+        }
+        let digest = digest.to_string();
+        assert!(
+            self.config.inventory_id.is_none(),
+            "invariant: cannot store discovered inventory when explicit inventory_id is configured"
+        );
+        *self.discovered_inventory_id.write() = Some(digest.clone());
+        tracing::info!(
+            target: "reddb::cluster::stateless_router",
+            node_id = %self.config.node_id,
+            peer = %addr,
+            "stateless router auto-discovered managed cluster inventory"
+        );
+        Ok(Some(digest))
     }
     async fn peer_channel(&self, raw_addr: &str) -> Result<Channel, String> {
         let addr = normalize_grpc_addr(raw_addr);
@@ -780,6 +858,14 @@ impl StatelessRouterNode {
         let addr = normalize_grpc_addr(raw_addr);
         self.channels.lock().remove(&addr);
     }
+    fn store_topology_reply(&self, reply: ClusterTopologyReply) -> ClusterTopologyReply {
+        let mut guard = self.topology.write();
+        let updated = CachedTopology::from_reply(reply.clone(), guard.as_ref());
+        *guard = Some(updated);
+        drop(guard);
+        self.ready.store(true, Ordering::Release);
+        reply
+    }
     pub async fn refresh_topology(&self) -> Result<ClusterTopologyReply, String> {
         let mut candidates: Vec<String> = Vec::new();
         if let Some(current) = self.topology.read().as_ref() {
@@ -809,21 +895,52 @@ impl StatelessRouterNode {
                     continue;
                 }
             };
-            let mut client = supervisor_client(channel);
+            let mut client = supervisor_client(channel.clone());
             let req = self.decorate_outbound(ClusterTopologyRequest {
                 collection: String::new(),
             });
             match tokio::time::timeout(self.config.rpc_timeout, client.get_cluster_topology(req))
                 .await
             {
-                Ok(Ok(resp)) => {
-                    let reply = resp.into_inner();
-                    let mut guard = self.topology.write();
-                    let updated = CachedTopology::from_reply(reply.clone(), guard.as_ref());
-                    *guard = Some(updated);
-                    drop(guard);
-                    self.ready.store(true, Ordering::Release);
-                    return Ok(reply);
+                Ok(Ok(resp)) => return Ok(self.store_topology_reply(resp.into_inner())),
+                Ok(Err(status))
+                    if is_inventory_mismatch_status(&status)
+                        && self.config.inventory_id.is_none() =>
+                {
+                    *self.discovered_inventory_id.write() = None;
+                    match self.discover_inventory_id(&addr, channel).await {
+                        Ok(Some(_)) => {
+                            let retry_req = self.decorate_outbound(ClusterTopologyRequest {
+                                collection: String::new(),
+                            });
+                            match tokio::time::timeout(
+                                self.config.rpc_timeout,
+                                client.get_cluster_topology(retry_req),
+                            )
+                            .await
+                            {
+                                Ok(Ok(resp)) => {
+                                    return Ok(self.store_topology_reply(resp.into_inner()));
+                                }
+                                Ok(Err(retry_status)) => {
+                                    self.evict_channel(&addr);
+                                    last_err = format!("{addr}: {retry_status}");
+                                }
+                                Err(_) => {
+                                    self.evict_channel(&addr);
+                                    last_err = format!("{addr}: get_cluster_topology timed out");
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            self.evict_channel(&addr);
+                            last_err = format!("{addr}: {status}");
+                        }
+                        Err(discover_err) => {
+                            self.evict_channel(&addr);
+                            last_err = discover_err;
+                        }
+                    }
                 }
                 Ok(Err(status)) => {
                     self.evict_channel(&addr);
@@ -1224,6 +1341,15 @@ impl StatelessRouterNode {
     }
 }
 
+fn is_valid_inventory_digest(digest: &str) -> bool {
+    digest.len() == INVENTORY_DIGEST_HEX_LEN && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_inventory_mismatch_status(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::PermissionDenied
+        && status.message().contains("cluster inventory mismatch")
+}
+
 fn normalize_grpc_addr(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.contains("://") {
@@ -1519,6 +1645,16 @@ fn forward_reply_to_json(reply: &ClusterForwardReply) -> Result<JsonValue, State
     let data: ForwardRows = serde_json::from_slice(&reply.rows_json).map_err(|_| {
         StatelessRouterError::Unavailable("invalid result from cluster peer".into())
     })?;
+    let records: Vec<JsonValue> = data
+        .rows
+        .iter()
+        .map(|row| json!({ "values": row }))
+        .collect();
+    assert_eq!(
+        records.len(),
+        data.rows.len(),
+        "invariant: result.records length must match rows length"
+    );
     Ok(json!({
         "ok": true,
         "statement": reply.statement_type,
@@ -1526,6 +1662,10 @@ fn forward_reply_to_json(reply: &ClusterForwardReply) -> Result<JsonValue, State
         "affected_rows": reply.affected,
         "columns": data.columns,
         "rows": data.rows,
+        "result": {
+            "columns": data.columns,
+            "records": records,
+        },
         "bookmark": if reply.bookmark.is_empty() { JsonValue::Null } else { JsonValue::String(reply.bookmark.clone()) },
     }))
 }
@@ -2117,8 +2257,11 @@ mod tests {
     struct MockDataNode {
         node_id: String,
         expected_secret: String,
+        expected_inventory: Option<String>,
         topology: Arc<RwLock<ClusterTopologyReply>>,
         recorded_forwards: Arc<Mutex<Vec<ClusterForwardRequest>>>,
+        recorded_forward_inventories: Arc<Mutex<Vec<Option<String>>>>,
+        discover_calls: Arc<AtomicUsize>,
         moved_reason: Option<String>,
         killed: Arc<AtomicBool>,
     }
@@ -2133,6 +2276,16 @@ mod tests {
                 self.killed.load(Ordering::Acquire),
                 Status::unavailable("mock node killed")
             );
+            if let Some(expected_inv) = &self.expected_inventory {
+                let presented = req
+                    .metadata()
+                    .get("x-reddb-inventory")
+                    .and_then(|v| v.to_str().ok());
+                crate::bail_if!(
+                    presented != Some(expected_inv.as_str()),
+                    Status::permission_denied("cluster inventory mismatch")
+                );
+            }
             let auth = req
                 .metadata()
                 .get("authorization")
@@ -2152,6 +2305,20 @@ mod tests {
                 self.killed.load(Ordering::Acquire),
                 Status::unavailable("mock node killed")
             );
+            let presented_inv = req
+                .metadata()
+                .get("x-reddb-inventory")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            self.recorded_forward_inventories
+                .lock()
+                .push(presented_inv.clone());
+            if let Some(expected_inv) = &self.expected_inventory {
+                crate::bail_if!(
+                    presented_inv.as_deref() != Some(expected_inv.as_str()),
+                    Status::permission_denied("cluster inventory mismatch")
+                );
+            }
             let auth = req
                 .metadata()
                 .get("authorization")
@@ -2233,9 +2400,48 @@ mod tests {
         }
         async fn supervisor_status(
             &self,
-            _: Request<SupervisorStatusRequest>,
+            req: Request<SupervisorStatusRequest>,
         ) -> Result<TonicResponse<SupervisorStatusReply>, Status> {
-            Err(Status::unimplemented("mock"))
+            let Some(expected_inv) = &self.expected_inventory else {
+                return Err(Status::unimplemented("mock"));
+            };
+            crate::bail_if!(
+                self.killed.load(Ordering::Acquire),
+                Status::unavailable("mock node killed")
+            );
+            let meta = req.metadata();
+            let router_discover = meta.get("x-reddb-inventory").is_none()
+                && meta
+                    .get("x-reddb-inventory-only")
+                    .is_some_and(|v| v.as_bytes() == b"1")
+                && meta
+                    .get("x-reddb-router-discover")
+                    .is_some_and(|v| v.as_bytes() == b"1");
+            crate::bail_if!(
+                !router_discover,
+                Status::permission_denied("cluster inventory mismatch")
+            );
+            self.discover_calls.fetch_add(1, Ordering::Relaxed);
+            let auth = meta
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            crate::bail_if!(
+                auth != format!("Bearer {}", self.expected_secret),
+                Status::permission_denied("invalid supervisor bearer token")
+            );
+            let mut resp = TonicResponse::new(SupervisorStatusReply {
+                node_id: self.node_id.clone(),
+                profile: "data".into(),
+                ..Default::default()
+            });
+            resp.metadata_mut().insert(
+                "x-reddb-inventory",
+                expected_inv
+                    .parse()
+                    .expect("invariant: valid test inventory digest"),
+            );
+            Ok(resp)
         }
         async fn replicate_range_batch(
             &self,
@@ -2333,8 +2539,11 @@ mod tests {
         let svc = MockDataNode {
             node_id: node_id.to_string(),
             expected_secret: secret.to_string(),
+            expected_inventory: None,
             topology,
             recorded_forwards: Arc::clone(&forwards),
+            recorded_forward_inventories: Arc::new(Mutex::new(Vec::new())),
+            discover_calls: Arc::new(AtomicUsize::new(0)),
             moved_reason,
             killed: Arc::clone(&killed),
         };
@@ -3305,5 +3514,465 @@ mod tests {
                 .map(|r| (r.range_id, r.logical_partition_id.as_deref())),
             Some((2, Some("high")))
         );
+    }
+    async fn spawn_managed_mock_data_node(
+        node_id: &str,
+        secret: &str,
+        inventory_id: &str,
+        topology: Arc<RwLock<ClusterTopologyReply>>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<ClusterForwardRequest>>>,
+        Arc<Mutex<Vec<Option<String>>>>,
+        Arc<AtomicUsize>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind managed mock data node");
+        let addr = format!(
+            "http://{}",
+            listener.local_addr().expect("managed mock local addr")
+        );
+        let forwards = Arc::new(Mutex::new(Vec::new()));
+        let forward_inventories = Arc::new(Mutex::new(Vec::new()));
+        let discover_calls = Arc::new(AtomicUsize::new(0));
+        let svc = MockDataNode {
+            node_id: node_id.to_string(),
+            expected_secret: secret.to_string(),
+            expected_inventory: Some(inventory_id.to_string()),
+            topology,
+            recorded_forwards: Arc::clone(&forwards),
+            recorded_forward_inventories: Arc::clone(&forward_inventories),
+            discover_calls: Arc::clone(&discover_calls),
+            moved_reason: None,
+            killed: Arc::new(AtomicBool::new(false)),
+        };
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(RedDbSupervisorServer::new(svc))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (addr, forwards, forward_inventories, discover_calls)
+    }
+    #[test]
+    fn forward_reply_to_json_includes_result_records_envelope() {
+        let reply = ClusterForwardReply {
+            ok: true,
+            statement_type: "SELECT".into(),
+            affected: 2,
+            rows_json: br#"{"columns":["id","name"],"rows":[{"id":1,"name":"alice"},{"id":2,"name":"bob"}]}"#.to_vec(),
+            bookmark: "bm-1".into(),
+            ..Default::default()
+        };
+        let payload = forward_reply_to_json(&reply).expect("valid forward reply");
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["statement"], "SELECT");
+        assert_eq!(payload["affected"], 2);
+        assert_eq!(payload["affected_rows"], 2);
+        assert_eq!(payload["bookmark"], "bm-1");
+        assert_eq!(payload["columns"], json!(["id", "name"]));
+        assert_eq!(
+            payload["rows"],
+            json!([
+                {"id": 1, "name": "alice"},
+                {"id": 2, "name": "bob"}
+            ])
+        );
+        assert_eq!(payload["result"]["columns"], json!(["id", "name"]));
+        assert_eq!(
+            payload["result"]["records"],
+            json!([
+                {"values": {"id": 1, "name": "alice"}},
+                {"values": {"id": 2, "name": "bob"}}
+            ])
+        );
+        let empty_reply = ClusterForwardReply {
+            ok: true,
+            statement_type: "SELECT".into(),
+            rows_json: br#"{"columns":["id"],"rows":[]}"#.to_vec(),
+            ..Default::default()
+        };
+        let empty_payload = forward_reply_to_json(&empty_reply).expect("valid empty reply");
+        assert_eq!(empty_payload["ok"], true);
+        assert_eq!(empty_payload["columns"], json!(["id"]));
+        assert_eq!(empty_payload["rows"], json!([]));
+        assert_eq!(empty_payload["result"]["columns"], json!(["id"]));
+        assert_eq!(empty_payload["result"]["records"], json!([]));
+    }
+    #[tokio::test]
+    async fn managed_cluster_router_discovers_inventory_and_stays_fail_closed() {
+        let secret = "managed-router-secret";
+        let inventory = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(inventory.len(), INVENTORY_DIGEST_HEX_LEN);
+        let shared_topo = Arc::new(RwLock::new(ClusterTopologyReply::default()));
+        let (node_addr, forwards, forward_inventories, discover_calls) =
+            spawn_managed_mock_data_node(
+                "node-managed",
+                secret,
+                inventory,
+                Arc::clone(&shared_topo),
+            )
+            .await;
+        *shared_topo.write() = ClusterTopologyReply {
+            cluster_id: "managed-cluster".into(),
+            supervisor_term: 1,
+            catalog_version: 1,
+            supervisor_leader_id: "node-managed".into(),
+            supervisor_leader_addr: node_addr.clone(),
+            peers: vec![ClusterPeerEndpoint {
+                node_id: "node-managed".into(),
+                grpc_addr: node_addr.clone(),
+                http_addr: "http://192.0.2.30:5000".to_string(),
+                redwire_addr: "192.0.2.30:5050".into(),
+                is_witness: false,
+                ..Default::default()
+            }],
+            ranges: vec![ClusterTopologyRange {
+                collection: "orders".into(),
+                range_id: 1,
+                shard_key_mode: "hash".into(),
+                slot_start: 0,
+                slot_end: u32::from(HASH_SLOT_COUNT),
+                owner_id: "node-managed".into(),
+                owner_grpc_addr: node_addr.clone(),
+                owner_http_addr: "http://192.0.2.30:5000".to_string(),
+                owner_redwire_addr: "192.0.2.30:5050".into(),
+                hot_mirror_replicas: Vec::new(),
+                ownership_epoch: 1,
+                catalog_version: 1,
+                shard_column: "id".into(),
+                hot_mirror_states: Vec::new(),
+                owner_applied_lsn: 10,
+                ..Default::default()
+            }],
+        };
+
+        let router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-managed".into(),
+            seed_peers: vec![ClusterPeerInfo::data("node-managed", &node_addr, "", "")],
+            shared_secret: Some(secret.to_string()),
+            inventory_id: None,
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct managed router");
+        assert!(!router.is_ready());
+        let topo = router
+            .refresh_topology()
+            .await
+            .expect("managed router must auto-discover inventory");
+        assert!(router.is_ready());
+        assert_eq!(topo.cluster_id, "managed-cluster");
+        assert_eq!(discover_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            router.discovered_inventory_id.read().as_deref(),
+            Some(inventory)
+        );
+
+        router
+            .refresh_topology()
+            .await
+            .expect("subsequent refresh reuses discovered inventory");
+        assert_eq!(discover_calls.load(Ordering::Relaxed), 1);
+
+        let reply = router
+            .forward_sql(
+                &Caller::default(),
+                "SELECT * FROM orders WHERE id = 1",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"1"),
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect("forwarded query must include discovered x-reddb-inventory");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(
+            reply["result"]["records"][0]["values"]["served_by"],
+            "node-managed"
+        );
+        assert_eq!(forwards.lock().len(), 1);
+        assert_eq!(
+            *forward_inventories.lock(),
+            vec![Some(inventory.to_string())]
+        );
+
+        *router.discovered_inventory_id.write() =
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+        router
+            .refresh_topology()
+            .await
+            .expect("stale discovered inventory must be cleared and re-discovered");
+        assert_eq!(discover_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            router.discovered_inventory_id.read().as_deref(),
+            Some(inventory)
+        );
+
+        let bad_secret_router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-bad-secret".into(),
+            seed_peers: vec![ClusterPeerInfo::data("node-managed", &node_addr, "", "")],
+            shared_secret: Some("wrong-secret".into()),
+            inventory_id: None,
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct bad-secret router");
+        let bad_secret_err = bad_secret_router
+            .refresh_topology()
+            .await
+            .expect_err("wrong shared_secret must fail closed on discovery");
+        assert!(
+            bad_secret_err.contains("PermissionDenied")
+                || bad_secret_err.contains("invalid supervisor bearer token"),
+            "unexpected error for bad secret: {bad_secret_err}"
+        );
+        assert!(!bad_secret_router.is_ready());
+        assert!(bad_secret_router.discovered_inventory_id.read().is_none());
+
+        let discover_calls_before = discover_calls.load(Ordering::Relaxed);
+        let explicit_wrong_router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-explicit-wrong-inv".into(),
+            seed_peers: vec![ClusterPeerInfo::data("node-managed", &node_addr, "", "")],
+            shared_secret: Some(secret.to_string()),
+            inventory_id: Some(
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into(),
+            ),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct explicit-inventory router");
+        let explicit_err = explicit_wrong_router
+            .refresh_topology()
+            .await
+            .expect_err("explicit wrong inventory_id must remain fail-closed");
+        assert!(
+            explicit_err.contains("cluster inventory mismatch"),
+            "unexpected error for explicit mismatch: {explicit_err}"
+        );
+        assert!(!explicit_wrong_router.is_ready());
+        assert!(explicit_wrong_router
+            .discovered_inventory_id
+            .read()
+            .is_none());
+        assert_eq!(
+            discover_calls.load(Ordering::Relaxed),
+            discover_calls_before
+        );
+    }
+    #[tokio::test]
+    async fn supervisor_status_router_discovery_enforces_secret_and_headers() {
+        use crate::grpc::GrpcSupervisorService;
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::FailoverProfile;
+
+        let dir = tempfile::tempdir().expect("witness tempdir");
+        let inventory = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let secret = "supervisor-discovery-secret";
+        let peers = vec![
+            SupervisorPeer::witness("witness-disc", "http://127.0.0.1:56501"),
+            SupervisorPeer::data("data-1", "http://127.0.0.1:56502"),
+            SupervisorPeer::data("data-2", "http://127.0.0.1:56503"),
+        ];
+        let cfg = SupervisorConfig::from_failover_profile(
+            "witness-disc",
+            "http://127.0.0.1:56501",
+            peers.clone(),
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_cluster_id("managed-discovery-cluster")
+        .with_mode(SupervisorMode::ShardedCluster)
+        .with_shared_secret(secret);
+        let node = SupervisorNode::new_witness_with_inventory(
+            dir.path(),
+            cfg,
+            Some(inventory.to_string()),
+        )
+        .expect("boot managed witness");
+        let service = GrpcSupervisorService::new(node);
+
+        let make_req = |auth: Option<&str>, inv: Option<&str>, inv_only: bool, discover: bool| {
+            let mut req = Request::new(SupervisorStatusRequest {});
+            if let Some(auth) = auth {
+                req.metadata_mut().insert(
+                    "authorization",
+                    MetadataValue::try_from(auth).expect("valid authorization header"),
+                );
+            }
+            if let Some(inv) = inv {
+                req.metadata_mut().insert(
+                    "x-reddb-inventory",
+                    MetadataValue::try_from(inv).expect("valid inventory header"),
+                );
+            }
+            if inv_only {
+                req.metadata_mut().insert(
+                    "x-reddb-inventory-only",
+                    MetadataValue::try_from("1").expect("valid inventory-only header"),
+                );
+            }
+            if discover {
+                req.metadata_mut().insert(
+                    "x-reddb-router-discover",
+                    MetadataValue::try_from("1").expect("valid router-discover header"),
+                );
+            }
+            req
+        };
+
+        for auth in [format!("Bearer {secret}"), format!("bearer {secret}")] {
+            let resp = RedDbSupervisor::supervisor_status(
+                &service,
+                make_req(Some(&auth), None, true, true),
+            )
+            .await
+            .expect("valid shared secret must allow router inventory discovery");
+            assert_eq!(
+                resp.metadata()
+                    .get("x-reddb-inventory")
+                    .and_then(|v| v.to_str().ok()),
+                Some(inventory)
+            );
+            assert_eq!(resp.get_ref().node_id, "witness-disc");
+            assert_eq!(resp.get_ref().profile, "witness");
+            assert_eq!(resp.get_ref().term, 0);
+        }
+
+        let missing_auth =
+            RedDbSupervisor::supervisor_status(&service, make_req(None, None, true, true))
+                .await
+                .expect_err("missing authorization must be rejected");
+        assert_eq!(missing_auth.code(), tonic::Code::PermissionDenied);
+
+        let wrong_secret = RedDbSupervisor::supervisor_status(
+            &service,
+            make_req(Some("Bearer wrong-secret"), None, true, true),
+        )
+        .await
+        .expect_err("wrong shared secret must be rejected");
+        assert_eq!(wrong_secret.code(), tonic::Code::PermissionDenied);
+
+        let wrong_scheme = RedDbSupervisor::supervisor_status(
+            &service,
+            make_req(Some(&format!("Basic {secret}")), None, true, true),
+        )
+        .await
+        .expect_err("non-Bearer scheme must be rejected");
+        assert_eq!(wrong_scheme.code(), tonic::Code::PermissionDenied);
+
+        let normal_no_discover = RedDbSupervisor::supervisor_status(
+            &service,
+            make_req(Some(&format!("Bearer {secret}")), None, true, false),
+        )
+        .await
+        .expect_err("normal call without x-reddb-router-discover must fail");
+        assert_eq!(normal_no_discover.code(), tonic::Code::PermissionDenied);
+        assert!(normal_no_discover
+            .message()
+            .contains("cluster inventory mismatch"));
+
+        let missing_inventory_only = RedDbSupervisor::supervisor_status(
+            &service,
+            make_req(Some(&format!("Bearer {secret}")), None, false, true),
+        )
+        .await
+        .expect_err("discovery without x-reddb-inventory-only must fail");
+        assert_eq!(missing_inventory_only.code(), tonic::Code::PermissionDenied);
+        assert!(missing_inventory_only
+            .message()
+            .contains("cluster inventory mismatch"));
+
+        let explicit_wrong_inv = RedDbSupervisor::supervisor_status(
+            &service,
+            make_req(
+                Some(&format!("Bearer {secret}")),
+                Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                true,
+                true,
+            ),
+        )
+        .await
+        .expect_err("discovery request carrying wrong x-reddb-inventory must fail");
+        assert_eq!(explicit_wrong_inv.code(), tonic::Code::PermissionDenied);
+        assert!(explicit_wrong_inv
+            .message()
+            .contains("cluster inventory mismatch"));
+
+        let dir_no_secret = tempfile::tempdir().expect("no-secret witness tempdir");
+        let cfg_no_secret = SupervisorConfig::from_failover_profile(
+            "witness-disc",
+            "http://127.0.0.1:56501",
+            peers,
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_cluster_id("managed-discovery-cluster")
+        .with_mode(SupervisorMode::ShardedCluster);
+        let node_no_secret = SupervisorNode::new_witness_with_inventory(
+            dir_no_secret.path(),
+            cfg_no_secret,
+            Some(inventory.to_string()),
+        )
+        .expect("boot managed witness without secret");
+        let service_no_secret = GrpcSupervisorService::new(node_no_secret);
+        let no_secret_err = RedDbSupervisor::supervisor_status(
+            &service_no_secret,
+            make_req(Some(&format!("Bearer {secret}")), None, true, true),
+        )
+        .await
+        .expect_err("discovery on node without shared_secret must fail closed");
+        assert_eq!(no_secret_err.code(), tonic::Code::PermissionDenied);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind real supervisor service");
+        let addr = format!(
+            "http://{}",
+            listener.local_addr().expect("real supervisor local addr")
+        );
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-wire-disc".into(),
+            seed_peers: vec![ClusterPeerInfo::data("witness-disc", &addr, "", "")],
+            shared_secret: Some(secret.to_string()),
+            inventory_id: None,
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct wire-discovery router");
+        let channel = router
+            .peer_channel(&addr)
+            .await
+            .expect("connect to real GrpcSupervisorService");
+        let discovered = router
+            .discover_inventory_id(&addr, channel)
+            .await
+            .expect("discover inventory from real GrpcSupervisorService");
+        assert_eq!(discovered.as_deref(), Some(inventory));
+        assert_eq!(
+            router.discovered_inventory_id.read().as_deref(),
+            Some(inventory)
+        );
+        server_task.abort();
     }
 }

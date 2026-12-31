@@ -121,6 +121,13 @@ mod wal_recovery;
 use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
 
+fn cmp_mirror_by_lag_and_node_id(
+    a: &ClusterTopologyMirror,
+    b: &ClusterTopologyMirror,
+) -> std::cmp::Ordering {
+    a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id))
+}
+
 const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
 const MIRROR_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -6820,13 +6827,7 @@ impl LiveClusterCoordinator {
                     "cannot colocate `{collection}` with `{anchor_name}`: anchor collection has no placed ranges"
                 ));
             }
-            anchor_ranges.sort_by(|left, right| {
-                let lk = left.range_bounds().unwrap_or_else(|| left.bounds());
-                let rk = right.range_bounds().unwrap_or_else(|| right.bounds());
-                lk.cmp(rk)
-                    .then_with(|| left.bounds().cmp(right.bounds()))
-                    .then_with(|| left.range_id().cmp(&right.range_id()))
-            });
+            anchor_ranges.sort_unstable_by(super::ownership::cmp_range_ownership_by_bounds);
             if anchor_ranges.len() != ranges.len() {
                 return Err(format!(
                     "cannot colocate `{collection}` with `{anchor_name}`: anchor has {} ranges, proposed {}",
@@ -7131,7 +7132,10 @@ impl LiveClusterCoordinator {
         } else {
             None
         };
-        let first_owner = self.catalog.read().range_count() % member_count;
+        let disk_pressured = self.disk_pressured_peers();
+        let owner_peers = Self::select_initial_owner_peers(&data_peers, &disk_pressured);
+        let owner_count = owner_peers.len();
+        let first_owner = self.catalog.read().range_count() % owner_count;
         let mut wire_ranges = Vec::with_capacity(num_ranges);
         for idx in 0..num_ranges {
             let slot_start =
@@ -7142,8 +7146,8 @@ impl LiveClusterCoordinator {
                 (((idx + 1) as u32 * u32::from(PRODUCTION_HASH_SLOT_COUNT)) / num_ranges as u32)
                     as u16
             };
-            let owner_idx = (first_owner + idx) % member_count;
-            let owner_id = data_peers[owner_idx].node_id.clone();
+            let owner_idx = (first_owner + idx) % owner_count;
+            let owner_id = owner_peers[owner_idx].node_id.clone();
             let replicas = if let (Some(key), Some(views)) = (spread_key, strict_views.as_deref()) {
                 crate::cluster::failure_domain::select_strict_spread_mirrors(
                     &owner_id,
@@ -7159,13 +7163,10 @@ impl LiveClusterCoordinator {
                     ))
                 })?
             } else {
-                let candidates = (1..member_count).map(|offset| {
-                    data_peers[(owner_idx + offset) % member_count]
-                        .node_id
-                        .as_str()
-                });
+                let candidates =
+                    Self::ordered_mirror_candidates(&data_peers, &owner_id, &disk_pressured);
                 let domains = self.failure_domains.read();
-                let chosen = domains.mirrors(&owner_id, candidates, rf - 1);
+                let chosen = domains.mirrors(&owner_id, candidates.into_iter(), rf - 1);
                 if idx == 0
                     && chosen.iter().enumerate().any(|(i, id)| {
                         let prior = std::iter::once(owner_id.as_str())
@@ -8252,13 +8253,7 @@ impl LiveClusterCoordinator {
             return None;
         }
         let mut sorted_placed: Vec<&RangeOwnership> = placed.iter().collect();
-        sorted_placed.sort_by(|left, right| {
-            let lk = left.range_bounds().unwrap_or_else(|| left.bounds());
-            let rk = right.range_bounds().unwrap_or_else(|| right.bounds());
-            lk.cmp(rk)
-                .then_with(|| left.bounds().cmp(right.bounds()))
-                .then_with(|| left.range_id().cmp(&right.range_id()))
-        });
+        sorted_placed.sort_unstable_by(super::ownership::cmp_range_ownership_ref_by_bounds);
         for (idx, mapping) in built_mappings.iter_mut().enumerate() {
             let matched = sorted_placed
                 .iter()
@@ -8620,13 +8615,7 @@ impl LiveClusterCoordinator {
                     "cannot colocate collection `{collection}` with `{anchor_name}`: anchor collection has no placed ranges"
                 )));
             }
-            anchor_ranges.sort_by(|left, right| {
-                let lk = left.range_bounds().unwrap_or_else(|| left.bounds());
-                let rk = right.range_bounds().unwrap_or_else(|| right.bounds());
-                lk.cmp(rk)
-                    .then_with(|| left.bounds().cmp(right.bounds()))
-                    .then_with(|| left.range_id().cmp(&right.range_id()))
-            });
+            anchor_ranges.sort_unstable_by(super::ownership::cmp_range_ownership_by_bounds);
             let mode = anchor_ranges[0].shard_key_mode();
             let mut specs = Vec::with_capacity(anchor_ranges.len());
             for (idx, anchor) in anchor_ranges.iter().enumerate() {
@@ -8798,7 +8787,10 @@ impl LiveClusterCoordinator {
                     RedDBError::InvalidOperation(format!("cannot place `{collection}`: {err}"))
                 })?;
             }
-            let first_owner = self.catalog.read().range_count() % member_count;
+            let disk_pressured = self.disk_pressured_peers();
+            let owner_peers = Self::select_initial_owner_peers(&data_peers, &disk_pressured);
+            let owner_count = owner_peers.len();
+            let first_owner = self.catalog.read().range_count() % owner_count;
             let pre_owner_by_id: BTreeMap<u64, &str> = target_partition_mappings
                 .iter()
                 .map(|m| (m.range_id, m.owner_id.as_str()))
@@ -8808,11 +8800,11 @@ impl LiveClusterCoordinator {
                 let preferred_owner = pre_owner_by_id
                     .get(&spec.range_id.value())
                     .copied()
-                    .filter(|oid| data_peers.iter().any(|p| p.node_id == *oid));
+                    .filter(|oid| owner_peers.iter().any(|p| p.node_id == *oid));
                 let owner_idx = preferred_owner
-                    .and_then(|oid| data_peers.iter().position(|p| p.node_id == oid))
-                    .unwrap_or((first_owner + idx) % member_count);
-                let owner_id = data_peers[owner_idx].node_id.clone();
+                    .and_then(|oid| owner_peers.iter().position(|p| p.node_id == oid))
+                    .unwrap_or((first_owner + idx) % owner_count);
+                let owner_id = owner_peers[owner_idx].node_id.clone();
                 let mirror_ids = if let Some(key) = spread_key {
                     crate::cluster::failure_domain::select_strict_spread_mirrors(
                         &owner_id,
@@ -8828,14 +8820,11 @@ impl LiveClusterCoordinator {
                         ))
                     })?
                 } else {
-                    let candidates = (1..member_count).map(|offset| {
-                        data_peers[(owner_idx + offset) % member_count]
-                            .node_id
-                            .as_str()
-                    });
+                    let candidates =
+                        Self::ordered_mirror_candidates(&data_peers, &owner_id, &disk_pressured);
                     self.failure_domains
                         .read()
-                        .mirrors(&owner_id, candidates, rf - 1)
+                        .mirrors(&owner_id, candidates.into_iter(), rf - 1)
                 };
                 let owner_ident = node_identity_for_id(&owner_id);
                 let replica_idents: Vec<NodeIdentity> = mirror_ids
@@ -9050,6 +9039,7 @@ impl LiveClusterCoordinator {
         let mut promoted_wire: Vec<WireRangeOwnership> = Vec::with_capacity(owned_ranges.len());
         let mut promoted_logs = Vec::with_capacity(owned_ranges.len());
         let draining = self.draining_peers.read().clone();
+        let disk_pressured = self.disk_pressured_peers();
         for range in owned_ranges {
             let coll_name = range.collection().as_str().to_string();
             let rid = range.range_id().value();
@@ -9125,8 +9115,9 @@ impl LiveClusterCoordinator {
                 }
             };
             let Some(chosen) = plan.eligible_candidates().iter().min_by_key(|id| {
+                let candidate_id = node_id_from_identity(id);
                 (
-                    draining.contains(&node_id_from_identity(id)),
+                    draining.contains(&candidate_id) || disk_pressured.contains(&candidate_id),
                     owner_load.get(*id).copied().unwrap_or(0),
                     *id,
                 )
@@ -10075,10 +10066,12 @@ impl LiveClusterCoordinator {
         let _guard = ResetFlag(&self.reconcile_in_progress);
         self.sync_from_supervisor_log();
         self.check_regional_strict_write_capacity();
+        self.refresh_peer_observations_if_due(Duration::from_secs(2));
         let live_remote = self
             .supervisor
             .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
         let draining = self.draining_peers.read().clone();
+        let disk_pressured = self.disk_pressured_peers();
         let all_data_peers: Vec<ClusterPeerInfo> = self
             .peers
             .read()
@@ -10097,6 +10090,10 @@ impl LiveClusterCoordinator {
             self.managed.reset_stability();
         }
         if !self.repair_slots.start_pass(elapsed_ms, &live_set) || live_data_ids.len() < 2 {
+            return;
+        }
+        if !disk_pressured.is_empty() && self.shed_disk_pressured_owners(&live_set).await > 0 {
+            self.managed.reset_stability();
             return;
         }
         let peer_wms = self.supervisor.peer_range_watermarks();
@@ -10198,7 +10195,11 @@ impl LiveClusterCoordinator {
                 let domains = self.failure_domains.read();
                 let candidate = live_data_ids
                     .iter()
-                    .filter(|id| !draining.contains(*id) && !current_holders.contains(*id))
+                    .filter(|id| {
+                        !draining.contains(*id)
+                            && !disk_pressured.contains(*id)
+                            && !current_holders.contains(*id)
+                    })
                     .filter(|id| match spread_key {
                         Some(key) => {
                             domains.domain_value(id, key).is_some()
@@ -10232,6 +10233,9 @@ impl LiveClusterCoordinator {
             let now = Instant::now();
             for rep in &live_mirrors {
                 let rep_id = node_id_from_identity(rep);
+                if disk_pressured.contains(&rep_id) {
+                    continue;
+                }
                 let reported = if rep_id == self.config.node_id {
                     self.promotion_watermark(&range, &rep_id)
                         .map(|(_, lsn)| lsn)
@@ -10467,7 +10471,7 @@ impl LiveClusterCoordinator {
             };
             let mut candidates: Vec<RangeOwnership> =
                 self.catalog.read().ranges_for(&coll_id).cloned().collect();
-            candidates.sort_by_key(|r| r.range_id().value());
+            candidates.sort_unstable_by_key(|r| r.range_id().value());
             for range in candidates {
                 if !self.supervisor.is_control_leader() {
                     break 'split_policies;
@@ -10663,7 +10667,7 @@ impl LiveClusterCoordinator {
                                 .filter(|a| a.collection == policy.collection && a.range_id == rid)
                                 .cloned()
                                 .collect();
-                            same_range.sort_by(|a, b| {
+                            same_range.sort_unstable_by(|a, b| {
                                 (a.created_at_ms, a.watermark_lsn, a.archive_id.as_str()).cmp(&(
                                     b.created_at_ms,
                                     b.watermark_lsn,
@@ -11100,7 +11104,7 @@ impl LiveClusterCoordinator {
             .filter(|p| !p.is_witness)
             .cloned()
             .collect();
-        data_nodes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        data_nodes.sort_unstable_by(|a, b| a.node_id.cmp(&b.node_id));
         let mut healthy: Vec<ClusterPeerInfo> = data_nodes
             .iter()
             .filter(|p| p.node_id == self.config.node_id || live_remote.contains(&p.node_id))
@@ -12413,11 +12417,16 @@ impl LiveClusterCoordinator {
         let _pass = self.rebalance_pass.lock().await;
         self.sync_from_supervisor_log();
         let draining = self.draining_peers.read().clone();
+        let disk_pressured = self.disk_pressured_peers();
         let data_peers: Vec<String> = self
             .peers
             .read()
             .values()
-            .filter(|p| !p.is_witness && !draining.contains(&p.node_id))
+            .filter(|p| {
+                !p.is_witness
+                    && !draining.contains(&p.node_id)
+                    && !disk_pressured.contains(&p.node_id)
+            })
             .map(|p| p.node_id.clone())
             .collect();
         if data_peers.len() < 2 {
@@ -13417,9 +13426,7 @@ impl LiveClusterCoordinator {
                             })
                             .filter(|state| Self::mirror_eligible_for_preference(state, read_pref))
                             .collect();
-                        eligible_mirrors.sort_by(|a, b| {
-                            a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id))
-                        });
+                        eligible_mirrors.sort_unstable_by(cmp_mirror_by_lag_and_node_id);
                         let Some(target_mirror) = eligible_mirrors.first() else {
                             return Err(RedDBError::Query(format!(
                                 "no healthy hot-mirror replica within read preference budget for {}/{}",
@@ -16582,7 +16589,7 @@ impl LiveClusterCoordinator {
                     by_owner.entry(owner_id).or_default().push(cut);
                 }
             }
-            local_r.sort_by_key(|(rid, _, _, _, _)| rid.value());
+            local_r.sort_unstable_by_key(|(rid, _, _, _, _)| rid.value());
             let mut remotes = Vec::with_capacity(by_owner.len());
             if !local_only {
                 let peers = self.peers.read();
@@ -20369,8 +20376,7 @@ impl LiveClusterCoordinator {
                     local_cuts.push(cut);
                     trace_entries.push((cut.range_id, self.config.node_id.clone(), cut.epoch));
                 } else {
-                    eligible
-                        .sort_by(|a, b| a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id)));
+                    eligible.sort_unstable_by(cmp_mirror_by_lag_and_node_id);
                     let pick = usize::try_from(cut.range_id).unwrap_or(0) % eligible.len();
                     let chosen = &eligible[pick];
                     let entry = meta.entry(chosen.node_id.clone()).or_insert((0, 0));
@@ -21118,9 +21124,7 @@ impl LiveClusterCoordinator {
                         entry.1 = entry.1.max(local_state.lag_ms);
                         local_cuts.push(cut);
                     } else {
-                        eligible.sort_by(|a, b| {
-                            a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id))
-                        });
+                        eligible.sort_unstable_by(cmp_mirror_by_lag_and_node_id);
                         let pick = usize::try_from(cut.range_id).unwrap_or(0) % eligible.len();
                         let chosen = &eligible[pick];
                         let entry = meta.entry(chosen.node_id.clone()).or_insert((0, 0));
@@ -24156,7 +24160,7 @@ impl LiveClusterCoordinator {
                 }
             }
         }
-        groups.sort_by(|a, b| {
+        groups.sort_unstable_by(|a, b| {
             a.collection
                 .cmp(&b.collection)
                 .then_with(|| a.range_id.cmp(&b.range_id))

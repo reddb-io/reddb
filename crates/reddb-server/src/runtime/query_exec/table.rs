@@ -970,7 +970,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                 candidates.retain(|(c_ts, _, _)| *c_ts >= kth);
             }
         }
-        candidates.sort_by_key(|(_, id, _)| *id);
+        candidates.sort_unstable_by_key(|(_, id, _)| *id);
         let result: Vec<UnifiedRecord> = candidates.into_iter().map(|(_, _, rec)| rec).collect();
         Ok(Some(result))
     });

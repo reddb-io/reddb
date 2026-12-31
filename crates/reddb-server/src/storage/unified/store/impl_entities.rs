@@ -15,6 +15,10 @@ thread_local! {
 
 const DELETE_AND_FREE_ROWS: usize = if cfg!(test) { 100 } else { 50_000 };
 
+fn cmp_serialized_key(a: &(Vec<u8>, Vec<u8>), b: &(Vec<u8>, Vec<u8>)) -> std::cmp::Ordering {
+    a.0.cmp(&b.0)
+}
+
 impl UnifiedStore {
     pub(crate) fn canonical_collection(name: &str) -> &str {
         reddb_engine::storage::system_collection_names::canonical_or_self(name)
@@ -148,7 +152,7 @@ impl UnifiedStore {
                 )
             })
             .collect();
-        serialized.sort_by(|a, b| a.0.cmp(&b.0));
+        serialized.sort_by(cmp_serialized_key);
         if !skip_btree
             && !Self::deferred_store_wal_capture_active()
             && !self.immutable_paged_base()?
@@ -253,7 +257,7 @@ impl UnifiedStore {
                 )
             })
             .collect();
-        serialized.sort_by(|a, b| a.0.cmp(&b.0));
+        serialized.sort_by(cmp_serialized_key);
         if let Some(pager) = &self.pager {
             let mut btree_indices = self.btree_indices.write();
             let btree = btree_indices

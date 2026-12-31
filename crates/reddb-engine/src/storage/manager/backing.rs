@@ -164,11 +164,25 @@ impl PinnedBackingView<'_> {
         identities.dedup();
         identities
     }
+    #[inline(always)]
     pub fn visit_resident(
         &self,
         id: EntityId,
         limit_bytes: usize,
         visit: impl FnOnce(&UnifiedEntity) -> bool,
+    ) -> Result<Option<bool>, StoreError> {
+        let mut visit = Some(visit);
+        self.visit_resident_dyn(id, limit_bytes, &mut |entity| {
+            visit
+                .take()
+                .expect("invariant: visit_resident invokes callback once")(entity)
+        })
+    }
+    fn visit_resident_dyn(
+        &self,
+        id: EntityId,
+        limit_bytes: usize,
+        visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) -> Result<Option<bool>, StoreError> {
         let effective_limit = limit_bytes.min(self.backing.read_bytes_max);
         let result = self.manager.get_with(id, |entity| {
@@ -340,14 +354,22 @@ impl Drop for DocumentScanHelpers {
 }
 
 impl SegmentManager {
+    #[inline(always)]
     pub fn try_for_each_entity_unordered(
         &self,
         limit_bytes: usize,
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
+        self.try_for_each_entity_unordered_dyn(limit_bytes, &mut callback)
+    }
+    fn try_for_each_entity_unordered_dyn(
+        &self,
+        limit_bytes: usize,
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
         let backing_guard = self.backing.read();
         let Some(backing) = backing_guard.as_ref() else {
-            self.for_each_entity(callback);
+            self.for_each_entity_dyn(callback);
             return Ok(());
         };
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
@@ -367,7 +389,7 @@ impl SegmentManager {
             }
         }
         let mut result = Ok(());
-        self.for_each_entity(|entity| {
+        self.for_each_entity_dyn(&mut |entity| {
             let required_bytes = crate::storage::memory_size::entity_bytes(entity);
             if required_bytes > limit_bytes {
                 result = Err(StoreError::ReadLimitExceeded {
@@ -380,11 +402,20 @@ impl SegmentManager {
         });
         result
     }
+    #[inline(always)]
     pub fn try_for_each_newest_base_entity(
         &self,
         count: usize,
         limit_bytes: usize,
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_newest_base_entity_dyn(count, limit_bytes, &mut callback)
+    }
+    fn try_for_each_newest_base_entity_dyn(
+        &self,
+        count: usize,
+        limit_bytes: usize,
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
         let backing_guard = self.backing.read();
         let Some(backing) = backing_guard.as_ref() else {
@@ -436,9 +467,16 @@ impl SegmentManager {
     pub fn try_paged_physical_cursor(&self) -> Result<Option<PagedEntityCursor>, StoreError> {
         self.try_paged_cursor(None, false, None)
     }
+    #[inline(always)]
     pub fn try_for_each_physical_with_metadata(
         &self,
         mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_physical_with_metadata_dyn(&mut visit)
+    }
+    fn try_for_each_physical_with_metadata_dyn(
+        &self,
+        visit: &mut dyn FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
     ) -> Result<(), StoreError> {
         if let Some(cursor) = self.try_paged_physical_cursor()? {
             for record in cursor {
@@ -448,7 +486,7 @@ impl SegmentManager {
                 }
             }
         } else {
-            self.for_each_entity_with_metadata_in_id_order(visit);
+            self.for_each_entity_with_metadata_in_id_order_dyn(visit);
         }
         Ok(())
     }
@@ -1110,7 +1148,7 @@ impl SegmentManager {
         id: EntityId,
         limit_bytes: usize,
     ) -> Result<Option<UnifiedEntity>, StoreError> {
-        self.try_get_with_base(id, limit_bytes, |base, limit| {
+        self.try_get_with_base(id, limit_bytes, &mut |base, limit| {
             base.source.get_record(id, limit)
         })
     }
@@ -1124,7 +1162,7 @@ impl SegmentManager {
             return self.try_get(id, limit_bytes);
         }
         let mut plan = TableRowProjectionPlan::new(needed_columns, self.column_schema());
-        self.try_get_projected_with_base(id, limit_bytes, &mut plan, None, |base, limit| {
+        self.try_get_projected_with_base(id, limit_bytes, &mut plan, None, &mut |base, limit| {
             base.source.get_record(id, limit)
         })
     }
@@ -1164,7 +1202,7 @@ impl SegmentManager {
         &self,
         id: EntityId,
         limit_bytes: usize,
-        read_base: impl FnOnce(&BackingRead, usize) -> Result<Option<EncodedRecord>, StoreError>,
+        read_base: &mut dyn FnMut(&BackingRead, usize) -> Result<Option<EncodedRecord>, StoreError>,
     ) -> Result<Option<UnifiedEntity>, StoreError> {
         let backing = self.backing.read();
         let limit_bytes = backing
@@ -1211,7 +1249,7 @@ impl SegmentManager {
         limit_bytes: usize,
         plan: &mut TableRowProjectionPlan,
         sealed_cache: Option<&mut SealedBlockCache>,
-        read_base: impl FnOnce(&BackingRead, usize) -> Result<Option<EncodedRecord>, StoreError>,
+        read_base: &mut dyn FnMut(&BackingRead, usize) -> Result<Option<EncodedRecord>, StoreError>,
     ) -> Result<Option<UnifiedEntity>, StoreError> {
         let backing = self.backing.read();
         let limit_bytes = backing
@@ -1254,6 +1292,7 @@ impl SegmentManager {
         self.restore_owned_row_schemas(std::iter::once(&mut entity));
         Ok(Some(entity))
     }
+    #[inline(always)]
     pub fn try_project_key_entity<T>(
         &self,
         key: &str,
@@ -1270,6 +1309,7 @@ impl SegmentManager {
             |entity, _| project(entity),
         )
     }
+    #[inline(always)]
     pub fn try_project_key_entity_with_metadata<T>(
         &self,
         key: &str,
@@ -1278,32 +1318,60 @@ impl SegmentManager {
         limit_bytes: usize,
         mut project: impl FnMut(&UnifiedEntity, Option<&Metadata>) -> T,
     ) -> Result<Option<T>, StoreError> {
+        let mut best = None;
+        self.try_project_key_entity_with_metadata_dyn(
+            key,
+            snapshot,
+            versioned,
+            limit_bytes,
+            &mut |entity, metadata| {
+                best = Some(project(entity, metadata));
+            },
+        )?;
+        Ok(best)
+    }
+    fn try_project_key_entity_with_metadata_dyn(
+        &self,
+        key: &str,
+        snapshot: Option<&SnapshotContext>,
+        versioned: bool,
+        limit_bytes: usize,
+        on_new_best: &mut dyn FnMut(&UnifiedEntity, Option<&Metadata>),
+    ) -> Result<(), StoreError> {
         let backing = self.backing.read();
         let limit_bytes = backing
             .as_ref()
             .map_or(limit_bytes, |base| limit_bytes.min(base.read_bytes_max));
-        let mut best = self
-            .project_key_entity_with_metadata(key, snapshot, versioned, |entity, metadata| {
+        let mut resident_err = None;
+        let mut best_rank = self.visit_best_key_entity_with_metadata_dyn(
+            key,
+            snapshot,
+            versioned,
+            &mut |entity, metadata| {
                 let required_bytes = if limit_bytes == usize::MAX {
                     0
                 } else {
                     crate::storage::memory_size::entity_bytes(entity)
                 };
                 if required_bytes > limit_bytes {
-                    Err(StoreError::ReadLimitExceeded {
+                    resident_err = Some(StoreError::ReadLimitExceeded {
                         required_bytes,
                         limit_bytes,
-                    })
+                    });
                 } else {
-                    Ok(((entity.xmin, entity.id.raw()), project(entity, metadata)))
+                    resident_err = None;
+                    on_new_best(entity, metadata);
                 }
-            })
-            .transpose()?;
+            },
+        );
+        if let Some(err) = resident_err {
+            return Err(err);
+        }
         let Some(backing) = backing.as_ref() else {
-            return Ok(best.map(|(_, projected)| projected));
+            return Ok(());
         };
-        if !versioned && best.is_some() {
-            return Ok(best.map(|(_, projected)| projected));
+        if !versioned && best_rank.is_some() {
+            return Ok(());
         }
         let mut cursor = match backing.source.key_cursor(key)? {
             Some(cursor) => cursor,
@@ -1326,17 +1394,15 @@ impl SegmentManager {
                 continue;
             }
             let rank = (entity.xmin, entity.id.raw());
-            if best
-                .as_ref()
-                .is_none_or(|(best_rank, _)| rank >= *best_rank)
-            {
-                best = Some((rank, project(&entity, metadata.as_ref())));
+            if best_rank.is_none_or(|current| rank >= current) {
+                best_rank = Some(rank);
+                on_new_best(&entity, metadata.as_ref());
             }
             if !versioned {
                 break;
             }
         }
-        Ok(best.map(|(_, projected)| projected))
+        Ok(())
     }
     pub fn try_visible_key_entities(
         &self,
@@ -1355,25 +1421,35 @@ impl SegmentManager {
         rows.sort_by_key(|(entity, _)| std::cmp::Reverse((entity.xmin, entity.id.raw())));
         Ok(rows)
     }
+    #[inline(always)]
     pub fn try_for_each_entity(
         &self,
         limit_bytes: usize,
-        callback: impl FnMut(&UnifiedEntity) -> bool,
+        mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
-        self.try_for_each_entity_with_time(limit_bytes, None, callback)
+        self.try_for_each_entity_with_time(limit_bytes, None, &mut callback)
     }
+    #[inline(always)]
     pub fn try_for_each_entity_projected(
         &self,
         limit_bytes: usize,
         needed_columns: &[&str],
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
+        self.try_for_each_entity_projected_dyn(limit_bytes, needed_columns, &mut callback)
+    }
+    fn try_for_each_entity_projected_dyn(
+        &self,
+        limit_bytes: usize,
+        needed_columns: &[&str],
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
         if needed_columns.is_empty() {
-            return self.try_for_each_entity(limit_bytes, callback);
+            return self.try_for_each_entity_with_time(limit_bytes, None, callback);
         }
         let backing_guard = self.backing.read();
         let Some(backing) = backing_guard.as_ref() else {
-            self.for_each_entity(callback);
+            self.for_each_entity_dyn(callback);
             return Ok(());
         };
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
@@ -1446,6 +1522,7 @@ impl SegmentManager {
             }
         }
     }
+    #[inline(always)]
     pub fn try_scan_for_each_projected(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -1453,7 +1530,16 @@ impl SegmentManager {
         needed_columns: &[&str],
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
-        self.try_for_each_entity_projected(limit_bytes, needed_columns, |entity| {
+        self.try_scan_for_each_projected_dyn(snapshot, limit_bytes, needed_columns, &mut callback)
+    }
+    fn try_scan_for_each_projected_dyn(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        limit_bytes: usize,
+        needed_columns: &[&str],
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_entity_projected_dyn(limit_bytes, needed_columns, &mut |entity| {
             !Self::scan_entity_visible(snapshot, entity) || callback(entity)
         })
     }
@@ -1461,27 +1547,29 @@ impl SegmentManager {
         &self,
         limit_bytes: usize,
         time_filter: Option<SealedTimeFilter<'_>>,
-        mut callback: impl FnMut(&UnifiedEntity) -> bool,
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
         let backing_guard = self.backing.read();
         let Some(backing) = backing_guard.as_ref() else {
-            self.for_each_entity(callback);
+            self.for_each_entity_dyn(callback);
             return Ok(());
         };
-        self.try_for_each_backed_entity(backing, limit_bytes, 0, time_filter, |entity| {
+        self.try_for_each_backed_entity(backing, limit_bytes, 0, time_filter, &mut |entity| {
             callback(&entity)
         })
     }
+    #[inline(always)]
     pub fn try_for_each_entity_with_projection(
         &self,
         limit_bytes: usize,
-        projected: impl FnMut(EntityId) -> bool,
+        mut projected: impl FnMut(EntityId) -> bool,
         mut visit: impl FnMut(EntityId, Option<&UnifiedEntity>) -> bool,
     ) -> Result<(), StoreError> {
-        self.try_for_each_projected_record(limit_bytes, projected, |id, row, _| {
+        self.try_for_each_projected_record_dyn(limit_bytes, &mut projected, &mut |id, row, _| {
             visit(id, row.as_deref())
         })
     }
+    #[inline(always)]
     pub fn try_for_each_projected_record(
         &self,
         limit_bytes: usize,
@@ -1492,9 +1580,21 @@ impl SegmentManager {
             Option<Metadata>,
         ) -> bool,
     ) -> Result<(), StoreError> {
+        self.try_for_each_projected_record_dyn(limit_bytes, &mut projected, &mut visit)
+    }
+    fn try_for_each_projected_record_dyn(
+        &self,
+        limit_bytes: usize,
+        projected: &mut dyn FnMut(EntityId) -> bool,
+        visit: &mut dyn FnMut(
+            EntityId,
+            Option<std::borrow::Cow<'_, UnifiedEntity>>,
+            Option<Metadata>,
+        ) -> bool,
+    ) -> Result<(), StoreError> {
         let guard = self.backing.read();
         let Some(backing) = guard.as_ref() else {
-            self.for_each_entity(|entity| {
+            self.for_each_entity_dyn(&mut |entity| {
                 visit(
                     entity.id,
                     (!projected(entity.id)).then_some(std::borrow::Cow::Borrowed(entity)),
@@ -2064,7 +2164,7 @@ impl SegmentManager {
                 }
             }
         } else {
-            self.try_for_each_backed_entity(backing, limit_bytes, 0, None, |entity| {
+            self.try_for_each_backed_entity(backing, limit_bytes, 0, None, &mut |entity| {
                 if Self::scan_entity_visible(snapshot, &entity) {
                     metrics.fallback_entity_rows += 1;
                     visit(BorrowedDocumentScanItem::Entity(&entity))
@@ -2392,6 +2492,7 @@ impl SegmentManager {
             .saturating_sub(borrowed_before.miss_fallbacks_total);
         Ok((accs, metrics))
     }
+    #[inline(always)]
     pub fn try_for_each_entity_observed(
         &self,
         limit_bytes: usize,
@@ -2399,18 +2500,27 @@ impl SegmentManager {
         time_filter: Option<SealedTimeFilter<'_>>,
         mut visit: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
+        self.try_for_each_entity_observed_dyn(limit_bytes, counters, time_filter, &mut visit)
+    }
+    fn try_for_each_entity_observed_dyn(
+        &self,
+        limit_bytes: usize,
+        counters: Option<&mut crate::storage::scan_metrics::CountScan>,
+        time_filter: Option<SealedTimeFilter<'_>>,
+        visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
         let Some(counters) = counters else {
             return self.try_for_each_entity_with_time(limit_bytes, time_filter, visit);
         };
         let guard = self.backing.read();
         let Some(backing) = guard.as_ref() else {
-            self.for_each_entity(|entity| {
+            self.for_each_entity_dyn(&mut |entity| {
                 counters.resident += 1;
                 visit(entity)
             });
             return Ok(());
         };
-        self.try_for_each_backed_entity(backing, limit_bytes, 0, time_filter, |row| {
+        self.try_for_each_backed_entity(backing, limit_bytes, 0, time_filter, &mut |row| {
             match &row {
                 std::borrow::Cow::Borrowed(_) => counters.resident += 1,
                 std::borrow::Cow::Owned(_) => counters.decoded += 1,
@@ -2424,15 +2534,15 @@ impl SegmentManager {
         limit_bytes: usize,
         skip: usize,
         time_filter: Option<SealedTimeFilter<'_>>,
-        mut callback: impl FnMut(std::borrow::Cow<'_, UnifiedEntity>) -> bool,
+        callback: &mut dyn FnMut(std::borrow::Cow<'_, UnifiedEntity>) -> bool,
     ) -> Result<(), StoreError> {
         self.try_for_each_backed_entity_with_projection(
             backing,
             limit_bytes,
             skip,
             time_filter,
-            |_| false,
-            |_, row, _| callback(row.expect("unprojected scan decodes every row")),
+            &mut |_| false,
+            &mut |_, row, _| callback(row.expect("unprojected scan decodes every row")),
         )
     }
     fn try_for_each_backed_entity_with_projection(
@@ -2441,8 +2551,8 @@ impl SegmentManager {
         limit_bytes: usize,
         mut skip: usize,
         time_filter: Option<SealedTimeFilter<'_>>,
-        mut projected: impl FnMut(EntityId) -> bool,
-        mut callback: impl FnMut(
+        projected: &mut dyn FnMut(EntityId) -> bool,
+        callback: &mut dyn FnMut(
             EntityId,
             Option<std::borrow::Cow<'_, UnifiedEntity>>,
             Option<Metadata>,
@@ -2563,7 +2673,7 @@ impl SegmentManager {
             self.try_for_each_backed_entity(backing, limit_bytes, offset, None, &mut capture)?;
         } else {
             let mut skip = offset;
-            self.for_each_entity_in_id_order(|entity| {
+            self.for_each_entity_in_id_order_dyn(&mut |entity| {
                 if skip > 0 {
                     skip -= 1;
                     return true;
@@ -2577,15 +2687,23 @@ impl SegmentManager {
         self.restore_owned_row_schemas(items.iter_mut());
         Ok((total, items))
     }
+    #[inline(always)]
     pub fn try_page_in_id_order_where(
         &self,
         offset: usize,
         limit: usize,
         limit_bytes: usize,
-        predicate: impl FnMut(&UnifiedEntity) -> bool,
+        mut predicate: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(usize, Vec<UnifiedEntity>), StoreError> {
-        self.try_page_in_id_order_where_at_snapshot(None, offset, limit, limit_bytes, predicate)
+        self.try_page_in_id_order_where_at_snapshot_dyn(
+            None,
+            offset,
+            limit,
+            limit_bytes,
+            &mut predicate,
+        )
     }
+    #[inline(always)]
     pub fn try_page_in_id_order_where_at_snapshot(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -2593,6 +2711,22 @@ impl SegmentManager {
         limit: usize,
         limit_bytes: usize,
         mut predicate: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(usize, Vec<UnifiedEntity>), StoreError> {
+        self.try_page_in_id_order_where_at_snapshot_dyn(
+            snapshot,
+            offset,
+            limit,
+            limit_bytes,
+            &mut predicate,
+        )
+    }
+    fn try_page_in_id_order_where_at_snapshot_dyn(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        offset: usize,
+        limit: usize,
+        limit_bytes: usize,
+        predicate: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(usize, Vec<UnifiedEntity>), StoreError> {
         let mut visible = 0_usize;
         let mut retained_bytes = 0_usize;
@@ -2627,7 +2761,9 @@ impl SegmentManager {
         if let Some(backing) = backing_guard.as_ref() {
             self.try_for_each_backed_entity(backing, limit_bytes, 0, None, &mut capture)?;
         } else {
-            self.for_each_entity_in_id_order(|entity| capture(std::borrow::Cow::Borrowed(entity)));
+            self.for_each_entity_in_id_order_dyn(&mut |entity| {
+                capture(std::borrow::Cow::Borrowed(entity))
+            });
         }
         if let Some(error) = error {
             return Err(error);
@@ -2635,10 +2771,18 @@ impl SegmentManager {
         self.restore_owned_row_schemas(items.iter_mut());
         Ok((visible, items))
     }
+    #[inline(always)]
     pub fn try_for_each_key_entity(
         &self,
         key: &str,
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_key_entity_dyn(key, &mut callback)
+    }
+    fn try_for_each_key_entity_dyn(
+        &self,
+        key: &str,
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
         if let Some(cursor) = self.try_paged_key_physical_cursor(key)? {
             for record in cursor {
@@ -2649,23 +2793,32 @@ impl SegmentManager {
             }
             return Ok(());
         }
-        self.try_for_each_entity(usize::MAX, |entity| {
+        self.try_for_each_entity_with_time(usize::MAX, None, &mut |entity| {
             crate::storage::segment_key_lookup::SegmentKeyLookup::key(entity) != Some(key)
                 || callback(entity)
         })
     }
+    #[inline(always)]
     pub fn try_scan_for_each(
         &self,
         snapshot: Option<&SnapshotContext>,
         limit_bytes: usize,
-        callback: impl FnMut(&UnifiedEntity) -> bool,
+        mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
-        self.try_scan_for_each_in_time_range(snapshot, limit_bytes, None, callback)
+        self.try_scan_for_each_in_time_range_dyn(snapshot, limit_bytes, None, &mut callback)
     }
+    #[inline(always)]
     pub fn try_scan_for_each_with_metadata(
         &self,
         snapshot: Option<&SnapshotContext>,
         mut callback: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_scan_for_each_with_metadata_dyn(snapshot, &mut callback)
+    }
+    fn try_scan_for_each_with_metadata_dyn(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        callback: &mut dyn FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
     ) -> Result<(), StoreError> {
         if let Some(cursor) = self.try_paged_cursor(snapshot.cloned(), true, None)? {
             for record in cursor {
@@ -2675,12 +2828,13 @@ impl SegmentManager {
                 }
             }
         } else {
-            self.for_each_entity_with_metadata(|entity, metadata| {
+            self.for_each_entity_with_metadata_dyn(&mut |entity, metadata| {
                 !Self::scan_entity_visible(snapshot, entity) || callback(entity, metadata)
             });
         }
         Ok(())
     }
+    #[inline(always)]
     pub fn try_scan_for_each_in_time_range(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -2688,24 +2842,50 @@ impl SegmentManager {
         time_filter: Option<SealedTimeFilter<'_>>,
         mut callback: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
+        self.try_scan_for_each_in_time_range_dyn(snapshot, limit_bytes, time_filter, &mut callback)
+    }
+    fn try_scan_for_each_in_time_range_dyn(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        limit_bytes: usize,
+        time_filter: Option<SealedTimeFilter<'_>>,
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
         let time_filter =
             time_filter.filter(|_| snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none()));
-        self.try_for_each_entity_with_time(limit_bytes, time_filter, |entity| {
+        self.try_for_each_entity_with_time(limit_bytes, time_filter, &mut |entity| {
             !Self::scan_entity_visible(snapshot, entity) || callback(entity)
         })
     }
+    #[inline(always)]
     pub fn try_scan_for_each_zoned_with_stats(
         &self,
         snapshot: Option<&SnapshotContext>,
         zone_preds: &[(&str, ZoneColPred<'_>)],
         time_filter: Option<SealedTimeFilter<'_>>,
         limit_bytes: usize,
-        callback: impl FnMut(&UnifiedEntity) -> bool,
+        mut callback: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<SegmentScanStats, StoreError> {
+        self.try_scan_for_each_zoned_with_stats_dyn(
+            snapshot,
+            zone_preds,
+            time_filter,
+            limit_bytes,
+            &mut callback,
+        )
+    }
+    fn try_scan_for_each_zoned_with_stats_dyn(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        zone_preds: &[(&str, ZoneColPred<'_>)],
+        time_filter: Option<SealedTimeFilter<'_>>,
+        limit_bytes: usize,
+        callback: &mut dyn FnMut(&UnifiedEntity) -> bool,
     ) -> Result<SegmentScanStats, StoreError> {
         if !self.has_backing() {
-            return Ok(self.scan_for_each_zoned_with_stats(snapshot, zone_preds, callback));
+            return Ok(self.scan_for_each_zoned_with_stats_dyn(snapshot, zone_preds, callback));
         }
-        self.try_scan_for_each_in_time_range(snapshot, limit_bytes, time_filter, callback)?;
+        self.try_scan_for_each_in_time_range_dyn(snapshot, limit_bytes, time_filter, callback)?;
         Ok(SegmentScanStats {
             segments_total: 1,
             segments_scanned: 1,
@@ -2758,12 +2938,12 @@ impl SegmentManager {
             );
         }
         let mut projected = Vec::new();
-        let stats = self.try_scan_for_each_zoned_with_stats(
+        let stats = self.try_scan_for_each_zoned_with_stats_dyn(
             snapshot,
             zone_preds,
             time_filter,
             read_bytes_max,
-            |entity| {
+            &mut |entity| {
                 if let Some(value) = project(entity) {
                     projected.push(value);
                 }
@@ -2784,11 +2964,20 @@ impl SegmentManager {
             .map(|id| self.try_get(*id, read_bytes_max))
             .collect()
     }
+    #[inline(always)]
     pub fn try_for_each_id(
         &self,
         ids: &[EntityId],
         read_bytes_max: usize,
         mut visit: impl FnMut(usize, &UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_id_dyn(ids, read_bytes_max, &mut visit)
+    }
+    fn try_for_each_id_dyn(
+        &self,
+        ids: &[EntityId],
+        read_bytes_max: usize,
+        visit: &mut dyn FnMut(usize, &UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
         if self.has_backing() {
             for (position, id) in ids.iter().enumerate() {
@@ -2802,7 +2991,7 @@ impl SegmentManager {
         }
         let mut stopped = false;
         let mut failure = None;
-        self.for_each_id(ids, |position, entity| {
+        self.for_each_id_dyn(ids, &mut |position, entity| {
             if stopped {
                 return;
             }
@@ -2823,23 +3012,32 @@ impl SegmentManager {
         });
         failure.map_or(Ok(()), Err)
     }
+    #[inline(always)]
     pub fn try_for_each_sorted_id(
         &self,
         ids: &[EntityId],
         read_bytes_max: usize,
         mut visit: impl FnMut(usize, &UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
+        self.try_for_each_sorted_id_dyn(ids, read_bytes_max, &mut visit)
+    }
+    fn try_for_each_sorted_id_dyn(
+        &self,
+        ids: &[EntityId],
+        read_bytes_max: usize,
+        visit: &mut dyn FnMut(usize, &UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
         if ids.len() < 2 {
-            return self.try_for_each_id(ids, read_bytes_max, visit);
+            return self.try_for_each_id_dyn(ids, read_bytes_max, visit);
         }
         let Some(source) = self.backing_source() else {
-            return self.try_for_each_id(ids, read_bytes_max, visit);
+            return self.try_for_each_id_dyn(ids, read_bytes_max, visit);
         };
         let Some(mut probe) = source.sorted_record_probe() else {
-            return self.try_for_each_id(ids, read_bytes_max, visit);
+            return self.try_for_each_id_dyn(ids, read_bytes_max, visit);
         };
         for (position, &id) in ids.iter().enumerate() {
-            let entity = self.try_get_with_base(id, read_bytes_max, |base, limit| {
+            let entity = self.try_get_with_base(id, read_bytes_max, &mut |base, limit| {
                 if Arc::ptr_eq(&source, &base.source) {
                     probe(id, limit)
                 } else {
@@ -2854,6 +3052,7 @@ impl SegmentManager {
         }
         Ok(())
     }
+    #[inline(always)]
     pub fn try_for_each_id_projected(
         &self,
         ids: &[EntityId],
@@ -2861,8 +3060,17 @@ impl SegmentManager {
         needed_columns: &[&str],
         mut visit: impl FnMut(usize, &UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
+        self.try_for_each_id_projected_dyn(ids, read_bytes_max, needed_columns, &mut visit)
+    }
+    fn try_for_each_id_projected_dyn(
+        &self,
+        ids: &[EntityId],
+        read_bytes_max: usize,
+        needed_columns: &[&str],
+        visit: &mut dyn FnMut(usize, &UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
         if needed_columns.is_empty() || !self.has_backing() {
-            return self.try_for_each_id(ids, read_bytes_max, visit);
+            return self.try_for_each_id_dyn(ids, read_bytes_max, visit);
         }
         let mut plan = TableRowProjectionPlan::new(needed_columns, self.column_schema());
         let mut sealed_cache = SealedBlockCache::default();
@@ -2872,7 +3080,7 @@ impl SegmentManager {
                 read_bytes_max,
                 &mut plan,
                 Some(&mut sealed_cache),
-                |base, limit| base.source.get_record(id, limit),
+                &mut |base, limit| base.source.get_record(id, limit),
             )?;
             if let Some(entity) = entity {
                 if !visit(position, &entity) {
@@ -2882,6 +3090,7 @@ impl SegmentManager {
         }
         Ok(())
     }
+    #[inline(always)]
     pub fn try_for_each_sorted_id_projected(
         &self,
         ids: &[EntityId],
@@ -2889,14 +3098,23 @@ impl SegmentManager {
         needed_columns: &[&str],
         mut visit: impl FnMut(usize, &UnifiedEntity) -> bool,
     ) -> Result<(), StoreError> {
+        self.try_for_each_sorted_id_projected_dyn(ids, read_bytes_max, needed_columns, &mut visit)
+    }
+    fn try_for_each_sorted_id_projected_dyn(
+        &self,
+        ids: &[EntityId],
+        read_bytes_max: usize,
+        needed_columns: &[&str],
+        visit: &mut dyn FnMut(usize, &UnifiedEntity) -> bool,
+    ) -> Result<(), StoreError> {
         if needed_columns.is_empty() || ids.len() < 2 {
-            return self.try_for_each_id_projected(ids, read_bytes_max, needed_columns, visit);
+            return self.try_for_each_id_projected_dyn(ids, read_bytes_max, needed_columns, visit);
         }
         let Some(source) = self.backing_source() else {
-            return self.try_for_each_id(ids, read_bytes_max, visit);
+            return self.try_for_each_id_dyn(ids, read_bytes_max, visit);
         };
         let Some(mut probe) = source.sorted_record_probe() else {
-            return self.try_for_each_id_projected(ids, read_bytes_max, needed_columns, visit);
+            return self.try_for_each_id_projected_dyn(ids, read_bytes_max, needed_columns, visit);
         };
         let mut plan = TableRowProjectionPlan::new(needed_columns, self.column_schema());
         let mut sealed_cache = SealedBlockCache::default();
@@ -2906,7 +3124,7 @@ impl SegmentManager {
                 read_bytes_max,
                 &mut plan,
                 Some(&mut sealed_cache),
-                |base, limit| {
+                &mut |base, limit| {
                     if Arc::ptr_eq(&source, &base.source) {
                         probe(id, limit)
                     } else {
@@ -2922,12 +3140,25 @@ impl SegmentManager {
         }
         Ok(())
     }
+    #[inline(always)]
     pub fn try_visit_ids_projected(
         &self,
         ids: &[EntityId],
         read_bytes_max: usize,
         needed_columns: &[&str],
         mut visit: impl FnMut(
+            usize,
+            Option<std::borrow::Cow<'_, UnifiedEntity>>,
+        ) -> Result<bool, StoreError>,
+    ) -> Result<(), StoreError> {
+        self.try_visit_ids_projected_dyn(ids, read_bytes_max, needed_columns, &mut visit)
+    }
+    fn try_visit_ids_projected_dyn(
+        &self,
+        ids: &[EntityId],
+        read_bytes_max: usize,
+        needed_columns: &[&str],
+        visit: &mut dyn FnMut(
             usize,
             Option<std::borrow::Cow<'_, UnifiedEntity>>,
         ) -> Result<bool, StoreError>,
@@ -3289,11 +3520,20 @@ impl SegmentManager {
                 .extend(waiting.into_iter().filter(|id| base.removed.contains(id)));
         }
     }
+    #[inline(always)]
     pub fn visit_base_and_changes(
         &self,
         limit_bytes: usize,
         mut encode: impl FnMut(&UnifiedEntity, Option<Metadata>) -> Option<Vec<u8>>,
         mut visit: impl FnMut(EntityId, Vec<u8>) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        self.visit_base_and_changes_dyn(limit_bytes, &mut encode, &mut visit)
+    }
+    fn visit_base_and_changes_dyn(
+        &self,
+        limit_bytes: usize,
+        encode: &mut dyn FnMut(&UnifiedEntity, Option<Metadata>) -> Option<Vec<u8>>,
+        visit: &mut dyn FnMut(EntityId, Vec<u8>) -> Result<(), StoreError>,
     ) -> Result<bool, StoreError> {
         let (source, removed) = {
             let backing = self.backing.read();
@@ -3337,11 +3577,11 @@ impl SegmentManager {
             }
             if let Some(bytes) = changed {
                 let id = same_id[0].0;
-                visit_base(Some(id), &mut visit)?;
+                visit_base(Some(id), visit)?;
                 visit(id, bytes)?;
             }
         }
-        visit_base(None, &mut visit)?;
+        visit_base(None, visit)?;
         Ok(true)
     }
     pub fn current_backing_overlay(
@@ -3379,7 +3619,7 @@ impl SegmentManager {
             self.rows_walked
                 .fetch_add(backing.removed.len() as u64, Ordering::Relaxed);
             overlay.extend(backing.removed.iter().map(|id| (*id, None)));
-            self.for_each_entity_source(|_, entity| {
+            self.for_each_entity_source(&mut |_, entity| {
                 overlay.insert(entity.id, None);
                 true
             });

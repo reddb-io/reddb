@@ -862,7 +862,7 @@ impl RedDBRuntime {
         offset: usize,
     ) -> RedDBResult<RuntimeQueryResult> {
         let mut versions = self.latest_config_versions(collection, prefix)?;
-        versions.sort_by(|left, right| left.key.cmp(&right.key));
+        versions.sort_unstable_by(|left, right| left.key.cmp(&right.key));
         let mut result = UnifiedResult::with_columns(vec![
             "collection".into(),
             "key".into(),
@@ -1156,7 +1156,7 @@ impl RedDBRuntime {
         if versions.len() <= CONFIG_HISTORY_LIMIT {
             return Ok(());
         }
-        versions.sort_by_key(|(version, _)| *version);
+        versions.sort_unstable_by_key(|(version, _)| *version);
         let drop_count = versions.len() - CONFIG_HISTORY_LIMIT;
         let old: Vec<_> = versions
             .iter()

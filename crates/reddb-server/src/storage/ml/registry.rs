@@ -286,7 +286,7 @@ impl ModelRegistry {
             .get(model)
             .ok_or_else(|| ModelRegistryError::UnknownModel(model.to_string()))?;
         let mut out = state.versions.clone();
-        out.sort_by_key(|v| v.version);
+        out.sort_unstable_by_key(|v| v.version);
         Ok(out)
     }
     pub fn summaries(&self) -> Result<Vec<ModelSummary>, ModelRegistryError> {
@@ -300,7 +300,7 @@ impl ModelRegistry {
                 archived_versions: state.versions.iter().filter(|v| v.archived).count(),
             })
             .collect();
-        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 }

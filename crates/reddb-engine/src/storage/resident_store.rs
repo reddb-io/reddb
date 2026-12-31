@@ -287,10 +287,17 @@ impl ResidentStore {
             .cloned()
             .unwrap_or_default()
     }
+    #[inline(always)]
     pub fn query_all<F>(&self, filter: F) -> Vec<(String, UnifiedEntity)>
     where
         F: Fn(&UnifiedEntity) -> bool + Clone + Send + Sync,
     {
+        self.query_all_dyn(&filter)
+    }
+    fn query_all_dyn(
+        &self,
+        filter: &(dyn Fn(&UnifiedEntity) -> bool + Sync),
+    ) -> Vec<(String, UnifiedEntity)> {
         let pairs: Vec<(String, Arc<SegmentManager>)> = {
             let collections = self.collections.read();
             collections
@@ -303,13 +310,12 @@ impl ResidentStore {
             return pairs
                 .into_iter()
                 .flat_map(|(name, mgr)| {
-                    mgr.query_all(filter.clone())
+                    mgr.query_all_dyn(filter)
                         .into_iter()
                         .map(move |e| (name.clone(), e))
                 })
                 .collect();
         }
-        let filter_ref = &filter;
         let collection_results: Vec<Vec<(String, UnifiedEntity)>> = std::thread::scope(|s| {
             pairs
                 .iter()
@@ -317,7 +323,7 @@ impl ResidentStore {
                     let name = (*name).clone();
                     s.spawn(move || {
                         manager
-                            .query_all(|e| filter_ref(e))
+                            .query_all_dyn(filter)
                             .into_iter()
                             .map(|e| (name.clone(), e))
                             .collect::<Vec<_>>()
@@ -330,6 +336,7 @@ impl ResidentStore {
         });
         collection_results.into_iter().flatten().collect()
     }
+    #[inline(always)]
     pub fn scan<F>(
         &self,
         snapshot: Option<&crate::transaction::read::SnapshotContext>,
@@ -338,6 +345,13 @@ impl ResidentStore {
     where
         F: Fn(&UnifiedEntity) -> bool + Clone + Send + Sync,
     {
+        self.scan_dyn(snapshot, &filter)
+    }
+    fn scan_dyn(
+        &self,
+        snapshot: Option<&crate::transaction::read::SnapshotContext>,
+        filter: &(dyn Fn(&UnifiedEntity) -> bool + Sync),
+    ) -> Vec<(String, UnifiedEntity)> {
         let pairs: Vec<(String, Arc<SegmentManager>)> = {
             let collections = self.collections.read();
             collections
@@ -351,13 +365,12 @@ impl ResidentStore {
                 .into_iter()
                 .flat_map(|(name, manager)| {
                     manager
-                        .scan(snapshot, filter.clone())
+                        .scan_dyn(snapshot, filter)
                         .into_iter()
                         .map(move |entity| (name.clone(), entity))
                 })
                 .collect();
         }
-        let filter_ref = &filter;
         let collection_results: Vec<Vec<(String, UnifiedEntity)>> = std::thread::scope(|scope| {
             pairs
                 .iter()
@@ -365,7 +378,7 @@ impl ResidentStore {
                     let name = name.clone();
                     scope.spawn(move || {
                         manager
-                            .scan(snapshot, |entity| filter_ref(entity))
+                            .scan_dyn(snapshot, filter)
                             .into_iter()
                             .map(|entity| (name.clone(), entity))
                             .collect::<Vec<_>>()

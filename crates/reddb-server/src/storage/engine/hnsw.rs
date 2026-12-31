@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use super::distance::{cmp_f32, DistanceMetric, DistanceResult, ReverseDistanceResult};
+use super::distance::{DistanceMetric, DistanceResult, ReverseDistanceResult};
 use super::simd_distance::PreparedQuery;
 
 pub type NodeId = u64;
@@ -292,7 +292,7 @@ impl HnswIndex {
             }
         }
         let mut result_vec: Vec<DistanceResult> = results.into_iter().map(|r| r.0).collect();
-        result_vec.sort_by(|a, b| cmp_f32(a.distance, b.distance).then_with(|| a.id.cmp(&b.id)));
+        result_vec.sort_unstable_by(DistanceResult::cmp_by_distance_and_id);
         result_vec
     }
     fn add_connection(&mut self, from: NodeId, to: NodeId, layer: usize) {
@@ -325,7 +325,7 @@ impl HnswIndex {
                 DistanceResult::new(neighbor_id, dist)
             })
             .collect();
-        scored.sort_by(|a, b| cmp_f32(a.distance, b.distance).then_with(|| a.id.cmp(&b.id)));
+        scored.sort_unstable_by(DistanceResult::cmp_by_distance_and_id);
         let kept: Vec<NodeId> = scored
             .into_iter()
             .take(max_connections)

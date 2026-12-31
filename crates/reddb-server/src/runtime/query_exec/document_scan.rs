@@ -1737,7 +1737,7 @@ fn flatten_worker_select_chunks(mut accs: Vec<WorkerSelectAcc>) -> Vec<UnifiedRe
     }
     let total: usize = accs.iter().map(|a| a.len).sum();
     let mut chunks: Vec<_> = accs.into_iter().flat_map(|a| a.chunks).collect();
-    chunks.sort_by_key(|(cidx, _)| *cidx);
+    chunks.sort_unstable_by_key(|(cidx, _)| *cidx);
     let mut records = Vec::with_capacity(total);
     for (_, mut rows) in chunks {
         records.append(&mut rows);

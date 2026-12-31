@@ -580,7 +580,7 @@ pub(super) fn normalize_runtime_dsl_result_scores(result: &mut DslQueryResult) {
             item.components.final_score = Some(item.score);
         }
     }
-    result.matches.sort_by(|left, right| {
+    result.matches.sort_unstable_by(|left, right| {
         right
             .score
             .partial_cmp(&left.score)
@@ -992,7 +992,7 @@ fn runtime_record_identity_fingerprint(record: &UnifiedRecord) -> u64 {
         mix(&mut hash, b"|");
     }
     let mut nodes: Vec<_> = record.nodes.iter().collect();
-    nodes.sort_by(|left, right| left.0.cmp(right.0));
+    nodes.sort_unstable_by(|left, right| left.0.cmp(right.0));
     for (alias, node) in nodes {
         mix(&mut hash, alias.as_bytes());
         mix(&mut hash, b"\x1f");
@@ -1002,7 +1002,7 @@ fn runtime_record_identity_fingerprint(record: &UnifiedRecord) -> u64 {
         mix(&mut hash, b"|");
     }
     let mut edges: Vec<_> = record.edges.iter().collect();
-    edges.sort_by(|left, right| left.0.cmp(right.0));
+    edges.sort_unstable_by(|left, right| left.0.cmp(right.0));
     for (alias, edge) in edges {
         mix(&mut hash, alias.as_bytes());
         mix(&mut hash, b"\x1f");

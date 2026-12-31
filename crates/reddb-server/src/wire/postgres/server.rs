@@ -210,50 +210,221 @@ async fn acquire_pg_execution(
     .await
 }
 
-struct ExecutionResponseWriter<'a, S> {
-    inner: &'a mut S,
-    permit: Option<ExecutionPermit>,
+#[cfg(test)]
+trait PgAsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+#[cfg(test)]
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> PgAsyncStream for T {}
+
+enum PgBaseStream {
+    Tcp(tokio::net::TcpStream),
+    #[cfg(test)]
+    Boxed(Box<dyn PgAsyncStream>),
 }
 
-impl<'a, S> ExecutionResponseWriter<'a, S> {
-    fn new(inner: &'a mut S, permit: Option<ExecutionPermit>) -> Self {
-        Self { inner, permit }
+impl AsyncRead for PgBaseStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            #[cfg(test)]
+            Self::Boxed(stream) => std::pin::Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for ExecutionResponseWriter<'_, S> {
+impl AsyncWrite for PgBaseStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        match &mut *self {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            #[cfg(test)]
+            Self::Boxed(stream) => std::pin::Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        match &mut *self {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            #[cfg(test)]
+            Self::Boxed(stream) => std::pin::Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        match &mut *self {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            #[cfg(test)]
+            Self::Boxed(stream) => std::pin::Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        match &mut *self {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+            #[cfg(test)]
+            Self::Boxed(stream) => {
+                std::pin::Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs)
+            }
+        }
+    }
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(stream) => stream.is_write_vectored(),
+            #[cfg(test)]
+            Self::Boxed(stream) => stream.is_write_vectored(),
+        }
+    }
+}
+
+enum PgStream {
+    Plain(PgBaseStream),
+    Buffered(tokio::io::BufReader<PgBaseStream>),
+    Tls(Box<tokio_rustls::server::TlsStream<tokio::io::BufReader<PgBaseStream>>>),
+}
+
+impl AsyncRead for PgStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            Self::Buffered(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for PgStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        match &mut *self {
+            Self::Plain(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            Self::Buffered(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        match &mut *self {
+            Self::Plain(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            Self::Buffered(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        match &mut *self {
+            Self::Plain(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            Self::Buffered(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        match &mut *self {
+            Self::Plain(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::Buffered(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(stream) => stream.is_write_vectored(),
+            Self::Buffered(stream) => stream.is_write_vectored(),
+            Self::Tls(stream) => stream.is_write_vectored(),
+        }
+    }
+}
+
+type PgCommandStream =
+    ExecutionResponseWriter<tokio::io::BufWriter<tokio::io::BufReader<PgStream>>>;
+
+struct ExecutionResponseWriter<S> {
+    inner: S,
+    permit: Option<ExecutionPermit>,
+}
+
+impl<S> ExecutionResponseWriter<S> {
+    fn new(inner: S, permit: Option<ExecutionPermit>) -> Self {
+        Self { inner, permit }
+    }
+    fn set_permit(&mut self, permit: Option<ExecutionPermit>) {
+        self.permit = permit;
+    }
+    fn clear_permit(&mut self) {
+        drop(self.permit.take());
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ExecutionResponseWriter<S> {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         drop(self.permit.take());
-        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for ExecutionResponseWriter<'_, S> {
+impl<S: AsyncWrite + Unpin> AsyncWrite for ExecutionResponseWriter<S> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<Result<usize, std::io::Error>> {
         drop(self.permit.take());
-        std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf)
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
     }
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), std::io::Error>> {
         drop(self.permit.take());
-        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
     }
     fn poll_shutdown(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), std::io::Error>> {
         drop(self.permit.take());
-        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        drop(self.permit.take());
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 }
 
@@ -391,7 +562,8 @@ pub async fn start_pg_wire_listener_on(
         tokio::spawn(async move {
             let _connection = connection;
             let _permit = permit;
-            let session = handle_connection(stream, rt, cfg, acceptor, sessions);
+            let session =
+                handle_connection_stream(PgBaseStream::Tcp(stream), rt, cfg, acceptor, sessions);
             let peer_ip = Some(peer.ip());
             if let Err(e) = crate::wire::admission::with_connection_peer(peer_ip, session).await {
                 tracing::warn!(
@@ -405,8 +577,8 @@ pub async fn start_pg_wire_listener_on(
     }
 }
 
-async fn read_startup_frame<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn read_startup_frame(
+    stream: &mut PgStream,
     sessions: &Mutex<Sessions>,
     allow_ssl: bool,
 ) -> Result<Option<FrontendMessage>, PgWireError> {
@@ -448,16 +620,13 @@ async fn read_startup_frame<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn handle_connection<S>(
-    stream: S,
+async fn handle_connection_stream(
+    stream: PgBaseStream,
     runtime: Arc<RedDBRuntime>,
     config: Arc<PgWireConfig>,
     tls_acceptor: Option<(tokio_rustls::TlsAcceptor, Option<Vec<u8>>)>,
     sessions: Arc<Mutex<Sessions>>,
-) -> Result<(), PgWireError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
+) -> Result<(), PgWireError> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut stream = BufReader::with_capacity(1, stream);
     if with_handshake_deadline(stream.fill_buf()).await??.first() == Some(&0x16) {
@@ -468,37 +637,77 @@ where
             tls.get_ref().1.alpn_protocol() != Some(b"postgresql"),
             PgWireError::Protocol("direct TLS requires postgresql ALPN".into())
         );
-        return serve_session_after_tls(tls, runtime, config, sessions, binding.as_deref()).await;
+        return serve_session_after_tls(
+            PgStream::Tls(Box::new(tls)),
+            runtime,
+            config,
+            sessions,
+            binding.as_deref(),
+        )
+        .await;
     }
+    let mut stream = PgStream::Buffered(stream);
     match read_startup_frame(&mut stream, &sessions, tls_acceptor.is_some()).await? {
         Some(FrontendMessage::SslRequest) => {
-            let (acceptor, binding) = tls_acceptor.as_ref().unwrap();
+            let (acceptor, binding) = tls_acceptor
+                .as_ref()
+                .expect("invariant: SslRequest only returned when TLS is enabled");
             write_raw_byte(&mut stream, b'S').await?;
-            let tls_stream = with_handshake_deadline(acceptor.accept(stream)).await??;
-            serve_session_after_tls(tls_stream, runtime, config, sessions, binding.as_deref()).await
+            let PgStream::Buffered(buf_stream) = stream else {
+                unreachable!("invariant: stream was wrapped in PgStream::Buffered");
+            };
+            let tls_stream = with_handshake_deadline(acceptor.accept(buf_stream)).await??;
+            serve_session_after_tls(
+                PgStream::Tls(Box::new(tls_stream)),
+                runtime,
+                config,
+                sessions,
+                binding.as_deref(),
+            )
+            .await
         }
         Some(FrontendMessage::Startup(params)) => {
-            if stream.buffer().is_empty() {
-                run_pg_session(stream.into_inner(), runtime, config, None, params, sessions).await
-            } else {
-                run_pg_session(stream, runtime, config, None, params, sessions).await
-            }
+            let stream = match stream {
+                PgStream::Buffered(buf_stream) if buf_stream.buffer().is_empty() => {
+                    PgStream::Plain(buf_stream.into_inner())
+                }
+                other => other,
+            };
+            run_pg_session(stream, runtime, config, None, params, sessions).await
         }
         None => Ok(()),
         _ => unreachable!(),
     }
 }
 
-async fn serve_session_after_tls<S>(
-    mut stream: tokio_rustls::server::TlsStream<S>,
+#[cfg(test)]
+async fn handle_connection<S>(
+    stream: S,
+    runtime: Arc<RedDBRuntime>,
+    config: Arc<PgWireConfig>,
+    tls_acceptor: Option<(tokio_rustls::TlsAcceptor, Option<Vec<u8>>)>,
+    sessions: Arc<Mutex<Sessions>>,
+) -> Result<(), PgWireError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    handle_connection_stream(
+        PgBaseStream::Boxed(Box::new(stream)),
+        runtime,
+        config,
+        tls_acceptor,
+        sessions,
+    )
+    .await
+}
+
+async fn serve_session_after_tls(
+    mut stream: PgStream,
     runtime: Arc<RedDBRuntime>,
     config: Arc<PgWireConfig>,
     sessions: Arc<Mutex<Sessions>>,
     binding: Option<&[u8]>,
-) -> Result<(), PgWireError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
+) -> Result<(), PgWireError> {
     if let Some(FrontendMessage::Startup(params)) =
         read_startup_frame(&mut stream, &sessions, false).await?
     {
@@ -518,17 +727,14 @@ where
 #[derive(Clone, Copy)]
 struct TlsBinding<'a>(Option<&'a [u8]>);
 
-async fn run_pg_session<S>(
-    mut stream: S,
+async fn run_pg_session(
+    mut stream: PgStream,
     runtime: Arc<RedDBRuntime>,
     config: Arc<PgWireConfig>,
     tls: Option<TlsBinding<'_>>,
     params: StartupParams,
     sessions: Arc<Mutex<Sessions>>,
-) -> Result<(), PgWireError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
+) -> Result<(), PgWireError> {
     let version = params.version.min(PG_PROTOCOL_V3_2);
     let options: Vec<_> = params
         .params
@@ -589,7 +795,7 @@ async fn account_ended(account: &mut Option<crate::auth::store::AccountWatch>) {
     }
 }
 
-async fn refuse_ended_account<S: AsyncWrite + Unpin>(stream: &mut S) -> Result<(), PgWireError> {
+async fn refuse_ended_account(stream: &mut PgCommandStream) -> Result<(), PgWireError> {
     send_fatal(
         stream,
         "57P01",
@@ -633,8 +839,8 @@ async fn fail<S: AsyncWrite + Unpin>(
     Ok(false)
 }
 
-async fn reject_frame<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn reject_frame(
+    stream: &mut PgCommandStream,
     frame: &FrontendMessage,
     code: &str,
     message: &str,
@@ -673,9 +879,9 @@ impl<'a> PgCtx<'a> {
     fn cat(&self) -> (&'a RedDBRuntime, Option<&'a PgAuthContext>) {
         (self.rt, self.auth)
     }
-    async fn emit_known_plan_desc<S: AsyncWrite + Unpin>(
+    async fn emit_known_plan_desc(
         &self,
-        stream: &mut S,
+        stream: &mut PgCommandStream,
         plan: &mut PgPlan,
     ) -> Result<Option<bool>, PgWireError> {
         if let Some(insert) = plan
@@ -851,9 +1057,9 @@ impl<'a> PgState<'a> {
         send_msg(stream, BackendMessage::BindComplete).await?;
         Ok(true)
     }
-    async fn handle_describe<S: AsyncWrite + Unpin>(
+    async fn handle_describe(
         &mut self,
-        stream: &mut S,
+        stream: &mut PgCommandStream,
         msg: DescribeMessage,
     ) -> Result<bool, PgWireError> {
         use BackendMessage as Bm;
@@ -1051,9 +1257,9 @@ impl<'a> PgState<'a> {
             Err(err) => fail(stream, classify_sqlstate(&err), &err).await,
         }
     }
-    async fn handle_close<S: AsyncWrite + Unpin>(
+    async fn handle_close(
         &mut self,
-        stream: &mut S,
+        stream: &mut PgCommandStream,
         msg: CloseMessage,
     ) -> Result<(), PgWireError> {
         let id = match msg.target {
@@ -1069,9 +1275,9 @@ impl<'a> PgState<'a> {
         self.release_unreferenced(id);
         send_msg(stream, BackendMessage::CloseComplete).await
     }
-    async fn handle_simple_query<S: AsyncRead + AsyncWrite + Unpin>(
+    async fn handle_simple_query(
         &mut self,
-        stream: &mut S,
+        stream: &mut PgCommandStream,
         logical_db: Option<&str>,
         snapshot: &mut super::replication::SyncSnapshot,
         sql: &str,
@@ -1128,9 +1334,9 @@ impl<'a> PgState<'a> {
         }
         send_ready(stream).await
     }
-    async fn handle_simple_statement<S: AsyncRead + AsyncWrite + Unpin>(
+    async fn handle_simple_statement(
         &mut self,
-        stream: &mut S,
+        stream: &mut PgCommandStream,
         logical_db: Option<&str>,
         snapshot: &mut super::replication::SyncSnapshot,
         sql: &str,
@@ -1261,9 +1467,9 @@ impl<'a> PgState<'a> {
         };
         emit_query_outcome(stream, catalog, query_result).await
     }
-    async fn sql_prepared_command<S: AsyncWrite + Unpin>(
+    async fn sql_prepared_command(
         &mut self,
-        stream: &mut S,
+        stream: &mut PgCommandStream,
         sql: &str,
     ) -> Result<bool, PgWireError> {
         use reddb_rql::{Lexer, Token};
@@ -1392,19 +1598,19 @@ impl<'a> PgState<'a> {
     }
 }
 
-async fn run_commands<S>(
-    stream: S,
+async fn run_commands(
+    stream: PgStream,
     runtime: Arc<RedDBRuntime>,
     auth_context: Option<PgAuthContext>,
     logical_db: Option<&str>,
-) -> Result<(), PgWireError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
+) -> Result<(), PgWireError> {
     use FrontendMessage as Fm;
-    let mut stream = tokio::io::BufWriter::with_capacity(
-        FRAME_KEEP,
-        tokio::io::BufReader::with_capacity(FRAME_KEEP, stream),
+    let mut stream: PgCommandStream = ExecutionResponseWriter::new(
+        tokio::io::BufWriter::with_capacity(
+            FRAME_KEEP,
+            tokio::io::BufReader::with_capacity(FRAME_KEEP, stream),
+        ),
+        None,
     );
     let mut state = PgState::new(&runtime, auth_context.as_ref());
     let mut discard_until_sync = false;
@@ -1417,7 +1623,7 @@ where
     );
     let mut active_txn_permit: Option<TransactionPermit> = None;
     loop {
-        let input_buffered = !stream.get_ref().buffer().is_empty();
+        let input_buffered = !stream.inner.get_ref().buffer().is_empty();
         let frame = if transaction_status() == TransactionStatus::Idle && !discard_until_sync {
             super::sql_session::send_notifications(&mut stream).await?;
             if !input_buffered {
@@ -1544,25 +1750,33 @@ where
                     send_ready(&mut stream).await?;
                     continue;
                 }
-                let mut resp = ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                state
-                    .handle_simple_query(&mut resp, logical_db, &mut snapshot, &sql)
-                    .await?;
+                stream.set_permit(execution_permit.take());
+                let outcome = state
+                    .handle_simple_query(&mut stream, logical_db, &mut snapshot, &sql)
+                    .await;
+                stream.clear_permit();
+                outcome?;
             }
             Fm::Parse(msg) => {
-                let mut resp = ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                discard_until_sync = !state.handle_parse(&mut resp, msg).await?;
+                stream.set_permit(execution_permit.take());
+                let outcome = state.handle_parse(&mut stream, msg).await;
+                stream.clear_permit();
+                discard_until_sync = !outcome?;
             }
             Fm::Bind(msg) => {
                 discard_until_sync = !state.handle_bind(&mut stream, msg).await?;
             }
             Fm::Describe(msg) => {
-                let mut resp = ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                discard_until_sync = !state.handle_describe(&mut resp, msg).await?;
+                stream.set_permit(execution_permit.take());
+                let outcome = state.handle_describe(&mut stream, msg).await;
+                stream.clear_permit();
+                discard_until_sync = !outcome?;
             }
             Fm::Execute(msg) => {
-                let mut resp = ExecutionResponseWriter::new(&mut stream, execution_permit.take());
-                discard_until_sync = !state.handle_execute(&mut resp, msg).await?;
+                stream.set_permit(execution_permit.take());
+                let outcome = state.handle_execute(&mut stream, msg).await;
+                stream.clear_permit();
+                discard_until_sync = !outcome?;
                 if transaction_status() == TransactionStatus::Idle {
                     super::sql_session::clear_cursors();
                 }
@@ -2370,18 +2584,15 @@ fn is_ask_query(sql: &str) -> bool {
         .is_some_and(|h| h.eq_ignore_ascii_case("ask"))
 }
 
-async fn send_auth_error<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    err: AuthError,
-) -> Result<(), PgWireError> {
+async fn send_auth_error(stream: &mut PgStream, err: AuthError) -> Result<(), PgWireError> {
     match err {
         AuthError::RateLimited(_) => send_error(stream, "53400", &err.to_string()).await,
         _ => send_error(stream, "28P01", "password authentication failed").await,
     }
 }
 
-async fn authenticate_startup<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn authenticate_startup(
+    stream: &mut PgStream,
     runtime: &RedDBRuntime,
     config: &PgWireConfig,
     tls: Option<TlsBinding<'_>>,
@@ -2457,8 +2668,8 @@ async fn authenticate_startup<S: AsyncRead + AsyncWrite + Unpin>(
     })))
 }
 
-async fn send_startup_ready<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn send_startup_ready(
+    stream: &mut PgStream,
     config: &PgWireConfig,
     params: &StartupParams,
     session: &Session,
@@ -2759,8 +2970,8 @@ fn pg_query_statements<'a>(body: &'a str) -> Vec<&'a str> {
 const RO_WRITE_REJECTED: &str =
     "read-only violation: session is in read-only mode; write statement rejected";
 
-async fn emit_query_outcome<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn emit_query_outcome(
+    stream: &mut PgCommandStream,
     catalog: (&RedDBRuntime, Option<&PgAuthContext>),
     result: crate::RedDBResult<OwnedQueryResult>,
 ) -> Result<(), PgWireError> {
@@ -2901,8 +3112,8 @@ fn col_desc(name: String, type_oid: u32) -> ColumnDescriptor {
     }
 }
 
-async fn emit_insert_conflict_description<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn emit_insert_conflict_description(
+    stream: &mut PgCommandStream,
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
     insert: &InsertQuery,
@@ -3112,8 +3323,8 @@ async fn emit_row_returning_portal_execution<S: AsyncWrite + Unpin>(
     }
 }
 
-async fn emit_row_description_for_result<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn emit_row_description_for_result(
+    stream: &mut PgCommandStream,
     catalog: (&RedDBRuntime, Option<&PgAuthContext>),
     result: &RuntimeQueryResult,
 ) -> Result<(), PgWireError> {

@@ -189,7 +189,7 @@ impl VectorSegment {
             .filter(|(id, _)| allowed.as_ref().map(|a| a.contains(id)).unwrap_or(true))
             .map(|(&id, vector)| (id, vector.as_slice()));
         let mut scores = PreparedQuery::new(query, self.metric).score_candidates(candidates);
-        scores.sort_by(|a, b| cmp_distance(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
+        scores.sort_unstable_by(|a, b| cmp_distance(a.1, b.1).then_with(|| a.0.cmp(&b.0)));
         scores
             .into_iter()
             .take(k)
@@ -361,8 +361,9 @@ impl VectorCollection {
             let segment_results = segment.search(query, k, filter);
             all_results.extend(segment_results);
         }
-        all_results
-            .sort_by(|a, b| cmp_distance(a.distance, b.distance).then_with(|| a.id.cmp(&b.id)));
+        all_results.sort_unstable_by(|a, b| {
+            cmp_distance(a.distance, b.distance).then_with(|| a.id.cmp(&b.id))
+        });
         all_results.truncate(k);
         all_results
     }

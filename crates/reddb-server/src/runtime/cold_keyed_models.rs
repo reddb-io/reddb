@@ -364,7 +364,7 @@ fn expire_rows_after(rt: &RedDBRuntime, name: &str, skip: usize) {
     let mgr = rt.db().store().get_collection(name).unwrap();
     let mut entities = mgr.query_all(|_| true);
     if skip > 0 {
-        entities.sort_by_key(|e| e.id);
+        entities.sort_unstable_by_key(|e| e.id);
     }
     for mut entity in entities.into_iter().skip(skip) {
         entity.created_at = 1;

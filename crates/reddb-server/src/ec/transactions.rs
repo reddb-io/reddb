@@ -196,7 +196,7 @@ pub fn query_pending_transactions(
         true
     });
     read.map_err(|e| format!("can't read '{tx_collection}': {e}"))?;
-    results.sort_by_key(|(id, tx)| (tx.timestamp, id.raw()));
+    results.sort_unstable_by_key(|(id, tx)| (tx.timestamp, id.raw()));
     Ok(results)
 }
 

@@ -11,7 +11,7 @@ pub struct Source<'a> {
 
 pub fn fingerprint(sources: &[Source<'_>]) -> String {
     let mut ordered: Vec<Source<'_>> = sources.to_vec();
-    ordered.sort_by(|a, b| {
+    ordered.sort_unstable_by(|a, b| {
         a.urn
             .as_bytes()
             .cmp(b.urn.as_bytes())

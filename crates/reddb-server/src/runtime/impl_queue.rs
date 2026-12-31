@@ -3111,7 +3111,7 @@ pub(super) fn sort_queue_messages(
         QueueSide::Left => l.position.cmp(&r.position),
         QueueSide::Right => r.position.cmp(&l.position),
     };
-    msgs.sort_by(|l, r| {
+    msgs.sort_unstable_by(|l, r| {
         let ord = if cfg.priority {
             r.priority.cmp(&l.priority).then_with(|| by_side(l, r))
         } else {

@@ -123,7 +123,7 @@ impl QuotaBucket {
             .iter()
             .map(|(k, b)| (k.clone(), b.rejected))
             .collect();
-        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v.sort_unstable();
         v
     }
     pub fn evict_idle(&self) {

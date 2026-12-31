@@ -854,21 +854,18 @@ pub fn batch_distances(
     metric: DistanceMetric,
     top_k: usize,
 ) -> Vec<(usize, f32)> {
-    let query = PreparedQuery::new(query, metric);
-    let mut results = query.score_candidates(targets.iter().map(Vec::as_slice).enumerate());
-    if top_k < results.len() {
-        results.select_nth_unstable_by(top_k, |a, b| {
-            a.1.partial_cmp(&b.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        results.truncate(top_k);
-    }
-    results.sort_by(|a, b| {
+    fn cmp_index_distance(a: &(usize, f32), b: &(usize, f32)) -> std::cmp::Ordering {
         a.1.partial_cmp(&b.1)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
-    });
+    }
+    let query = PreparedQuery::new(query, metric);
+    let mut results = query.score_candidates(targets.iter().map(Vec::as_slice).enumerate());
+    if top_k < results.len() {
+        results.select_nth_unstable_by(top_k, cmp_index_distance);
+        results.truncate(top_k);
+    }
+    results.sort_unstable_by(cmp_index_distance);
     results
 }
 

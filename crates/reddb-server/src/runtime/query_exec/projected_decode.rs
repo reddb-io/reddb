@@ -94,10 +94,19 @@ fn active_columns_for_manager(manager: &SegmentManager) -> Option<Vec<String>> {
     active_columns_for_collection(manager.collection())
 }
 
+#[inline(always)]
 pub(super) fn visit_index_candidates(
     manager: &SegmentManager,
     ids: &[EntityId],
-    visit: impl FnMut(usize, &UnifiedEntity) -> bool,
+    mut visit: impl FnMut(usize, &UnifiedEntity) -> bool,
+) -> RedDBResult<()> {
+    visit_index_candidates_dyn(manager, ids, &mut visit)
+}
+
+fn visit_index_candidates_dyn(
+    manager: &SegmentManager,
+    ids: &[EntityId],
+    visit: &mut dyn FnMut(usize, &UnifiedEntity) -> bool,
 ) -> RedDBResult<()> {
     if let Some(columns) = active_columns_for_manager(manager) {
         let needed: Vec<&str> = columns.iter().map(String::as_str).collect();
@@ -116,13 +125,32 @@ pub(super) fn visit_index_candidates(
     Ok(())
 }
 
+#[inline(always)]
 pub(super) fn try_scan_for_each_zoned_with_stats(
     manager: &SegmentManager,
     snapshot: Option<&SnapshotContext>,
     zone_preds: &[(&str, ZoneColPred<'_>)],
     time_filter: Option<SealedTimeFilter<'_>>,
     limit_bytes: usize,
-    visit: impl FnMut(&UnifiedEntity) -> bool,
+    mut visit: impl FnMut(&UnifiedEntity) -> bool,
+) -> Result<SegmentScanStats, StoreError> {
+    try_scan_for_each_zoned_with_stats_dyn(
+        manager,
+        snapshot,
+        zone_preds,
+        time_filter,
+        limit_bytes,
+        &mut visit,
+    )
+}
+
+fn try_scan_for_each_zoned_with_stats_dyn(
+    manager: &SegmentManager,
+    snapshot: Option<&SnapshotContext>,
+    zone_preds: &[(&str, ZoneColPred<'_>)],
+    time_filter: Option<SealedTimeFilter<'_>>,
+    limit_bytes: usize,
+    visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
 ) -> Result<SegmentScanStats, StoreError> {
     if time_filter.is_none() {
         if let Some(columns) = active_columns_for_manager(manager) {
@@ -144,12 +172,23 @@ pub(super) fn try_scan_for_each_zoned_with_stats(
     )
 }
 
+#[inline(always)]
 pub(super) fn try_scan_for_each_in_time_range(
     manager: &SegmentManager,
     snapshot: Option<&SnapshotContext>,
     limit_bytes: usize,
     time_filter: Option<SealedTimeFilter<'_>>,
-    visit: impl FnMut(&UnifiedEntity) -> bool,
+    mut visit: impl FnMut(&UnifiedEntity) -> bool,
+) -> Result<(), StoreError> {
+    try_scan_for_each_in_time_range_dyn(manager, snapshot, limit_bytes, time_filter, &mut visit)
+}
+
+fn try_scan_for_each_in_time_range_dyn(
+    manager: &SegmentManager,
+    snapshot: Option<&SnapshotContext>,
+    limit_bytes: usize,
+    time_filter: Option<SealedTimeFilter<'_>>,
+    visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
 ) -> Result<(), StoreError> {
     if time_filter.is_none() {
         if let Some(columns) = active_columns_for_manager(manager) {

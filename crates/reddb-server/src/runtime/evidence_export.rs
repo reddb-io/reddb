@@ -94,7 +94,7 @@ impl RedDBRuntime {
             return Err(RedDBError::Query(reason));
         }
         let mut events = self.filtered_control_events(&filter);
-        events.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+        events.sort_unstable_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
         let mut counts_by_type = BTreeMap::new();
         let mut high_water_ts = None;
         let mut high_water_event_id = None;

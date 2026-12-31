@@ -195,7 +195,7 @@ impl<M> InProcessReplicationNetwork<M> {
             }
         }
         self.pending = pending;
-        ready.sort_by_key(|msg| (msg.deliver_at_ms, msg.order));
+        ready.sort_unstable_by_key(|msg| (msg.deliver_at_ms, msg.order));
         ready
             .into_iter()
             .map(|msg| Delivered {

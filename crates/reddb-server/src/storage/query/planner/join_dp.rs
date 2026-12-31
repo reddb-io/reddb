@@ -65,7 +65,7 @@ pub fn reorder(rels: &[RelStats], edges: &[JoinEdge]) -> Result<DpEntry, DpError
         }
     );
     let mut by_position: Vec<&RelStats> = rels.iter().collect();
-    by_position.sort_by_key(|r| r.id);
+    by_position.sort_unstable_by_key(|r| r.id);
     let positions: HashMap<RelId, usize> = by_position
         .iter()
         .enumerate()

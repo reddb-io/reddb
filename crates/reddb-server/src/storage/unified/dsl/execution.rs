@@ -24,6 +24,15 @@ use super::helpers::{
 };
 use super::types::{MatchComponents, QueryResult, ScoredMatch};
 
+fn cmp_scored_entity(
+    a: &(EntityId, UnifiedEntity, f32),
+    b: &(EntityId, UnifiedEntity, f32),
+) -> std::cmp::Ordering {
+    b.2.partial_cmp(&a.2)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.0.raw().cmp(&b.0.raw()))
+}
+
 fn normalize_query_matches(matches: &mut Vec<ScoredMatch>, limit: Option<usize>) {
     for item in matches.iter_mut() {
         if let Some(final_score) = item
@@ -36,7 +45,7 @@ fn normalize_query_matches(matches: &mut Vec<ScoredMatch>, limit: Option<usize>)
             item.components.final_score = Some(item.score);
         }
     }
-    matches.sort_by(|left, right| {
+    matches.sort_unstable_by(|left, right| {
         right
             .score
             .partial_cmp(&left.score)
@@ -705,11 +714,7 @@ pub fn execute_three_way_join(
                     }
                 }
             }
-            scored.sort_by(|a, b| {
-                b.2.partial_cmp(&a.2)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.0.raw().cmp(&b.0.raw()))
-            });
+            scored.sort_unstable_by(cmp_scored_entity);
             if k > 0 {
                 scored.truncate(k);
             }
@@ -1004,11 +1009,7 @@ pub fn execute_three_way_join(
                                     }
                                 }
                             }
-                            scored.sort_by(|a, b| {
-                                b.2.partial_cmp(&a.2)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                                    .then_with(|| a.0.raw().cmp(&b.0.raw()))
-                            });
+                            scored.sort_unstable_by(cmp_scored_entity);
                             if *k > 0 {
                                 scored.truncate(*k);
                             }

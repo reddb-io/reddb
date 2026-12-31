@@ -167,6 +167,13 @@ fn metadata_value_to_value(mv: MetadataValue) -> Value {
     }
 }
 
+fn cmp_id_distance(a: &(u64, f32), b: &(u64, f32)) -> std::cmp::Ordering {
+    match a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal) {
+        std::cmp::Ordering::Equal => a.0.cmp(&b.0),
+        ordering => ordering,
+    }
+}
+
 pub struct InMemoryVectorExecutor {
     vectors: HashMap<(String, u64), Vec<f32>>,
     metadata: HashMap<(String, u64), HashMap<String, MetadataValue>>,
@@ -249,12 +256,7 @@ impl InMemoryVectorExecutor {
                     .into_iter()
                     .map(|r| (r.id, r.distance))
                     .collect();
-                results.sort_by(|a, b| {
-                    match a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal) {
-                        std::cmp::Ordering::Equal => a.0.cmp(&b.0),
-                        ordering => ordering,
-                    }
-                });
+                results.sort_unstable_by(cmp_id_distance);
                 results
             } else {
                 self.brute_force_search(&query.collection, &query_vector, query.k, metric)
@@ -350,12 +352,7 @@ impl InMemoryVectorExecutor {
                 (*id, dist)
             })
             .collect();
-        results.sort_by(
-            |a, b| match a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal) {
-                std::cmp::Ordering::Equal => a.0.cmp(&b.0),
-                ordering => ordering,
-            },
-        );
+        results.sort_unstable_by(cmp_id_distance);
         results.truncate(k);
         results
     }

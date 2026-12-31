@@ -575,7 +575,7 @@ impl PlacementAdvisor {
                 },
             }
         }
-        recommendations.sort_by(|left, right| {
+        recommendations.sort_unstable_by(|left, right| {
             left.collection
                 .cmp(&right.collection)
                 .then_with(|| left.range_id.cmp(&right.range_id))
@@ -801,7 +801,7 @@ impl PlacementAdvisor {
                 had_low_margin = true;
             }
         }
-        sustained.sort_by(|left, right| {
+        sustained.sort_unstable_by(|left, right| {
             left.avg_projected_rtt_ms
                 .total_cmp(&right.avg_projected_rtt_ms)
                 .then_with(|| left.region.cmp(&right.region))

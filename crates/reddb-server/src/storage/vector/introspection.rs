@@ -166,7 +166,7 @@ impl VectorIntrospectionRegistry {
                 artifact: e.artifact.clone(),
             })
             .collect();
-        rows.sort_by(|a, b| a.vector.collection.cmp(&b.vector.collection));
+        rows.sort_unstable_by(|a, b| a.vector.collection.cmp(&b.vector.collection));
         rows
     }
     pub fn get(&self, collection: &str) -> Option<VectorIntrospection> {

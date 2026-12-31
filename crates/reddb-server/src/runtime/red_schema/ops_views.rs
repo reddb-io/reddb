@@ -660,7 +660,7 @@ pub(super) fn streams_snapshot(
             })
         })
         .collect();
-    contracts.sort_by(|a, b| a.name.cmp(&b.name));
+    contracts.sort_unstable_by(cmp_stream_contract_by_name);
     let mut records = Vec::with_capacity(contracts.len());
     for contract in contracts {
         let cfg = contract.effective_stream_config();
@@ -712,6 +712,13 @@ pub(super) fn streams_snapshot(
     Ok(records)
 }
 
+fn cmp_stream_contract_by_name(
+    a: &crate::physical::CollectionContract,
+    b: &crate::physical::CollectionContract,
+) -> std::cmp::Ordering {
+    a.name.cmp(&b.name)
+}
+
 pub(super) fn stream_partitions_snapshot(
     runtime: &RedDBRuntime,
     tenant: Option<&str>,
@@ -738,7 +745,7 @@ pub(super) fn stream_partitions_snapshot(
             })
         })
         .collect();
-    contracts.sort_by(|a, b| a.name.cmp(&b.name));
+    contracts.sort_unstable_by(cmp_stream_contract_by_name);
     let mut records = Vec::new();
     for contract in contracts {
         let cfg = contract.effective_stream_config();

@@ -236,8 +236,8 @@ impl FragmentReconciliationPlan {
             .filter(|id| !preserved_ids.contains(id))
             .collect();
         discarded_range_ids.sort_unstable();
-        preserved_cuts.sort_by(cmp_cuts);
-        retry_cuts.sort_by(cmp_cuts);
+        preserved_cuts.sort_unstable_by(cmp_cuts);
+        retry_cuts.sort_unstable_by(cmp_cuts);
         Ok(Self {
             original_catalog_version,
             updated_catalog_version,
@@ -497,6 +497,10 @@ fn cmp_cuts(a: &GenericRangeCut, b: &GenericRangeCut) -> Ordering {
         .then_with(|| a.range_id.cmp(&b.range_id))
 }
 
+fn cmp_cut_refs(a: &&GenericRangeCut, b: &&GenericRangeCut) -> Ordering {
+    cmp_cuts(a, b)
+}
+
 fn verify_tiling_and_metadata<'a>(
     expected_bounds: &RangeBounds,
     served_cuts: &'a [GenericRangeCut],
@@ -536,7 +540,7 @@ fn verify_tiling_and_metadata<'a>(
         }
     }
     let mut sorted: Vec<&GenericRangeCut> = served_cuts.iter().collect();
-    sorted.sort_by(|a, b| cmp_cuts(a, b));
+    sorted.sort_unstable_by(cmp_cut_refs);
     for pair in sorted.windows(2) {
         let (prev, curr) = (pair[0], pair[1]);
         if cmp_range_bound(curr.bounds.lower(), prev.bounds.upper()) == Ordering::Less {
@@ -594,7 +598,7 @@ fn verify_non_overlapping_plan(cuts: &[GenericRangeCut]) -> Result<(), CutVerifi
         }
     }
     let mut sorted: Vec<&GenericRangeCut> = cuts.iter().collect();
-    sorted.sort_by(|a, b| cmp_cuts(a, b));
+    sorted.sort_unstable_by(cmp_cut_refs);
     for pair in sorted.windows(2) {
         let (prev, curr) = (pair[0], pair[1]);
         if cmp_range_bound(curr.bounds.lower(), prev.bounds.upper()) == Ordering::Less {

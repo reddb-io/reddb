@@ -184,8 +184,9 @@ impl RedDBRuntime {
                     .iter()
                     .map(|(node_id, total_degree)| (node_id.clone(), *total_degree))
                     .collect();
-                pairs
-                    .sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+                pairs.sort_unstable_by(|left, right| {
+                    right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0))
+                });
                 pairs.truncate(top_k);
                 for (node_id, total_degree) in pairs {
                     if let Some(node) = graph.get_node(&node_id) {
@@ -325,7 +326,7 @@ impl RedDBRuntime {
                         nodes: result.get_community(id),
                     })
                     .collect::<Vec<_>>();
-                communities.sort_by(|left, right| {
+                communities.sort_unstable_by(|left, right| {
                     right
                         .size
                         .cmp(&left.size)

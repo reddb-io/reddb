@@ -676,6 +676,13 @@ pub fn validate_drain_feasibility(
     Ok(())
 }
 
+pub(super) fn cmp_member_layout_by_node_id(
+    left: &&MemberLayoutView,
+    right: &&MemberLayoutView,
+) -> std::cmp::Ordering {
+    left.node_id.cmp(&right.node_id)
+}
+
 pub fn select_strict_spread_mirrors(
     owner_id: &str,
     members: &[MemberLayoutView],
@@ -721,7 +728,7 @@ pub fn select_strict_spread_mirrors(
         .into_iter()
         .filter(|member| member.node_id != owner_id)
         .collect();
-    candidates.sort_by(|left, right| left.node_id.cmp(&right.node_id));
+    candidates.sort_unstable_by(cmp_member_layout_by_node_id);
     let mut used_spread_values: BTreeSet<&str> = BTreeSet::new();
     let mut used_hosts: BTreeSet<&str> = BTreeSet::new();
     let mut used_disks: BTreeSet<&str> = BTreeSet::new();
