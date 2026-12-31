@@ -452,6 +452,14 @@ impl PreparedRegistry {
             .get(&id)
             .map(|statement| statement.ddl_epoch)
     }
+    #[doc(hidden)]
+    pub fn is_table_dml(&self, id: PreparedId) -> bool {
+        let statements = self.statements.read();
+        matches!(
+            statements.get(&id).map(|statement| &statement.shape),
+            Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_))
+        )
+    }
     #[cfg(test)]
     pub(crate) fn parse_count(&self) -> u64 {
         self.parse_count.load(Ordering::Relaxed)
@@ -2532,6 +2540,30 @@ mod fast_classify_tests {
         assert_eq!(after_ddl.result.records.len(), 1);
         let replanned_arc = registry.get(select_id).expect("replanned get");
         assert!(!Arc::ptr_eq(&first_arc, &replanned_arc));
+    }
+
+    #[test]
+    fn prepared_registry_distinguishes_table_dml_from_admin_delete_commands() {
+        let runtime = RedDBRuntime::mem();
+        runtime.exec("CREATE TABLE batch_check (id INTEGER PRIMARY KEY, val TEXT)");
+        let registry = PreparedRegistry::new();
+        for sql in [
+            "INSERT INTO batch_check (id, val) VALUES ($1, $2)",
+            "UPDATE batch_check SET val = $1 WHERE id = $2",
+            "DELETE FROM batch_check WHERE id = $1",
+        ] {
+            let prepared = registry.prepare(&runtime, sql).expect(sql);
+            assert!(registry.is_table_dml(prepared.id), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM batch_check WHERE id = $1",
+            "DELETE CONFIG app feature_flag",
+            "DELETE KV my_key",
+            "DELETE SECRET my_secret",
+        ] {
+            let prepared = registry.prepare(&runtime, sql).expect(sql);
+            assert!(!registry.is_table_dml(prepared.id), "{sql}");
+        }
     }
 }
 

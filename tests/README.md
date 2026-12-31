@@ -31,16 +31,50 @@ Run `node tests/system/redwire-recovery.mjs readiness 127.0.0.1 5050 5000` separ
 
 ## Add a Rust integration test
 
-The root [Cargo manifest](../Cargo.toml) disables automatic discovery. Grouping cases into shared binaries avoids linking the database once for every file.
+The root [Cargo manifest](../Cargo.toml) disables automatic discovery (`autotests = false`). Grouping cases into shared binaries avoids linking the database once for every file.
 
-1. Find the closest case under `tests/grouped/<domain>/`. Search its filename in `tests/grouped/*.rs` to find the harness.
-2. Add your case to that module, or put a new file beside it and register it with a relative `#[path = "..."] mod ...;` in the same harness. For example, [auth_iam_security.rs](grouped/auth_iam_security.rs) loads [auth_tenant_isolation.rs](grouped/auth_security/auth_tenant_isolation.rs). Reuse [support](support/) and [common](common/) for shared setup.
+**Search existing suites first** (`tests/grouped/<domain>/` and `crates/reddb-server/tests/`) so you extend the right domain instead of creating a duplicate suite in a different directory.
+
+1. Pick the matching harness from the table below and inspect its domain directory under `tests/grouped/`.
+2. Add your case to the closest module, or place a new file beside it and register it with a relative `#[path = "..."] mod ...;` in that harness file. For example, [auth_iam_security.rs](grouped/auth_iam_security.rs) loads [auth_tenant_isolation.rs](grouped/auth_security/auth_tenant_isolation.rs). Reuse shared helpers instead of writing new ones.
 3. Run the matching `--test` target with the module filter and confirm the expected tests ran. Run `node --test tests/contracts/ci-contract.test.mjs` to check registration and `python3 scripts/ci/check_feature_tests.py` for feature coverage.
 
-Reserve a top-level `tests/*.rs` file for a separate `[[test]]` target with its own build requirements, such as [the S3 archive suite](serverless_wal_archive.rs).
+Reserve a top-level `tests/*.rs` file for a separate `[[test]]` target with its own build requirements, such as [the S3 archive suite](serverless_wal_archive.rs) or the runnable documentation suites (`docs_getting_started_quickstarts.rs`, `docs_spatial_guide.rs`, `llms_txt_generated.rs`).
+
+### Grouped Rust harnesses (`tests/grouped/`)
+
+| Cargo `--test` target | Harness file | Domain subdirectories covered |
+| --- | --- | --- |
+| `grouped_ai_search` | [grouped/ai_search.rs](grouped/ai_search.rs) | `ai_search`, `ai_local_vector`, `ai_provider_contracts`, vector/semantic search |
+| `grouped_analytics_metrics` | [grouped/analytics_metrics.rs](grouped/analytics_metrics.rs) | `sql_window`, `timeseries_metrics`, `conformance/window`, analytical queries |
+| `grouped_auth_iam_security` | [grouped/auth_iam_security.rs](grouped/auth_iam_security.rs) | `auth_security`, `tenancy_policy`, RLS, column policies, IAM |
+| `grouped_chaos_drill_persistence` | [grouped/chaos_drill_persistence.rs](grouped/chaos_drill_persistence.rs) | `chaos`, `pitr_drills`, `storage_durability`, `runtime_persistence` |
+| `grouped_cli_transport` | [grouped/cli_transport.rs](grouped/cli_transport.rs) | `cli_transport`, `redwire_protocol`, CLI subcommands and transports |
+| `grouped_documents_kv_queues` | [grouped/documents_kv_queues.rs](grouped/documents_kv_queues.rs) | `docs_kv_queue`, documents, key-value, queues, streams |
+| `grouped_general_multimodel` | [grouped/general_multimodel.rs](grouped/general_multimodel.rs) | `multimodel_query`, `vcs`, cross-model & persistent reopen (`make test-persistent`) |
+| `grouped_graph_topology` | [grouped/graph_topology.rs](grouped/graph_topology.rs) | `graph_analytics`, graph traversal and topology |
+| `grouped_http_grpc_auth` | [grouped/http_grpc_auth.rs](grouped/http_grpc_auth.rs) | `http_grpc_auth`, HTTP/gRPC endpoints and authentication |
+| `grouped_materialized_views_events_config_audit` | [grouped/materialized_views_events_config_audit.rs](grouped/materialized_views_events_config_audit.rs) | `audit`, `config_tier`, `control_feedback`, `events_retention`, materialized views |
+| `grouped_mvcc_transactions` | [grouped/mvcc_transactions.rs](grouped/mvcc_transactions.rs) | `mvcc_transactions`, isolation levels, savepoints, conflicts |
+| `grouped_probabilistic` | [grouped/probabilistic.rs](grouped/probabilistic.rs) | `probabilistic`, sketches (HLL, Bloom, CMS, t-digest) |
+| `grouped_replication` | [grouped/replication.rs](grouped/replication.rs) | `replication`, primary-replica WAL and failover |
+| `grouped_sql_core` | [grouped/sql_core.rs](grouped/sql_core.rs) | `schema_query_core`, `dml_updates`, `locking_concurrency`, core SQL |
+| `grouped_surface_contracts` | [grouped/surface_contracts.rs](grouped/surface_contracts.rs) | `surface_contracts`, `regress/`, SQL output regressions |
+| `grouped_timeseries_retention` | [grouped/timeseries_retention.rs](grouped/timeseries_retention.rs) | `timeseries_metrics`, `timeseries_remaining`, `events_retention`, hypertables |
+
+### Shared test helpers
+
+Reuse existing helpers instead of creating new ad hoc utilities:
+
+| Directory | Reusable helpers |
+| --- | --- |
+| [tests/support/](support/) | `free_port.rs`, `mock_ai_provider.rs`, `prometheus.rs`, `runtime_ext.rs` (for `tests/grouped/`) |
+| [tests/common/](common/) | `jwks_server.rs`, `jwt_mint.rs` (OIDC/JWKS auth fixtures) |
+| [crates/reddb-server/tests/support/](../crates/reddb-server/tests/support/) | `adr0089_cluster.rs`, `primary_replica_file.rs`, `parser_hardening/`, `stream_helpers.rs`, `tracked_alloc.rs`, `ui_bridge_helpers.rs`, `runtime_ext.rs` (for `reddb-io-server` integration targets) |
 
 ## Tests that stay with their package
 
-- Keep private Rust unit tests in the owning module so they can access internals without exposing new APIs. Run `cargo test --locked -p reddb-io-wire --lib` for an example.
-- Use `crates/<crate>/tests/` for one crate's public API. Cargo discovers these targets in their own package. For example, run `cargo test --locked -p reddb-io-wire --test protocol_authority`.
+- Keep private Rust unit tests in the owning module (`#[cfg(test)] mod tests`) so they can access internals without exposing new APIs. Run `cargo test --locked -p reddb-io-wire --lib` for an example.
+- Use `crates/<crate>/tests/` for a focused crate's public API (`reddb-types`, `reddb-crypto`, `reddb-rql`, `reddb-wire`, `reddb-file`, `reddb-engine`, `reddb-client`, `reddb-mcu`, `unreliable-libc`). Cargo discovers these targets in their own package. For example, run `cargo test --locked -p reddb-io-wire --test protocol_authority`.
+- `crates/reddb-server/tests/` holds server-specific suites (such as `insta` snapshots, `proptest` parser hardening, multi-node cluster E2E, and `primary_replica_file` tests that rely on `reddb-server`-only dev-dependencies or `crates/reddb-server/tests/support/`). Prefer adding new general SQL/runtime/API integration cases to `tests/grouped/` instead of adding another standalone binary in `crates/reddb-server/tests/`.
 - Keep driver and package tests beside their manifests under [drivers](../drivers/) and [packages](../packages/). Their language-specific runners use those directories. Share inputs across drivers through the fixture index above.

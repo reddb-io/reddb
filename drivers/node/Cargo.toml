@@ -43,3 +43,5 @@ reddb-io-file = { opt-level = 3 }
 lz4_flex = { opt-level = 3 }
 zstd-sys = { opt-level = 3 }
 reddb-io-node = { opt-level = 3 }
+reddb-io-engine = { opt-level = 3 }
+reddb-io-server = { opt-level = 3 }

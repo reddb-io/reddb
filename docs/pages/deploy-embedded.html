@@ -40,6 +40,17 @@ try {
   await db.close()
 }</code></pre>
 <p><code>getSync(2)</code> returns <code>{ code: 'FCO' }</code>. A missing row returns <code>undefined</code>. Use <code>allSync</code> for multiple rows or <code>raw()</code> to read arrays in column order.</p>
+<h3 id="node-batches">Insert a batch in one call</h3>
+<p>With the native Node addon, <code>runManySync(rows)</code> runs a prepared <code>INSERT</code>, <code>UPDATE</code> or <code>DELETE</code> across an array of positional parameter arrays in order, crossing the native boundary once and returning <code>{ changes, affected }</code>. An empty array returns zero changes.</p>
+<pre><code class="language-javascript">const add = db.prepare('INSERT INTO airports (id, code) VALUES ($1, $2)')
+try {
+  const result = add.runManySync([[3, 'MAD'], [4, 'LHR']])
+  console.log(result.changes) // 2
+} finally {
+  add.close()
+}</code></pre>
+<p>The addon validates and decodes the whole batch before writing. A standalone call commits as one transaction; inside <code>transactionSync</code> it uses a savepoint. The first error, including a duplicate key, rolls back the batch and throws synchronously. Catching it inside <code>transactionSync</code> keeps earlier writes intact, while letting it escape rolls back the outer transaction.</p>
+<p>Each call accepts up to 65,536 parameter arrays, 1,048,576 parameters in total and 64 MiB of decoded text, decimal text, binary, JSON and vector data, subject to any lower configured engine batch limit. Split larger loads across calls inside <code>transactionSync</code>. Older addons without batch support throw <code>UNSUPPORTED_TRANSPORT</code>.</p>
 <aside data-note="info" title="Check the transport"><p>Prepared statements and synchronous queries require the in-process addon. If the SDK starts a local binary over standard input and output, use <code>await db.query(...)</code> and <code>await db.transaction(...)</code>. Use an asynchronous transaction whenever the callback needs to await work.</p></aside>
 <h2 id="microcontroller">Embedded on a microcontroller</h2>
 <p>Use the <a href="{{page:nano-esp32}}">Arduino Nano ESP32 installer</a> to run a recovery test on a dedicated board. The database lives in the board’s flash.</p>

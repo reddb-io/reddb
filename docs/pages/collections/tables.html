@@ -80,6 +80,21 @@ WHERE email = 'ana@example.org'
   AND deleted_at IS NULL;</code></pre>
 <p>The query returns member <strong>2</strong>. Restoring member 1 by setting <code>deleted_at</code> to <code>NULL</code> would violate the index. Release the address on member 2 first. When adding this index to an existing table, resolve duplicate active addresses before creating it.</p>
 
+<h2 id="full-text-search">Search text with a persisted index</h2>
+<p>Enable a context index on a table to search tokens with <code>SEARCH TEXT</code> without scanning every row. Use <code>WITH CONTEXT INDEX ON (...)</code> to index specific columns, or <code>WITH (context_index = true)</code> to index all text columns.</p>
+<pre><code class="language-sql">CREATE TABLE notes (
+  id INTEGER PRIMARY KEY,
+  title TEXT,
+  body TEXT
+) WITH CONTEXT INDEX ON (body);
+
+INSERT INTO notes (id, title, body)
+VALUES (1, 'Ops', 'checkpoint recovery verified'),
+       (2, 'Billing', 'monthly invoice sent');
+
+SEARCH TEXT 'checkpoint' IN notes LIMIT 5;</code></pre>
+<p>The query returns one match with its <code>entity_id</code> and relevance <code>score</code> for the matching note. On a persistent paged database, RedDB stores the inverted index on disk across checkpoints and restarts so cold <code>SEARCH TEXT</code> queries read the index directly while preserving MVCC visibility, row-level security and column masking. <code>FUZZY</code> and punctuation-only queries fall back to scanning.</p>
+
 <h2 id="quoted-names">Column names that are SQL words</h2>
 <p>Some column names are also SQL words, such as <code>path</code>, <code>level</code>, <code>key</code>, <code>data</code> or <code>group</code>. <strong>Write such a column name in double quotes everywhere, in <code>CREATE TABLE</code> and in every <code>INSERT</code>.</strong></p>
 <pre><code class="language-sql">CREATE TABLE files (id INT PRIMARY KEY, "path" TEXT, "level" INT);

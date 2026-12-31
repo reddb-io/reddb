@@ -633,6 +633,171 @@ test('sync methods reject with ASYNC_WRITE_IN_FLIGHT while an async write is pen
   assert.equal(client.sqlClassifyCache.size, 0)
 })
 
+test('runManySync forwards one batch and uses the native statement guards', async () => {
+  const engine = fakeDirectEngine()
+  const calls = []
+  const handle = {
+    runManySync(rows) {
+      calls.push(rows)
+      return { changes: rows.length, affected: rows.length }
+    },
+    close() { return true },
+  }
+  engine.prepareStatement = () => handle
+  const db = new RedDB(new NativeRpcClient(engine), { transport: 'embedded' })
+  const sql = 'INSERT INTO items (id) VALUES ($1)'
+  const stmt = db.prepare(sql)
+  const rows = [[1], [2]]
+  const pending = db.query('INSERT INTO items VALUES (3)')
+  assert.throws(() => stmt.runManySync(rows), { code: 'ASYNC_WRITE_IN_FLIGHT' })
+  await pending
+  assert.deepEqual(stmt.runManySync(rows), { changes: 2, affected: 2 })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0], rows)
+  stmt.close()
+  assert.throws(() => stmt.runManySync(rows), { code: 'INVALID_ARGUMENT' })
+  engine.prepareStatement = () => ({})
+  assert.throws(() => db.prepare(sql).runManySync(rows), { code: 'UNSUPPORTED_TRANSPORT' })
+  await db.close()
+})
+
+test('runManySync commits one batch, rolls back duplicates and persists only successes', nativeOpts, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'reddb-batch-'))
+  const url = `file://${path.join(dir, 'batch.rdb')}`
+  let db
+  try {
+    db = await connect(url)
+    db.querySync('CREATE TABLE batch_rows (id INTEGER PRIMARY KEY, val TEXT NOT NULL)')
+    const put = db.prepare('INSERT INTO batch_rows (id, val) VALUES ($1, $2)')
+    const rows = Array.from({ length: 257 }, (_, i) => [i, `row-${i}`])
+    assert.deepEqual(put.runManySync(rows), { changes: 257, affected: 257 })
+    assert.throws(
+      () => put.runManySync([[300, 'first'], [300, 'duplicate'], [301, 'last']]),
+      (e) => e instanceof RedDBError && /duplicate|unique|primary/i.test(e.message),
+    )
+    assert.equal(db.client.engine.inTransaction(), false)
+    assert.deepEqual(put.runSync(301, 'after'), { changes: 1, affected: 1 })
+    put.close()
+    await db.close()
+    db = await connect(url)
+    assert.deepEqual(
+      db.querySync('SELECT id, val FROM batch_rows WHERE id >= 256 ORDER BY id').rows
+        .map(({ id, val }) => ({ id, val })),
+      [{ id: 256, val: 'row-256' }, { id: 301, val: 'after' }],
+    )
+  } finally {
+    await db?.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('runManySync rolls back to its own savepoint and respects the outer transaction', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    db.querySync('CREATE TABLE batch_tx (id INTEGER PRIMARY KEY)')
+    const put = db.prepare('INSERT INTO batch_tx (id) VALUES ($1)')
+    const ids = () => db.querySync('SELECT id FROM batch_tx ORDER BY id').rows.map((r) => r.id)
+    db.transactionSync(() => {
+      put.runSync(1)
+      assert.throws(() => put.runManySync([[2], [1], [3]]), /duplicate|unique|primary/i)
+      assert.deepEqual(ids(), [1])
+      assert.equal(db.client.engine.inTransaction(), true)
+      assert.deepEqual(put.runManySync([[2], [3]]), { changes: 2, affected: 2 })
+      db.querySync('SAVEPOINT reddb_node_batch')
+      put.runManySync([[4]])
+      assert.deepEqual(ids(), [1, 2, 3, 4])
+      db.querySync('ROLLBACK TO reddb_node_batch')
+    })
+    assert.deepEqual(ids(), [1, 2, 3])
+    assert.throws(() => db.transactionSync(() => {
+      put.runManySync([[4], [5]])
+      put.runManySync([[6], [4]])
+    }), /duplicate|unique|primary/i)
+    assert.deepEqual(ids(), [1, 2, 3])
+    db.querySync('BEGIN READ ONLY')
+    assert.throws(() => put.runManySync([[7]]), /read.only/i)
+    db.querySync('ROLLBACK')
+    put.close()
+  } finally {
+    await db.close()
+  }
+})
+
+test('runManySync validates every bind and rejects invalid or oversized batches before writing', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    db.querySync('CREATE TABLE batch_args (id INTEGER PRIMARY KEY, val TEXT)')
+    const put = db.prepare('INSERT INTO batch_args (id, val) VALUES ($1, $2)')
+    assert.deepEqual(put.runManySync([]), { changes: 0, affected: 0 })
+    for (const rows of [
+      undefined, null, {}, [1], [null], [[1, 'ok'], [2]],
+      new Array(65_537), [new Array(2 ** 32 - 1)],
+    ]) {
+      assert.throws(() => put.runManySync(rows), { code: 'INVALID_PARAMS' })
+    }
+    assert.throws(() => put.runManySync([[1, 'ok'], [2, Symbol()]]), { code: 'UNSUPPORTED_PARAM' })
+    const read = db.prepare('SELECT id FROM batch_args')
+    assert.throws(() => read.runManySync([[]]), { code: 'INVALID_ARGUMENT' })
+    for (const nonDmlSql of ['DELETE CONFIG app feature_flag', 'DELETE KV batch_guard_key']) {
+      const nonDml = db.prepare(nonDmlSql)
+      assert.throws(() => nonDml.runManySync([[]]), { code: 'INVALID_ARGUMENT' })
+      assert.equal(db.client.engine.inTransaction(), false)
+      nonDml.close()
+    }
+    const overVec = new Float32Array(16_777_217)
+    assert.throws(() => put.runManySync([[1, overVec]]), { code: 'INVALID_PARAMS' })
+    assert.throws(() => put.runManySync([[1, new Array(16_777_217)]]), { code: 'INVALID_PARAMS' })
+    const half = new Uint8Array(32 * 1024 * 1024)
+    assert.throws(
+      () => put.runManySync([[1, half], [2, half], [3, 'x']]),
+      { code: 'INVALID_PARAMS' },
+    )
+    assert.throws(
+      () => put.runManySync([[1, half], [2, half], [3, { nested: 'x' }]]),
+      { code: 'INVALID_PARAMS' },
+    )
+    assert.deepEqual(read.allSync(), [])
+    const row = [1, 'value']
+    Object.defineProperty(row, 1, {
+      get() {
+        put.close()
+        return 'closed'
+      },
+    })
+    assert.throws(() => put.runManySync([row]), { code: 'INVALID_ARGUMENT' })
+    assert.deepEqual(read.allSync(), [])
+    read.close()
+  } finally {
+    await db.close()
+  }
+})
+
+test('runManySync preserves binding order and sums affected rows across DML and DDL refresh', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    db.querySync('CREATE TABLE batch_dml (id INTEGER PRIMARY KEY, val TEXT)')
+    const pair = db.prepare("INSERT INTO batch_dml (id, val) VALUES ($2, $1), ($3, 'fixed')")
+    const update = db.prepare('UPDATE batch_dml SET val = $1 WHERE id = $2')
+    const remove = db.prepare('DELETE FROM batch_dml WHERE id = $1')
+    db.querySync('ALTER TABLE batch_dml ADD COLUMN extra INTEGER')
+    assert.deepEqual(pair.runManySync([['one', 1, 2], ['three', 3, 4]]), { changes: 4, affected: 4 })
+    assert.deepEqual(update.runManySync([['new', 4], ['miss', 5]]), { changes: 1, affected: 1 })
+    assert.deepEqual(remove.runManySync([[3], [3]]), { changes: 1, affected: 1 })
+    assert.deepEqual(
+      db.querySync('SELECT id, val FROM batch_dml ORDER BY id').rows
+        .map(({ id, val }) => ({ id, val })),
+      [
+        { id: 1, val: 'one' }, { id: 2, val: 'fixed' }, { id: 4, val: 'new' },
+      ],
+    )
+    pair.close()
+    update.close()
+    remove.close()
+  } finally {
+    await db.close()
+  }
+})
+
 test('db.transactionSync validates callbacks, commits, rolls back on error, and rejects nested/async', () => {
   const engine = fakeDirectEngine()
   const db = new RedDB(new NativeRpcClient(engine), { transport: 'embedded' })
@@ -709,6 +874,31 @@ test('native prepared bindings preserve long keys, UTF-8 boundaries and embedded
       assert.deepEqual(read.getSync(n), { [key]: value, a: 'a\0b', b: 'é', c: '' })
     }
     put.close()
+    read.close()
+  } finally {
+    await db.close()
+  }
+})
+
+test('native prepared get preserves aliases and column order across misses and schema changes', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    db.querySync('CREATE TABLE point_keys (id INTEGER PRIMARY KEY, val TEXT)')
+    db.querySync("INSERT INTO point_keys (id, val) VALUES (1, 'one'), (2, 'two')")
+    const read = db.prepare('SELECT val AS label, id AS num FROM point_keys WHERE id = $1 LIMIT 1')
+    assert.equal(read.getSync(3), undefined)
+    const first = read.getSync(1)
+    assert.deepEqual(first, { label: 'one', num: 1 })
+    assert.deepEqual(Object.keys(first), ['label', 'num'])
+    first.label = 'edited'
+    assert.deepEqual(read.getSync(1), { label: 'one', num: 1 })
+    assert.deepEqual(read.raw().getSync(2), ['two', 2])
+    assert.equal(read.getSync(3), undefined)
+    db.querySync('DROP TABLE point_keys')
+    db.querySync('CREATE TABLE point_keys (val TEXT, id INTEGER PRIMARY KEY)')
+    db.querySync("INSERT INTO point_keys (val, id) VALUES ('new', 1)")
+    assert.deepEqual(read.raw(false).getSync(1), { label: 'new', num: 1 })
+    assert.deepEqual(await read.get(1), { label: 'new', num: 1 })
     read.close()
   } finally {
     await db.close()
@@ -907,6 +1097,48 @@ test('PreparedStatement all/get/run/raw APIs work end-to-end on native addon wit
     await assert.rejects(delStmt.run(1), (e) => e instanceof RedDBError && e.code === 'INVALID_ARGUMENT')
     assert.throws(() => delStmt.raw(true), (e) => e instanceof RedDBError && e.code === 'INVALID_ARGUMENT')
     assert.equal(delStmt.close(), false)
+  } finally {
+    await db.close()
+  }
+})
+
+test('native prepared ordered pages preserve shape across dense keys, gaps and rollback', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    db.querySync('CREATE TABLE page_rows (id INTEGER PRIMARY KEY, title TEXT)')
+    db.querySync("INSERT INTO page_rows (id, title) VALUES (3, 'c'), (1, 'a'), (2, NULL), (8, 'h')")
+    const sql = 'SELECT title, id FROM page_rows WHERE id >= $1 ORDER BY id LIMIT 3'
+    const page = db.prepare(sql)
+    const dense = [{ title: 'a', id: 1 }, { title: null, id: 2 }, { title: 'c', id: 3 }]
+    assert.deepEqual(page.allSync(1), dense)
+    assert.deepEqual(page.getSync(1), dense[0])
+    assert.deepEqual(page.raw().allSync(1), [['a', 1], [null, 2], ['c', 3]])
+    assert.deepEqual(page.allSync(2), [[null, 2], ['c', 3], ['h', 8]])
+    assert.deepEqual(page.raw(false).allSync(8), [{ title: 'h', id: 8 }])
+    assert.deepEqual(page.allSync(9), [])
+    assert.deepEqual(page.executeSync(1).columns, db.querySync(sql, 1).columns)
+    assert.throws(() => db.transactionSync(() => {
+      db.querySync('DELETE FROM page_rows WHERE id = 2')
+      assert.deepEqual(page.allSync(1), [dense[0], dense[2], { title: 'h', id: 8 }])
+      throw new Error('rollback page')
+    }), /rollback page/)
+    assert.deepEqual(await page.all(1), dense)
+    page.close()
+  } finally {
+    await db.close()
+  }
+})
+
+test('native prepared ordered pages fall back for universal source table names', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    db.querySync('CREATE TABLE mixed (id INTEGER PRIMARY KEY)')
+    db.querySync('CREATE TABLE companion (id INTEGER PRIMARY KEY)')
+    db.querySync('INSERT INTO mixed (id) VALUES (1), (2)')
+    db.querySync('INSERT INTO companion (id) VALUES (1), (2)')
+    const stmt = db.prepare('SELECT id FROM mixed WHERE id >= $1 ORDER BY id LIMIT 2')
+    assert.deepEqual(stmt.allSync(1), stmt.executeSync(1).rows)
+    stmt.close()
   } finally {
     await db.close()
   }

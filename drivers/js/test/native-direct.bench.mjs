@@ -108,6 +108,49 @@ async function runBench() {
     }
     const directScanSyncMs = performance.now() - t0
     fmt('3. Direct binary queryDirectSync 25-row', ITERATIONS, directScanSyncMs, legacyScanMs)
+
+    console.log('\n--- Prepared ordered page (25 rows) ---')
+    const page = db.prepare(
+      'SELECT id, name, score FROM bench_users WHERE id >= $1 ORDER BY id LIMIT 25',
+    )
+    const pageSize = Math.min(25, ROWS)
+    t0 = performance.now()
+    for (let i = 0; i < ITERATIONS; i++) {
+      const first = 1 + (i % (ROWS - pageSize + 1))
+      const rows = page.allSync(first)
+      if (rows.length !== pageSize || rows.at(-1).id !== first + pageSize - 1) {
+        throw new Error('incorrect ordered page')
+      }
+    }
+    fmt('Prepared allSync', ITERATIONS, performance.now() - t0, null)
+    page.close()
+
+    console.log('\n--- Prepared inserts including commit ---')
+    const batchSize = Math.min(1_000, ROWS)
+    const rows = Array.from({ length: batchSize }, (_, id) => [id, `User ${id}`, id * 10, 'west'])
+    let loopMs
+    for (const table of ['loop_writes', 'batch_writes']) {
+      db.querySync(
+        `CREATE TABLE ${table} (id INTEGER PRIMARY KEY, name TEXT, amount INTEGER, region TEXT)`,
+      )
+      const put = db.prepare(
+        `INSERT INTO ${table} (id, name, amount, region) VALUES ($1, $2, $3, $4)`,
+      )
+      const loop = table === 'loop_writes'
+      t0 = performance.now()
+      const count = loop
+        ? db.transactionSync(() => {
+            let total = 0
+            for (const row of rows) total += put.runSync(row).changes
+            return total
+          })
+        : put.runManySync(rows).changes
+      const elapsed = performance.now() - t0
+      if (count !== batchSize) throw new Error('incorrect batch count')
+      fmt(loop ? 'transactionSync + runSync' : 'runManySync', count, elapsed, loopMs)
+      if (loop) loopMs = elapsed
+      put.close()
+    }
   } finally {
     await db.close()
   }
