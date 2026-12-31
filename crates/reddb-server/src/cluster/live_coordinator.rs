@@ -16592,10 +16592,6 @@ impl LiveClusterCoordinator {
                 highest_range_lsn,
             )?;
             self.record_local_range_committed_lsn(&coll_name, range_id.value(), highest_range_lsn);
-            if let Ok(write_hlc) = self.hlc.now() {
-                self.hlc_safe_time
-                    .advance_range_hlc(&coll_name, range_id.value(), write_hlc);
-            }
         }
         if let Some(op_record) = staged_op_dedup {
             self.op_dedup

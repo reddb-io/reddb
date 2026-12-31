@@ -1586,8 +1586,8 @@ mod tests {
                 &caller,
                 "CREATE TABLE wave_d_orders (id INT PRIMARY KEY, region TEXT, amount INT) \
                  PARTITION BY LIST (region) ( \
-                   PARTITION us VALUES ('us-east') WITH (PRIMARY_REGION = 'us-east'), \
-                   PARTITION eu VALUES ('eu-west') WITH (PRIMARY_REGION = 'eu-west') \
+                   PARTITION us VALUES ('us-east') WITH (PRIMARY_REGION = 'us-east', REGIONS = ('us-east', 'eu-west'), MIN_REPLICAS = 2), \
+                   PARTITION eu VALUES ('eu-west') WITH (PRIMARY_REGION = 'eu-west', REGIONS = ('eu-west', 'us-east'), MIN_REPLICAS = 2) \
                  )",
                 Vec::new(),
                 None,
@@ -1635,7 +1635,7 @@ mod tests {
     }
 
     async fn wait_for_us_mirror_lsn(cluster: &TwoNodeWaveDCluster, eu_range_id: u64, min_lsn: u64) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let res = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let applied =
                     cluster.coords[0].local_range_applied_lsn("wave_d_orders", eu_range_id);
@@ -1659,8 +1659,22 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         })
-        .await
-        .expect("us-east hot mirror must replicate expected LSN");
+        .await;
+        if res.is_err() {
+            let applied_us =
+                cluster.coords[0].local_range_applied_lsn("wave_d_orders", eu_range_id);
+            let applied_eu =
+                cluster.coords[1].local_range_applied_lsn("wave_d_orders", eu_range_id);
+            let snap_range = cluster.router.topology_snapshot().and_then(|snap| {
+                snap.ranges
+                    .into_iter()
+                    .find(|r| r.collection == "wave_d_orders" && r.range_id == eu_range_id)
+            });
+            panic!(
+                "us-east hot mirror did not reach lsn >= {min_lsn} for eu_range_id={eu_range_id}: \
+                 applied_us={applied_us}, applied_eu={applied_eu}, snap_range={snap_range:?}"
+            );
+        }
     }
 
     async fn verify_wave_d_follower_reads(cluster: &TwoNodeWaveDCluster) {

@@ -1706,6 +1706,7 @@ impl LogicalChangeApplier {
         };
         let mut cap = (!UnifiedStore::deferred_store_wal_capture_active())
             .then(|| StoreWalCaptureGuard::begin(None));
+        let _preserve_owner_hlc = UnifiedStore::suppress_write_hlc_stamping();
         let mut rxid = 0;
         match rec.operation {
             Op::Delete => {
@@ -1716,7 +1717,7 @@ impl LogicalChangeApplier {
                     if can_close(tomb.xmax) {
                         note_contested(&tomb);
                         tomb.set_xmax(tx_xid.unwrap_or_else(|| s.allocate_replayed_xid()));
-                        if st.should_stamp_write_hlc() || tomb.commit_hlc().is_some() {
+                        if tomb.commit_hlc().is_some() {
                             let del_hlc = mirror_event_hlc(&st, rec.timestamp, tomb.commit_hlc());
                             tomb.set_delete_hlc(del_hlc);
                         }
@@ -1772,15 +1773,9 @@ impl LogicalChangeApplier {
             Op::Insert | Op::Update => {
                 let mut e = if has_idx { inc.clone() } else { inc.take() }
                     .ok_or_else(|| err_int("replication record missing entity payload"))?;
-                let stamp_hlc = st.should_stamp_write_hlc();
                 let commit_hlc = match e.commit_hlc() {
                     Some(ts) => {
                         st.observe_write_hlc(ts);
-                        Some(ts)
-                    }
-                    None if stamp_hlc => {
-                        let ts = mirror_event_hlc(&st, rec.timestamp, None);
-                        e.set_commit_hlc(ts);
                         Some(ts)
                     }
                     None => None,
