@@ -1523,10 +1523,7 @@ pub fn tokenize_field_name(field: &str) -> Vec<String> {
 }
 
 pub fn entity_tokens_for_search(entity: &UnifiedEntity) -> Vec<String> {
-    let mut tokens = extract_entity_tokens(entity);
-    tokens.sort_unstable();
-    tokens.dedup();
-    tokens
+    extract_entity_tokens(entity)
 }
 
 struct EntityTokenCollector {
@@ -1570,7 +1567,9 @@ impl EntityTokenCollector {
     }
 
     fn finish(self) -> Vec<String> {
-        self.seen.into_iter().collect()
+        let mut tokens: Vec<String> = self.seen.into_iter().collect();
+        tokens.sort_unstable();
+        tokens
     }
 }
 
@@ -1601,6 +1600,30 @@ impl TokenSink for EntityTokenCollector {
     }
 }
 
+fn for_each_sorted_map_entry<'a>(
+    map: &'a HashMap<String, Value>,
+    mut visit: impl FnMut(&'a str, &'a Value) -> bool,
+) {
+    match map.len() {
+        0 => {}
+        1 => {
+            if let Some((key, value)) = map.iter().next() {
+                let _ = visit(key.as_str(), value);
+            }
+        }
+        len => {
+            let mut entries: Vec<(&'a str, &'a Value)> = Vec::with_capacity(len);
+            entries.extend(map.iter().map(|(key, value)| (key.as_str(), value)));
+            entries.sort_unstable_by_key(|(left, _)| *left);
+            for (key, value) in entries {
+                if !visit(key, value) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn lookup_named_field_entry<'a>(
     map: &'a HashMap<String, Value>,
     field: &str,
@@ -1609,7 +1632,8 @@ fn lookup_named_field_entry<'a>(
         return Some((key.as_str(), value));
     }
     map.iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(field))
+        .filter(|(key, _)| key.eq_ignore_ascii_case(field))
+        .min_by(|(left, _), (right, _)| left.cmp(right))
         .map(|(key, value)| (key.as_str(), value))
 }
 
@@ -1672,14 +1696,15 @@ fn extract_entity_tokens_for_fields(
     match &entity.data {
         EntityData::Row(row) => {
             if let Some(named) = row.named.as_ref() {
-                for (key, value) in named.iter() {
+                for_each_sorted_map_entry(named, |key, value| {
                     if collector.is_full() {
-                        break;
+                        return false;
                     }
                     push_text_tokens_into(&mut collector, key, false);
                     push_value_tokens_into(&mut collector, value);
                     collector.flush();
-                }
+                    !collector.is_full()
+                });
             } else {
                 for value in &row.columns {
                     if collector.is_full() {
@@ -1691,26 +1716,28 @@ fn extract_entity_tokens_for_fields(
             }
         }
         EntityData::Node(node) => {
-            for (key, value) in &node.properties {
+            for_each_sorted_map_entry(&node.properties, |key, value| {
                 if collector.is_full() {
-                    break;
+                    return false;
                 }
                 push_text_tokens_into(&mut collector, key, false);
                 push_value_tokens_into(&mut collector, value);
                 collector.flush();
-            }
+                !collector.is_full()
+            });
         }
         EntityData::Edge(edge) => {
             push_text_tokens_into(&mut collector, &edge.weight.to_string(), false);
             collector.flush();
-            for (key, value) in &edge.properties {
+            for_each_sorted_map_entry(&edge.properties, |key, value| {
                 if collector.is_full() {
-                    break;
+                    return false;
                 }
                 push_text_tokens_into(&mut collector, key, false);
                 push_value_tokens_into(&mut collector, value);
                 collector.flush();
-            }
+                !collector.is_full()
+            });
         }
         EntityData::Vector(vector) => {
             if let Some(content) = vector.content.as_ref() {
@@ -1835,12 +1862,10 @@ fn push_map_field_pairs(
             }
         }
     } else {
-        for (field, value) in map {
+        for_each_sorted_map_entry(map, |field, value| {
             push_field_value_pairs(pairs, field, value);
-            if pairs.len() >= MAX_FIELD_INDEX_PAIRS {
-                break;
-            }
-        }
+            pairs.len() < MAX_FIELD_INDEX_PAIRS
+        });
     }
 }
 
@@ -2360,14 +2385,134 @@ mod tests {
             vec![
                 ("neg", Value::Integer(-99)),
                 ("colon", Value::text("prefix:val-1")),
-                ("list", Value::Array(many)),
+                ("z_list", Value::Array(many)),
             ],
         );
         let tokens = entity_tokens_for_search(&entity);
         assert_eq!(tokens.len(), MAX_INDEX_TOKENS);
+        assert_eq!(extract_entity_tokens(&entity), tokens);
         assert!(tokens.binary_search(&"_99".to_string()).is_ok());
         assert!(tokens.binary_search(&"99".to_string()).is_ok());
         assert!(tokens.binary_search(&"val_1".to_string()).is_ok());
         assert!(tokens.binary_search(&"val1".to_string()).is_ok());
+    }
+    #[test]
+    fn test_tokenization_and_field_pairs_deterministic_across_hashmap_orders() {
+        let base_fields: Vec<(String, Value)> = (0..16)
+            .map(|field_idx| {
+                let values: Vec<Value> = (0..80)
+                    .map(|val_idx| Value::text(format!("tok-{field_idx:02}-{val_idx:03}")))
+                    .collect();
+                (format!("field_{field_idx:02}"), Value::Array(values))
+            })
+            .collect();
+
+        let make_shuffled_map = |shift: usize| -> HashMap<String, Value> {
+            let mut map = HashMap::new();
+            for offset in 0..base_fields.len() {
+                let idx = (offset + shift) % base_fields.len();
+                let (key, value) = &base_fields[idx];
+                map.insert(key.clone(), value.clone());
+            }
+            map
+        };
+
+        let expected_row = UnifiedEntity::new(
+            EntityId::new(10),
+            EntityKind::TableRow {
+                table: Arc::from("docs"),
+                row_id: 10,
+            },
+            EntityData::Row(RowData {
+                named: Some(Box::new(make_shuffled_map(0))),
+                ..Default::default()
+            }),
+        );
+        let expected_row_tokens = extract_entity_tokens(&expected_row);
+        let expected_row_pairs = extract_field_lookup_pairs_for_fields(&expected_row, None);
+        assert_eq!(expected_row_tokens.len(), MAX_INDEX_TOKENS);
+        assert_eq!(expected_row_pairs.len(), MAX_FIELD_INDEX_PAIRS);
+
+        let expected_node = UnifiedEntity::graph_node(
+            EntityId::new(11),
+            "node_a".to_string(),
+            "Person".to_string(),
+            make_shuffled_map(0),
+        );
+        let expected_node_tokens = extract_entity_tokens(&expected_node);
+        let expected_node_pairs = extract_field_lookup_pairs_for_fields(&expected_node, None);
+        assert_eq!(expected_node_tokens.len(), MAX_INDEX_TOKENS);
+        assert_eq!(expected_node_pairs.len(), MAX_FIELD_INDEX_PAIRS);
+
+        let expected_edge = UnifiedEntity::graph_edge(
+            EntityId::new(12),
+            "rel".to_string(),
+            "a".to_string(),
+            "b".to_string(),
+            1.5,
+            make_shuffled_map(0),
+        );
+        let expected_edge_tokens = extract_entity_tokens(&expected_edge);
+        let expected_edge_pairs = extract_field_lookup_pairs_for_fields(&expected_edge, None);
+        assert_eq!(expected_edge_tokens.len(), MAX_INDEX_TOKENS);
+        assert_eq!(expected_edge_pairs.len(), MAX_FIELD_INDEX_PAIRS);
+
+        for round in 0..32usize {
+            let row = UnifiedEntity::new(
+                EntityId::new(10),
+                EntityKind::TableRow {
+                    table: Arc::from("docs"),
+                    row_id: 10,
+                },
+                EntityData::Row(RowData {
+                    named: Some(Box::new(make_shuffled_map(round))),
+                    ..Default::default()
+                }),
+            );
+            assert_eq!(extract_entity_tokens(&row), expected_row_tokens);
+            assert_eq!(
+                extract_field_lookup_pairs_for_fields(&row, None),
+                expected_row_pairs
+            );
+
+            let node = UnifiedEntity::graph_node(
+                EntityId::new(11),
+                "node_a".to_string(),
+                "Person".to_string(),
+                make_shuffled_map(round),
+            );
+            assert_eq!(extract_entity_tokens(&node), expected_node_tokens);
+            assert_eq!(
+                extract_field_lookup_pairs_for_fields(&node, None),
+                expected_node_pairs
+            );
+
+            let edge = UnifiedEntity::graph_edge(
+                EntityId::new(12),
+                "rel".to_string(),
+                "a".to_string(),
+                "b".to_string(),
+                1.5,
+                make_shuffled_map(round),
+            );
+            assert_eq!(extract_entity_tokens(&edge), expected_edge_tokens);
+            assert_eq!(
+                extract_field_lookup_pairs_for_fields(&edge, None),
+                expected_edge_pairs
+            );
+
+            let mut mixed_case = HashMap::new();
+            if round % 2 == 0 {
+                mixed_case.insert("Body".to_string(), Value::text("first"));
+                mixed_case.insert("BODY".to_string(), Value::text("second"));
+            } else {
+                mixed_case.insert("BODY".to_string(), Value::text("second"));
+                mixed_case.insert("Body".to_string(), Value::text("first"));
+            }
+            let picked = lookup_named_field_entry(&mixed_case, "body")
+                .expect("invariant: case-insensitive match exists");
+            assert_eq!(picked.0, "BODY");
+            assert_eq!(picked.1, &Value::text("second"));
+        }
     }
 }
