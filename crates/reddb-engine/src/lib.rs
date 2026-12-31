@@ -26,6 +26,7 @@ mod clock;
 pub mod execution;
 #[doc(hidden)]
 pub mod geo;
+pub mod hlc;
 pub mod query;
 pub mod storage;
 #[cfg(feature = "full")]

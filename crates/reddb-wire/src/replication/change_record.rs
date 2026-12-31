@@ -133,7 +133,13 @@ pub struct ChangeRecord {
 pub const RANGE_METRICS_KIND: &str = "timeseries:v14";
 pub const OP_DEDUP_SYSTEM_COLLECTION: &str = "red.cluster.op_dedup";
 pub const OP_DEDUP_ENTITY_KIND: &str = "op_dedup";
+pub const DIST_TXN_RECORD_SYSTEM_COLLECTION: &str = "red.cluster.dist_txn_records";
+pub const DIST_TXN_RECORD_ENTITY_KIND: &str = "dist_txn_record";
+pub const DIST_TXN_INTENT_SYSTEM_COLLECTION: &str = "red.cluster.dist_txn_intents";
+pub const DIST_TXN_INTENT_ENTITY_KIND: &str = "write_intent";
 const MAX_OP_DEDUP_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_DIST_TXN_RECORD_PAYLOAD_BYTES: usize = 256 * 1024;
+const MAX_WRITE_INTENT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024 + 64 * 1024;
 
 impl ChangeRecord {
     fn wire_kind(&self) -> &str {
@@ -154,6 +160,14 @@ impl ChangeRecord {
                     && self.entity_kind == OP_DEDUP_ENTITY_KIND
                 {
                     OP_DEDUP_ENTITY_KIND
+                } else if self.collection == DIST_TXN_RECORD_SYSTEM_COLLECTION
+                    && self.entity_kind == DIST_TXN_RECORD_ENTITY_KIND
+                {
+                    DIST_TXN_RECORD_ENTITY_KIND
+                } else if self.collection == DIST_TXN_INTENT_SYSTEM_COLLECTION
+                    && self.entity_kind == DIST_TXN_INTENT_ENTITY_KIND
+                {
+                    DIST_TXN_INTENT_ENTITY_KIND
                 } else {
                     public_item_kind(&self.entity_kind)
                 }
@@ -254,6 +268,78 @@ impl ChangeRecord {
             return None;
         }
         Some((target_collection, parsed_range_id, bytes))
+    }
+    pub fn for_dist_txn_record(txn_key: impl Into<String>, payload: Vec<u8>, lsn: u64) -> Self {
+        Self {
+            term: DEFAULT_REPLICATION_TERM,
+            lsn,
+            timestamp: 0,
+            operation: ChangeOperation::Insert,
+            collection: DIST_TXN_RECORD_SYSTEM_COLLECTION.to_string(),
+            entity_id: 0,
+            entity_kind: DIST_TXN_RECORD_ENTITY_KIND.to_string(),
+            entity_bytes: Some(payload),
+            metadata: Some(JsonValue::String(txn_key.into())),
+            old_key: None,
+            publication: None,
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        }
+    }
+    pub fn is_dist_txn_record(&self) -> bool {
+        self.collection == DIST_TXN_RECORD_SYSTEM_COLLECTION
+            && self.entity_kind == DIST_TXN_RECORD_ENTITY_KIND
+    }
+    pub fn dist_txn_record_payload(&self) -> Option<(&str, &[u8])> {
+        if !self.is_dist_txn_record() || self.operation != ChangeOperation::Insert {
+            return None;
+        }
+        let key = self.metadata.as_ref()?.as_str()?;
+        if key.is_empty() || key.chars().any(char::is_control) {
+            return None;
+        }
+        let bytes = self.entity_bytes.as_deref()?;
+        if bytes.is_empty() || bytes.len() > MAX_DIST_TXN_RECORD_PAYLOAD_BYTES {
+            return None;
+        }
+        Some((key, bytes))
+    }
+    pub fn for_write_intent(intent_key: impl Into<String>, payload: Vec<u8>, lsn: u64) -> Self {
+        Self {
+            term: DEFAULT_REPLICATION_TERM,
+            lsn,
+            timestamp: 0,
+            operation: ChangeOperation::Insert,
+            collection: DIST_TXN_INTENT_SYSTEM_COLLECTION.to_string(),
+            entity_id: 0,
+            entity_kind: DIST_TXN_INTENT_ENTITY_KIND.to_string(),
+            entity_bytes: Some(payload),
+            metadata: Some(JsonValue::String(intent_key.into())),
+            old_key: None,
+            publication: None,
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        }
+    }
+    pub fn is_write_intent(&self) -> bool {
+        self.collection == DIST_TXN_INTENT_SYSTEM_COLLECTION
+            && self.entity_kind == DIST_TXN_INTENT_ENTITY_KIND
+    }
+    pub fn write_intent_payload(&self) -> Option<(&str, &[u8])> {
+        if !self.is_write_intent() || self.operation != ChangeOperation::Insert {
+            return None;
+        }
+        let key = self.metadata.as_ref()?.as_str()?;
+        if key.is_empty() || key.chars().any(char::is_control) {
+            return None;
+        }
+        let bytes = self.entity_bytes.as_deref()?;
+        if bytes.is_empty() || bytes.len() > MAX_WRITE_INTENT_PAYLOAD_BYTES {
+            return None;
+        }
+        Some((key, bytes))
     }
     pub fn to_json_value(&self) -> JsonValue {
         let mut object = serde_json::Map::new();
@@ -1407,5 +1493,155 @@ mod tests {
         let mut oversized_bytes = valid;
         oversized_bytes.entity_bytes = Some(vec![0xAB; MAX_OP_DEDUP_PAYLOAD_BYTES + 1]);
         assert_eq!(oversized_bytes.op_dedup_payload(), None);
+    }
+    #[test]
+    fn dist_txn_record_and_write_intent_round_trip_all_wire_codecs() {
+        let txn_payload = vec![b'R', b'D', b'T', b'X', 1, 0x10, 0x20, 0x30];
+        let txn_record = ChangeRecord::for_dist_txn_record(
+            "7/orders/txn/00112233445566778899aabbccddeeff",
+            txn_payload.clone(),
+            55,
+        )
+        .with_range_authority(7, 4)
+        .with_term(3);
+        assert!(txn_record.is_dist_txn_record());
+        assert!(!txn_record.is_write_intent());
+        assert!(!txn_record.is_op_dedup());
+        assert_eq!(
+            txn_record.dist_txn_record_payload(),
+            Some((
+                "7/orders/txn/00112233445566778899aabbccddeeff",
+                txn_payload.as_slice(),
+            ))
+        );
+        assert!(!ChangeRecord::lacks_row(&txn_record.encode()));
+        assert!(!ChangeRecord::lacks_row(&txn_record.encode_compact()));
+
+        let intent_payload = vec![b'R', b'D', b'W', b'I', 1, 0xAA, 0xBB, 0xCC];
+        let intent_record = ChangeRecord::for_write_intent(
+            "9/accounts/intent/acct-42/00112233445566778899aabbccddeeff",
+            intent_payload.clone(),
+            56,
+        )
+        .with_range_authority(9, 2)
+        .with_term(3);
+        assert!(intent_record.is_write_intent());
+        assert!(!intent_record.is_dist_txn_record());
+        assert!(!intent_record.is_op_dedup());
+        assert_eq!(
+            intent_record.write_intent_payload(),
+            Some((
+                "9/accounts/intent/acct-42/00112233445566778899aabbccddeeff",
+                intent_payload.as_slice(),
+            ))
+        );
+        assert!(!ChangeRecord::lacks_row(&intent_record.encode()));
+        assert!(!ChangeRecord::lacks_row(&intent_record.encode_compact()));
+
+        let batch = encode_change_batch_binary(&[txn_record.clone(), intent_record.clone()]);
+        let decoded_batch = decode_change_batch_binary(&batch).expect("decode batch");
+        assert_eq!(decoded_batch.len(), 2);
+
+        let tx = ChangeRecord::for_transaction(
+            56,
+            1_700_000_000,
+            vec![txn_record.clone(), intent_record.clone()],
+        );
+        let tx_members = tx.refresh_records.expect("transaction members");
+
+        for decoded in [
+            ChangeRecord::decode(&txn_record.encode()).expect("txn json"),
+            ChangeRecord::decode(&txn_record.encode_compact()).expect("txn compact"),
+            ChangeRecord::decode_binary(&txn_record.encode_binary()).expect("txn binary"),
+            decoded_batch[0].clone(),
+            ChangeRecord::decode(&tx_members[0]).expect("txn tx-member"),
+        ] {
+            assert!(decoded.is_dist_txn_record());
+            assert_eq!(
+                decoded.dist_txn_record_payload(),
+                Some((
+                    "7/orders/txn/00112233445566778899aabbccddeeff",
+                    txn_payload.as_slice(),
+                ))
+            );
+            assert_eq!(decoded.collection, DIST_TXN_RECORD_SYSTEM_COLLECTION);
+            assert_eq!(decoded.entity_kind, DIST_TXN_RECORD_ENTITY_KIND);
+            assert_eq!(decoded.lsn, 55);
+            assert_eq!(decoded.term, 3);
+            assert_eq!(decoded.range_id, Some(7));
+            assert_eq!(decoded.ownership_epoch, Some(4));
+        }
+
+        for decoded in [
+            ChangeRecord::decode(&intent_record.encode()).expect("intent json"),
+            ChangeRecord::decode(&intent_record.encode_compact()).expect("intent compact"),
+            ChangeRecord::decode_binary(&intent_record.encode_binary()).expect("intent binary"),
+            decoded_batch[1].clone(),
+            ChangeRecord::decode(&tx_members[1]).expect("intent tx-member"),
+        ] {
+            assert!(decoded.is_write_intent());
+            assert_eq!(
+                decoded.write_intent_payload(),
+                Some((
+                    "9/accounts/intent/acct-42/00112233445566778899aabbccddeeff",
+                    intent_payload.as_slice(),
+                ))
+            );
+            assert_eq!(decoded.collection, DIST_TXN_INTENT_SYSTEM_COLLECTION);
+            assert_eq!(decoded.entity_kind, DIST_TXN_INTENT_ENTITY_KIND);
+            assert_eq!(decoded.lsn, 56);
+            assert_eq!(decoded.term, 3);
+            assert_eq!(decoded.range_id, Some(9));
+            assert_eq!(decoded.ownership_epoch, Some(2));
+        }
+    }
+    #[test]
+    fn dist_txn_and_write_intent_payload_helpers_reject_malformed_records() {
+        let valid_txn = ChangeRecord::for_dist_txn_record("txn-key-1", vec![1, 2, 3], 10);
+        assert_eq!(
+            valid_txn.dist_txn_record_payload(),
+            Some(("txn-key-1", &[1, 2, 3][..]))
+        );
+        assert_eq!(valid_txn.write_intent_payload(), None);
+
+        let mut wrong_op = valid_txn.clone();
+        wrong_op.operation = ChangeOperation::Delete;
+        assert_eq!(wrong_op.dist_txn_record_payload(), None);
+
+        let mut empty_key = valid_txn.clone();
+        empty_key.metadata = Some(JsonValue::String(String::new()));
+        assert_eq!(empty_key.dist_txn_record_payload(), None);
+
+        let mut control_key = valid_txn.clone();
+        control_key.metadata = Some(JsonValue::String("bad\nkey".to_string()));
+        assert_eq!(control_key.dist_txn_record_payload(), None);
+
+        let mut empty_payload = valid_txn.clone();
+        empty_payload.entity_bytes = Some(Vec::new());
+        assert_eq!(empty_payload.dist_txn_record_payload(), None);
+
+        let mut oversized_txn = valid_txn;
+        oversized_txn.entity_bytes = Some(vec![0x55; MAX_DIST_TXN_RECORD_PAYLOAD_BYTES + 1]);
+        assert_eq!(oversized_txn.dist_txn_record_payload(), None);
+
+        let valid_intent = ChangeRecord::for_write_intent("intent-key-1", vec![4, 5], 11);
+        assert_eq!(
+            valid_intent.write_intent_payload(),
+            Some(("intent-key-1", &[4, 5][..]))
+        );
+        assert_eq!(valid_intent.dist_txn_record_payload(), None);
+
+        let mut wrong_kind = valid_intent.clone();
+        wrong_kind.entity_kind = "row".to_string();
+        assert!(!wrong_kind.is_write_intent());
+        assert_eq!(wrong_kind.write_intent_payload(), None);
+
+        let mut missing_bytes = valid_intent.clone();
+        missing_bytes.entity_bytes = None;
+        assert_eq!(missing_bytes.write_intent_payload(), None);
+
+        let mut control_intent_key = valid_intent;
+        control_intent_key.metadata = Some(JsonValue::String("intent\0key".to_string()));
+        assert_eq!(control_intent_key.write_intent_payload(), None);
     }
 }
