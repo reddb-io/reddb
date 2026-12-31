@@ -3187,31 +3187,34 @@ mod tests {
         let initial_len = std::fs::metadata(&path).expect("meta").len();
         assert_eq!(initial_len, REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES);
         let big = vec![b'A'; 512 * 1024];
-        for lsn in 1..=5u64 {
+        let records_to_wrap = (REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES / (big.len() as u64)) + 1;
+        for lsn in 1..=records_to_wrap {
             let (staged, _, _) = wal
                 .append_batch_and_sync(&[(lsn, 1, big.as_slice())])
                 .expect("append before wrap");
             assert_eq!(staged, lsn);
         }
-        assert!(!wal.rewind_before_write_if_caught_up(4));
-        assert!(wal.rewind_before_write_if_caught_up(5));
+        assert!(!wal.rewind_before_write_if_caught_up(records_to_wrap - 1));
+        assert!(wal.rewind_before_write_if_caught_up(records_to_wrap));
         assert_eq!(wal.write_offset, 0);
         let small = b"post-wrap-payload";
+        let wrapped_lsn = records_to_wrap + 1;
         let (staged, start, end) = wal
-            .append_batch_and_sync(&[(6, 1, small.as_slice())])
+            .append_batch_and_sync(&[(wrapped_lsn, 1, small.as_slice())])
             .expect("append after wrap");
-        assert_eq!(staged, 6);
+        assert_eq!(staged, wrapped_lsn);
         assert_eq!(start, 0);
         assert!(
             end <= reddb_file::WAL_DIRECT_SECTOR_BYTES as u64,
             "expected wrapped end within one sector, got {end}"
         );
         drop(wal);
-        let recovered = read_staged_wal_records_after(&path, 5).expect("recover after wrap");
+        let recovered =
+            read_staged_wal_records_after(&path, records_to_wrap).expect("recover after wrap");
         assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].0, 6);
+        assert_eq!(recovered[0].0, wrapped_lsn);
         assert_eq!(recovered[0].1, small);
-        let reopened = ReplicaStageWal::open(&path, 6).expect("reopen after wrap");
+        let reopened = ReplicaStageWal::open(&path, wrapped_lsn).expect("reopen after wrap");
         assert_eq!(reopened.write_offset, end);
     }
     #[test]
@@ -3310,7 +3313,8 @@ mod tests {
             REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES
         );
         let chunk = vec![b'B'; 1024 * 1024];
-        for lsn in 1..=5u64 {
+        let records_to_grow = (REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES / (chunk.len() as u64)) + 1;
+        for lsn in 1..=records_to_grow {
             wal.append_batch_and_sync(&[(lsn, 1, chunk.as_slice())])
                 .expect("append");
         }
@@ -3318,9 +3322,9 @@ mod tests {
         assert_eq!(
             grown_len,
             REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES * 2,
-            "growing past 4 MiB must preallocate in 4 MiB chunks"
+            "growing past initial prealloc must extend in prealloc-sized chunks"
         );
         let recovered = read_staged_wal_records_after(&path, 0).expect("read grown");
-        assert_eq!(recovered.len(), 5);
+        assert_eq!(recovered.len(), records_to_grow as usize);
     }
 }
