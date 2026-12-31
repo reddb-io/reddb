@@ -342,7 +342,7 @@ impl RedDBRuntime {
                 .set_password_by_admin(&target, new_password)
                 .map_err(RedDBError::query)?;
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if (enable_change == Some(false) || new_password_change.is_some())
             && auth_store.credential_registry.read().is_none()
         {

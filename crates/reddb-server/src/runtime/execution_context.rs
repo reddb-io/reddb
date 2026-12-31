@@ -188,9 +188,9 @@ pub(crate) fn current_peer_ip() -> Option<std::net::IpAddr> {
     match REQUEST_PEER.with(std::cell::Cell::get) {
         RequestPeer::Known(ip) => Some(ip),
         RequestPeer::Unknown => None,
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         RequestPeer::Inherit => crate::wire::admission::connection_peer(),
-        #[cfg(target_family = "wasm")]
+        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
         RequestPeer::Inherit => None,
     }
 }

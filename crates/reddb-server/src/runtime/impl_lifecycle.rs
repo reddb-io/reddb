@@ -1,6 +1,6 @@
 use super::impl_config_secret::seed_storage_deploy_config;
 use super::*;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::auth::browser_token::BrowserTokenAuthority;
 use crate::auth::credential_registry::CredentialRegistry;
 use crate::auth::oauth::OAuthValidator;
@@ -619,7 +619,7 @@ impl RedDBRuntime {
                 auth_store: parking_lot::RwLock::new(None),
                 auth_store_present: std::sync::atomic::AtomicBool::new(false),
                 oauth_validator: parking_lot::RwLock::new(None),
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 browser_token_authority: parking_lot::RwLock::new(None),
                 views: Default::default(),
                 altered_views: parking_lot::Mutex::new(HashSet::new()),
@@ -729,7 +729,7 @@ impl RedDBRuntime {
                 lease_lifecycle: std::sync::OnceLock::new(),
                 serverless_wal_archive: std::sync::OnceLock::new(),
                 routing_primary_endpoints: parking_lot::RwLock::new(Default::default()),
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 volume_observations: Default::default(),
                 replica_apply_metrics: std::sync::LazyLock::new(Default::default),
                 replica_relay_materialization: parking_lot::ReentrantMutex::new(()),
@@ -802,11 +802,11 @@ impl RedDBRuntime {
                 chain_integrity_broken: parking_lot::Mutex::new(HashMap::new()),
                 integrity_tombstones: parking_lot::Mutex::new(Vec::new()),
                 integrity_tombstones_state: std::sync::atomic::AtomicU8::new(0),
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 has_cluster_coordinator: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 cluster_coordinator: parking_lot::RwLock::new(None),
-                #[cfg(all(test, not(target_family = "wasm")))]
+                #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
                 fast_lookup_sim_hook: parking_lot::Mutex::new(None),
                 _scratch_dir: scratch_dir,
             }),
@@ -1296,9 +1296,9 @@ impl RedDBRuntime {
                         let tick = std::time::Duration::from_millis(200);
                         let work_interval = std::time::Duration::from_secs(60);
                         let mut last_work = std::time::Instant::now();
-                        #[cfg(not(target_family = "wasm"))]
+                        #[cfg(all(feature = "server", not(target_family = "wasm")))]
                         let (mut retry_checkpoint, mut next_delta) = (std::time::Instant::now(), None);
-                        #[cfg(not(target_family = "wasm"))]
+                        #[cfg(all(feature = "server", not(target_family = "wasm")))]
                         let mut pending_checkpoint = None;
                         let mut allocator_pressure =
                             super::allocator_pressure::AllocatorPressure::default();
@@ -1341,7 +1341,7 @@ impl RedDBRuntime {
                             if !rt.hardware_governor().should_shed_background() {
                                 rt.checkpoint_for_waiting_reclaim();
                             }
-                            #[cfg(not(target_family = "wasm"))]
+                            #[cfg(all(feature = "server", not(target_family = "wasm")))]
                             if let Some(coord) = rt.cluster_coordinator() {
                                 use super::memory_admission::CLUSTER_DELTA_ROWS;
                                 let threshold = next_delta.get_or_insert_with(|| {
@@ -1422,7 +1422,7 @@ impl RedDBRuntime {
             }
             runtime.start_ec_worker_if_needed(&cutover);
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         {
             let weak_for_shutdown = Arc::downgrade(&runtime.inner);
             runtime
@@ -1802,7 +1802,7 @@ impl RedDBRuntime {
     pub fn oauth_validator(&self) -> Option<Arc<OAuthValidator>> {
         self.inner.oauth_validator.read().clone()
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub fn set_browser_token_authority(&self, authority: Option<Arc<BrowserTokenAuthority>>) {
         if let (Some(authority), Some(registry)) =
             (&authority, self.persistent_credential_registry())
@@ -1811,7 +1811,7 @@ impl RedDBRuntime {
         }
         *self.inner.browser_token_authority.write() = authority;
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub fn browser_token_authority(&self) -> Option<Arc<BrowserTokenAuthority>> {
         self.inner.browser_token_authority.read().clone()
     }

@@ -192,17 +192,14 @@ syncCargoLock(path.join(root, 'crates', 'reddb-mcu', 'firmware', 'nano-esp32', '
   'reddb-io-types',
 ])
 syncCargoLock(path.join(root, 'drivers', 'node', 'Cargo.lock'), [
-  'reddb-io',
   'reddb-io-types',
   'reddb-io-crypto',
   'reddb-io-file',
   'reddb-io-rql',
   'reddb-io-engine',
   'reddb-io-wire',
-  'reddb-io-grpc-proto',
   'reddb-io-topology',
   'reddb-io-server',
-  'reddb-io-client',
   'reddb-io-node',
 ])
 syncCargoLock(path.join(root, 'drivers', 'python', 'Cargo.lock'), [

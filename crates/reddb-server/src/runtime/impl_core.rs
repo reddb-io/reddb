@@ -3,7 +3,7 @@ use super::*;
 use crate::application::vcs::AsOfSpec;
 use crate::auth::UserId;
 use crate::catalog::CollectionModel;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::cluster::live_coordinator::ClusterBloomShadowMode;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::replication::swap_db::RebootstrapInProgress;
@@ -1192,7 +1192,7 @@ impl RedDBRuntime {
             .then(|| dd::DashboardDedupeMode::parse_config_value(key, value)
                 .map_err(RedDBError::Query))
             .transpose());
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         let bloom_mode = try_early!((key
             == crate::cluster::live_coordinator::CLUSTER_BLOOM_SHADOW_CONFIG_KEY)
             .then(|| ClusterBloomShadowMode::parse_config_value(key, value)
@@ -1234,7 +1234,7 @@ impl RedDBRuntime {
             coord.set_mode(mode);
             self.execution_admission().attach_dashboard_dedupe(coord);
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if let Some(mode) = bloom_mode {
             if let Some(coord) = self.cluster_coordinator() {
                 coord.set_cluster_bloom_shadow_mode(mode);

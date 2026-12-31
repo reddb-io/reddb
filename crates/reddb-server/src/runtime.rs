@@ -1456,7 +1456,7 @@ struct RuntimeInner {
     auth_store: parking_lot::RwLock<Option<Arc<crate::auth::store::AuthStore>>>,
     auth_store_present: std::sync::atomic::AtomicBool,
     oauth_validator: parking_lot::RwLock<Option<Arc<crate::auth::oauth::OAuthValidator>>>,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     browser_token_authority:
         parking_lot::RwLock<Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>>>,
     views: lock_order::SharedViews,
@@ -1546,7 +1546,7 @@ struct RuntimeInner {
         std::sync::LazyLock<Arc<crate::replication::logical::ReplicaApplyMetrics>>,
     replica_relay_materialization: parking_lot::ReentrantMutex<()>,
     routing_primary_endpoints: parking_lot::RwLock<reddb_wire::routing::RoutingEndpoints>,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     volume_observations: parking_lot::Mutex<impl_volume_topology::Observations>,
     replica_link_metrics:
         std::sync::LazyLock<Arc<crate::replication::reconnect::ReplicaLinkMetrics>>,
@@ -1585,12 +1585,12 @@ struct RuntimeInner {
     integrity_tombstones:
         parking_lot::Mutex<Vec<crate::runtime::integrity_tombstone::TombstoneRange>>,
     integrity_tombstones_state: std::sync::atomic::AtomicU8,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     has_cluster_coordinator: std::sync::atomic::AtomicBool,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     cluster_coordinator:
         parking_lot::RwLock<Option<Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>>>,
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
     fast_lookup_sim_hook: parking_lot::Mutex<
         Option<crate::cluster::live_coordinator::deterministic_sim::ActorHandle>,
     >,
@@ -1631,14 +1631,14 @@ impl RedDBRuntime {
     pub(crate) fn try_reclaim_history_burst_for_test(&self) -> usize {
         self.try_reclaim_history_burst()
     }
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
     pub(crate) fn install_fast_lookup_sim_hook(
         &self,
         hook: Option<crate::cluster::live_coordinator::deterministic_sim::ActorHandle>,
     ) {
         *self.inner.fast_lookup_sim_hook.lock() = hook;
     }
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
     pub(crate) fn fast_lookup_sim_arrive(
         &self,
         point: crate::cluster::live_coordinator::deterministic_sim::Point,
@@ -1758,7 +1758,7 @@ impl RedDBRuntime {
     pub(crate) fn set_execution_admission_gate_disabled(&self, disabled: bool) {
         self.execution_admission().set_gate_disabled(disabled);
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub fn attach_cluster_coordinator(
         &self,
         coordinator: Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>,
@@ -1777,14 +1777,14 @@ impl RedDBRuntime {
             .has_cluster_coordinator
             .store(true, AtomicOrdering::Release);
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub fn detach_cluster_coordinator(&self) {
         self.inner
             .has_cluster_coordinator
             .store(false, AtomicOrdering::Release);
         *self.inner.cluster_coordinator.write() = None;
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[inline]
     pub fn cluster_coordinator(
         &self,
@@ -1800,13 +1800,13 @@ impl RedDBRuntime {
     }
     #[inline]
     pub(crate) fn has_cluster_coordinator(&self) -> bool {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         {
             self.inner
                 .has_cluster_coordinator
                 .load(AtomicOrdering::Acquire)
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
         {
             false
         }
@@ -1987,9 +1987,9 @@ mod locked_rows_tests;
 mod row_reservation;
 #[cfg(test)]
 mod rows_after_begin_tests;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) mod statement_tables;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 mod subquery_tables;
 mod view_select;
 pub(crate) mod virtual_columns;
@@ -2040,7 +2040,7 @@ mod impl_sql_joined_dml;
 pub mod impl_stream;
 mod impl_telemetry_accessors;
 mod impl_tenant_registry;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 mod impl_volume_topology;
 mod store_forks;
 pub(crate) mod stream_coordinator;
@@ -2101,7 +2101,7 @@ pub(crate) mod lock_order;
 mod repair_secrets_tests;
 #[cfg(test)]
 mod secret_storage_tests;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
 mod short_way_tests;
 #[cfg(test)]
 mod short_write_tests;
@@ -2254,7 +2254,7 @@ pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
 mod red_schema;
 pub mod repair_secrets;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 mod replica_saves;
 pub(crate) mod request_connection;
 mod room_on_disk;

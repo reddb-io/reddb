@@ -92,7 +92,7 @@ impl RedDBRuntime {
         {
             return;
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if self.cluster_coordinator().is_some() {
             return;
         }

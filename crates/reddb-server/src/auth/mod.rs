@@ -1,6 +1,6 @@
 pub(crate) mod account_changes;
 pub mod action_catalog;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod browser_token;
 pub mod cert;
 pub mod column_policy_gate;

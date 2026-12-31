@@ -18,11 +18,12 @@ pub mod primary;
 pub mod quorum;
 pub mod reconnect;
 pub mod replica;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) mod request_auth;
 pub mod rollback;
 pub mod scheduler;
 pub mod signal_plane;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod supervisor;
 pub mod swap_db;
 pub mod topology_advertiser;
@@ -67,7 +68,7 @@ pub use signal_plane::{
     SignalPlane, SignalPlaneLimits, SignalPlaneMessage, SignalPlaneMetrics, SignalPlaneSchedule,
     SignalTransportError, SimulatedSignalPlane, TopologyHint, TransportSignalPlane,
 };
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use supervisor::{parse_supervisor_peers, SupervisorConfig, SupervisorNode, SupervisorPeer};
 pub use swap_db::{RebootstrapInProgress, SwapDb};
 pub use topology_advertiser::{

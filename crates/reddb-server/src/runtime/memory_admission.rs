@@ -1026,23 +1026,23 @@ impl crate::RedDBRuntime {
             );
         }
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub(super) fn cluster_repair_active(&self) -> bool {
         self.cluster_coordinator().is_some_and(|coord| {
             !coord.supervisor().has_valid_cluster_lease() || coord.checkpoint_recovery_pending()
         })
     }
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
     pub(super) fn cluster_repair_active(&self) -> bool {
         false
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub(super) fn cluster_degraded_or_installing_active(&self) -> bool {
         self.cluster_coordinator().is_some_and(|coord| {
             coord.snapshot_install_active() || coord.catalog_has_degraded_ranges()
         })
     }
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
     pub(super) fn cluster_degraded_or_installing_active(&self) -> bool {
         false
     }

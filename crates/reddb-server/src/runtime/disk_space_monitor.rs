@@ -51,7 +51,7 @@ impl DiskSpaceMonitor {
     pub(crate) async fn run(self) {
         let monitor = Arc::new(self);
         let mut last_emit = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(feature = "server", target_os = "linux"))]
         monitor.run_fanotify(&mut last_emit).await;
         let mut interval = tokio::time::interval(POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -114,7 +114,7 @@ fn disk_free_total(path: &Path) -> Option<(u64, u64)> {
     Some((free, total))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "server", target_os = "linux"))]
 impl DiskSpaceMonitor {
     async fn run_fanotify(self: &Arc<Self>, last_emit: &mut Option<Instant>) {
         use std::io::Read;
@@ -136,7 +136,7 @@ impl DiskSpaceMonitor {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "server", target_os = "linux"))]
 fn open_fanotify(path: &Path) -> Option<tokio::io::unix::AsyncFd<std::fs::File>> {
     use std::ffi::CString;
     use std::os::fd::FromRawFd;
@@ -168,7 +168,7 @@ fn open_fanotify(path: &Path) -> Option<tokio::io::unix::AsyncFd<std::fs::File>>
     unsafe { tokio::io::unix::AsyncFd::register(file) }.ok()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "server", target_os = "linux"))]
 fn close_event_files(mut events: &[u8]) {
     const METADATA_LEN: usize = 24;
     while let Some(event) = events.first_chunk::<METADATA_LEN>() {
@@ -214,7 +214,7 @@ mod tests {
             .expect("disk worker released")
             .is_none());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "server", target_os = "linux"))]
     #[test]
     fn fanotify_closes_every_reported_file() {
         use std::io::Read;

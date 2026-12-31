@@ -793,7 +793,7 @@ impl<'a> QueryRequestExecutor<'a> {
         let in_transaction = self.runtime.current_xid().is_some();
         let effective =
             self.resolve_effective_commit_policy(connection, in_transaction, statement_kind, None)?;
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if let Some(cluster) = self.runtime.cluster_coordinator() {
             let expr = bind_prepared_statement(&prepared, params)?;
             let names_a_scope = !matches!(
@@ -862,7 +862,7 @@ impl<'a> QueryRequestExecutor<'a> {
             bound.statement_kind,
             bound.commit_policy,
         )?;
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if let Some(cluster) = self.runtime.cluster_coordinator() {
             let names_a_scope = bound.names_a_scope();
             let (sql_ref, params_slice, preparsed): (&str, &[Value], Option<&QueryExpr>) =
@@ -923,7 +923,7 @@ impl<'a> QueryRequestExecutor<'a> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) const DIRECT_WRITE_IN_CLUSTER: &str = "this call can't be used in a cluster: it writes on one server only, and the rows would be lost. Send the change as SQL, with query() of the client or with POST /query";
 
 impl RedDBRuntime {
@@ -936,7 +936,7 @@ impl RedDBRuntime {
     ) -> Option<RedDBResult<(Arc<[Arc<str>]>, Vec<Vec<Value>>, bool)>> {
         use crate::telemetry::slow_query_logger::QueryKind;
         use reddb_rql::ast::{Expr, SelectItem};
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if self.cluster_coordinator().is_some() {
             return None;
         }
@@ -1013,14 +1013,14 @@ impl RedDBRuntime {
         &self,
         sql: &str,
     ) -> RedDBResult<RuntimeQueryResult> {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if self.has_cluster_coordinator() {
             return self.execute_client_query(sql);
         }
         self.execute_query_under_commit_policy(sql)
     }
     pub(crate) fn execute_client_query(&self, sql: &str) -> RedDBResult<super::RuntimeQueryResult> {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if let Some(cluster) = self.cluster_coordinator() {
             if self.is_complete_local_read(&cluster, sql) {
                 return self.execute_query(sql);
@@ -1031,7 +1031,7 @@ impl RedDBRuntime {
         }
         self.execute_query(sql)
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn is_complete_local_read(
         &self,
         cluster: &crate::cluster::live_coordinator::LiveClusterCoordinator,
@@ -1051,7 +1051,7 @@ impl RedDBRuntime {
             .all(|collection| cluster.has_copy_of_every_range(collection))
     }
     pub(crate) fn check_direct_write(&self) -> RedDBResult<()> {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if self.has_cluster_coordinator()
             && !crate::cluster::live_coordinator::in_cluster_local_exec()
         {

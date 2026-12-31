@@ -1,6 +1,6 @@
 pub mod archive_recovery;
 pub mod bootstrap_authority;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod cluster_backup;
 pub mod commit_resolution;
 pub mod control_plane;
@@ -11,12 +11,12 @@ pub mod drain;
 pub mod erasure;
 pub use reddb_topology::failure_domain;
 pub mod follower_read;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod gossip_loop;
 pub mod hot_mirror_failover;
 pub use reddb_topology::identity;
 pub mod join;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod live_coordinator;
 pub mod manual_recovery;
 pub use reddb_topology::membership;
@@ -36,18 +36,18 @@ pub mod placement_reconciler;
 pub mod range_causal_wait;
 pub use reddb_topology::range_trace;
 pub mod regional_failover;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod router_pgwire;
 pub use reddb_topology::routing;
 pub mod scatter_partial;
 pub use reddb_topology::slot;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod stateless_router;
 pub mod storage_port;
 pub mod strict_durability;
 pub mod supervisor;
 pub use reddb_topology::topology;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod topology_stream;
 pub mod voter_reconfig;
 
@@ -62,7 +62,7 @@ pub use bootstrap_authority::{
     plan_vault_bootstrap, AuthBootstrapInput, BootstrapDisposition, SystemRangeOwnerProof,
     VaultBootstrapPlan,
 };
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use cluster_backup::{
     ClusterBackupCatalogRange, ClusterBackupDdl, ClusterBackupInspectOutcome,
     ClusterBackupManifest, ClusterBackupManifestEnvelope, ClusterBackupOutcome,
@@ -94,7 +94,7 @@ pub use hot_mirror_failover::{
     HotMirrorFailoverPlan, HotMirrorInputs, HotMirrorRangeEvidence, WatermarkOutcome,
 };
 pub use join::{ControlPlaneSnapshot, JoinGrant, JoinRejection, JoinRequest, SeedAuthority};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use live_coordinator::{
     parse_cluster_peers, ClusterCatalogEvent, ClusterConfig, ClusterPeerInfo,
     LiveClusterCoordinator, MirrorShipperBackpressureSnapshot, RangeFileBackupOutcome,
@@ -160,7 +160,7 @@ pub use reddb_topology::topology::{
     ClientTopology, HintOutcome, RefreshOutcome, TopologyAuthority, TopologyRange,
     TopologySnapshot, TopologyUpdate,
 };
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use stateless_router::{
     RoutedPeerTarget, StatelessRouterConfig, StatelessRouterError, StatelessRouterNode,
     WatchTopologyOutcome,
@@ -171,7 +171,7 @@ pub use supervisor::{
     GossipDerivedSignals, GossipMemberSignals, HealthClass, HealthPolicy, HealthScore,
     MemberSignals, PlannedPromotion,
 };
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use topology_stream::{ListPartitionRoutingTable, TopologyBroadcaster, TopologySnapshotState};
 
 const _: () = assert!(

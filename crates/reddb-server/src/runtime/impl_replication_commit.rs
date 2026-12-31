@@ -160,7 +160,7 @@ impl RedDBRuntime {
             Ok(CommitPolicy::Local | CommitPolicy::AckN(0)) | Err(_) => return None,
             Ok(policy) => policy,
         };
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if self.cluster_coordinator().is_some() {
             return None;
         }
@@ -207,7 +207,7 @@ impl RedDBRuntime {
                 Some(quorum) => quorum
                     .wait_for_quorum(post_lsn)
                     .map_err(|err| err.to_string()),
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 None if self.cluster_coordinator().is_some() => {
                     return Ok(AwaitOutcome::NotRequired)
                 }
@@ -298,7 +298,7 @@ impl RedDBRuntime {
             CommitPolicy::AckN(n) if n > u32::from(u16::MAX) => Err(RedDBError::invalid_config(
                 "ack_n exceeds the supported replica quorum size",
             )),
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             _ if self.cluster_coordinator().is_some() => Ok(()),
             _ if self.primary_replication().is_none() => Err(RedDBError::invalid_config(
                 "synchronous commit policy requires a replication primary",

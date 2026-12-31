@@ -128,7 +128,7 @@ impl RangeStoragePort for RuntimeStoragePort {
     }
 
     fn execute_local_sql(&self, sql: &str, params: &[Value]) -> RedDBResult<RuntimeQueryResult> {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         let _guard = crate::cluster::live_coordinator::enter_cluster_local_exec();
         self.runtime.execute_query_with_params(sql, params)
     }
@@ -216,7 +216,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn live_coordinator_exposes_storage_port_after_attach_runtime() {
         use crate::cluster::live_coordinator::{ClusterConfig, LiveClusterCoordinator};

@@ -6,7 +6,7 @@ use super::insert_table_lock::{InsertTableLock, TableLockReason};
 use super::mvcc::current_connection_id;
 use super::*;
 use crate::catalog::CollectionModel;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
 use crate::cluster::live_coordinator::deterministic_sim::{Decision, Point};
 use crate::replication::cdc::ChangeOperation;
 use crate::runtime::collection_contract::{CollectionContractGate, MutationKind};
@@ -2358,7 +2358,7 @@ impl RedDBRuntime {
         if self.index_store_ref().mutation_hook.lock().is_some() {
             return false;
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if self.cluster_coordinator().is_some()
             && !crate::cluster::live_coordinator::in_cluster_local_exec()
         {
@@ -2455,7 +2455,7 @@ impl RedDBRuntime {
         param: &Value,
     ) -> Option<RedDBResult<(&'a [Arc<str>], Option<Vec<Value>>)>> {
         let plan = token.downcast_ref::<FastPointLookupPlan>()?;
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if self.cluster_coordinator().is_some() {
             return None;
         }
@@ -2498,7 +2498,7 @@ impl RedDBRuntime {
     ) -> Option<Result<RedDBResult<bool>, E>> {
         use crate::telemetry::slow_query_logger::QueryKind;
         let plan = token.downcast_ref::<FastPointLookupPlan>()?;
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if self.cluster_coordinator().is_some() {
             return None;
         }
@@ -3080,9 +3080,9 @@ impl RedDBRuntime {
             _ => Vec::new(),
         };
         let projected_opt = (!projected_refs.is_empty()).then_some(projected_refs.as_slice());
-        #[cfg(all(test, not(target_family = "wasm")))]
+        #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
         let sim_hook_active = self.inner.fast_lookup_sim_hook.lock().is_some();
-        #[cfg(not(all(test, not(target_family = "wasm"))))]
+        #[cfg(not(all(test, feature = "server", not(target_family = "wasm"))))]
         let sim_hook_active = false;
         let max_attempts = if plan.is_unique_index { 4usize } else { 1usize };
         let mut records: Vec<T> = Vec::new();
@@ -3233,13 +3233,13 @@ impl RedDBRuntime {
                         fallback = true;
                     }
                 } else {
-                    #[cfg(all(test, not(target_family = "wasm")))]
+                    #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
                     let stale_has_backing_before_loop = manager.has_backing();
                     for &id in candidates {
                         if records.len() >= row_limit {
                             break;
                         }
-                        #[cfg(all(test, not(target_family = "wasm")))]
+                        #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
                         let _ = self.fast_lookup_sim_arrive(Point::CandidateReady);
                         let outcome = if let Some(outcome) = manager.get_with(id, |entity| {
                             scanned += 1;
@@ -3247,7 +3247,7 @@ impl RedDBRuntime {
                         }) {
                             outcome
                         } else {
-                            #[cfg(all(test, not(target_family = "wasm")))]
+                            #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
                             {
                                 let _ = self.fast_lookup_sim_arrive(Point::ResidentMiss);
                                 let retry_decision =
@@ -3414,9 +3414,9 @@ impl RedDBRuntime {
             projected_refs
         };
         let projected_opt = (!projected_slice.is_empty()).then_some(projected_slice);
-        #[cfg(all(test, not(target_family = "wasm")))]
+        #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
         let sim_hook_active = self.inner.fast_lookup_sim_hook.lock().is_some();
-        #[cfg(not(all(test, not(target_family = "wasm"))))]
+        #[cfg(not(all(test, feature = "server", not(target_family = "wasm"))))]
         let sim_hook_active = false;
         let use_cached_hash = idx_store.hash.topology_generation() == plan.hash_index_gen;
         let cur_gen = || {
@@ -5542,7 +5542,7 @@ impl RedDBRuntime {
         if self.index_store_ref().mutation_hook.lock().is_some() {
             return false;
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if self.cluster_coordinator().is_some()
             && !crate::cluster::live_coordinator::in_cluster_local_exec()
         {
@@ -7258,7 +7258,7 @@ mod tests {
         );
         assert_col(&rt.exec_params(sel, &[vi(1)]), "balance", &vb(120));
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     mod m18_b34 {
         use super::*;
         use crate::cluster::live_coordinator::deterministic_sim::{

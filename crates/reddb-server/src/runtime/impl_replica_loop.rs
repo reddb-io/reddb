@@ -1,6 +1,6 @@
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use super::impl_primary_replica_file::{NewCopyError, RelayDeferral, ReplicaStageWal};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use super::replica_saves::{waves, SavesOfReplica};
 use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord, RangeAuthority};
@@ -9,6 +9,7 @@ use crate::replication::logical::{
     ReplicaProgressPublisher,
 };
 use crate::replication::lsn_wait::LsnWatermark;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::replication::request_auth::ReplicaRequestAuth;
 use crate::storage::unified::DeferredStoreWalActions;
 use crate::telemetry::operator_event::OperatorEvent;
@@ -19,11 +20,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 type GrpcClient = crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 type BidiAckTx = tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 type DecodedChunk = (
     WalStreamChunk,
     Option<reddb_wire::routing::RoutingEndpoints>,
@@ -128,24 +129,24 @@ impl ReplicaHealthWriter {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 const COPYING_AGAIN: &str = concat!(
     "the primary no longer has all changes that this replica needs, ",
     "so it copies everything again and shows old data until then"
 );
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 const WAIT_AFTER_A_BAD_COPY: Duration = Duration::from_secs(30);
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 const WAIT_FOR_AN_UPDATE: Duration = Duration::from_secs(30);
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 #[derive(Default)]
 struct UnusableCopies {
     failures: u32,
     needs_update: Option<String>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl UnusableCopies {
     fn next_wait(&mut self, first: Duration, longest: Duration) -> Duration {
         let wait = first.saturating_mul(1 << self.failures.min(16));
@@ -204,23 +205,23 @@ pub(super) fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 const REPLICA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 const REPLICA_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 const REPLICA_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 const REPLICA_TCP_KEEPALIVE: Duration = Duration::from_secs(5);
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 const REPLICA_UNARY_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
 static TEST_REPLICA_DNS_OVERRIDES: std::sync::OnceLock<
     parking_lot::RwLock<HashMap<String, String>>,
 > = std::sync::OnceLock::new();
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn resolve_replica_endpoint(endpoint: &str) -> String {
     #[cfg(test)]
     if let Some(mapped) = TEST_REPLICA_DNS_OVERRIDES
@@ -234,7 +235,7 @@ fn resolve_replica_endpoint(endpoint: &str) -> String {
     endpoint.to_string()
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(super) async fn connect_replica_client(endpoint: &str) -> Result<GrpcClient, String> {
     let ep = tonic::transport::Endpoint::from_shared(resolve_replica_endpoint(endpoint))
         .map_err(|e| format!("{e}"))?
@@ -261,13 +262,13 @@ pub(super) async fn connect_replica_client(endpoint: &str) -> Result<GrpcClient,
         .max_encoding_message_size(max_bytes))
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct ActiveBinaryWalStream {
     inbound: tonic::Streaming<crate::grpc::proto::WalStreamChunk>,
     bidi_ack_tx: Option<BidiAckTx>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn replica_ack_error_counts(runtime: &RedDBRuntime) -> (u64, u64) {
     let counts = runtime.replica_apply_error_counts();
     let total = counts.iter().map(|(_, c)| *c).sum();
@@ -278,7 +279,7 @@ fn replica_ack_error_counts(runtime: &RedDBRuntime) -> (u64, u64) {
     (total, divergence)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn bidi_ack_frame(
     applied_lsn: u64,
     durable_lsn: u64,
@@ -296,7 +297,7 @@ fn bidi_ack_frame(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 #[allow(clippy::too_many_arguments)]
 async fn acknowledge_replica_cursor(
     client: &mut GrpcClient,
@@ -346,7 +347,7 @@ async fn acknowledge_replica_cursor(
     .map(|_| ())
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CompactChangeHeader {
     operation: ChangeOperation,
@@ -358,7 +359,7 @@ struct CompactChangeHeader {
     is_op_dedup: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn peek_compact_change_header(bytes: &[u8]) -> Option<CompactChangeHeader> {
     const BIN_FLAG_ENTITY_BYTES: u16 = 1 << 0;
     const BIN_FLAG_METADATA: u16 = 1 << 1;
@@ -427,7 +428,7 @@ fn peek_compact_change_header(bytes: &[u8]) -> Option<CompactChangeHeader> {
     })
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn is_plain_dml_change(change: &ChangeRecord) -> bool {
     match change.operation {
         ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete => true,
@@ -453,7 +454,7 @@ fn is_plain_dml_change(change: &ChangeRecord) -> bool {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn finalize_replicated_queue_meta_delete(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -482,7 +483,7 @@ fn finalize_replicated_queue_meta_delete(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn sync_single_change_aux_state(runtime: &RedDBRuntime, c: &ChangeRecord) {
     runtime.sync_replicated_aux_state(&c.collection, c.entity_id, &c.entity_kind, c.operation);
     finalize_replicated_queue_meta_delete(
@@ -494,7 +495,7 @@ fn sync_single_change_aux_state(runtime: &RedDBRuntime, c: &ChangeRecord) {
     );
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(super) fn sync_replicated_change_aux_state(runtime: &RedDBRuntime, change: &ChangeRecord) {
     if change.operation == ChangeOperation::Transaction {
         if let Some(encoded) = change.refresh_records.as_ref() {
@@ -509,7 +510,7 @@ pub(super) fn sync_replicated_change_aux_state(runtime: &RedDBRuntime, change: &
     sync_single_change_aux_state(runtime, change);
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 async fn drain_channel_worker<M: Send + 'static>(
     tx: SyncSender<M>,
     make: impl FnOnce(SyncSender<Result<u64, String>>) -> M + Send + 'static,
@@ -528,7 +529,7 @@ async fn drain_channel_worker<M: Send + 'static>(
     .unwrap_or_else(|err| Err(err.to_string()))
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 async fn join_worker_thread(join: Option<std::thread::JoinHandle<()>>) {
     if let Some(join) = join {
         let _ = tokio::task::spawn_blocking(move || {
@@ -538,7 +539,7 @@ async fn join_worker_thread(join: Option<std::thread::JoinHandle<()>>) {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct StageWalBatch {
     decoded_changes: Option<Vec<ChangeRecord>>,
     raw_records: Vec<(u64, Vec<u8>)>,
@@ -549,14 +550,14 @@ struct StageWalBatch {
     ack_tx: BidiAckTx,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 enum StageWalMsg {
     Append(StageWalBatch),
     Drain(SyncSender<Result<u64, String>>),
     Shutdown { truncate_if_clean: bool },
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct StageWalWorkerLoop {
     runtime: RedDBRuntime,
     wal: Arc<parking_lot::Mutex<ReplicaStageWal>>,
@@ -570,7 +571,7 @@ struct StageWalWorkerLoop {
     worker_error: Option<String>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl StageWalWorkerLoop {
     fn finish_drain(&mut self, reply: SyncSender<Result<u64, String>>) {
         let err = self.worker_error.take();
@@ -704,7 +705,7 @@ impl StageWalWorkerLoop {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct ReplicaStageWalWorker {
     tx: SyncSender<StageWalMsg>,
     shared_staged_lsn: Arc<AtomicU64>,
@@ -712,7 +713,7 @@ struct ReplicaStageWalWorker {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl ReplicaStageWalWorker {
     #[allow(clippy::too_many_arguments)]
     fn start(
@@ -768,7 +769,7 @@ impl ReplicaStageWalWorker {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct StageApplyBatch {
     decoded_changes: Option<Vec<ChangeRecord>>,
     raw_records: Vec<(u64, Vec<u8>)>,
@@ -779,14 +780,14 @@ struct StageApplyBatch {
     bidi_ack_tx: Option<BidiAckTx>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 enum StageApplyMsg {
     Batch(StageApplyBatch),
     Drain(SyncSender<Result<u64, String>>),
     Shutdown,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn stage_ends(start: u64, batch_end: u64, records: &[(u64, Vec<u8>)], ends: &mut Vec<u64>) {
     let mut end = start;
     let last_idx = records.len().saturating_sub(1);
@@ -801,7 +802,7 @@ fn stage_ends(start: u64, batch_end: u64, records: &[(u64, Vec<u8>)], ends: &mut
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn decode_staged_changes(
     decoded: Option<Vec<ChangeRecord>>,
     raw: &[(u64, Vec<u8>)],
@@ -818,7 +819,7 @@ fn decode_staged_changes(
         .collect()
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct ApplyWorkerLoop {
     runtime: RedDBRuntime,
     replica_id: String,
@@ -834,7 +835,7 @@ struct ApplyWorkerLoop {
     failed: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl ApplyWorkerLoop {
     fn fail(&mut self, err: String) {
         self.failed = true;
@@ -1055,7 +1056,7 @@ impl ApplyWorkerLoop {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct PipelinedReplicaApplier {
     tx: SyncSender<StageApplyMsg>,
     shared_applied_lsn: Arc<AtomicU64>,
@@ -1064,7 +1065,7 @@ struct PipelinedReplicaApplier {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl PipelinedReplicaApplier {
     fn start(
         runtime: RedDBRuntime,
@@ -1120,7 +1121,7 @@ impl PipelinedReplicaApplier {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct ReplicaPipeline {
     stage_wal: Option<Arc<parking_lot::Mutex<ReplicaStageWal>>>,
     applier: Option<PipelinedReplicaApplier>,
@@ -1128,7 +1129,7 @@ struct ReplicaPipeline {
     inflight: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl ReplicaPipeline {
     fn open(runtime: &RedDBRuntime, replica_id: &str, since_lsn: u64) -> Self {
         let stage_wal = (std::env::var(REPLICA_LOOP_CRASH_ENV).is_err())
@@ -1228,7 +1229,7 @@ impl ReplicaPipeline {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct SyncChunkOutcome<'a> {
     batch_applied_lsn: Option<u64>,
     applied_relay_records: Vec<(u64, &'a [u8])>,
@@ -1237,7 +1238,7 @@ struct SyncChunkOutcome<'a> {
     sync_progress_error: Option<String>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn validate_wal_first_batch(
     runtime: &RedDBRuntime,
     records: &[WalStreamRecord],
@@ -1297,7 +1298,7 @@ fn validate_wal_first_batch(
     Some((decoded_legacy, terms, expected_lsn))
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn emit_apply_error_event(
     err: &LogicalApplyError,
     since_lsn: u64,
@@ -1363,12 +1364,12 @@ fn rebootstrap_ready_message(
     )
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn should_fallback_to_legacy_wal(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::Unimplemented
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn decode_grpc_wal_chunk(
     chunk: crate::grpc::proto::WalStreamChunk,
 ) -> Result<DecodedChunk, tonic::Status> {
@@ -1402,7 +1403,7 @@ fn decode_grpc_wal_chunk(
     ))
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 async fn cancellable_sleep(
     duration: Duration,
     stopped: &AtomicBool,
@@ -1421,7 +1422,7 @@ async fn cancellable_sleep(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn merge_wal_chunk_into(
     target: &mut WalStreamChunk,
     target_endpoints: &mut Option<reddb_wire::routing::RoutingEndpoints>,
@@ -1448,17 +1449,17 @@ fn merge_wal_chunk_into(
     None
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
 struct HeldReplica {
     endpoint: String,
     reached: Arc<tokio::sync::Semaphore>,
     go_on: Arc<tokio::sync::Semaphore>,
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
 static HELD_REPLICA: parking_lot::Mutex<Option<HeldReplica>> = parking_lot::Mutex::new(None);
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
 fn hold_before_joining(
     endpoint: &str,
 ) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
@@ -1474,7 +1475,7 @@ fn hold_before_joining(
     (reached, go_on)
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
 async fn wait_if_held(endpoint: &str) {
     let held = HELD_REPLICA.lock().take_if(|h| h.endpoint == endpoint);
     if let Some(held) = held {
@@ -1487,7 +1488,7 @@ async fn wait_if_held(endpoint: &str) {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 #[derive(Default)]
 struct WalStreamState {
     active: Option<ActiveBinaryWalStream>,
@@ -1498,7 +1499,7 @@ struct WalStreamState {
     needs_reconnect: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl WalStreamState {
     fn reset_stream(&mut self) {
         self.active = None;
@@ -1515,7 +1516,7 @@ impl WalStreamState {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 async fn coalesce_buffered_stream_chunks(
     chunk: &mut WalStreamChunk,
     endpoints: &mut Option<reddb_wire::routing::RoutingEndpoints>,
@@ -1562,7 +1563,7 @@ async fn coalesce_buffered_stream_chunks(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 async fn recv_wal_chunk(
     stream: &mut tonic::Streaming<crate::grpc::proto::WalStreamChunk>,
     rpc_timeout: Duration,
@@ -1576,7 +1577,7 @@ async fn recv_wal_chunk(
     decode_grpc_wal_chunk(chunk)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 async fn pull_wal_chunk(
     client: &mut GrpcClient,
     request_auth: &ReplicaRequestAuth,
@@ -3179,7 +3180,7 @@ impl RedDBRuntime {
             .set_config_tree("replication", &crate::json!({ "replica_id": generated }));
         generated
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn state_after_failed_switch(
         &self,
         copies: &mut UnusableCopies,
@@ -3323,12 +3324,12 @@ impl RedDBRuntime {
             },
         }
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn can_combine_publications(&self) -> bool {
         let store = self.inner.db.snapshot().store();
         store.config().embedded_wal_path.is_some() || store.wal_lane_count() > 0
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn spawn_relay_materializer(
         &self,
         relay_files: &mut tokio::task::JoinSet<()>,
@@ -3356,7 +3357,7 @@ impl RedDBRuntime {
             }
         });
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[allow(clippy::too_many_arguments)]
     fn publish_sync_relay_progress(
         &self,
@@ -3384,7 +3385,7 @@ impl RedDBRuntime {
         *progress_publication = Some(result.is_ok());
         result.map(|d| *relay_deferral = d)
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[allow(clippy::too_many_arguments)]
     fn apply_chunk_sync<'a>(
         &self,
@@ -3547,7 +3548,7 @@ impl RedDBRuntime {
             sync_progress_error,
         }
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub(crate) fn run_replica_loop(
         &self,
         primary_addr: String,
@@ -3736,7 +3737,7 @@ impl RedDBRuntime {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 async fn connect_cancellable(
     endpoint: &str,
     stopped: &AtomicBool,
@@ -3755,14 +3756,14 @@ async fn connect_cancellable(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 enum LoopStep {
     Proceed,
     Continue,
     Break,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct ReplicaLoop {
     runtime: RedDBRuntime,
     endpoint: String,
@@ -3788,7 +3789,7 @@ struct ReplicaLoop {
     has_buffered_relay: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl ReplicaLoop {
     fn poll_wait(&self) -> Duration {
         Duration::from_millis(self.poll_ms)

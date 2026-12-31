@@ -52,11 +52,12 @@ impl ConfigWatcher {
             stopped: Arc::default(),
         }
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub(crate) fn stop_handle(&self) -> impl FnOnce() + Send + 'static {
         let stopped = Arc::clone(&self.stopped);
         move || *stopped.lock() = true
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub fn spawn(self) -> std::thread::JoinHandle<()> {
         std::thread::Builder::new()
             .name("reddb-config-watcher".into())
@@ -69,12 +70,13 @@ impl ConfigWatcher {
             })
             .expect("config watcher thread spawn")
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub(crate) async fn run(self) {
         #[cfg(target_os = "linux")]
         self.run_inotify().await;
         self.run_poll(POLL_INTERVAL).await;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "server", target_os = "linux"))]
     async fn run_inotify(&self) {
         use std::io::Read;
         let Some(file_name) = self.path.file_name() else {
@@ -134,7 +136,7 @@ impl ConfigWatcher {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "server", target_os = "linux"))]
 fn open_inotify(path: &std::path::Path) -> Option<tokio::io::unix::AsyncFd<std::fs::File>> {
     use std::ffi::CString;
     use std::os::fd::FromRawFd;
@@ -158,7 +160,7 @@ fn open_inotify(path: &std::path::Path) -> Option<tokio::io::unix::AsyncFd<std::
     unsafe { tokio::io::unix::AsyncFd::register(file) }.ok()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "server", target_os = "linux"))]
 fn contains_file(mut events: &[u8], file_name: &std::ffi::OsStr) -> bool {
     use std::os::unix::ffi::OsStrExt;
     while events.len() >= 16 {
@@ -324,7 +326,7 @@ mod tests {
         task.abort();
         assert!(task.await.expect_err("cancel poll").is_cancelled());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "server", target_os = "linux"))]
     #[tokio::test]
     async fn inotify_reloads_closed_and_replaced_files_and_stops_on_shutdown() {
         let runtime = crate::RedDBRuntime::mem();

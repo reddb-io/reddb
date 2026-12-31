@@ -438,7 +438,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
 mod e2e_runtime_tests {
     use std::thread;
     use std::time::Duration;

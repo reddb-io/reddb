@@ -2547,7 +2547,7 @@ impl RedDBRuntime {
         {
             return false;
         }
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if self.cluster_coordinator().is_some()
             && !crate::cluster::live_coordinator::in_cluster_local_exec()
         {

@@ -172,7 +172,7 @@ impl RedDBRuntime {
     pub fn db_causal(&self) -> RedDBResult<Arc<RedDB>> {
         self.inner.db.read_causal().map_err(RedDBError::invalid_op)
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub(crate) fn start_replica_loop(&self, primary_addr: String) {
         self.stop_replica_loop();
         let stopped = Arc::new(AtomicBool::new(false));
@@ -377,7 +377,7 @@ impl RedDBRuntime {
                 last_lsn: demoted_head_lsn,
             },
         ));
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if db.options().replica_loop_enabled && !db.options().read_only {
             self.start_replica_loop(primary_addr.clone());
         }
@@ -408,10 +408,12 @@ impl RedDBRuntime {
         self.inner.write_gate.set_role(ReplicationRole::Replica {
             primary_addr: new_primary_addr.clone(),
         });
-        let db = self.db();
-        #[cfg(not(target_family = "wasm"))]
-        if db.options().replica_loop_enabled && !db.options().read_only {
-            self.start_replica_loop(new_primary_addr.clone());
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+        {
+            let db = self.db();
+            if db.options().replica_loop_enabled && !db.options().read_only {
+                self.start_replica_loop(new_primary_addr.clone());
+            }
         }
         tracing::info!(
             target: "reddb::replication::failover",

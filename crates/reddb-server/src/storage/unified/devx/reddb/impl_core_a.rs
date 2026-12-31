@@ -461,16 +461,7 @@ impl RedDB {
         }
         Ok(options.remote_key.clone())
     }
-    #[cfg(target_family = "wasm")]
-    fn bootstrap_replica_snapshot(
-        _primary_addr: &str,
-        _local_path: &Path,
-        _replica_id: &str,
-        _request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
-    ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
-        Err("replica bootstrap requires a server transport".into())
-    }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn bootstrap_replica_snapshot(
         primary_addr: &str,
         local_path: &Path,
@@ -611,7 +602,9 @@ impl RedDB {
                 "promoted staged replica rebootstrap before opening database"
             );
         }
+        #[allow(unused_mut)]
         let mut replica_bootstrap = None;
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if let ReplicationRole::Replica { primary_addr } = &options.replication.role {
             let request_auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()?;
             let local_path = options.resolved_path(reddb_file::default_database_path());
@@ -646,6 +639,15 @@ impl RedDB {
                     replica_bootstrap = Some((snapshot_lsn, replica_id));
                 }
             }
+        }
+        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+        if matches!(options.replication.role, ReplicationRole::Replica { .. })
+            && options.replica_loop_enabled
+            && !options
+                .resolved_path(reddb_file::default_database_path())
+                .exists()
+        {
+            return Err("replica bootstrap requires a server transport".into());
         }
         let mut bootstrap_writer_lock = None;
         if let Some(backend) = &options.remote_backend {

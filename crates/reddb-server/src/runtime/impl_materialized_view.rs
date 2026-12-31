@@ -6,7 +6,7 @@ use super::execution_context::{
 use super::within_clause::{FieldOverride, ScopeOverride};
 use super::*;
 use crate::catalog::CollectionModel;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::cluster::LiveClusterCoordinator;
 use crate::replication::CommitPolicy;
 use crate::runtime::retention_sweeper::SweeperState;
@@ -124,17 +124,17 @@ impl RedDBRuntime {
             .unwrap_or(0);
         self.sweep_retention_tick_at(batch_size, now_ms);
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn owns_collection_range_for_sweep(&self, collection: &str) -> bool {
         self.cluster_coordinator()
             .as_ref()
             .is_none_or(|c| c.local_node_owns_collection_range(collection, None))
     }
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
     fn owns_collection_range_for_sweep(&self, _collection: &str) -> bool {
         true
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn cluster_placed_shard_column(
         &self,
         collection: &str,
@@ -151,7 +151,7 @@ impl RedDBRuntime {
             (coord, shard_col)
         })
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn collect_owned_expired_ttl_candidates(
         &self,
         store: &UnifiedStore,
@@ -193,7 +193,7 @@ impl RedDBRuntime {
             }
         }
     }
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
     fn collect_owned_expired_ttl_candidates(
         &self,
         _store: &UnifiedStore,
@@ -207,7 +207,7 @@ impl RedDBRuntime {
         candidates.truncate(limit);
         (candidates, has_more)
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn execute_replicated_retention_deletes(
         &self,
         store: &UnifiedStore,
@@ -293,7 +293,7 @@ impl RedDBRuntime {
         }
         Ok(total_deleted)
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn execute_replicated_ttl_deletes(
         &self,
         store: &UnifiedStore,
@@ -369,7 +369,7 @@ impl RedDBRuntime {
         }
         Ok(total_deleted)
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn retain_owned_sweep_candidates(
         &self,
         store: &UnifiedStore,
@@ -386,7 +386,7 @@ impl RedDBRuntime {
             });
         }
     }
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
     fn retain_owned_sweep_candidates(
         &self,
         _store: &UnifiedStore,
@@ -531,7 +531,7 @@ impl RedDBRuntime {
             let submitted = candidates.len();
             let first = candidates.first().copied();
             let mutations_before = store.mutations_since_checkpoint(name);
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             let result = self.execute_replicated_retention_deletes(
                 &store,
                 name,
@@ -541,7 +541,7 @@ impl RedDBRuntime {
                 cutoff,
                 now_ms,
             );
-            #[cfg(target_family = "wasm")]
+            #[cfg(any(not(feature = "server"), target_family = "wasm"))]
             let result = {
                 let table = quote_maintenance_identifier(name);
                 if contract.retention_column.is_some() {
@@ -732,7 +732,7 @@ impl RedDBRuntime {
                 });
                 candidates.extend(cascade_ids.iter().copied());
             }
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             let result = self.execute_replicated_ttl_deletes(
                 &store,
                 collection,
@@ -740,7 +740,7 @@ impl RedDBRuntime {
                 cascade_ids,
                 now_ms,
             );
-            #[cfg(target_family = "wasm")]
+            #[cfg(any(not(feature = "server"), target_family = "wasm"))]
             let result = {
                 let statement = format!(
                     "DELETE FROM {} WHERE rid >= 0",
@@ -1096,7 +1096,7 @@ fn quote_maintenance_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn extract_sql_shard_value(
     entity: &UnifiedEntity,
     shard_col: &str,
@@ -1143,13 +1143,13 @@ fn extract_sql_shard_value(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 type GroupedShardCandidates = (
     BTreeMap<Vec<u8>, (reddb_types::Value, Vec<EntityId>)>,
     Vec<EntityId>,
 );
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn partition_sweep_candidates_by_shard_value(
     store: &UnifiedStore,
     collection: &str,
@@ -1438,7 +1438,7 @@ mod universal_ttl_tests {
             .try_entity_expired_at("ttl_exact", &entity, after_ms.saturating_add(1_000))
             .expect(""));
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn b67_owned_ttl_sweep_is_not_starved_by_earlier_mirror_deadlines() {
         use crate::application::ports::RuntimeEntityPort;
@@ -1582,7 +1582,7 @@ mod universal_ttl_tests {
         assert_eq!(visible_remaining, 80);
         supervisor.stop();
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn b67_three_node_cluster_replicated_ttl_sweep_clears_all_mirrors_and_persists_across_restart()
     {

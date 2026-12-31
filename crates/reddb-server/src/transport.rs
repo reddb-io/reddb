@@ -1,5 +1,5 @@
 pub(crate) mod execution_admission;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) mod ingress_connection;
 pub(crate) mod overload;
 pub mod schema_l2_cache;
