@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use super::identity::NodeIdentity;
-use super::ownership::{CollectionId, OwnershipEpoch, RangeId, ShardOwnershipCatalog};
-use super::ownership_transition::CommitWatermark;
+use crate::identity::NodeIdentity;
+use crate::ownership::{CollectionId, OwnershipEpoch, RangeId, ShardOwnershipCatalog};
+use crate::ownership_transition::CommitWatermark;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyTarget {
@@ -798,7 +798,7 @@ fn group_pinned_by_owner(pinned: Vec<PinnedTarget>) -> Vec<ConsistentReadLeg> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::ownership::{PlacementMetadata, RangeBound, RangeBounds, ShardKeyMode};
+    use crate::ownership::{PlacementMetadata, RangeBound, RangeBounds, ShardKeyMode};
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
@@ -813,8 +813,8 @@ mod tests {
         id: u64,
         bnds: RangeBounds,
         owner: &str,
-    ) -> super::super::ownership::RangeOwnership {
-        super::super::ownership::RangeOwnership::establish(
+    ) -> crate::ownership::RangeOwnership {
+        crate::ownership::RangeOwnership::establish(
             coll.clone(),
             RangeId::new(id),
             ShardKeyMode::Ordered,

@@ -142,7 +142,7 @@ const SEEDED_CONCEPTS: &[SeededConcept] = &[
     concept(
         "Position",
         "crates/reddb-rql/src/lexer.rs",
-        &["crates/reddb-server/src/cluster/ownership.rs"],
+        &["crates/reddb-topology/src/ownership.rs"],
         "#2165",
     ),
     concept(

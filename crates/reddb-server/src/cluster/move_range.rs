@@ -11,38 +11,9 @@ use super::ownership_transition::{
     run_transition, CatchUpEvidence, CommitWatermark, TransitionError, TransitionKind,
     TransitionOutcome, TransitionRequest,
 };
-use super::placement::{CollectionGroupId, CollectionGroupPlacementAuthority, RangeLoad};
+use super::placement::{CollectionGroupId, CollectionGroupPlacementAuthority};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SplitPolicy {
-    pub max_whole_move_bytes: u64,
-    pub hot_traffic_threshold: u64,
-}
-
-impl Default for SplitPolicy {
-    fn default() -> Self {
-        Self {
-            max_whole_move_bytes: 256 * 1024 * 1024,
-            hot_traffic_threshold: 10_000,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MoveKind {
-    Whole,
-    Split,
-}
-
-pub fn classify_move(load: RangeLoad, policy: &SplitPolicy) -> MoveKind {
-    let large = load.bytes_used > policy.max_whole_move_bytes;
-    let hot = load.traffic() >= policy.hot_traffic_threshold && policy.hot_traffic_threshold > 0;
-    if large || hot {
-        MoveKind::Split
-    } else {
-        MoveKind::Whole
-    }
-}
+pub use super::placement::{classify_move, MoveKind, SplitPolicy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitSide {
@@ -550,6 +521,7 @@ mod tests {
     use crate::cluster::ownership::{
         PlacementMetadata, RangeBound, RangeBounds, RangeRole, RangeWriteReject, ShardKeyMode,
     };
+    use crate::cluster::placement::RangeLoad;
     use crate::replication::cdc::ChangeOperation;
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()

@@ -1,0 +1,88 @@
+#![allow(clippy::unwrap_used)]
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::result_large_err,
+    clippy::should_implement_trait,
+    clippy::new_without_default,
+    clippy::enum_variant_names,
+    clippy::wrong_self_convention,
+    clippy::len_without_is_empty,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation
+)]
+
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+pub(crate) use bail_if;
+
+pub mod cross_range;
+pub mod demand_telemetry;
+pub mod failure_domain;
+pub mod identity;
+pub mod membership;
+pub mod ownership;
+pub mod ownership_transition;
+pub mod partitioning;
+pub mod placement;
+pub mod placement_advisor;
+pub mod placement_apply;
+pub mod placement_ddl;
+pub mod placement_policy;
+pub mod range_trace;
+pub mod routing;
+pub mod slot;
+pub mod topology;
+
+pub use cross_range::{
+    ConsistentReadLeg, ConsistentReadPlan, ConsistentReadReject, ExactClaimPlan, ExactClaimReject,
+    GlobalReadWatermark, KeyTarget, PinnedTarget, RangeParticipant, ReadFanout, ReadFanoutBudget,
+    ReadFanoutPolicy, ReadFanoutReject, ReadFanoutTrace, ReadLeg, ResolvedTarget,
+    WriteTransactionPlan, WriteTransactionReject, WriterParticipation,
+};
+pub use identity::{
+    ClusterVoterIdentity, NodeIdentity, NodeIdentityError, ReplicationPeerIdentity,
+};
+pub use membership::{
+    AdmissionOutcome, BaselineAssessment, ClusterId, ClusterIdError, ClusterMember, MemberKind,
+    MemberState, MembershipCatalog, RESILIENT_DATA_MEMBER_BASELINE,
+};
+pub use ownership::{
+    CatalogError, CatalogVersion, CollectionGroupAuthority, CollectionGroupId,
+    CollectionGroupIdError, CollectionId, CollectionIdError, HotMirrorCandidate,
+    HotMirrorPromotion, HotMirrorPromotionRefusal, OwnershipEpoch, PlacementAuthorityCatalog,
+    PlacementAuthorityError, PlacementAuthorityId, PlacementAuthorityIdError, PlacementMetadata,
+    RangeBound, RangeBounds, RangeBoundsError, RangeId, RangeOwnership, RangeRole,
+    RangeWriteReject, ReplicaRole, ShardKeyMode, ShardOwnershipCatalog, UpdateOutcome,
+};
+pub use ownership_transition::{
+    prepare, run_transition, validate_archive_recovery_source, ArchiveRecoveryEvidence,
+    ArchiveRecoveryRejection, CatchUpEvidence, CommitWatermark, InvalidCandidateReason,
+    PreparedTransition, TransitionError, TransitionKind, TransitionOutcome, TransitionRejection,
+    TransitionRequest,
+};
+pub use placement::{
+    classify_move, AuthorityScopedPlannedMove, AuthorityScopedRebalancePlan,
+    CollectionGroupPlacementAuthority, HotspotRange, MemberCapacity, MoveKind, MoveReason,
+    PlacementPolicy, PlacementSignals, PlacementWarning, PlannedMove, PlannedReplicaReplacement,
+    RangeLoad, RebalancePlan, SplitPolicy, WeightedPlacementPlanner, NEUTRAL_OPERATOR_WEIGHT,
+};
+pub use routing::{
+    ForwardContext, ForwardCoordinator, ForwardError, ForwardMetadata, ForwardMetricsSnapshot,
+    ForwardOutcome, RedirectReason, RequestOperation, RouteDecision, RoutedRequest, RoutingHint,
+    RoutingPolicy, DEFAULT_FORWARD_IN_FLIGHT_LIMIT, DEFAULT_FORWARD_PER_HOP_BUDGET_MS,
+    DEFAULT_MAX_FORWARD_HOPS, DEFAULT_MAX_FORWARD_PAYLOAD,
+};
+pub use slot::{
+    hash_shard_key_to_range_key, hash_shard_key_to_slot, HashSlot, HashSlotError,
+    HASH_SLOT_GOLDEN_VECTORS, PRODUCTION_HASH_SLOT_COUNT,
+};
+pub use topology::{
+    CatalogVersionSignal, ClientTopology, HintOutcome, RefreshOutcome, TopologyAuthority,
+    TopologyRange, TopologySnapshot, TopologyUpdate,
+};

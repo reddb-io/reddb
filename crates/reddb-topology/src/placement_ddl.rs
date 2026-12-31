@@ -4,16 +4,16 @@ use std::fmt;
 use reddb_rql::ast::{PartitionKind, PartitionSpec as AstPartitionSpec, PlacementOptionsSpec};
 use serde::{Deserialize, Serialize};
 
-use super::failure_domain::{SpreadLevel, FAILURE_DOMAIN_KEY_REGION, FAILURE_DOMAIN_KEY_ZONE};
-use super::partitioning::{
+use crate::failure_domain::{SpreadLevel, FAILURE_DOMAIN_KEY_REGION, FAILURE_DOMAIN_KEY_ZONE};
+use crate::partitioning::{
     CompositePartitionScheme, PartitionLevel, PartitionSchemeError, PartitionSpec,
     DEFAULT_LIST_GROUP,
 };
-use super::placement_policy::{
+use crate::placement_policy::{
     resolve_effective_policy, DurabilityFloor, EffectivePlacementPolicy, PlacementPolicyLayer,
     PlacementPolicyStore, PolicyViolation,
 };
-use super::slot::PRODUCTION_HASH_SLOT_COUNT;
+use crate::slot::PRODUCTION_HASH_SLOT_COUNT;
 
 pub const DEFAULT_HASH_PARTITION_BUCKETS: u16 = 1;
 pub const DEFAULT_RANGE_WINDOW_NS: i64 = 3_600_000_000_000;

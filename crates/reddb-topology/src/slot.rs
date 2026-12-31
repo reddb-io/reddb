@@ -1,5 +1,20 @@
 pub const PRODUCTION_HASH_SLOT_COUNT: u16 = 16_384;
 
+pub const HASH_SLOT_GOLDEN_VECTORS: &[(&[u8], u16)] = &[
+    (b"", 8614),
+    (b"a", 9299),
+    (b"tenant-1", 14328),
+    (b"tenant-2", 7800),
+    (b"user:42", 14733),
+    (b"orders:1001", 5554),
+    (b"caf\xc3\xa9", 6232),
+    (b"\x00\x01\x02\xff", 13669),
+    (
+        b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-long",
+        7421,
+    ),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HashSlot(u16);
 

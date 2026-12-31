@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::failure_domain::{
+use crate::failure_domain::{
     validate_collection_placement, LayoutRejection, MemberLayoutView, SpreadLevel,
 };
-use super::identity::NodeIdentity;
-use super::membership::MembershipCatalog;
-use super::ownership::{
+use crate::identity::NodeIdentity;
+use crate::membership::MembershipCatalog;
+use crate::ownership::{
     CollectionId, PlacementMetadata, RangeBounds, RangeId, RangeOwnership, ShardKeyMode,
     ShardOwnershipCatalog,
 };
-use super::placement_policy::{EffectivePlacementPolicy, PlacementPolicyStore, PolicyViolation};
+use crate::placement_policy::{EffectivePlacementPolicy, PlacementPolicyStore, PolicyViolation};
 
 pub const NEUTRAL_OPERATOR_WEIGHT: u32 = 100;
 
@@ -191,6 +191,37 @@ impl RangeLoad {
     }
     pub fn traffic(&self) -> u64 {
         self.read_ops.saturating_add(self.write_ops)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitPolicy {
+    pub max_whole_move_bytes: u64,
+    pub hot_traffic_threshold: u64,
+}
+
+impl Default for SplitPolicy {
+    fn default() -> Self {
+        Self {
+            max_whole_move_bytes: 256 * 1024 * 1024,
+            hot_traffic_threshold: 10_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveKind {
+    Whole,
+    Split,
+}
+
+pub fn classify_move(load: RangeLoad, policy: &SplitPolicy) -> MoveKind {
+    let large = load.bytes_used > policy.max_whole_move_bytes;
+    let hot = load.traffic() >= policy.hot_traffic_threshold && policy.hot_traffic_threshold > 0;
+    if large || hot {
+        MoveKind::Split
+    } else {
+        MoveKind::Whole
     }
 }
 
@@ -709,7 +740,7 @@ fn failure_domain_key(placement: &PlacementMetadata) -> Option<&str> {
 }
 
 fn copy_domains_except(
-    range: &super::ownership::RangeOwnership,
+    range: &crate::ownership::RangeOwnership,
     excluded: &NodeIdentity,
     domain_key: &str,
     signals: &impl PlacementSignals,
@@ -732,7 +763,7 @@ fn copy_domains_except(
 }
 
 fn select_spread_replacement(
-    range: &super::ownership::RangeOwnership,
+    range: &crate::ownership::RangeOwnership,
     retained_domains: &BTreeSet<String>,
     selected_replacements: &BTreeSet<NodeIdentity>,
     domain_key: &str,
@@ -741,7 +772,7 @@ fn select_spread_replacement(
 ) -> Option<NodeIdentity> {
     membership
         .placement_eligible_members()
-        .map(super::membership::ClusterMember::identity)
+        .map(crate::membership::ClusterMember::identity)
         .filter(|id| {
             range.owner() != *id
                 && !range.replicas().contains(id)
@@ -1060,7 +1091,7 @@ fn plan_colocated_collection(
             parent_collection,
         });
     }
-    parent_ranges.sort_unstable_by(super::ownership::cmp_range_ownership_ref_by_bounds);
+    parent_ranges.sort_unstable_by(crate::ownership::cmp_range_ownership_ref_by_bounds);
     if parent_ranges.len() != sorted_specs.len() {
         return Err(CollectionPlacementError::ColocationRangeCountMismatch {
             collection: collection.clone(),
@@ -1398,7 +1429,7 @@ fn order_owner_pool_for_range<'a>(
             .copied()
             .filter(|m| m.failure_domains.region() == Some(fixed))
             .collect();
-        group.sort_unstable_by(super::failure_domain::cmp_member_layout_by_node_id);
+        group.sort_unstable_by(crate::failure_domain::cmp_member_layout_by_node_id);
         if !group.is_empty() {
             let offset = range_index % group.len();
             group.rotate_left(offset);
@@ -1430,7 +1461,7 @@ fn order_owner_pool_for_range<'a>(
             .copied()
             .filter(|m| m.failure_domains.region() == Some(reg))
             .collect();
-        group.sort_unstable_by(super::failure_domain::cmp_member_layout_by_node_id);
+        group.sort_unstable_by(crate::failure_domain::cmp_member_layout_by_node_id);
         if !group.is_empty() {
             for m in &group {
                 assigned_ids.insert(m.node_id.as_str());
@@ -1483,7 +1514,7 @@ fn select_mirrors_for_policy_owner<'a>(
         .copied()
         .filter(|m| m.node_id != owner.node_id)
         .collect();
-    candidates.sort_unstable_by(super::failure_domain::cmp_member_layout_by_node_id);
+    candidates.sort_unstable_by(crate::failure_domain::cmp_member_layout_by_node_id);
     let mut chosen_ids: BTreeSet<&str> = BTreeSet::from([owner.node_id.as_str()]);
     let mut used_regions: BTreeSet<&str> = owner.failure_domains.region().into_iter().collect();
     let mut used_spread: BTreeSet<&str> = BTreeSet::new();
@@ -1756,8 +1787,8 @@ fn node_identity_matches_member_id(identity: &NodeIdentity, member_id: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::membership::{ClusterId, ClusterMember, MemberKind};
-    use crate::cluster::ownership::{PlacementMetadata, RangeBounds, RangeOwnership, ShardKeyMode};
+    use crate::membership::{ClusterId, ClusterMember, MemberKind};
+    use crate::ownership::{PlacementMetadata, RangeBounds, RangeOwnership, ShardKeyMode};
     use std::collections::HashMap;
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
@@ -1781,8 +1812,8 @@ mod tests {
             let lower = vec![i as u8];
             let upper = vec![i as u8 + 1];
             let bounds = RangeBounds::new(
-                crate::cluster::ownership::RangeBound::key(lower),
-                crate::cluster::ownership::RangeBound::key(upper),
+                crate::ownership::RangeBound::key(lower),
+                crate::ownership::RangeBound::key(upper),
             )
             .unwrap();
             catalog
@@ -2222,10 +2253,8 @@ mod tests {
             is_active: true,
             is_draining: false,
             grpc_addr: format!("10.0.1.1:{port}"),
-            failure_domains: crate::cluster::failure_domain::FailureDomainMap::parse_member_spec(
-                spec,
-            )
-            .expect(""),
+            failure_domains: crate::failure_domain::FailureDomainMap::parse_member_spec(spec)
+                .expect(""),
         }
     }
     fn region_set(list: &[&str]) -> BTreeSet<String> {
@@ -2283,14 +2312,14 @@ mod tests {
         store
             .set_database_policy(
                 "prod",
-                crate::cluster::placement_policy::PlacementPolicyLayer {
+                crate::placement_policy::PlacementPolicyLayer {
                     replica_regions: Some(region_set(&["us-east", "eu-west", "ap-south"])),
                     required_regions: Some(region_set(&["us-east", "eu-west"])),
                     preferred_regions: Some(vec!["us-east".to_owned(), "eu-west".to_owned()]),
                     min_replicas: Some(3),
                     min_regions: Some(2),
                     spread_key: Some("zone".to_owned()),
-                    ..crate::cluster::placement_policy::PlacementPolicyLayer::default()
+                    ..crate::placement_policy::PlacementPolicyLayer::default()
                 },
             )
             .expect("");
@@ -2299,10 +2328,10 @@ mod tests {
                 "prod",
                 "accounts",
                 "eu:p0",
-                crate::cluster::placement_policy::PlacementPolicyLayer {
+                crate::placement_policy::PlacementPolicyLayer {
                     owner_regions: Some(region_set(&["eu-west"])),
                     fixed_home: Some("eu-west".to_owned()),
-                    ..crate::cluster::placement_policy::PlacementPolicyLayer::default()
+                    ..crate::placement_policy::PlacementPolicyLayer::default()
                 },
             )
             .expect("");
@@ -2312,15 +2341,15 @@ mod tests {
                 RangeId::new(1),
                 ShardKeyMode::Hash,
                 RangeBounds::new(
-                    crate::cluster::ownership::RangeBound::key([0x00, 0x00]),
-                    crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
+                    crate::ownership::RangeBound::key([0x00, 0x00]),
+                    crate::ownership::RangeBound::key([0x20, 0x00]),
                 )
                 .expect(""),
             )
             .with_range_bounds(
                 RangeBounds::new(
-                    crate::cluster::ownership::RangeBound::key(b"eu:00"),
-                    crate::cluster::ownership::RangeBound::key(b"eu:ff"),
+                    crate::ownership::RangeBound::key(b"eu:00"),
+                    crate::ownership::RangeBound::key(b"eu:ff"),
                 )
                 .expect(""),
             )
@@ -2329,15 +2358,15 @@ mod tests {
                 RangeId::new(2),
                 ShardKeyMode::Hash,
                 RangeBounds::new(
-                    crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
-                    crate::cluster::ownership::RangeBound::key([0x40, 0x00]),
+                    crate::ownership::RangeBound::key([0x20, 0x00]),
+                    crate::ownership::RangeBound::key([0x40, 0x00]),
                 )
                 .expect(""),
             )
             .with_range_bounds(
                 RangeBounds::new(
-                    crate::cluster::ownership::RangeBound::key(b"us:00"),
-                    crate::cluster::ownership::RangeBound::key(b"us:ff"),
+                    crate::ownership::RangeBound::key(b"us:00"),
+                    crate::ownership::RangeBound::key(b"us:ff"),
                 )
                 .expect(""),
             )
@@ -2405,8 +2434,8 @@ mod tests {
                 RangeId::new(id0),
                 ShardKeyMode::Hash,
                 RangeBounds::new(
-                    crate::cluster::ownership::RangeBound::Min,
-                    crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
+                    crate::ownership::RangeBound::Min,
+                    crate::ownership::RangeBound::key([0x20, 0x00]),
                 )
                 .expect(""),
             )
@@ -2415,8 +2444,8 @@ mod tests {
                 RangeId::new(id1),
                 ShardKeyMode::Hash,
                 RangeBounds::new(
-                    crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
-                    crate::cluster::ownership::RangeBound::Max,
+                    crate::ownership::RangeBound::key([0x20, 0x00]),
+                    crate::ownership::RangeBound::Max,
                 )
                 .expect(""),
             )
@@ -2454,13 +2483,13 @@ mod tests {
         store
             .set_database_policy(
                 "prod",
-                crate::cluster::placement_policy::PlacementPolicyLayer {
+                crate::placement_policy::PlacementPolicyLayer {
                     replica_regions: Some(region_set(&["us-east", "eu-west"])),
                     required_regions: Some(region_set(&["us-east", "eu-west"])),
                     min_replicas: Some(3),
                     min_regions: Some(2),
                     spread_key: Some("zone".to_owned()),
-                    ..crate::cluster::placement_policy::PlacementPolicyLayer::default()
+                    ..crate::placement_policy::PlacementPolicyLayer::default()
                 },
             )
             .expect("");
@@ -2518,8 +2547,8 @@ mod tests {
             RangeId::new(20),
             ShardKeyMode::Ordered,
             RangeBounds::new(
-                crate::cluster::ownership::RangeBound::key(b"org:a"),
-                crate::cluster::ownership::RangeBound::key(b"org:z"),
+                crate::ownership::RangeBound::key(b"org:a"),
+                crate::ownership::RangeBound::key(b"org:z"),
             )
             .expect(""),
         )
@@ -2599,8 +2628,8 @@ mod tests {
                 RangeId::new(110),
                 ShardKeyMode::Hash,
                 RangeBounds::new(
-                    crate::cluster::ownership::RangeBound::Min,
-                    crate::cluster::ownership::RangeBound::key([0x10, 0x00]),
+                    crate::ownership::RangeBound::Min,
+                    crate::ownership::RangeBound::key([0x10, 0x00]),
                 )
                 .expect(""),
             )
@@ -2609,8 +2638,8 @@ mod tests {
                 RangeId::new(111),
                 ShardKeyMode::Hash,
                 RangeBounds::new(
-                    crate::cluster::ownership::RangeBound::key([0x10, 0x00]),
-                    crate::cluster::ownership::RangeBound::Max,
+                    crate::ownership::RangeBound::key([0x10, 0x00]),
+                    crate::ownership::RangeBound::Max,
                 )
                 .expect(""),
             )

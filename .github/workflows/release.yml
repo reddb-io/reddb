@@ -1668,6 +1668,7 @@ jobs:
           publish_one reddb-io-wire
           publish_one reddb-io-grpc-proto
           publish_one reddb-io-client-connector
+          publish_one reddb-io-topology
           publish_one reddb-io-server
           publish_one reddb-io-client
           publish_one reddb-io

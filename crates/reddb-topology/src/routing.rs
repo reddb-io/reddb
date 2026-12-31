@@ -1,5 +1,5 @@
-use super::identity::NodeIdentity;
-use super::ownership::{
+use crate::identity::NodeIdentity;
+use crate::ownership::{
     CatalogVersion, CollectionId, OwnershipEpoch, RangeId, RangeOwnership, RangeRole,
     ShardOwnershipCatalog,
 };
@@ -431,21 +431,6 @@ impl RoutingHint {
     pub fn version(&self) -> CatalogVersion {
         self.version
     }
-    pub fn to_moved_redirect(
-        &self,
-        slot: Option<u64>,
-        reason: RedirectReason,
-    ) -> reddb_wire::MovedRedirect {
-        reddb_wire::MovedRedirect {
-            slot,
-            collection: self.collection.as_str().to_string(),
-            range_id: self.range_id.value(),
-            owner_addr: self.owner.as_str().to_string(),
-            ownership_epoch: self.epoch.value(),
-            catalog_version: self.version.value(),
-            reason: reason.code().to_string(),
-        }
-    }
 }
 
 impl std::fmt::Display for RoutingHint {
@@ -570,7 +555,7 @@ impl ShardOwnershipCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::ownership::{PlacementMetadata, RangeBound, RangeBounds, ShardKeyMode};
+    use crate::ownership::{PlacementMetadata, RangeBound, RangeBounds, ShardKeyMode};
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
@@ -799,14 +784,12 @@ mod tests {
             RouteDecision::Redirect { hint, reason } => (hint, reason),
             other => panic!("{other:?}"),
         };
-        let payload = hint.to_moved_redirect(Some(9), reason);
-        assert_eq!(payload.slot, Some(9));
-        assert_eq!(payload.collection, "orders");
-        assert_eq!(payload.range_id, 1);
-        assert_eq!(payload.owner_addr, "node-b:5050");
-        assert_eq!(payload.ownership_epoch, 2);
-        assert_eq!(payload.catalog_version, 2);
-        assert_eq!(payload.reason, "transaction");
+        assert_eq!(hint.collection().as_str(), "orders");
+        assert_eq!(hint.range_id().value(), 1);
+        assert_eq!(hint.owner().as_str(), "node-b:5050");
+        assert_eq!(hint.epoch().value(), 2);
+        assert_eq!(hint.version().value(), 2);
+        assert_eq!(reason.code(), "transaction");
     }
     #[test]
     fn safe_op_forward_targets_current_owner_after_transfer() {

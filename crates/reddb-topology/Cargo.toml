@@ -1,0 +1,31 @@
+[package]
+name = "reddb-io-topology"
+version = "1.65.0"
+edition.workspace = true
+authors.workspace = true
+description = "Pure, zero-Tokio, zero-IO cluster topology, membership, range ownership, failure-domain, partitioning, routing, and placement domain authority for RedDB."
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/reddb-io-topology"
+keywords = ["database", "distributed", "topology", "sharding", "placement"]
+categories = ["database-implementations", "data-structures"]
+
+[lib]
+name = "reddb_topology"
+path = "src/lib.rs"
+
+[dependencies]
+blake3 = "1"
+reddb-rql = { workspace = true }
+rustls-pki-types = { version = "1", default-features = false, features = ["std"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+x509-parser = { version = "0.18", optional = true }
+
+[features]
+default = []
+x509 = ["dep:rustls-pki-types", "dep:x509-parser"]
+
+[lints]
+workspace = true

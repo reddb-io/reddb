@@ -676,7 +676,7 @@ pub fn validate_drain_feasibility(
     Ok(())
 }
 
-pub(super) fn cmp_member_layout_by_node_id(
+pub fn cmp_member_layout_by_node_id(
     left: &&MemberLayoutView,
     right: &&MemberLayoutView,
 ) -> std::cmp::Ordering {

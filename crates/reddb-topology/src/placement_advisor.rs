@@ -4,12 +4,11 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::demand_telemetry::{
+use crate::demand_telemetry::{
     DemandTelemetryCollector, RangeDemandSample, RttMatrix, RttMatrixSnapshot, PERMILLE_SCALE,
 };
-use super::failure_domain::MemberLayoutView;
-use super::move_range::{classify_move, MoveKind, SplitPolicy};
-use super::placement::RangeLoad;
+use crate::failure_domain::MemberLayoutView;
+use crate::placement::{classify_move, MoveKind, RangeLoad, SplitPolicy};
 
 pub const DEFAULT_AUTO_APPLY: bool = false;
 pub const ADVICE_MODE_DRY_RUN: &str = "dry_run";
@@ -1317,8 +1316,8 @@ fn ratio_to_permille_u16(numerator: f64, denominator: f64) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::failure_domain::FailureDomainMap;
     use super::*;
+    use crate::failure_domain::FailureDomainMap;
     const WINDOW_MS: u64 = 60_000;
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -1722,7 +1721,7 @@ mod tests {
     }
     #[test]
     fn stale_passive_rtt_expires_cleanly_and_blocks_recommendations_fail_closed() {
-        use super::super::demand_telemetry::MAX_RTT_SAMPLES_PER_PAIR;
+        use crate::demand_telemetry::MAX_RTT_SAMPLES_PER_PAIR;
         let advisor = PlacementAdvisor::default();
         assert!(advisor.is_dry_run_only());
         let mut rtt = RttMatrix::new(500, 1.0);
@@ -1982,7 +1981,7 @@ mod tests {
     }
     #[test]
     fn placement_advice_json_is_deterministic_and_enforces_dry_run_contract() {
-        use super::super::demand_telemetry::RTT_OBSERVATION_MODE_PASSIVE;
+        use crate::demand_telemetry::RTT_OBSERVATION_MODE_PASSIVE;
         let advisor = PlacementAdvisor::default();
         let mut rtt = RttMatrix::new(500, 1.0);
         assert!(rtt.observe_passive_rtt_symmetric("us-east", "eu-west", 90.0, 50_000));
