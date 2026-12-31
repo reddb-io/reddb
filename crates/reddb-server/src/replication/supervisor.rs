@@ -52,6 +52,8 @@ use crate::replication::witness::{RuntimeProfile, WitnessSupervisor};
 use crate::replication::{FailoverProfile, ReplicationRole};
 use crate::runtime::RedDBRuntime;
 
+mod election_rpc;
+
 const MAX_RECEIVED_SIGNALS: usize = 512;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 1_000;
 
@@ -569,6 +571,7 @@ pub struct SupervisorNode {
     self_weak: OnceLock<Weak<Self>>,
     outbound_auth: ReplicaRequestAuth,
     shutdown: Arc<AtomicBool>,
+    election_queue: Mutex<Option<election_rpc::ElectionQueue>>,
     wake: Arc<Notify>,
     loop_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -759,6 +762,7 @@ impl SupervisorNode {
             self_weak: OnceLock::new(),
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
+            election_queue: Mutex::new(None),
             wake: Arc::new(Notify::new()),
             loop_handle: Mutex::new(None),
         });
@@ -884,6 +888,7 @@ impl SupervisorNode {
             self_weak: OnceLock::new(),
             outbound_auth,
             shutdown: Arc::new(AtomicBool::new(false)),
+            election_queue: Mutex::new(None),
             wake: Arc::new(Notify::new()),
             loop_handle: Mutex::new(None),
         });
@@ -3155,6 +3160,7 @@ impl SupervisorNode {
     }
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Release);
+        self.election_queue.lock().take();
         self.wake.notify_waiters();
         if let Some(handle) = self.loop_handle.lock().take() {
             handle.abort();
