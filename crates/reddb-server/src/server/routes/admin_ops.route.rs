@@ -3321,9 +3321,10 @@ mod admin_cluster_recovery_strict_tests {
 mod admin_cluster_backup_routes_tests {
     use super::{ADMIN_SURFACES, ADMIN_TOKEN_MIDDLEWARE, OPS_READ_CLUSTER_MIDDLEWARE};
     use crate::api::RedDBOptions;
-    use crate::auth::{
-        AuthConfig, AuthStore, Policy, PolicyEnforcementMode, PrincipalRef, Role, UserId,
-    };
+    use crate::auth::enforcement_mode::PolicyEnforcementMode;
+    use crate::auth::policies::Policy;
+    use crate::auth::store::PrincipalRef;
+    use crate::auth::{AuthConfig, AuthStore, Role, UserId};
     use crate::runtime::RedDBRuntime;
     use crate::server::route_catalog::{RouteAuth, RouteMethod};
     use crate::server::transport::HttpRequest;
