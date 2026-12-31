@@ -154,7 +154,8 @@ fn open_inotify(path: &std::path::Path) -> Option<tokio::io::unix::AsyncFd<std::
     if wd < 0 {
         return None;
     }
-    tokio::io::unix::AsyncFd::new(file).ok()
+    // SAFETY: The nonblocking descriptor is owned exclusively by file for the registration's lifetime.
+    unsafe { tokio::io::unix::AsyncFd::register(file) }.ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -333,7 +334,7 @@ mod tests {
         runtime.register_shutdown_hook(watcher.stop_handle());
         let task = tokio::spawn(watcher.clone().run());
         for threshold in [41, 42] {
-            let json = crate::json!({"disk_space": {"critical_pct": threshold}}).to_string();
+            let json = format!(r#"{{"disk_space":{{"critical_pct":{threshold}}}}}"#);
             if threshold == 41 {
                 std::fs::write(&path, &json).expect("close config");
             } else {

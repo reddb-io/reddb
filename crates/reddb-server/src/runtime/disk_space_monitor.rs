@@ -164,7 +164,8 @@ fn open_fanotify(path: &Path) -> Option<tokio::io::unix::AsyncFd<std::fs::File>>
     if rc < 0 {
         return None;
     }
-    tokio::io::unix::AsyncFd::new(file).ok()
+    // SAFETY: The nonblocking descriptor is owned exclusively by file for the registration's lifetime.
+    unsafe { tokio::io::unix::AsyncFd::register(file) }.ok()
 }
 
 #[cfg(target_os = "linux")]
