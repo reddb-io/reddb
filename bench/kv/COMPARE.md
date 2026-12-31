@@ -78,7 +78,7 @@ not substituted for the less favorable matched result. These scripts record
 local container/image/binary identities; use fresh names and output directories
 when reproducing, rather than overwriting the closed capture. Interpretation,
 latency and unfavorable cells are in the
-[dated report](../../docs/legacy/perf/rql-sql-projection-2026-10-20.md#updated-redis--kividb-comparison).
+[dated report](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/rql-sql-projection-2026-10-20.md#updated-redis--kividb-comparison).
 
 Requires Docker with at least six available CPU IDs and Python 3.10+. Use a clean
 checkout of the recorded engine revision. The run manifest records image digests,
@@ -127,12 +127,12 @@ docker create --name reddb-kv-kivi-20261020 --network reddb-kv-20261020 \
   --cpuset-cpus 0-3 --cpus 4 --memory 2g -v reddb-kv-kivi-20261020:/home/kividb \
   kividb/kividb:v1.1.0 --aof --threads 4 --io-model tokio --protected-mode no \
   --update-check no --maxmemory 1073741824
-mkdir -p bench/results/kv-compare-local
+mkdir -p target/kv-compare-local
 docker run -d --name reddb-kv-client-20261020 --network reddb-kv-20261020 \
   --cpuset-cpus 4-5 --cpus 2 --memory 1g \
-  -v "$PWD/bench/kv:/bench:ro" -v "$PWD/bench/results/kv-compare-local:/results" \
+  -v "$PWD/bench/kv:/bench:ro" -v "$PWD/target/kv-compare-local:/results" \
   python:3.12-slim-bookworm sleep 36000
-python bench/kv/local_matrix.py --out bench/results/kv-compare-local \
+python bench/kv/local_matrix.py --out target/kv-compare-local \
   --engine-revision <engine-revision> --engine-sha256 <sha256-from-build>
 ```
 
@@ -147,7 +147,7 @@ container with a fresh volume and point the client at the same result directory.
 `--only-put` limits a continuation to the durable overwrite cells.
 
 ```sh
-python bench/kv/summarize.py bench/results/kv-compare-local
+python bench/kv/summarize.py target/kv-compare-local
 ```
 
 This writes `summary.json` and `SUMMARY.md`, keeps invalid/unsupported cells

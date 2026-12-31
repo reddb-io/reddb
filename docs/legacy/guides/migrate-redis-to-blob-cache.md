@@ -392,6 +392,6 @@ nobody has to re-derive the boundary later:
 
 - [Blob Cache](../engine/cache.md#blob-cache)
 - [`docs/guides/cache-comparison.md`](./cache-comparison.md)
-- [`docs/perf/blob-cache-bench-2026-05-06.md`](../perf/blob-cache-bench-2026-05-06.md)
-- [`docs/perf/blob-cache-l2-spike.md`](../perf/blob-cache-l2-spike.md)
+- [`docs/perf/blob-cache-bench-2026-05-06.md`](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/blob-cache-bench-2026-05-06.md)
+- [`docs/perf/blob-cache-l2-spike.md`](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/blob-cache-l2-spike.md)
 - [Topology discovery and replica routing](../clients/topology-routing.md)

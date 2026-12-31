@@ -308,7 +308,7 @@ status command.
 
 These cases pin the documentation contract. Parser-backed cases live in
 `crates/reddb-server/tests/conformance/`; runtime behavior is covered by
-`tests/e2e_events_foundation.rs`.
+`tests/grouped/events_retention/e2e_events_foundation.rs`.
 
 ```sql
 -- [E-01] Auto queue

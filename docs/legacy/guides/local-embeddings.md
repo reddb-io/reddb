@@ -68,7 +68,7 @@ the `ollama` workaround):
 | `POST /ai/prompt` (`provider=local`)     | HTTP **400** (out of scope) |
 
 Feature-disabled behaviour is regression-tested in
-`tests/integration_ai_multi_provider.rs` so a `cargo test` run on a
+`tests/grouped/ai_provider_contracts/integration_ai_multi_provider.rs` so a `cargo test` run on a
 default build keeps these guards honest.
 
 When the feature is **on** but no engine backend has been installed
@@ -375,7 +375,7 @@ a **pre-flight** against the registry before any row write:
 
 The contract: **failures local-side leave the target collection
 untouched** — no partial rows, no rollback dance. The integration
-suite in `tests/integration_auto_embed_local.rs` pins each of these
+suite in `tests/grouped/ai_local_vector/integration_auto_embed_local.rs` pins each of these
 behaviours.
 
 > [!TIP]
@@ -414,23 +414,23 @@ Every test in this crate that touches the `local` provider runs
 without network access:
 
 * Registry / cache lifecycle tests
-  (`tests/integration_ai_local_models_registry.rs`,
-  `tests/integration_ai_local_models_cache.rs`) drive the HTTP
+  (`tests/grouped/ai_provider_contracts/integration_ai_local_models_registry.rs`,
+  `tests/grouped/ai_local_vector/integration_ai_local_models_cache.rs`) drive the HTTP
   endpoints against an in-memory runtime with `fixture_dir` pointing
   at a temp directory the test populates itself.
 * Text vector search
-  (`tests/integration_vector_query_text_local.rs`) installs the
+  (`tests/grouped/ai_local_vector/integration_vector_query_text_local.rs`) installs the
   in-process `DeterministicFakeBackend` (or a controllable fake) and
   exercises the `local` query path end-to-end.
-* Auto-embed writes (`tests/integration_auto_embed_local.rs`) use a
+* Auto-embed writes (`tests/grouped/ai_local_vector/integration_auto_embed_local.rs`) use a
   fixed-vector fake to assert the pre-flight, dimension, and
   no-partial-write contracts.
 * gRPC / HTTP provider routing
-  (`tests/integration_ai_multi_provider.rs`,
+  (`tests/grouped/ai_provider_contracts/integration_ai_multi_provider.rs`,
   `crates/reddb-server/src/server/handlers_ai.rs`) exercises the
   feature-disabled guards and the in-process backend.
 
 Anything that *does* require network is gated with `#[ignore = "..."]`
-(see `tests/integration_ai_live_comment_clustering.rs`). A bare
+(see `tests/grouped/ai_local_vector/integration_ai_live_comment_clustering.rs`). A bare
 `cargo test -p reddb-server` will not contact HuggingFace or any
 hosted AI provider.

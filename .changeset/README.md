@@ -40,4 +40,4 @@ We used to run `pnpm version patch` locally. That tagged immediately and pushed,
 
 - Tool: <https://github.com/changesets/changesets>
 - Config: [`config.json`](./config.json) (`fixed` array enforces the four-package lock-step)
-- Release runbook: [`../docs/release-runbook.md`](../docs/release-runbook.md)
+- Release runbook: [`../docs/legacy/release-runbook.md`](../docs/legacy/release-runbook.md)

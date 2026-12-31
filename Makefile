@@ -333,9 +333,7 @@ package-check:
 	@cargo package --workspace --allow-dirty --no-verify --offline
 
 # Capture a CPU flamegraph of `red` while the bench-runner drives
-# `insert_sequential`. Implements P5 from
-# docs/legacy/perf/insert_sequential-2026-05-05.md. See
-# docs/legacy/perf/perf-knobs.md for the host requirements
+# `insert_sequential`. See docs/legacy/perf/perf-knobs.md for the host requirements
 # (kernel.perf_event_paranoid <= 1, kernel.yama.ptrace_scope = 0)
 # and how to relax them.
 #

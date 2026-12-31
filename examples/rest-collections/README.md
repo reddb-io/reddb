@@ -109,9 +109,9 @@ On December 2, 2026, the RedDB 1.46.0 release binary ran on a shared Windows 11 
 | 24 | 82 | 345.4 | 5,341 | 8.1 | 97.93 / 9.91 |
 | 32 | 60 | 474.0 | 3,556 | 13.7 | 99.53 / 72.98 |
 
-The highest measured throughput without refusals occurred at 16 clients in both modes. At 24 clients the execution queue filled. At 32 clients the global HTTP admission limit also refused work. The server reported 12 active execution slots, 12 queue slots and 24 HTTP handlers. [All 36 measured runs](../../bench/results/rest-collections-release-2026-12-02.json)
+The highest measured throughput without refusals occurred at 16 clients in both modes. At 24 clients the execution queue filled. At 32 clients the global HTTP admission limit also refused work. The server reported 12 active execution slots, 12 queue slots and 24 HTTP handlers. [All 36 measured runs](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/bench/results/rest-collections-release-2026-12-02.json)
 
-A fresh instance at 16 clients ran for 60 seconds per mode with zero refusals. It served **93 successful req/s at 212.94 ms p95** with the cache off and **2,888 successful req/s at 5.85 ms p95** with the cache on. Of the 173,721 successful cache-enabled reads, 171,321 were full hits, 404 partial hits and 1,996 misses. To repeat this measurement, add `--clients 16 --seconds 60 --rounds 1` to the benchmark command. [Sustained results](../../bench/results/rest-collections-release-2026-12-02-sustained.json)
+A fresh instance at 16 clients ran for 60 seconds per mode with zero refusals. It served **93 successful req/s at 212.94 ms p95** with the cache off and **2,888 successful req/s at 5.85 ms p95** with the cache on. Of the 173,721 successful cache-enabled reads, 171,321 were full hits, 404 partial hits and 1,996 misses. To repeat this measurement, add `--clients 16 --seconds 60 --rounds 1` to the benchmark command. [Sustained results](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/bench/results/rest-collections-release-2026-12-02-sustained.json)
 
 ### Public POST benchmark
 
@@ -132,7 +132,7 @@ RedDB 1.46.0 at commit `4e412b37f` ran on a shared Windows 11 workstation with a
 | 8 | 46.34 | 311.8 | 41.09 | 393.7 |
 | 16 | 40.25 | 638.5 | 51.38 | 478.8 |
 
-All 18,432 measured submissions received an empty 201. The new workload added 9,216 leads, and the duplicate workload preserved every seeded row and ID. A preliminary series stopped on a warm-up timeout before its second round. The table uses the complete subsequent series. [All 18 measured runs](../../bench/results/rest-visitor-release-2026-12-02.json)
+All 18,432 measured submissions received an empty 201. The new workload added 9,216 leads, and the duplicate workload preserved every seeded row and ID. A preliminary series stopped on a warm-up timeout before its second round. The table uses the complete subsequent series. [All 18 measured runs](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/bench/results/rest-visitor-release-2026-12-02.json)
 
 ## Validation and deletion
 

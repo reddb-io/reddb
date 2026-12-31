@@ -45,6 +45,8 @@ test('bookmarks from the Docsify site open the corresponding archived guide', as
   const script = await readFile(new URL('legacy-links.js', site), 'utf8');
   const archive = 'https://github.com/reddb-io/reddb/blob/f1106b7a210585016b21074b297acd1ff86eea21/docs/legacy/';
   for (const [hash, expected] of [
+    ['#/getting-started/quickstarts', archive + 'getting-started/quickstarts.md'],
+    ['#/guides/spatial-search', archive + 'guides/spatial-search.md'],
     ['#/guides/geo-operations', archive + 'guides/geo-operations.md'],
     ['#/query/search-commands.md?id=ask', archive + 'query/search-commands.md#ask'],
     ['#/api/postgres-wire', './guide/postgresql/'],

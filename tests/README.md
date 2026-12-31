@@ -12,9 +12,22 @@ Run commands from the repository root. Start with `make test-fast` for workspace
 | Live servers and clients | [System tests](system/), [Compose profiles](compose/) and [PostgreSQL clients](pgwire_clients/) | `make test-env PROFILE=replica` requires Docker. Individual scripts document their binary or service requirements. |
 | Fault injection and compatibility | [Cluster scenarios](cluster-chaos/) and [primitive compatibility](primitive_compat/) | Follow each suite's setup instructions. These run isolated workloads or compare implementations. |
 
-The [connection loss and replication scripts](system/orphan-execution/) are manual reproductions. They write data and interrupt connections. Use a disposable cluster.
-
 For all workspace integration binaries, use `make test-nextest-e2e` with cargo-nextest installed. See the [test workflow](../.github/workflows/tests.yml) for CI partitions and the [quick checks](../.github/workflows/quick-checks.yml) for tool versions and dependencies.
+
+## Check replication and recovery manually
+
+Use a disposable cluster. The [RedWire scenarios](system/redwire-recovery.mjs) write test keys and deliberately interrupt connections. With `make env-up PROFILE=replica`, wait for both nodes to be ready, then run the cases you need.
+
+```sh
+# Check for the marker on the replica for up to 30 seconds. Use 0 for a single read.
+node tests/system/redwire-recovery.mjs replication 127.0.0.1 5050 5051 30
+# Check rollback and subsequent writes after abandoning an open transaction.
+node tests/system/redwire-recovery.mjs transaction 127.0.0.1 5050
+# Interrupt writers for 30 seconds while checking a healthy session.
+node tests/system/redwire-recovery.mjs disconnect 127.0.0.1 5050 5000 30
+```
+
+Run `node tests/system/redwire-recovery.mjs readiness 127.0.0.1 5050 5000` separately only to reproduce a stalled server. It expects readiness to change from HTTP 200 to 503 within a minute of interrupting large writes. A healthy server that keeps serving requests will fail this reproduction. Run `make env-down PROFILE=replica` to remove the test stack and its volumes.
 
 ## Add a Rust integration test
 

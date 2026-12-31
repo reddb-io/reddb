@@ -188,7 +188,7 @@ Use this rule of thumb:
 
 - "I want to benchmark engine internals": `cargo bench --bench ...`
 - "I want to benchmark the real server process": `make release` then `./target/release/red ...`
-- "I want the normal-KV Redis baseline and WATCH lag gate": `bench/kv/run.sh`
+- "I want the normal-KV Redis baseline and WATCH lag gate": `make bench-kv`
 - "I only want a quick optimized smoke run": `make build-fast` then `./target/release-fast/red ...`
 - "I want algorithm stress output already in tests": `cargo test --release ... -- --ignored --nocapture`
 
@@ -199,11 +199,14 @@ The normal-KV suite is pinned under `bench/kv/`. It compares RedDB and Redis on
 `WATCH` delivery lag plus drop count.
 
 ```bash
-bench/kv/run.sh
-bench/kv/check-regression.py bench/results/kv-release-baseline.json bench/results/kv-latest.json
+make bench-kv
 ```
 
-Config knobs:
+The gate starts disposable servers, aggregates three samples and compares the result
+with the release baseline. To collect one sample against servers you already run,
+use `bench/kv/run.sh`. See the [KV guide](../../../bench/kv/README.md) for setup.
+
+Config knobs for individual runs:
 
 - `KV_BENCH_OPS` controls the PUT/GET/INCR sample count.
 - `KV_BENCH_WATCH_EVENTS` controls the WATCH writer event count; release runs use `100000`.

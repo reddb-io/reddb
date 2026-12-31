@@ -51,6 +51,8 @@ perf.data.old
 *.pprof
 /.red/
 /reports/
+/bench/results/kv-latest.json
+/bench/results/kv-compare-local/
 
 # Test/runtime DB artifacts — never commit, backstop against test leaks (see PRD test-hygiene)
 *.rdb

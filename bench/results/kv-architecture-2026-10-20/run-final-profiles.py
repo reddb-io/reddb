@@ -6,12 +6,17 @@ Requires the documented immutable binary in the existing build volume. Existing
 from pathlib import Path
 import subprocess
 import sys
+
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[2]
 REVISION = "fae39eb6d07c32f8bc734973f10a9349a8e56a45"
 BINARY = "/work/architecture-pr-fae39eb6-red"
+
+
 def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
+
+
 sha = docker("exec", "reddb-arch-build-20261020", "sha256sum", BINARY).split()[0]
 for mode, durability in [("strict", "strict"), ("grouped", "wal_durable_grouped")]:
     server = f"reddb-arch-final-{mode}-20261020"

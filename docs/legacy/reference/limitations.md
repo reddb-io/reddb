@@ -701,7 +701,7 @@ for the surface.
 
 - Full multi-model history-store MVCC rollout
 - Distributed query execution + production automatic sharding runtime (see
-  [distributed-roadmap.md](../architecture/distributed-roadmap.md))
+  [distributed-roadmap.md](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/architecture/distributed-roadmap.md))
 - Multi-region active-active replication
 - Persistent vector index formats (HNSW, IVF saved to disk)
 - SQL DDL for hypertables, continuous aggregates, projections

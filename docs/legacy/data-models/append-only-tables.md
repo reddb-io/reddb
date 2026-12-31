@@ -26,7 +26,7 @@ CREATE TABLE events (
 ```
 
 The flag is stored in the `CollectionContract` (see
-[Collection contract](../architecture/collection-contract-adr.md))
+[Collection contract](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/architecture/collection-contract-adr.md))
 and survives restart, backup, and replica sync.
 
 ## Semantics
@@ -111,7 +111,7 @@ follow-ons:
 - WAL shipping for replicas is simpler (no UPDATE/DELETE record
   types need to be mirrored)
 
-See the [TimescaleDB / ClickHouse parity plan](../architecture/distributed-roadmap.md)
+See the [TimescaleDB / ClickHouse parity plan](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/architecture/distributed-roadmap.md)
 for the roadmap.
 
 ## Altering the flag

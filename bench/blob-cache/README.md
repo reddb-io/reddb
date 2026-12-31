@@ -4,7 +4,7 @@ For paired HTTP GET measurements against two releases or local builds on a
 Kubernetes worker, see the [performance lab](../lab).
 
 This directory holds the benchmark suite that compares RedDB's
-[`BlobCache`](../../crates/reddb-server/src/storage/cache/blob.rs)
+[`BlobCache`](../../crates/reddb-server/src/storage/cache/blob/mod.rs)
 against:
 
 - the existing
@@ -19,7 +19,7 @@ The goal — per issue #149 — is to validate whether Blob Cache
 produces real impact before any public API design lands.
 
 The bench report lives at
-[`docs/legacy/perf/blob-cache-bench-2026-05-06.md`](../../docs/legacy/perf/blob-cache-bench-2026-05-06.md).
+[`docs/legacy/perf/blob-cache-bench-2026-05-06.md`](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/blob-cache-bench-2026-05-06.md).
 The eight scenarios (with full per-scenario parameters) are
 formalised in [`scenarios.md`](scenarios.md). The exact Redis
 docker invocation lives in [`redis-setup.md`](redis-setup.md).
@@ -103,7 +103,7 @@ do that with intent.
 ## Interpreting the output
 
 See the **Interpretation** section of
-[`docs/legacy/perf/blob-cache-bench-2026-05-06.md`](../../docs/legacy/perf/blob-cache-bench-2026-05-06.md)
+[`docs/legacy/perf/blob-cache-bench-2026-05-06.md`](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/blob-cache-bench-2026-05-06.md)
 for the decision points the report is set up to resolve. The
 short version:
 
@@ -137,6 +137,6 @@ trivial.
 ## Current cited session
 
 The report currently cites
-[`results/sess-2026-05-11-redis-baseline.md`](results/sess-2026-05-11-redis-baseline.md).
+[`results/sess-2026-05-11-redis-baseline.md`](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/bench/blob-cache/results/sess-2026-05-11-redis-baseline.md).
 That rollup records the exact command sequence, Redis image digest,
 host metadata, and raw log paths for the filled result tables.

@@ -92,7 +92,7 @@ backfill implementation and currently fail explicitly. Older binaries must not
 write databases carrying these new expressions, because they do not enforce them.
 
 See the [examples](../../../examples/collection-expressions/README.md) and
-[implementation ledger](../architecture/multimodel-building-block-program.md).
+[implementation ledger](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/architecture/multimodel-building-block-program.md).
 
 ## Supported Column Types
 

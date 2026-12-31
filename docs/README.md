@@ -2,6 +2,8 @@
 
 Edit the landing page and reader content in [pages/](pages/). The [site builder](../packages/docs-site/build.mjs) combines the templates with selected type and algorithm references from [legacy/](legacy/). The archive also supplies the contract matrices and the public `/llms.txt` reference.
 
+Use [the quickstart index](legacy/getting-started/quickstarts.md) to find the SQL examples exercised by the [Rust documentation tests](../tests/docs_getting_started_quickstarts.rs). Old site bookmarks still open the [archived guides](https://github.com/reddb-io/reddb/tree/f1106b7a210585016b21074b297acd1ff86eea21/docs/legacy). The [performance reports](https://github.com/reddb-io/reddb/tree/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf) and [raw runs](https://github.com/reddb-io/reddb/tree/a125f50845650ce0dd3e9c05cf9833da17a5a037/bench/results) are available together at the revision that recorded them. Keep new measurements under `target/` unless a regression check needs them.
+
 ## Design system
 
 The reader, landing page and browser playground share the [Svelte kits](../vendor/ds/) pinned in the [design system manifest](../design-system.manifest.json). For an upgrade, update the pin and run the matching producer's `ds-sync` from the repository root. The browser build checks the receipt. The site builder copies [static assets](../packages/docs-site/design-system-assets.mjs) from the same files for offline use. Import components through `@reddb-io/design-system` subpaths. Keep the separately sourced consent banner under its own receipt.

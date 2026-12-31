@@ -111,7 +111,7 @@ traces invalidate the profile. Traced timings include instrumentation overhead
 and are not throughput results. Supply `--engine-revision` and `--binary-sha256`
 for the exact binary being profiled; identity is never inferred from a prior run.
 
-The dated report in `docs/legacy/perf/rql-sql-projection-2026-10-20.md` records the
+The [original report](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/rql-sql-projection-2026-10-20.md) records the
 experiments, engine hashes, limits, negative results and remaining write work.
 
 ## Table and document joins

@@ -130,7 +130,7 @@ collection can mix both chunk formats and still read back correctly.
 ## Benchmarks
 
 The committed columnar-vs-row read benchmark lives in
-[`docs/perf/2026-06-03-columnar-read.md`](../perf/2026-06-03-columnar-read.md)
+[`docs/perf/2026-06-03-columnar-read.md`](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/2026-06-03-columnar-read.md)
 (harness: `crates/reddb-server/benches/columnar_read_bench.rs`). After the #962
 optimization the batch decode path matches or beats the row path at every
 measured chunk size (1 K / 10 K / 50 K rows): batch p50 and p99 are both ≤ the

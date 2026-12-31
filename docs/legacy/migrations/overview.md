@@ -98,7 +98,7 @@ under replay** — written so rows already processed are filtered out next time.
 The example below satisfies this naturally: every applied row sets
 `score IS NULL` to a non-null value, so subsequent batches only see still-null
 rows. The contract is operator-owned; pinned by a regression test
-(`tests/chaos_migration_batch_resume.rs`) that runs the same `UPDATE` three
+(`tests/grouped/chaos/chaos_migration_batch_resume.rs`) that runs the same `UPDATE` three
 times back-to-back and asserts the second and third are no-ops.
 
 ```sql

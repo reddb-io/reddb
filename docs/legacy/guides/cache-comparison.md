@@ -263,7 +263,7 @@ direct engine callers.
 ## Reference benchmark numbers
 
 The existing
-[`native Blob Cache benchmark`](../perf/blob-cache-bench-2026-05-06.md)
+[`native Blob Cache benchmark`](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/blob-cache-bench-2026-05-06.md)
 is useful for engine regression work, but its hot-path comparison calls RedDB
 in-process while Redis crosses loopback TCP. It is not evidence that the
 public RedDB HTTP cache is faster than Redis. A product comparison must put
@@ -326,7 +326,7 @@ The Blob Cache exposes itself through **two surfaces, by design**:
   SDK + HTTP combination doesn't already solve.
 
 See the benchmarks in
-[`docs/perf/blob-cache-bench-2026-05-06.md`](../perf/blob-cache-bench-2026-05-06.md).
+[`docs/perf/blob-cache-bench-2026-05-06.md`](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/blob-cache-bench-2026-05-06.md).
 
 ---
 
@@ -334,7 +334,7 @@ See the benchmarks in
 
 - [Blob Cache storage layers](../engine/cache.md#blob-cache).
 - L2 storage primitive spike:
-  [`docs/perf/blob-cache-l2-spike.md`](../perf/blob-cache-l2-spike.md).
+  [`docs/perf/blob-cache-l2-spike.md`](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/blob-cache-l2-spike.md).
 - Performance methodology:
   [`docs/perf/wins.md`](../perf/wins.md) and
   [`docs/perf/when-not-reddb.md`](../perf/when-not-reddb.md).
