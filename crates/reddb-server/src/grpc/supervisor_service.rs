@@ -107,10 +107,10 @@ impl RedDbSupervisor for GrpcSupervisorService {
         if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
             return Err(Status::permission_denied(err));
         }
-        let node = Arc::clone(&self.node);
-        let reply = tokio::task::spawn_blocking(move || node.handle_vote_rpc(request))
-            .await
-            .map_err(|err| Status::internal(format!("request_vote task failed: {err}")))?;
+        let reply = self
+            .node
+            .run_election_rpc(move |node| node.handle_vote_rpc(request))
+            .await?;
         Ok(Response::new(reply))
     }
     async fn heartbeat(
@@ -121,11 +121,11 @@ impl RedDbSupervisor for GrpcSupervisorService {
         if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
             return Err(Status::permission_denied(err));
         }
-        let node = Arc::clone(&self.node);
         let req = request.into_inner();
-        let reply = tokio::task::spawn_blocking(move || node.handle_heartbeat(req))
-            .await
-            .map_err(|err| Status::internal(format!("heartbeat task failed: {err}")))?;
+        let reply = self
+            .node
+            .run_election_rpc(move |node| node.handle_heartbeat(req))
+            .await?;
         Ok(Response::new(reply))
     }
     async fn exchange_signals(
