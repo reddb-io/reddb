@@ -631,3 +631,154 @@ fn disk_full_sync_fences_the_writer_without_claiming_the_batch_is_absent() {
     drop(writer);
     assert_eq!(vfs.state.lock().expect("").bytes, uncertain);
 }
+
+#[test]
+fn clean_empty_wal_reopen_skips_open_sync_and_defers_full_sync_to_first_commit() {
+    let header_len = reddb_file::WAL_FILE_HEADER_BYTES as u64;
+    for write_through in [false, true] {
+        let vfs = RecordingVfs {
+            write_through,
+            ..RecordingVfs::default()
+        };
+        {
+            let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal")
+                .expect("invariant: initial v4 WAL open succeeds");
+            writer
+                .append(&WalRecord::Commit { tx_id: 1 })
+                .expect("invariant: append succeeds");
+            writer.sync().expect("invariant: sync succeeds");
+            writer.truncate().expect("invariant: truncate succeeds");
+        }
+        vfs.state
+            .lock()
+            .expect("invariant: lock unpoisoned")
+            .events
+            .clear();
+        let mut reopened = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal")
+            .expect("invariant: clean empty v4 WAL reopen succeeds");
+        assert_eq!(reopened.current_lsn(), header_len);
+        assert_eq!(reopened.durable_lsn(), header_len);
+        {
+            let events = &vfs.state.lock().expect("invariant: lock unpoisoned").events;
+            assert!(
+                !events.iter().any(|event| matches!(event, Event::Sync)),
+                "clean empty v4 WAL reopen must not issue fsync: {events:?}"
+            );
+            assert!(
+                !events.iter().any(|event| matches!(event, Event::Write(_))),
+                "clean empty v4 WAL reopen must not rewrite the file: {events:?}"
+            );
+        }
+        // First commit after a clean empty reopen must issue a full sync to fence header/VDL.
+        vfs.state
+            .lock()
+            .expect("invariant: lock unpoisoned")
+            .events
+            .clear();
+        reopened
+            .append(&WalRecord::Commit { tx_id: 2 })
+            .expect("invariant: first post-reopen append succeeds");
+        reopened
+            .sync()
+            .expect("invariant: first post-reopen sync succeeds");
+        {
+            let events = &vfs.state.lock().expect("invariant: lock unpoisoned").events;
+            assert!(
+                events.iter().any(|event| matches!(event, Event::Sync)),
+                "first commit after skipped open sync must issue sync_all: {events:?}"
+            );
+        }
+        // Second commit can use write-through without an extra fsync when FUA is active.
+        vfs.state
+            .lock()
+            .expect("invariant: lock unpoisoned")
+            .events
+            .clear();
+        reopened
+            .append(&WalRecord::Commit { tx_id: 3 })
+            .expect("invariant: second post-reopen append succeeds");
+        reopened
+            .sync()
+            .expect("invariant: second post-reopen sync succeeds");
+        {
+            let events = &vfs.state.lock().expect("invariant: lock unpoisoned").events;
+            let has_sync = events.iter().any(|event| matches!(event, Event::Sync));
+            assert_eq!(
+                has_sync, !write_through,
+                "write_through={write_through} second commit sync expectation: {events:?}"
+            );
+        }
+    }
+
+    // Clean empty legacy v3 WAL (8-byte header only) also skips open fsync and syncs on commit.
+    let v3_vfs = RecordingVfs::default();
+    {
+        let _writer = WalWriter::open_with_vfs(v3_vfs.clone(), Path::new("wal"))
+            .expect("invariant: initial v3 WAL open succeeds");
+    }
+    v3_vfs
+        .state
+        .lock()
+        .expect("invariant: lock unpoisoned")
+        .events
+        .clear();
+    let mut v3_reopened = WalWriter::open_with_vfs(v3_vfs.clone(), Path::new("wal"))
+        .expect("invariant: clean empty v3 WAL reopen succeeds");
+    assert_eq!(v3_reopened.current_lsn(), header_len);
+    assert!(
+        !v3_vfs
+            .state
+            .lock()
+            .expect("invariant: lock unpoisoned")
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Sync)),
+        "clean empty v3 WAL reopen must not issue fsync"
+    );
+    v3_reopened
+        .append(&WalRecord::Commit { tx_id: 9 })
+        .expect("invariant: v3 append succeeds");
+    v3_reopened.sync().expect("invariant: v3 sync succeeds");
+    assert!(
+        v3_vfs
+            .state
+            .lock()
+            .expect("invariant: lock unpoisoned")
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Sync)),
+        "first v3 commit after clean reopen must sync"
+    );
+
+    // A torn first record right at offset 8 has current_lsn == 8, yet MUST still sync on open.
+    let torn_vfs = RecordingVfs::default();
+    {
+        let _writer = WalWriter::open_preallocated_with_vfs(torn_vfs.clone(), "wal")
+            .expect("invariant: initial v4 WAL open succeeds");
+    }
+    let torn_record = WalRecord::TxCommitBatch {
+        tx_id: 7,
+        actions: vec![b"partial-first-record-payload".to_vec()],
+    }
+    .encode();
+    {
+        let mut state = torn_vfs.state.lock().expect("invariant: lock unpoisoned");
+        let start = usize::try_from(header_len).expect("invariant: header fits usize");
+        let half = torn_record.len() / 2;
+        state.bytes[start..start + half].copy_from_slice(&torn_record[..half]);
+        state.events.clear();
+    }
+    let torn_reopened = WalWriter::open_preallocated_with_vfs(torn_vfs.clone(), "wal")
+        .expect("invariant: torn tail v4 WAL reopen succeeds");
+    assert_eq!(torn_reopened.current_lsn(), header_len);
+    assert!(
+        torn_vfs
+            .state
+            .lock()
+            .expect("invariant: lock unpoisoned")
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Sync)),
+        "torn tail at offset 8 must NOT skip open sync"
+    );
+}

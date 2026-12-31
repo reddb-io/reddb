@@ -1482,8 +1482,10 @@ impl StoreCommitCoordinator {
             .clamp(1, rf::MAX_WAL_LANES);
         let (lane0, window, has_bg) =
             Self::open_lane(0, wal_path.clone(), mode, config, prealloc_target_bytes)?;
-        let init_lsn = lane0.wal.lock().current_lsn();
-        let empty = init_lsn == WAL_FILE_HEADER_BYTES as u64;
+        let (init_lsn, empty) = {
+            let wal = lane0.wal.lock();
+            (wal.current_lsn(), wal.opened_clean_empty())
+        };
         let mut lanes = Vec::with_capacity(lane_count);
         lanes.push(lane0);
         for lane_id in 1..lane_count {
@@ -1516,6 +1518,20 @@ impl StoreCommitCoordinator {
     #[inline]
     fn primary(&self) -> &WalLane {
         &self.lanes[0]
+    }
+    fn lane_is_clean_empty(&self, lane: &WalLane) -> bool {
+        !lane.queue.has_pending() && lane.wal.lock().opened_clean_empty()
+    }
+    pub(crate) fn primary_wal_clean_empty(&self) -> bool {
+        self.lane_is_clean_empty(self.primary())
+    }
+    pub(crate) fn all_lanes_clean_empty(&self) -> bool {
+        self.lanes.iter().all(|lane| self.lane_is_clean_empty(lane))
+    }
+    fn lane_known_clean_empty(&self, lane_id: usize) -> bool {
+        self.lanes
+            .get(lane_id)
+            .is_some_and(|lane| self.lane_is_clean_empty(lane))
     }
     #[inline]
     pub(crate) fn wal_lane_count(&self) -> usize {
@@ -2966,6 +2982,12 @@ impl StoreCommitCoordinator {
         coordinator.finish_page_ownership_epoch(store, epoch)
     }
     pub(crate) fn replay_into(&self, store: &UnifiedStore) -> io::Result<()> {
+        if self.all_lanes_clean_empty() {
+            store.check_collection_models()?;
+            self.replay_peak_segment_bytes
+                .fetch_max(store.segment_memory_bytes(), Ordering::Relaxed);
+            return Ok(());
+        }
         Self::replay_from_wal(store, &self.wal_path, Some(self))
     }
     pub(crate) fn replay_read_only(store: &UnifiedStore, wal_path: &Path) -> io::Result<()> {
@@ -3111,6 +3133,9 @@ impl StoreCommitCoordinator {
         }
         let mut secondary_lanes = Vec::new();
         for lane in 1..rf::MAX_WAL_LANES {
+            if coordinator.is_some_and(|c| c.lane_known_clean_empty(lane)) {
+                continue;
+            }
             let lane_path = rf::unified_wal_lane_path(wal_path, lane);
             let Some(reader) = open_wal_if_exists(&lane_path)? else {
                 continue;
@@ -8951,5 +8976,129 @@ mod bounded_wal_replay_tests {
                 .count(),
             50
         );
+    }
+    #[test]
+    fn clean_empty_wal_fast_path_vs_torn_tail_and_secondary_lane_recovery() {
+        let dir = tempfile::tempdir().expect("invariant: tempdir created");
+        let db_path = dir.path().join("clean_vs_dirty_wal.rdb");
+        let mut config =
+            UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::WalDurableGrouped);
+        config.wal_lanes = Some(2);
+        {
+            let store = UnifiedStore::open_with_config(&db_path, config.clone())
+                .expect("invariant: initial store open succeeds");
+            store
+                .create_collection("items")
+                .expect("invariant: create collection succeeds");
+            for id in 1..=5u64 {
+                store
+                    .insert(
+                        "items",
+                        UnifiedEntity::table_row(
+                            EntityId::new(id),
+                            "items",
+                            id,
+                            vec![Value::Integer(id as i64)],
+                        ),
+                    )
+                    .expect("invariant: seed insert succeeds");
+            }
+            store.persist().expect("invariant: checkpoint succeeds");
+        }
+        // 1. Clean reopen: both lanes are clean empty and skip redundant scans.
+        {
+            let reopened = UnifiedStore::open_with_config(&db_path, config.clone())
+                .expect("invariant: clean reopen succeeds");
+            let commit = reopened
+                .commit
+                .as_ref()
+                .expect("invariant: paged store has commit coordinator");
+            assert!(commit.primary_wal_clean_empty());
+            assert!(commit.all_lanes_clean_empty());
+            assert_eq!(
+                reopened
+                    .get_collection("items")
+                    .expect("invariant: items collection present")
+                    .count(),
+                5
+            );
+        }
+        // 2. Torn first record at offset 8 on lane 0: must NOT take clean-empty fast path;
+        //    recovery must validate and truncate the torn tail so later commits succeed.
+        let primary_wal = unified_wal_path(&db_path);
+        let torn_bytes = WalRecord::TxCommitBatch {
+            tx_id: 500,
+            actions: vec![b"torn-first-batch-payload".to_vec()],
+        }
+        .encode();
+        {
+            let mut raw = std::fs::read(&primary_wal).expect("invariant: read primary WAL");
+            let start = WAL_FILE_HEADER_BYTES;
+            let half = torn_bytes.len() / 2;
+            raw[start..start + half].copy_from_slice(&torn_bytes[..half]);
+            std::fs::write(&primary_wal, &raw).expect("invariant: write torn WAL");
+        }
+        {
+            let reopened = UnifiedStore::open_with_config(&db_path, config.clone())
+                .expect("invariant: torn tail reopen recovers cleanly");
+            assert_eq!(
+                reopened
+                    .get_collection("items")
+                    .expect("invariant: items collection present")
+                    .count(),
+                5
+            );
+            reopened
+                .insert(
+                    "items",
+                    UnifiedEntity::table_row(EntityId::new(6), "items", 6, vec![Value::Integer(6)]),
+                )
+                .expect("invariant: write after torn tail recovery succeeds");
+            reopened
+                .persist()
+                .expect("invariant: checkpoint after torn tail recovery succeeds");
+        }
+        // 3. Primary lane 0 clean empty, secondary lane 1 has a committed batch:
+        //    must NOT skip replay_into, and must replay the lane-1 batch.
+        let lane1_wal = rf::unified_wal_lane_path(&primary_wal, 1);
+        {
+            let format_version = UnifiedStore::open_with_config(&db_path, config.clone())
+                .expect("invariant: read format version")
+                .format_version();
+            let entity =
+                UnifiedEntity::table_row(EntityId::new(7), "items", 7, vec![Value::Integer(7)]);
+            let action = StoreWalAction::upsert_entity("items", &entity, None, format_version);
+            let mut writer = WalWriter::open_preallocated(&lane1_wal)
+                .expect("invariant: open lane 1 WAL writer");
+            writer
+                .append(&WalRecord::TxCommitBatch {
+                    tx_id: 900,
+                    actions: vec![action.encode()],
+                })
+                .expect("invariant: append lane 1 commit");
+            writer.sync().expect("invariant: sync lane 1 commit");
+        }
+        {
+            let coordinator = StoreCommitCoordinator::open_with_options(
+                &primary_wal,
+                config.durability_mode,
+                config.group_commit,
+                2,
+                config.wal_prealloc_bytes,
+            )
+            .expect("invariant: coordinator open sees lane 0 empty and lane 1 dirty");
+            assert!(coordinator.primary_wal_clean_empty());
+            assert!(!coordinator.all_lanes_clean_empty());
+        }
+        let reopened = UnifiedStore::open_with_config(&db_path, config)
+            .expect("invariant: secondary lane reopen succeeds");
+        assert_eq!(
+            reopened
+                .get_collection("items")
+                .expect("invariant: items collection present")
+                .count(),
+            7
+        );
+        assert!(reopened.get("items", EntityId::new(7)).is_some());
     }
 }
