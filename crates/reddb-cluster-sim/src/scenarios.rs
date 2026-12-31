@@ -857,7 +857,7 @@ impl TwoPcCluster {
             DistTxnStatus::Aborted { .. } => TwoPcMsg::ResolveAbort {
                 txn_id: record.txn_id,
             },
-            DistTxnStatus::Pending => {
+            DistTxnStatus::Pending | DistTxnStatus::Staging { .. } => {
                 unreachable!("invariant: broadcast_terminal_decision requires terminal status")
             }
         };
@@ -1164,8 +1164,11 @@ fn verify_single_txn_atomicity(
                 );
             }
         }
-        DistTxnStatus::Pending => {
-            panic!("reproduce with SEED={seed}: txn {txn_id} remained Pending after recovery");
+        DistTxnStatus::Pending | DistTxnStatus::Staging { .. } => {
+            panic!(
+                "reproduce with SEED={seed}: txn {txn_id} remained non-terminal ({:?}) after recovery",
+                record.status
+            );
         }
     }
 }
