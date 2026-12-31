@@ -71,11 +71,13 @@ use proto::{
 
 pub(crate) mod catalog_dispatch;
 pub(crate) mod control_support;
+pub mod dist_txn_service;
 mod entity_ops;
 mod input_support;
 pub(crate) mod scan_json;
 pub mod supervisor_service;
 
+pub use dist_txn_service::GrpcDistTxnService;
 pub use supervisor_service::{GrpcSupervisorService, WitnessGrpcServer};
 
 use self::catalog_dispatch::*;
@@ -297,6 +299,7 @@ impl RedDBGrpcServer {
             builder
                 .add_service(Self::configured_service(self.grpc_runtime()))
                 .add_service(GrpcSupervisorService::new(Arc::clone(supervisor)).into_server())
+                .add_service(GrpcDistTxnService::new(Arc::clone(supervisor)).into_server())
                 .serve_with_incoming(incoming)
                 .await?;
         } else {

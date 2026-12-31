@@ -1,0 +1,120 @@
+syntax = "proto3";
+
+package reddb.dist_txn.v1;
+
+service RedDbDistTxn {
+  rpc PrepareRange(PrepareRangeRequest) returns (PrepareRangeReply);
+
+  rpc CommitRange(CommitRangeRequest) returns (CommitRangeReply);
+
+  rpc AbortRange(AbortRangeRequest) returns (AbortRangeReply);
+
+  rpc QueryTxnStatus(QueryTxnStatusRequest) returns (QueryTxnStatusReply);
+
+  rpc HeartbeatTxn(HeartbeatTxnRequest) returns (HeartbeatTxnReply);
+}
+
+message HlcTimestampProto {
+  uint64 physical_ms = 1;
+  uint32 logical = 2;
+}
+
+message WriteIntentProto {
+  bytes txn_id = 1;
+  string collection = 2;
+  uint64 range_id = 3;
+  bytes key = 4;
+  uint32 op_kind = 5;
+  bytes payload = 6;
+  HlcTimestampProto txn_start_hlc = 7;
+  uint32 txn_priority = 8;
+  string anchor_collection = 9;
+  uint64 anchor_range_id = 10;
+  uint64 expected_epoch = 11;
+  uint64 expires_at_ms = 12;
+}
+
+message PrepareRangeRequest {
+  bytes txn_id = 1;
+  string collection = 2;
+  uint64 range_id = 3;
+  uint64 expected_epoch = 4;
+  HlcTimestampProto start_hlc = 5;
+  uint32 txn_priority = 6;
+  string anchor_collection = 7;
+  uint64 anchor_range_id = 8;
+  uint64 expires_at_ms = 9;
+  repeated WriteIntentProto intents = 10;
+  HlcTimestampProto sender_hlc = 11;
+}
+
+message PrepareRangeReply {
+  bool prepared = 1;
+  HlcTimestampProto prepare_hlc = 2;
+  HlcTimestampProto responder_hlc = 3;
+  string error_code = 4;
+  string error_message = 5;
+  uint64 current_epoch = 6;
+  uint64 current_lsn = 7;
+}
+
+message CommitRangeRequest {
+  bytes txn_id = 1;
+  string collection = 2;
+  uint64 range_id = 3;
+  HlcTimestampProto commit_hlc = 4;
+  HlcTimestampProto sender_hlc = 5;
+}
+
+message CommitRangeReply {
+  bool committed = 1;
+  bool already_committed = 2;
+  HlcTimestampProto responder_hlc = 3;
+  string error_message = 4;
+  uint64 committed_lsn = 5;
+}
+
+message AbortRangeRequest {
+  bytes txn_id = 1;
+  string collection = 2;
+  uint64 range_id = 3;
+  string reason = 4;
+  HlcTimestampProto sender_hlc = 5;
+}
+
+message AbortRangeReply {
+  bool aborted = 1;
+  HlcTimestampProto responder_hlc = 2;
+  string error_message = 3;
+}
+
+message QueryTxnStatusRequest {
+  bytes txn_id = 1;
+  string anchor_collection = 2;
+  uint64 anchor_range_id = 3;
+  HlcTimestampProto sender_hlc = 4;
+}
+
+message QueryTxnStatusReply {
+  bool found = 1;
+  string status = 2;
+  HlcTimestampProto commit_hlc = 3;
+  string abort_reason = 4;
+  uint64 heartbeat_expires_at_ms = 5;
+  HlcTimestampProto responder_hlc = 6;
+}
+
+message HeartbeatTxnRequest {
+  bytes txn_id = 1;
+  string anchor_collection = 2;
+  uint64 anchor_range_id = 3;
+  uint64 new_expires_at_ms = 4;
+  HlcTimestampProto sender_hlc = 5;
+}
+
+message HeartbeatTxnReply {
+  bool extended = 1;
+  string status = 2;
+  HlcTimestampProto responder_hlc = 3;
+  string error_message = 4;
+}
