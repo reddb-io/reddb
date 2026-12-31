@@ -52,8 +52,8 @@ Companion docs:
 
 | Endpoint | Doc | Proof / Status |
 |---|---|---|
-| `POST /query` (HTTP query parity with embedded) | [docs/api/http.md](../api/http.md) | Proven — `crates/reddb-server/tests/conformance.rs`, `crates/reddb-server/tests/runtime_query_behavior.rs` |
-| `POST /ai/*` transport surface | [docs/api/http.md](../api/http.md) | Proven — `crates/reddb-server/tests/ai_transport.rs` |
+| `POST /query` (HTTP query parity with embedded) | [docs/api/http.md](../api/http.md) | Proven — `crates/reddb-server/tests/grouped/parsers/conformance.rs`, `crates/reddb-server/tests/grouped/sql_query/runtime_query_behavior.rs` |
+| `POST /ai/*` transport surface | [docs/api/http.md](../api/http.md) | Proven — `crates/reddb-server/tests/grouped/wire_http_grpc/ai_transport.rs` |
 | `GET /backup/status`, `POST /backup/start`, `POST /backup/restore` | [docs/api/http.md](../api/http.md) | Proven — handlers in `crates/reddb-server/src/server/handlers_backup.rs`; recovery covered by `tests/grouped/storage_durability/e2e_backup_restore.rs`. Endpoint-level smoke tracked in [#517](https://github.com/reddb-io/reddb/issues/517). |
 | Prometheus `/metrics` exposition format | [docs/reference/metrics.md](metrics.md) | Proven — `tests/e2e_metrics_prometheus_*.rs` (histogram, counter, query, query_range, aggregation), `tests/grouped/timeseries_remaining/e2e_metrics_grafana_compat_smoke.rs` |
 | Prometheus remote-write ingest | [docs/operations/metrics-compatibility.md](../operations/metrics-compatibility.md) | Proven — `tests/grouped/timeseries_remaining/e2e_metrics_remote_write.rs` |
@@ -76,7 +76,7 @@ shipped via [#463](https://github.com/reddb-io/reddb/issues/463) and follow-up R
 | JS / JS-client `documents` / `kv` / `queue` namespaces, `RedDBError` codes | js, js-client | Proven — `drivers/js/test/`, `drivers/js-client/test/` (see driver READMEs) |
 | Python sync + asyncio helpers | python, python-asyncio | Proven — pyo3 binding + `drivers/python-asyncio/README.md` (SEARCH SIMILAR example aligned with parser in #465 iter 3) |
 | C++ / Kotlin / Zig helpers | cpp, kotlin, zig | Proven — landed fresh in [#463](https://github.com/reddb-io/reddb/issues/463) iter 3; READMEs under `drivers/{cpp,kotlin,zig}/README.md` |
-| Parameterized query contract (`$1` / `params=`) across all drivers | all | Proven — `crates/reddb-server/tests/parser_hardening.rs`, `crates/reddb-server/tests/sql_injection_audit.rs` |
+| Parameterized query contract (`$1` / `params=`) across all drivers | all | Proven — `crates/reddb-server/tests/grouped/parsers/parser_hardening.rs`, `crates/reddb-server/tests/grouped/auth_vault/sql_injection_audit.rs` |
 | Scoped queue worker + opaque delivery settlement | all official SDKs | Implemented — `QUEUE EXTEND`, bounded wait, ACK/NACK ordering, and per-driver worker tests; v1.1 conformance promotion remains pending |
 | Queue lease-loss safety | all official SDKs | Implemented — renewal failure never emits ACK or NACK; runtime cancellation mechanics are documented in `docs/clients/application-clients.md` |
 
@@ -88,14 +88,14 @@ shipped via [#463](https://github.com/reddb-io/reddb/issues/463) and follow-up R
 | Count-Min SKETCH frequency estimate | [docs/query/probabilistic-commands.md](../query/probabilistic-commands.md) | Proven — `tests/grouped/probabilistic/e2e_probabilistic_public_contract.rs` |
 | Bloom FILTER membership test | [docs/query/probabilistic-commands.md](../query/probabilistic-commands.md) | Proven — `tests/grouped/probabilistic/e2e_probabilistic_public_contract.rs` |
 | HLL / SKETCH / FILTER parameter options | [docs/query/probabilistic-commands.md](../query/probabilistic-commands.md) | Unsupported / planned — PSC-012, FB-OLD-21. Parser accepts DDL; options not honored yet. |
-| Parser snapshots for probabilistic command grammar | n/a | Proven — `crates/reddb-server/tests/probabilistic_parser.rs`, `probabilistic_parser_snapshots.rs` |
+| Parser snapshots for probabilistic command grammar | n/a | Proven — `crates/reddb-server/tests/grouped/parsers/probabilistic_parser.rs`, `probabilistic_parser_snapshots.rs` |
 
 ## ASK / SEARCH
 
 | Promise | Doc | Proof / Status |
 |---|---|---|
-| `SEARCH SIMILAR $1 COLLECTION col LIMIT n` (vector ANN) | [docs/query/search-commands.md](../query/search-commands.md) | Proven — `crates/reddb-server/tests/vector_search_parser.rs`, `vector_search_snapshots.rs` |
-| `SEARCH CONTEXT` bucket coverage + tenant scoping | [docs/guides/ask-your-database.md](../guides/ask-your-database.md) | Proven — `tests/grouped/ai_search/e2e_ask_search_conformance.rs`, `tests/grouped/ai_search/e2e_ask_tenant_scoped.rs`, `crates/reddb-server/tests/ask_parser.rs`, `ask_snapshots.rs` |
+| `SEARCH SIMILAR $1 COLLECTION col LIMIT n` (vector ANN) | [docs/query/search-commands.md](../query/search-commands.md) | Proven — `crates/reddb-server/tests/grouped/parsers/vector_search_parser.rs`, `vector_search_snapshots.rs` |
+| `SEARCH CONTEXT` bucket coverage + tenant scoping | [docs/guides/ask-your-database.md](../guides/ask-your-database.md) | Proven — `tests/grouped/ai_search/e2e_ask_search_conformance.rs`, `tests/grouped/ai_search/e2e_ask_tenant_scoped.rs`, `crates/reddb-server/tests/grouped/parsers/ask_parser.rs`, `ask_snapshots.rs` |
 | ASK grounding + citations contract | [Grounding and citations](../guides/ask-your-database.md#grounding-and-citations) | Proven — `tests/grouped/ai_search/e2e_ask_search_conformance.rs`, closed via [#464](https://github.com/reddb-io/reddb/issues/464) |
 | `SEARCH IVF` SQL form | n/a | Unsupported / planned — removed from `docs/query/search-commands.md` in #465 iter 2; runtime auto-picks IVF when present. |
 

@@ -36,7 +36,7 @@ final-status-level = "slow"
 # Fixed-work storage campaigns reserve the runner while measuring their finite
 # I/O workload. Keep the ordinary timeout and every operation/assertion.
 [[profile.default.overrides]]
-filter = 'binary(=bounded_write_progress) | test(=runtime::mvcc_maintenance::tests::constant_live_data_churn_reuses_pages_after_cold_gc) | test(=aborted_update_removals_preserve_earlier_wal_projection) | test(=storage::page_cache::tests::test_sharded_cache_scales_concurrently)'
+filter = '(binary(=server_storage_wal) & test(/^bounded_write_progress::/)) | test(=runtime::mvcc_maintenance::tests::constant_live_data_churn_reuses_pages_after_cold_gc) | test(=checkpoint_gc_provenance::aborted_update_removals_preserve_earlier_wal_projection) | test(=storage::page_cache::tests::test_sharded_cache_scales_concurrently)'
 threads-required = "num-cpus"
 
 # Building a 200-table persistent catalog is intentionally CPU- and I/O-heavy:
@@ -100,7 +100,7 @@ threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 6 }
 
 [[profile.default.overrides]]
-filter = 'binary(/^adr0089_live_/)'
+filter = 'binary(=server_cluster) & test(/^adr0089_live_/)'
 test-group = 'adr0089-cluster'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
@@ -116,22 +116,22 @@ retries = 0
 fail-fast = false
 
 [[profile.ci.overrides]]
-filter = '''binary(=cluster_sharded_multi_writer_e2e) & (
-    test(=b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls)
-    | test(=b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies)
-    | test(=plain_postgres_statements_keep_the_rights_of_the_connection)
+filter = '''binary(=server_cluster) & (
+    test(=cluster_sharded_multi_writer_e2e::b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls)
+    | test(=cluster_sharded_multi_writer_e2e::b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies)
+    | test(=cluster_sharded_multi_writer_e2e::plain_postgres_statements_keep_the_rights_of_the_connection)
 )'''
 threads-required = "num-cpus"
 
 # These storage correctness regressions must fail on their first execution.
 # Keep their ordinary timeouts; retries must not turn a race into a green run.
 [[profile.ci.overrides]]
-filter = 'binary(=bounded_write_progress) | test(=runtime::mvcc_maintenance::tests::constant_live_data_churn_reuses_pages_after_cold_gc) | test(=aborted_update_removals_preserve_earlier_wal_projection) | test(=storage::page_cache::tests::test_sharded_cache_scales_concurrently)'
+filter = '(binary(=server_storage_wal) & test(/^bounded_write_progress::/)) | test(=runtime::mvcc_maintenance::tests::constant_live_data_churn_reuses_pages_after_cold_gc) | test(=checkpoint_gc_provenance::aborted_update_removals_preserve_earlier_wal_projection) | test(=storage::page_cache::tests::test_sharded_cache_scales_concurrently)'
 threads-required = "num-cpus"
 retries = 0
 
 [[profile.ci.overrides]]
-filter = 'binary(=bounded_write_progress) | test(runtime::mvcc_maintenance::tests::) | test(storage::unified::store::mvcc_reclaim::tests::)'
+filter = '(binary(=server_storage_wal) & test(/^bounded_write_progress::/)) | test(runtime::mvcc_maintenance::tests::) | test(storage::unified::store::mvcc_reclaim::tests::)'
 retries = 0
 
 # Building a 200-table persistent catalog is intentionally CPU- and I/O-heavy.
@@ -167,7 +167,7 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 retries = 0
 
 [[profile.ci.overrides]]
-filter = 'binary(/^adr0089_live_/)'
+filter = 'binary(=server_cluster) & test(/^adr0089_live_/)'
 test-group = 'adr0089-cluster'
 slow-timeout = { period = "60s", terminate-after = 4 }
 retries = 0

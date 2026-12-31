@@ -260,7 +260,7 @@ runs. As a result:
 The floor (`FIRST_USER_ENTITY_ID`) is part of the persisted file-format contract —
 changing it requires a `.rdb` format version bump and a migration. The behaviour is
 regression-pinned by `first_user_entity_id_is_the_reserved_floor` in
-`crates/reddb-server/tests/runtime_query_behavior.rs`, and cross-referenced
+`crates/reddb-server/tests/grouped/sql_query/runtime_query_behavior.rs`, and cross-referenced
 from [docs/data-models/graphs.md](../data-models/graphs.md).
 
 ### Entity Layout

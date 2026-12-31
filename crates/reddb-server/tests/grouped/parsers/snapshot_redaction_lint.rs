@@ -1,0 +1,66 @@
+use crate::support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use support::parser_hardening::secret_redactor::{find_unmasked_secrets, UnmaskedHit};
+
+fn snapshots_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("snapshots")
+}
+
+fn collect_snap_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if !dir.exists() {
+        return out;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) => panic!("{} {}", dir.display(), err),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(collect_snap_files(&path));
+        } else if path.extension().is_some_and(|ext| ext == "snap") {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn format_violation(path: &Path, content: &str, hit: &UnmaskedHit) -> String {
+    let prefix = &content[..hit.offset.min(content.len())];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix.rsplit('\n').next().map(|s| s.len()).unwrap_or(0) + 1;
+    format!(
+        "  {}:{}:{} — pattern={} matched={:?}",
+        path.display(),
+        line,
+        col,
+        hit.pattern,
+        hit.matched
+    )
+}
+
+#[test]
+fn no_snapshot_contains_unmasked_secret() {
+    let dir = snapshots_dir();
+    let files = collect_snap_files(&dir);
+    assert!(!files.is_empty());
+    let mut violations: Vec<String> = Vec::new();
+    for path in &files {
+        let content = match fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(err) => panic!("{} {}", path.display(), err),
+        };
+        for hit in find_unmasked_secrets(&content) {
+            violations.push(format_violation(path, &content, &hit));
+        }
+    }
+    if !violations.is_empty() {
+        panic!("{} {}", violations.len(), violations.join("\n"),);
+    }
+}

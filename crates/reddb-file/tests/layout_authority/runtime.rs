@@ -51,7 +51,9 @@ fn server_does_not_redeclare_logical_wal_spool_format() {
 fn server_uses_reddb_file_for_relay_segment_names() {
     let root = repo_root();
     let runtime = read(root.join("crates/reddb-server/src/runtime/impl_primary_replica_file.rs"));
-    let relay_test = read(root.join("crates/reddb-server/tests/primary_replica_relay_runtime.rs"));
+    let relay_test = read(
+        root.join("crates/reddb-server/tests/grouped/replication/primary_replica_relay_runtime.rs"),
+    );
     assert!(!runtime.contains("relay-{start_lsn:020}-{end_lsn:020}.redwal"));
     assert!(!relay_test.contains("relay-00000000000000000002-00000000000000000002.redwal"));
     assert!(
@@ -108,7 +110,8 @@ fn server_uses_reddb_file_for_backup_temp_json_names() {
 fn server_uses_reddb_file_for_serverless_roots_and_cache() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/runtime/impl_serverless.rs"));
-    let runtime_test = read(root.join("crates/reddb-server/tests/serverless_file_runtime.rs"));
+    let runtime_test =
+        read(root.join("crates/reddb-server/tests/grouped/cluster/serverless_file_runtime.rs"));
     let test_support = read(root.join("crates/reddb-server/tests/support/primary_replica_file.rs"));
     for forbidden in [
         "with_extension(\"serverless\")",

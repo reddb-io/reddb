@@ -117,7 +117,7 @@ after its visibility projection is prepared. It checks the row count and values
 at the beginning, middle and end. Run the automated regression with:
 
 ```sh
-cargo test -p reddb-io-server --test populated_cold_start populated_startup_smoke
+cargo test -p reddb-io-server --test server_storage_wal populated_cold_start::populated_startup_smoke
 ```
 
 This fixture exercises decompression and actual persisted records but is highly

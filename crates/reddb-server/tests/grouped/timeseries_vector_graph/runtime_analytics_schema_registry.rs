@@ -1,0 +1,135 @@
+use crate::runtime_ext;
+use reddb_server::runtime::analytics_schema_registry as registry;
+use reddb_server::{RedDBError, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
+
+fn rt() -> RedDBRuntime {
+    RedDBRuntime::in_memory().expect("")
+}
+
+const PAGE_VIEW_SCHEMA: &str =
+    r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#;
+
+#[test]
+fn schema_persisted_and_surfaced_via_virtual_table() {
+    let rt = rt();
+    let store = rt.db().store();
+    let version = registry::register(store.as_ref(), "page_view", PAGE_VIEW_SCHEMA).expect("");
+    assert_eq!(version, 1);
+    let (v, schema) = registry::latest(store.as_ref(), "page_view").expect("");
+    assert_eq!(v, 1);
+    assert!(schema.contains("\"url\""));
+    let res = rt.exec("SELECT event_name, version FROM red.schema_registry");
+    let rows = &res.result.records;
+    assert_eq!(rows.len(), 1);
+}
+
+#[test]
+fn insert_with_valid_payload_lands() {
+    let rt = rt();
+    let store = rt.db().store();
+    registry::register(store.as_ref(), "page_view", PAGE_VIEW_SCHEMA).unwrap();
+    rt.exec("CREATE TIMESERIES events");
+    rt.exec(
+        r#"INSERT INTO events (metric, value, event_name, payload) VALUES ('events', 1.0, 'page_view', '{"url":"/x"}')"#,
+    );
+}
+
+#[test]
+fn insert_missing_required_field_rejected() {
+    let rt = rt();
+    let store = rt.db().store();
+    registry::register(store.as_ref(), "page_view", PAGE_VIEW_SCHEMA).unwrap();
+    rt.exec("CREATE TIMESERIES events");
+    let err = rt
+        .exec_err(
+            r#"INSERT INTO events (metric, value, event_name, payload) VALUES ('events', 1.0, 'page_view', '{}')"#,
+        );
+    match err {
+        RedDBError::InvalidOperation(body) => {
+            assert!(body.contains("AnalyticsSchemaError:MissingRequiredField"));
+            assert!(body.contains(":url"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn insert_unknown_field_rejected() {
+    let rt = rt();
+    let store = rt.db().store();
+    registry::register(store.as_ref(), "page_view", PAGE_VIEW_SCHEMA).unwrap();
+    rt.exec("CREATE TIMESERIES events");
+    let err = rt
+        .exec_err(
+            r#"INSERT INTO events (metric, value, event_name, payload) VALUES ('events', 1.0, 'page_view', '{"url":"/x","mystery":"y"}')"#,
+        );
+    match err {
+        RedDBError::InvalidOperation(body) => {
+            assert!(body.contains("AnalyticsSchemaError:UnknownField"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn red_schema_registry_surfaces_every_version() {
+    let rt = rt();
+    let store = rt.db().store();
+    registry::register(
+        store.as_ref(),
+        "purchase",
+        r#"{"type":"object","properties":{"amount":{"type":"number"}},"required":["amount"]}"#,
+    )
+    .unwrap();
+    let v2 = registry::register(
+        store.as_ref(),
+        "purchase",
+        r#"{"type":"object",
+            "properties":{"amount":{"type":"number"},
+                          "discount_code":{"type":"string"}},
+            "required":["amount"]}"#,
+    )
+    .expect("");
+    assert_eq!(v2, 2);
+    let res = rt.exec("SELECT event_name, version FROM red.schema_registry");
+    let rows = &res.result.records;
+    assert_eq!(rows.len(), 2);
+}
+
+#[test]
+fn breaking_change_rejected_at_register() {
+    let rt = rt();
+    let store = rt.db().store();
+    registry::register(
+        store.as_ref(),
+        "purchase",
+        r#"{"type":"object","properties":{"amount":{"type":"number"}},"required":["amount"]}"#,
+    )
+    .unwrap();
+    let err = registry::register(
+        store.as_ref(),
+        "purchase",
+        r#"{"type":"object","properties":{"total":{"type":"number"}},"required":["total"]}"#,
+    )
+    .unwrap_err();
+    match err {
+        registry::SchemaError::BreakingChange { offenders, .. } => {
+            assert!(offenders.iter().any(|b| matches!(
+                b,
+                registry::BreakingChange::Rename { from, to }
+                    if from == "amount" && to == "total"
+            )));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn insert_for_unregistered_event_name_accepted() {
+    let rt = rt();
+    rt.exec("CREATE TIMESERIES events");
+    rt.exec(
+        r#"INSERT INTO events (metric, value, event_name, payload) VALUES ('events', 1.0, 'never_registered', '{"anything":1}')"#,
+    );
+}
