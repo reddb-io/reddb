@@ -273,7 +273,7 @@ fn binding_hash(binding: &Binding) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = DefaultHasher::new();
     let mut vars: Vec<_> = binding.all_vars();
-    vars.sort_by_key(|v| v.name());
+    vars.sort_unstable_by_key(|v| v.name());
     for var in vars {
         var.name().hash(&mut hasher);
         if let Some(value) = binding.get(var) {

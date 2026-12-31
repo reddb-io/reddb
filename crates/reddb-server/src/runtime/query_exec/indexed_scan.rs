@@ -952,8 +952,8 @@ fn try_sorted_and_leaves(
             (pos, *leaf, hint)
         })
         .collect();
-    ranked_leaves.sort_by(
-        |(pos_l, _, hint_l), (pos_r, _, hint_r)| match (hint_l, hint_r) {
+    ranked_leaves.sort_unstable_by(|(pos_l, _, hint_l), (pos_r, _, hint_r)| {
+        match (hint_l, hint_r) {
             (Some((uniq_l, count_l)), Some((uniq_r, count_r))) => uniq_r
                 .cmp(uniq_l)
                 .then_with(|| count_l.cmp(count_r))
@@ -961,8 +961,8 @@ fn try_sorted_and_leaves(
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => pos_l.cmp(pos_r),
-        },
-    );
+        }
+    });
     let mut acc: Option<HashCandidates> = None;
     let mut skipped_huge_leaf = false;
     let mut unindexed = 0usize;

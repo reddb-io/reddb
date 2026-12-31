@@ -435,14 +435,14 @@ fn parse_optional_bound_hex(raw: &JsonValue, field: &str) -> Result<Option<Vec<u
 
 fn sort_cached_router_ranges(routes: &mut [CachedRouterRange]) {
     if routes.first().is_some_and(CachedRouterRange::is_ordered) {
-        routes.sort_by(|a, b| {
+        routes.sort_unstable_by(|a, b| {
             a.lower_bound
                 .as_deref()
                 .cmp(&b.lower_bound.as_deref())
                 .then_with(|| a.range_id.cmp(&b.range_id))
         });
     } else {
-        routes.sort_by_key(|r| (r.slot_start, r.range_id));
+        routes.sort_unstable_by_key(|r| (r.slot_start, r.range_id));
     }
 }
 

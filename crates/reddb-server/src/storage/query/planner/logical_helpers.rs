@@ -103,7 +103,9 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
                 && status.enabled
         })
         .collect::<Vec<_>>();
-    indexes.sort_by(|left, right| left.kind.cmp(&right.kind).then(left.name.cmp(&right.name)));
+    indexes.sort_unstable_by(|left, right| {
+        left.kind.cmp(&right.kind).then(left.name.cmp(&right.name))
+    });
     if effective_table_filter(query).is_some() && is_document_like_collection(db, collection) {
         if let Some(index) = indexes
             .iter()

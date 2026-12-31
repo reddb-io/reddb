@@ -599,7 +599,7 @@ impl PointInTimeRecovery {
                 lsn_end,
             });
         }
-        out.sort_by_key(|segment| segment.lsn_start);
+        out.sort_unstable_by_key(|segment| segment.lsn_start);
         Ok(out)
     }
     fn load_current_head(&self) -> Option<reddb_file::BackupHead> {

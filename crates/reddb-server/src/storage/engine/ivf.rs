@@ -185,7 +185,7 @@ impl IvfIndex {
             .enumerate()
             .map(|(i, list)| (i, l2_squared_simd(vector, &list.centroid)))
             .collect();
-        distances.sort_by(|(li, la), (ri, lb)| cmp_f32(*la, *lb).then_with(|| li.cmp(ri)));
+        distances.sort_unstable_by(|(li, la), (ri, lb)| cmp_f32(*la, *lb).then_with(|| li.cmp(ri)));
         distances.into_iter().take(k).map(|(i, _)| i).collect()
     }
     pub fn add(&mut self, vector: Vec<f32>) -> NodeId {
@@ -252,7 +252,7 @@ impl IvfIndex {
                 candidates.push(DistanceResult::new(list.ids[i], distance));
             }
         }
-        candidates.sort_by(|a, b| cmp_f32(a.distance, b.distance).then_with(|| a.id.cmp(&b.id)));
+        candidates.sort_unstable_by(DistanceResult::cmp_by_distance_and_id);
         candidates.truncate(k);
         candidates
     }

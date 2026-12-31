@@ -52,7 +52,7 @@ pub fn discover_cases(sql_dir: &Path, expected_dir: &Path) -> std::io::Result<Ve
             expected_path,
         });
     }
-    cases.sort_by(|a, b| a.name.cmp(&b.name));
+    cases.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Ok(cases)
 }
 

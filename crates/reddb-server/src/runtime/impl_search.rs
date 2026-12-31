@@ -749,7 +749,7 @@ impl RedDBRuntime {
                 _ => false,
             })
             .collect();
-        indices.sort_by(|l, r| {
+        indices.sort_unstable_by(|l, r| {
             r.columns
                 .len()
                 .cmp(&l.columns.len())
@@ -1109,7 +1109,7 @@ impl RedDBRuntime {
                 denied.check_entity(entity, None)?;
             }
         }
-        matches.sort_by(|left, right| {
+        matches.sort_unstable_by(|left, right| {
             left.distance
                 .partial_cmp(&right.distance)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -1869,7 +1869,7 @@ impl RedDBRuntime {
         }
         let mut buckets: [Vec<ContextEntity>; 6] = Default::default();
         let mut all: Vec<_> = scored.into_values().collect();
-        all.sort_by(|a, b| {
+        all.sort_unstable_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.id.raw().cmp(&b.0.id.raw()))
@@ -4586,7 +4586,7 @@ fn narrowed_slice_from_context(ctx: &AskContext) -> ask_planner::NarrowedSlice {
                 .unwrap_or_default(),
         })
         .collect();
-    collections.sort_by(|a, b| {
+    collections.sort_unstable_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)

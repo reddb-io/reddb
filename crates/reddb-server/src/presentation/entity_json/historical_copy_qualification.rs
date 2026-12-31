@@ -165,7 +165,7 @@ fn runtime_index_descriptors(runtime: &crate::runtime::RedDBRuntime) -> JsonValu
             }));
         }
     }
-    indices.sort_by(|left, right| {
+    indices.sort_unstable_by(|left, right| {
         (left["collection"].as_str(), left["name"].as_str())
             .cmp(&(right["collection"].as_str(), right["name"].as_str()))
     });

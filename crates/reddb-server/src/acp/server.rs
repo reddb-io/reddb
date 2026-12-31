@@ -394,7 +394,7 @@ impl AcpServer {
             .filter(|(_, session)| cwd.is_none_or(|cwd| session.cwd == cwd))
             .map(|(session_id, session)| session_info(session_id, session))
             .collect::<Vec<_>>();
-        sessions.sort_by(|left, right| {
+        sessions.sort_unstable_by(|left, right| {
             left.get("sessionId")
                 .and_then(JsonValue::as_str)
                 .cmp(&right.get("sessionId").and_then(JsonValue::as_str))

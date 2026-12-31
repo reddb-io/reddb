@@ -114,7 +114,7 @@ impl SealedSeriesArchive {
         }
         let mut blocks = Vec::new();
         for ((_, identity), mut points) in series {
-            points.sort_by_key(|sample| (sample.timestamp_ns, sample.entity_id));
+            points.sort_unstable_by_key(|sample| (sample.timestamp_ns, sample.entity_id));
             for points in points.chunks(MAX_BLOCK_SAMPLES) {
                 let mut chunk = TimeSeriesChunk::with_max_points(
                     &identity.metric,

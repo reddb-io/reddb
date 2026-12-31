@@ -103,7 +103,7 @@ impl SparseIndex {
             .into_iter()
             .map(|(id, score)| SparseResult { id, score })
             .collect();
-        results.sort_by(|a, b| {
+        results.sort_unstable_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -182,13 +182,15 @@ pub fn reciprocal_rank_fusion(
             sparse_score: sparse_scores.get(&id).copied(),
         })
         .collect();
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    results.sort_unstable_by(cmp_hybrid_result);
     results
+}
+
+fn cmp_hybrid_result(a: &HybridResult, b: &HybridResult) -> std::cmp::Ordering {
+    b.score
+        .partial_cmp(&a.score)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 pub fn linear_fusion(
@@ -232,12 +234,7 @@ pub fn linear_fusion(
             }
         })
         .collect();
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    results.sort_unstable_by(cmp_hybrid_result);
     results
 }
 
@@ -283,12 +280,7 @@ pub fn dbsf_fusion(
             sparse_score: sparse,
         })
         .collect();
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    results.sort_unstable_by(cmp_hybrid_result);
     results
 }
 
@@ -494,12 +486,7 @@ impl RerankerPipeline {
                     result.score = new_score;
                 }
             }
-            results.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
+            results.sort_unstable_by(cmp_hybrid_result);
         }
         results
     }

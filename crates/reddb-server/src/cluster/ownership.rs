@@ -6,6 +6,25 @@ use serde::{Deserialize, Serialize};
 use super::identity::NodeIdentity;
 use super::slot::hash_shard_key_to_range_key;
 
+pub(super) fn cmp_range_ownership_by_bounds(
+    left: &RangeOwnership,
+    right: &RangeOwnership,
+) -> Ordering {
+    let left_key = left.range_bounds().unwrap_or_else(|| left.bounds());
+    let right_key = right.range_bounds().unwrap_or_else(|| right.bounds());
+    left_key
+        .cmp(right_key)
+        .then_with(|| left.bounds().cmp(right.bounds()))
+        .then_with(|| left.range_id().cmp(&right.range_id()))
+}
+
+pub(super) fn cmp_range_ownership_ref_by_bounds(
+    left: &&RangeOwnership,
+    right: &&RangeOwnership,
+) -> Ordering {
+    cmp_range_ownership_by_bounds(left, right)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CollectionId(String);
 
@@ -1354,7 +1373,7 @@ impl ShardOwnershipCatalog {
                 }
             })
             .collect();
-        matched.sort_by(|left, right| {
+        matched.sort_unstable_by(|left, right| {
             let left_bounds = left.range_bounds().unwrap_or_else(|| left.bounds());
             let right_bounds = right.range_bounds().unwrap_or_else(|| right.bounds());
             left_bounds

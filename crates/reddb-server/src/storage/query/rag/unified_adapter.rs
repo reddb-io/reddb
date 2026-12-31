@@ -38,6 +38,13 @@ impl Default for UnifiedQueryResult {
     }
 }
 
+fn cmp_matched_entity(a: &MatchedEntity, b: &MatchedEntity) -> std::cmp::Ordering {
+    b.score
+        .partial_cmp(&a.score)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.entity.id.cmp(&b.entity.id))
+}
+
 #[derive(Debug, Clone)]
 pub struct MatchedEntity {
     pub entity: UnifiedEntity,
@@ -131,12 +138,7 @@ impl UnifiedStoreAdapter {
                 }
             }
         }
-        result.entities.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.entity.id.cmp(&b.entity.id))
-        });
+        result.entities.sort_unstable_by(cmp_matched_entity);
         result.entities.truncate(k);
         result.stats.execution_time_us = start.elapsed().as_micros() as u64;
         Ok(result)
@@ -245,12 +247,7 @@ impl UnifiedStoreAdapter {
                 }
             }
         }
-        result.entities.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.entity.id.cmp(&b.entity.id))
-        });
+        result.entities.sort_unstable_by(cmp_matched_entity);
         if let Some(limit) = query.limit {
             result.entities.truncate(limit);
         }

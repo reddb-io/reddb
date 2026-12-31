@@ -465,7 +465,7 @@ pub(super) fn hypertable_chunks_snapshot(
             continue;
         };
         let mut chunks = registry.show_chunks(&name);
-        chunks.sort_by_key(|c| c.id.start_ns);
+        chunks.sort_unstable_by_key(|c| c.id.start_ns);
         for chunk in chunks {
             let has_rows = chunk.row_count > 0;
             let min_ts_ms = if has_rows {

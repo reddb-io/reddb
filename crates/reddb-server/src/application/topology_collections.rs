@@ -418,7 +418,7 @@ pub fn build_graph_doc(
             }
         })
         .collect();
-    nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     let mut edges: Vec<TopologyEdge> = algo_edges
         .iter()
         .zip(raw_edges.iter())
@@ -452,7 +452,7 @@ pub fn build_graph_doc(
             }
         })
         .collect();
-    groups.sort_by_key(|g| g.community_id);
+    groups.sort_unstable_by_key(|g| g.community_id);
     let island_count = nodes
         .iter()
         .map(|n| n.island_id)

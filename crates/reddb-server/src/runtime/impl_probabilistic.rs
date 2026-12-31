@@ -462,7 +462,7 @@ impl RedDBRuntime {
                 ));
             }
         }
-        out.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
+        out.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
         out
     }
     pub(crate) fn sync_replicated_aux_state(

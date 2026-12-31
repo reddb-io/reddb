@@ -12,10 +12,7 @@ pub struct BetweennessResult {
 
 impl BetweennessResult {
     pub fn top(&self, n: usize) -> Vec<(String, f64)> {
-        let mut sorted: Vec<_> = self.scores.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        sorted.truncate(n);
-        sorted
+        super::top_f64_scores(&self.scores, n)
     }
     pub fn score(&self, node_id: &str) -> Option<f64> {
         self.scores.get(node_id).copied()
@@ -100,10 +97,7 @@ pub struct ClosenessResult {
 
 impl ClosenessResult {
     pub fn top(&self, n: usize) -> Vec<(String, f64)> {
-        let mut sorted: Vec<_> = self.scores.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        sorted.truncate(n);
-        sorted
+        super::top_f64_scores(&self.scores, n)
     }
 }
 
@@ -156,34 +150,13 @@ pub struct DegreeCentralityResult {
 
 impl DegreeCentralityResult {
     pub fn top_by_total(&self, n: usize) -> Vec<(String, usize)> {
-        let mut sorted: Vec<_> = self
-            .total_degree
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        sorted.sort_by_key(|b| std::cmp::Reverse(b.1));
-        sorted.truncate(n);
-        sorted
+        super::top_usize_scores(&self.total_degree, n)
     }
     pub fn top_by_in_degree(&self, n: usize) -> Vec<(String, usize)> {
-        let mut sorted: Vec<_> = self
-            .in_degree
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        sorted.sort_by_key(|b| std::cmp::Reverse(b.1));
-        sorted.truncate(n);
-        sorted
+        super::top_usize_scores(&self.in_degree, n)
     }
     pub fn top_by_out_degree(&self, n: usize) -> Vec<(String, usize)> {
-        let mut sorted: Vec<_> = self
-            .out_degree
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        sorted.sort_by_key(|b| std::cmp::Reverse(b.1));
-        sorted.truncate(n);
-        sorted
+        super::top_usize_scores(&self.out_degree, n)
     }
 }
 
@@ -240,10 +213,7 @@ pub struct EigenvectorResult {
 
 impl EigenvectorResult {
     pub fn top(&self, n: usize) -> Vec<(String, f64)> {
-        let mut sorted: Vec<_> = self.scores.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        sorted.truncate(n);
-        sorted
+        super::top_f64_scores(&self.scores, n)
     }
 }
 

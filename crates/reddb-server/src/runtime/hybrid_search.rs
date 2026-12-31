@@ -297,7 +297,7 @@ fn expand_relations<'a>(
         .map(|candidate| (candidate.entity.id, candidate.text.max(candidate.vector)))
         .filter(|(_, score)| *score > 0.0)
         .collect();
-    seeds.sort_by(|left, right| {
+    seeds.sort_unstable_by(|left, right| {
         right
             .1
             .total_cmp(&left.1)

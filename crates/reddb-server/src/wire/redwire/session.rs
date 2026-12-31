@@ -142,8 +142,121 @@ fn acquire_local_connection_lease(
         .map_err(|_| "authentication refused".to_string())
 }
 
-async fn write_frame_reply<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+pub(crate) trait RedWireAsyncStream:
+    AsyncRead + AsyncWrite + Unpin + Send + 'static
+{
+}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> RedWireAsyncStream for T {}
+
+pub(crate) enum RedWireStream {
+    Tcp(tokio::net::TcpStream),
+    Tls(Box<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>),
+    Duplex(tokio::io::DuplexStream),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+    Boxed(Box<dyn RedWireAsyncStream>),
+}
+
+impl From<tokio::net::TcpStream> for RedWireStream {
+    fn from(stream: tokio::net::TcpStream) -> Self {
+        Self::Tcp(stream)
+    }
+}
+
+impl From<tokio::io::DuplexStream> for RedWireStream {
+    fn from(stream: tokio::io::DuplexStream) -> Self {
+        Self::Duplex(stream)
+    }
+}
+
+impl AsyncRead for RedWireStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_read(cx, buf),
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            Self::Boxed(stream) => std::pin::Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RedWireStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_write(cx, buf),
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            Self::Boxed(stream) => std::pin::Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_flush(cx),
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            Self::Boxed(stream) => std::pin::Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_shutdown(cx),
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            Self::Boxed(stream) => std::pin::Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::Tls(stream) => std::pin::Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::Boxed(stream) => {
+                std::pin::Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs)
+            }
+        }
+    }
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(stream) => stream.is_write_vectored(),
+            Self::Tls(stream) => stream.is_write_vectored(),
+            Self::Duplex(stream) => stream.is_write_vectored(),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.is_write_vectored(),
+            Self::Boxed(stream) => stream.is_write_vectored(),
+        }
+    }
+}
+
+async fn write_frame_reply(
+    stream: &mut RedWireStream,
     correlation_id: u64,
     kind: MessageKind,
     payload: Vec<u8>,
@@ -152,8 +265,8 @@ async fn write_frame_reply<S: AsyncWrite + Unpin>(
     stream.write_all(&encoded).await
 }
 
-async fn send_auth_refusal<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn send_auth_refusal(
+    stream: &mut RedWireStream,
     correlation_id: u64,
     reason: &str,
 ) -> io::Result<()> {
@@ -166,8 +279,8 @@ async fn send_auth_refusal<S: AsyncWrite + Unpin>(
     .await
 }
 
-async fn fail_handshake<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn fail_handshake(
+    stream: &mut RedWireStream,
     correlation_id: u64,
     reason: &str,
 ) -> io::Result<Option<AuthedSession>> {
@@ -840,8 +953,8 @@ fn redwire_is_fast_point_select(frame: &Frame) -> bool {
     !DISALLOWED.iter().any(|tok| contains_ascii_ci(bytes, tok))
 }
 
-async fn write_encoded_direct<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+async fn write_encoded_direct(
+    writer: &mut RedWireStream,
     send_buf: &mut AdaptiveWireSendBuf,
     runtime: &RedDBRuntime,
     capacity: usize,
@@ -867,8 +980,8 @@ async fn write_encoded_direct<W: AsyncWrite + Unpin>(
     send_buf.flush_and_trim(writer).await
 }
 
-async fn write_frame_direct<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+async fn write_frame_direct(
+    writer: &mut RedWireStream,
     send_buf: &mut AdaptiveWireSendBuf,
     runtime: &RedDBRuntime,
     mut frame: Frame,
@@ -889,8 +1002,8 @@ async fn write_frame_direct<W: AsyncWrite + Unpin>(
     .await
 }
 
-async fn write_legacy_response_direct<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+async fn write_legacy_response_direct(
+    writer: &mut RedWireStream,
     send_buf: &mut AdaptiveWireSendBuf,
     runtime: &RedDBRuntime,
     response: listener::LegacyQueryResponse,
@@ -910,8 +1023,8 @@ async fn write_legacy_response_direct<W: AsyncWrite + Unpin>(
     .await
 }
 
-async fn write_query_response_direct<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+async fn write_query_response_direct(
+    writer: &mut RedWireStream,
     send_buf: &mut AdaptiveWireSendBuf,
     runtime: &RedDBRuntime,
     response: QueryResponse,
@@ -1101,13 +1214,13 @@ impl InputErrCtx<'_> {
     }
 }
 
-struct DirectWire<'a, S> {
-    stream: tokio::io::BufReader<S>,
+struct DirectWire<'a> {
+    stream: tokio::io::BufReader<RedWireStream>,
     buf: AdaptiveWireSendBuf,
     rt: &'a RedDBRuntime,
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> DirectWire<'_, S> {
+impl DirectWire<'_> {
     async fn frame(&mut self, frame: Frame) -> io::Result<()> {
         write_frame_direct(self.stream.get_mut(), &mut self.buf, self.rt, frame).await
     }
@@ -1473,7 +1586,7 @@ impl SessionCtx<'_> {
 }
 
 pub async fn handle_session<S>(
-    mut stream: S,
+    stream: S,
     runtime: Arc<RedDBRuntime>,
     auth_store: Option<Arc<AuthStore>>,
     oauth: Option<Arc<crate::auth::oauth::OAuthValidator>>,
@@ -1481,6 +1594,21 @@ pub async fn handle_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    handle_session_stream(
+        RedWireStream::Boxed(Box::new(stream)),
+        runtime,
+        auth_store,
+        oauth,
+    )
+    .await
+}
+
+pub(super) async fn handle_session_stream(
+    mut stream: RedWireStream,
+    runtime: Arc<RedDBRuntime>,
+    auth_store: Option<Arc<AuthStore>>,
+    oauth: Option<Arc<crate::auth::oauth::OAuthValidator>>,
+) -> io::Result<()> {
     let Some(session) = perform_handshake(
         &mut stream,
         runtime.as_ref(),
@@ -2167,8 +2295,8 @@ async fn queue_send(out_tx: &FrameTx, frame: Frame) -> io::Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn finish_oauth_session<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn finish_oauth_session(
+    stream: &mut RedWireStream,
     auth_store: Option<&Arc<AuthStore>>,
     correlation_id: u64,
     server_features: u32,
@@ -2206,15 +2334,12 @@ async fn finish_oauth_session<S: AsyncWrite + Unpin>(
     }))
 }
 
-async fn perform_handshake<S>(
-    stream: &mut S,
+async fn perform_handshake(
+    stream: &mut RedWireStream,
     runtime: &RedDBRuntime,
     auth_store: Option<&Arc<AuthStore>>,
     oauth: Option<&crate::auth::oauth::OAuthValidator>,
-) -> io::Result<Option<AuthedSession>>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
+) -> io::Result<Option<AuthedSession>> {
     let mut minor_buf = [0u8; 1];
     stream.read_exact(&mut minor_buf).await?;
     if validate_minor_version(minor_buf[0]).is_err() {
@@ -2403,16 +2528,13 @@ where
     }
 }
 
-async fn perform_scram_handshake<S>(
-    stream: &mut S,
+async fn perform_scram_handshake(
+    stream: &mut RedWireStream,
     auth_store: Option<&Arc<AuthStore>>,
     initial_correlation: u64,
     server_features: u32,
     read_only: bool,
-) -> io::Result<Option<AuthedSession>>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
+) -> io::Result<Option<AuthedSession>> {
     let Some(store) = auth_store else {
         return fail_handshake(
             stream,
@@ -2525,7 +2647,7 @@ where
     }))
 }
 
-async fn read_frame<S: AsyncRead + Unpin + Send>(stream: &mut S) -> io::Result<Frame> {
+async fn read_frame(stream: &mut RedWireStream) -> io::Result<Frame> {
     read_frame_async(stream).await.map_err(redwire_io_err)
 }
 

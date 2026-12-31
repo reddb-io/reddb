@@ -84,7 +84,7 @@ impl IndexStore {
             .filter(|index| index.old_entries.read().is_some())
             .cloned()
             .collect();
-        old.sort_by(|left, right| {
+        old.sort_unstable_by(|left, right| {
             (&left.collection, &left.name).cmp(&(&right.collection, &right.name))
         });
         old

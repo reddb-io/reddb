@@ -23,6 +23,32 @@ pub use structural::{
     TriangleCounting, TriangleResult, WCCResult, WeaklyConnectedComponents, HITS,
 };
 
+pub(super) fn top_f64_scores(
+    scores: &std::collections::HashMap<String, f64>,
+    n: usize,
+) -> Vec<(String, f64)> {
+    fn cmp_desc(a: &(String, f64), b: &(String, f64)) -> std::cmp::Ordering {
+        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+    }
+    let mut sorted: Vec<_> = scores.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    sorted.sort_unstable_by(cmp_desc);
+    sorted.truncate(n);
+    sorted
+}
+
+pub(super) fn top_usize_scores(
+    scores: &std::collections::HashMap<String, usize>,
+    n: usize,
+) -> Vec<(String, usize)> {
+    fn cmp_desc(a: &(String, usize), b: &(String, usize)) -> std::cmp::Ordering {
+        b.1.cmp(&a.1)
+    }
+    let mut sorted: Vec<_> = scores.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    sorted.sort_unstable_by(cmp_desc);
+    sorted.truncate(n);
+    sorted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

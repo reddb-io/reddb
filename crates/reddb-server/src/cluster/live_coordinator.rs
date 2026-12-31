@@ -121,6 +121,13 @@ mod wal_recovery;
 use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
 
+fn cmp_mirror_by_lag_and_node_id(
+    a: &ClusterTopologyMirror,
+    b: &ClusterTopologyMirror,
+) -> std::cmp::Ordering {
+    a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id))
+}
+
 const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
 const MIRROR_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -6820,13 +6827,7 @@ impl LiveClusterCoordinator {
                     "cannot colocate `{collection}` with `{anchor_name}`: anchor collection has no placed ranges"
                 ));
             }
-            anchor_ranges.sort_by(|left, right| {
-                let lk = left.range_bounds().unwrap_or_else(|| left.bounds());
-                let rk = right.range_bounds().unwrap_or_else(|| right.bounds());
-                lk.cmp(rk)
-                    .then_with(|| left.bounds().cmp(right.bounds()))
-                    .then_with(|| left.range_id().cmp(&right.range_id()))
-            });
+            anchor_ranges.sort_unstable_by(super::ownership::cmp_range_ownership_by_bounds);
             if anchor_ranges.len() != ranges.len() {
                 return Err(format!(
                     "cannot colocate `{collection}` with `{anchor_name}`: anchor has {} ranges, proposed {}",
@@ -8252,13 +8253,7 @@ impl LiveClusterCoordinator {
             return None;
         }
         let mut sorted_placed: Vec<&RangeOwnership> = placed.iter().collect();
-        sorted_placed.sort_by(|left, right| {
-            let lk = left.range_bounds().unwrap_or_else(|| left.bounds());
-            let rk = right.range_bounds().unwrap_or_else(|| right.bounds());
-            lk.cmp(rk)
-                .then_with(|| left.bounds().cmp(right.bounds()))
-                .then_with(|| left.range_id().cmp(&right.range_id()))
-        });
+        sorted_placed.sort_unstable_by(super::ownership::cmp_range_ownership_ref_by_bounds);
         for (idx, mapping) in built_mappings.iter_mut().enumerate() {
             let matched = sorted_placed
                 .iter()
@@ -8620,13 +8615,7 @@ impl LiveClusterCoordinator {
                     "cannot colocate collection `{collection}` with `{anchor_name}`: anchor collection has no placed ranges"
                 )));
             }
-            anchor_ranges.sort_by(|left, right| {
-                let lk = left.range_bounds().unwrap_or_else(|| left.bounds());
-                let rk = right.range_bounds().unwrap_or_else(|| right.bounds());
-                lk.cmp(rk)
-                    .then_with(|| left.bounds().cmp(right.bounds()))
-                    .then_with(|| left.range_id().cmp(&right.range_id()))
-            });
+            anchor_ranges.sort_unstable_by(super::ownership::cmp_range_ownership_by_bounds);
             let mode = anchor_ranges[0].shard_key_mode();
             let mut specs = Vec::with_capacity(anchor_ranges.len());
             for (idx, anchor) in anchor_ranges.iter().enumerate() {
@@ -10467,7 +10456,7 @@ impl LiveClusterCoordinator {
             };
             let mut candidates: Vec<RangeOwnership> =
                 self.catalog.read().ranges_for(&coll_id).cloned().collect();
-            candidates.sort_by_key(|r| r.range_id().value());
+            candidates.sort_unstable_by_key(|r| r.range_id().value());
             for range in candidates {
                 if !self.supervisor.is_control_leader() {
                     break 'split_policies;
@@ -10663,7 +10652,7 @@ impl LiveClusterCoordinator {
                                 .filter(|a| a.collection == policy.collection && a.range_id == rid)
                                 .cloned()
                                 .collect();
-                            same_range.sort_by(|a, b| {
+                            same_range.sort_unstable_by(|a, b| {
                                 (a.created_at_ms, a.watermark_lsn, a.archive_id.as_str()).cmp(&(
                                     b.created_at_ms,
                                     b.watermark_lsn,
@@ -11100,7 +11089,7 @@ impl LiveClusterCoordinator {
             .filter(|p| !p.is_witness)
             .cloned()
             .collect();
-        data_nodes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        data_nodes.sort_unstable_by(|a, b| a.node_id.cmp(&b.node_id));
         let mut healthy: Vec<ClusterPeerInfo> = data_nodes
             .iter()
             .filter(|p| p.node_id == self.config.node_id || live_remote.contains(&p.node_id))
@@ -13417,9 +13406,7 @@ impl LiveClusterCoordinator {
                             })
                             .filter(|state| Self::mirror_eligible_for_preference(state, read_pref))
                             .collect();
-                        eligible_mirrors.sort_by(|a, b| {
-                            a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id))
-                        });
+                        eligible_mirrors.sort_unstable_by(cmp_mirror_by_lag_and_node_id);
                         let Some(target_mirror) = eligible_mirrors.first() else {
                             return Err(RedDBError::Query(format!(
                                 "no healthy hot-mirror replica within read preference budget for {}/{}",
@@ -16582,7 +16569,7 @@ impl LiveClusterCoordinator {
                     by_owner.entry(owner_id).or_default().push(cut);
                 }
             }
-            local_r.sort_by_key(|(rid, _, _, _, _)| rid.value());
+            local_r.sort_unstable_by_key(|(rid, _, _, _, _)| rid.value());
             let mut remotes = Vec::with_capacity(by_owner.len());
             if !local_only {
                 let peers = self.peers.read();
@@ -20369,8 +20356,7 @@ impl LiveClusterCoordinator {
                     local_cuts.push(cut);
                     trace_entries.push((cut.range_id, self.config.node_id.clone(), cut.epoch));
                 } else {
-                    eligible
-                        .sort_by(|a, b| a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id)));
+                    eligible.sort_unstable_by(cmp_mirror_by_lag_and_node_id);
                     let pick = usize::try_from(cut.range_id).unwrap_or(0) % eligible.len();
                     let chosen = &eligible[pick];
                     let entry = meta.entry(chosen.node_id.clone()).or_insert((0, 0));
@@ -21118,9 +21104,7 @@ impl LiveClusterCoordinator {
                         entry.1 = entry.1.max(local_state.lag_ms);
                         local_cuts.push(cut);
                     } else {
-                        eligible.sort_by(|a, b| {
-                            a.lag_ms.cmp(&b.lag_ms).then(a.node_id.cmp(&b.node_id))
-                        });
+                        eligible.sort_unstable_by(cmp_mirror_by_lag_and_node_id);
                         let pick = usize::try_from(cut.range_id).unwrap_or(0) % eligible.len();
                         let chosen = &eligible[pick];
                         let entry = meta.entry(chosen.node_id.clone()).or_insert((0, 0));
@@ -24156,7 +24140,7 @@ impl LiveClusterCoordinator {
                 }
             }
         }
-        groups.sort_by(|a, b| {
+        groups.sort_unstable_by(|a, b| {
             a.collection
                 .cmp(&b.collection)
                 .then_with(|| a.range_id.cmp(&b.range_id))

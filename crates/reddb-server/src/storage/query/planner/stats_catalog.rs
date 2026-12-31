@@ -492,7 +492,9 @@ impl ColumnAnalyzer {
             None
         } else {
             let mut items = self.sample_counts.into_iter().collect::<Vec<_>>();
-            items.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+            items.sort_unstable_by(|left, right| {
+                right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0))
+            });
             items.truncate(DEFAULT_MCV_SIZE);
             let total = self.sample_for_hist.len() as f64;
             Some(MostCommonValues::new(

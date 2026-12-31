@@ -983,7 +983,7 @@ impl RedDBRuntime {
                 .push(link.clone());
         }
         for links in candidate_children_by_parent.values_mut() {
-            links.sort_by(|left, right| {
+            links.sort_unstable_by(|left, right| {
                 left.child_index
                     .cmp(&right.child_index)
                     .then_with(|| left.edge_id.cmp(&right.edge_id))
@@ -1032,7 +1032,7 @@ impl RedDBRuntime {
             }
         }
         for links in children_by_parent.values_mut() {
-            links.sort_by(|left, right| {
+            links.sort_unstable_by(|left, right| {
                 left.child_index
                     .cmp(&right.child_index)
                     .then_with(|| left.child_id.cmp(&right.child_id))

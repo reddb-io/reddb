@@ -8,7 +8,7 @@ use crate::auth::store::AuthStore;
 use crate::runtime::node_load_telemetry::ConnectionTransport;
 use crate::runtime::RedDBRuntime;
 
-use super::session::handle_session;
+use super::session::{handle_session_stream, RedWireStream};
 use super::validate_startup_magic;
 
 #[derive(Clone)]
@@ -237,18 +237,27 @@ pub async fn handle_router_connection(
 }
 
 pub(crate) async fn handle_session_consume_magic<S>(
-    mut stream: S,
+    stream: S,
     runtime: Arc<RedDBRuntime>,
     auth_store: Option<Arc<AuthStore>>,
     oauth: Option<Arc<crate::auth::oauth::OAuthValidator>>,
 ) -> io::Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: Into<RedWireStream>,
 {
+    handle_session_consume_magic_stream(stream.into(), runtime, auth_store, oauth).await
+}
+
+async fn handle_session_consume_magic_stream(
+    mut stream: RedWireStream,
+    runtime: Arc<RedDBRuntime>,
+    auth_store: Option<Arc<AuthStore>>,
+    oauth: Option<Arc<crate::auth::oauth::OAuthValidator>>,
+) -> io::Result<()> {
     let mut magic = [0u8; 1];
     stream.read_exact(&mut magic).await?;
     validate_startup_magic(magic[0]).map_err(io::Error::other)?;
-    handle_session(stream, runtime, auth_store, oauth).await
+    handle_session_stream(stream, runtime, auth_store, oauth).await
 }
 
 async fn handle_standalone(
@@ -260,30 +269,30 @@ async fn handle_standalone(
     handle_session_consume_magic(stream, runtime, auth_store, oauth).await
 }
 
-#[cfg(unix)]
-async fn handle_standalone_unix(
-    mut stream: tokio::net::UnixStream,
+async fn handle_standalone_with_deadline(
+    mut stream: RedWireStream,
     runtime: Arc<RedDBRuntime>,
 ) -> io::Result<()> {
     let mut magic = [0u8; 1];
     crate::wire::admission::with_handshake_deadline(stream.read_exact(&mut magic)).await??;
     validate_startup_magic(magic[0]).map_err(io::Error::other)?;
     let auth_store = runtime.auth_store();
-    handle_session(stream, runtime, auth_store, None).await
+    handle_session_stream(stream, runtime, auth_store, None).await
 }
 
-async fn handle_standalone_tls<S>(
-    mut stream: tokio_rustls::server::TlsStream<S>,
+#[cfg(unix)]
+async fn handle_standalone_unix(
+    stream: tokio::net::UnixStream,
     runtime: Arc<RedDBRuntime>,
-) -> io::Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let mut magic = [0u8; 1];
-    crate::wire::admission::with_handshake_deadline(stream.read_exact(&mut magic)).await??;
-    validate_startup_magic(magic[0]).map_err(io::Error::other)?;
-    let auth_store = runtime.auth_store();
-    handle_session(stream, runtime, auth_store, None).await
+) -> io::Result<()> {
+    handle_standalone_with_deadline(RedWireStream::Unix(stream), runtime).await
+}
+
+async fn handle_standalone_tls(
+    stream: tokio_rustls::server::TlsStream<TcpStream>,
+    runtime: Arc<RedDBRuntime>,
+) -> io::Result<()> {
+    handle_standalone_with_deadline(RedWireStream::Tls(Box::new(stream)), runtime).await
 }
 
 #[cfg(test)]

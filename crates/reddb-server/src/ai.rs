@@ -1017,7 +1017,7 @@ fn parse_openai_embedding_response(body: &str) -> RedDBResult<OpenAiEmbeddingRes
             .collect::<RedDBResult<Vec<f32>>>()?;
         rows.push((idx, emb));
     }
-    rows.sort_by_key(|(idx, _)| *idx);
+    rows.sort_unstable_by_key(|(idx, _)| *idx);
     let usage = json.get("usage");
     Ok(OpenAiEmbeddingResponse {
         provider: "openai",

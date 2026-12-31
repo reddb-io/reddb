@@ -227,7 +227,7 @@ impl DirectedRttPairState {
             return None;
         }
         let mut sorted: Vec<f64> = self.samples.iter().map(|obs| obs.rtt_ms).collect();
-        sorted.sort_by(f64::total_cmp);
+        sorted.sort_unstable_by(f64::total_cmp);
         let p50_ms = percentile_nearest_rank(&sorted, 500);
         let p95_ms = percentile_nearest_rank(&sorted, 950);
         assert!(
@@ -1192,7 +1192,7 @@ fn build_regional_demand_summary(
             passive_rtt_stats,
         });
     }
-    summary.sort_by(|left, right| {
+    summary.sort_unstable_by(|left, right| {
         right
             .total_ops
             .cmp(&left.total_ops)
