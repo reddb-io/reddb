@@ -312,6 +312,7 @@ pub struct CoveringScanOutput {
     pub rows: Vec<CoveringKeyRow>,
     pub order_satisfied: bool,
     pub dirty_reconciled: u64,
+    pub postings_visited: u64,
 }
 
 pub fn decide(

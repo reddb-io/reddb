@@ -20,9 +20,7 @@ pub(in crate::runtime) fn plan(
     query: &TableQuery,
     indexes: &IndexStore,
 ) -> Option<(OrderedEnd, usize)> {
-    let [order] = query.order_by.as_slice() else {
-        return None;
-    };
+    let order = query.order_by.first()?;
     let limit = query.limit.filter(|limit| *limit > 0)?;
     let top = usize::try_from(query.offset.unwrap_or(0).checked_add(limit)?).ok()?;
     let table = query.table.as_str();

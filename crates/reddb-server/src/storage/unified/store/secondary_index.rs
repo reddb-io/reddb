@@ -4,6 +4,8 @@ use reddb_file::native_resume::SecondaryIndexResume;
 pub use reddb_engine::storage::secondary_index_read::SECONDARY_KEY_BYTES_MAX;
 pub type SecondaryIndexRead =
     reddb_engine::storage::secondary_index_read::SecondaryIndexRead<Pager>;
+pub type SecondaryRangeCursor =
+    reddb_engine::storage::secondary_index_read::SecondaryRangeCursor<Pager>;
 
 pub(crate) const RUNTIME_SECONDARY_INDEX_CODEC_VERSION: u32 = 3;
 

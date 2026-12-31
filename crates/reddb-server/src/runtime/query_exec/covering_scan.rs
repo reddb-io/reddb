@@ -27,6 +27,7 @@ std::thread_local! {
     pub(super) static COVERING_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static COVERING_ROWS_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static COVERING_DIRTY_RECONCILED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(super) static COVERING_POSTINGS_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn try_read(
@@ -194,10 +195,11 @@ pub(super) fn try_read(
     }
     if super::super::expression_residual::index_trace_enabled() {
         eprintln!(
-            "covering_btree_scan table={table_name} index={} rows={} dirty_reconciled={}",
+            "covering_btree_scan table={table_name} index={} rows={} dirty_reconciled={} postings={}",
             output.index_name,
             records.len(),
-            output.dirty_reconciled
+            output.dirty_reconciled,
+            output.postings_visited
         );
     }
     #[cfg(test)]
@@ -205,6 +207,7 @@ pub(super) fn try_read(
         COVERING_READS.with(|c| c.set(c.get() + 1));
         COVERING_ROWS_DECODED.with(|c| c.set(c.get() + records.len() as u64));
         COVERING_DIRTY_RECONCILED.with(|c| c.set(c.get() + output.dirty_reconciled));
+        COVERING_POSTINGS_VISITED.with(|c| c.set(c.get() + output.postings_visited));
     }
     Ok(Some(records))
 }
@@ -1525,5 +1528,591 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         writer.join().expect("invariant: writer must not panic");
+    }
+
+    #[test]
+    fn covering_in_unordered_single_dup_null_empty_and_over_cap_fallback() {
+        use super::COVERING_POSTINGS_VISITED;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("in_unordered.rdb");
+        let runtime = open_persistent(path.clone());
+        run(
+            &runtime,
+            "CREATE TABLE entries (id INTEGER, bucket INTEGER, label TEXT, payload TEXT)",
+        );
+        run(
+            &runtime,
+            "CREATE INDEX idx_entries_bucket_id_label ON entries (bucket, id, label) USING BTREE",
+        );
+        for id in 1..=600_i64 {
+            let bucket = if id % 40 == 0 {
+                "NULL".to_string()
+            } else {
+                (id % 100).to_string()
+            };
+            run(
+                &runtime,
+                &format!(
+                    "INSERT INTO entries (id, bucket, label, payload) VALUES ({id}, {bucket}, 'lbl-{id:04}', 'big-payload-{id}')"
+                ),
+            );
+        }
+        runtime.flush().expect("flush");
+        drop(runtime);
+        let runtime = open_persistent(path);
+        install_zero_heap_guard(&runtime, "entries");
+
+        // 1. Multi-value IN unordered (with LIMIT/OFFSET, single-element IN, duplicates, OR chain).
+        let covering_cases: &[(&str, &[&str], bool)] = &[
+            (
+                "SELECT id, bucket, label FROM entries WHERE bucket IN (5, 17, 42)",
+                &["id", "bucket", "label"],
+                false,
+            ),
+            (
+                "SELECT id, bucket FROM entries WHERE bucket IN (5, 17, 42) LIMIT 7 OFFSET 3",
+                &["id", "bucket"],
+                true,
+            ),
+            (
+                "SELECT id, bucket, label FROM entries WHERE bucket IN (17)",
+                &["id", "bucket", "label"],
+                false,
+            ),
+            (
+                "SELECT id, bucket FROM entries WHERE bucket IN (42, 5, 42, 17, 5, 17)",
+                &["id", "bucket"],
+                false,
+            ),
+            (
+                "SELECT id, bucket, label FROM entries WHERE bucket = 5 OR bucket = 17 OR bucket = 42",
+                &["id", "bucket", "label"],
+                false,
+            ),
+        ];
+        for &(sql, cols, has_limit) in covering_cases {
+            HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
+            HEAP_POINT_FETCHES.with(|c| c.set(0));
+            let hits_before = COVERING_READS.with(Cell::get);
+            let postings_before = COVERING_POSTINGS_VISITED.with(Cell::get);
+            let actual = query_tuples(&runtime, sql, cols);
+            let hits = COVERING_READS.with(Cell::get) - hits_before;
+            let postings = COVERING_POSTINGS_VISITED.with(Cell::get) - postings_before;
+            assert_eq!(hits, 1, "expected covering scan for: {sql}");
+            assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0, "{sql}");
+            assert!(
+                postings <= 30,
+                "expected O(matching) postings visited, got {postings} for: {sql}"
+            );
+            let mut expected = query_full_scan_reference(&runtime, sql, cols);
+            if has_limit {
+                assert_eq!(actual.len(), expected.len(), "{sql}");
+                let all_matching = query_full_scan_reference(
+                    &runtime,
+                    "SELECT id, bucket FROM entries WHERE bucket IN (5, 17, 42)",
+                    cols,
+                );
+                for row in &actual {
+                    assert!(all_matching.contains(row), "unexpected row {row:?}");
+                }
+            } else {
+                let mut actual_cmp = actual;
+                actual_cmp.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+                expected.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+                assert_eq!(actual_cmp, expected, "{sql}");
+            }
+        }
+
+        // 2. NULL in IN and > 64 distinct values fall back cleanly with exact parity.
+        HEAP_SCANS_FORBIDDEN.with(|f| f.set(false));
+        let over_64_list = (1..=65)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let over_64_sql =
+            format!("SELECT id, bucket FROM entries WHERE bucket IN ({over_64_list})");
+        for fallback_sql in [
+            "SELECT id, bucket FROM entries WHERE bucket IN (5, NULL)",
+            over_64_sql.as_str(),
+        ] {
+            let hits_before = COVERING_READS.with(Cell::get);
+            let mut actual = query_tuples(&runtime, fallback_sql, &["id", "bucket"]);
+            assert_eq!(
+                COVERING_READS.with(Cell::get) - hits_before,
+                0,
+                "expected covering fallback for: {fallback_sql}"
+            );
+            let mut expected = query_full_scan_reference(&runtime, fallback_sql, &["id", "bucket"]);
+            actual.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            expected.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            assert_eq!(actual, expected, "{fallback_sql}");
+        }
+
+        // 3. Empty Filter::In fails closed without returning false rows.
+        let mut empty_query = reddb_rql::ast::TableQuery::new("entries");
+        empty_query.columns = vec![
+            reddb_rql::ast::Projection::Column("id".to_string()),
+            reddb_rql::ast::Projection::Column("bucket".to_string()),
+        ];
+        empty_query.filter = Some(reddb_rql::ast::Filter::In {
+            field: reddb_rql::ast::FieldRef::TableColumn {
+                table: String::new(),
+                column: "bucket".to_string(),
+            },
+            values: Vec::new(),
+        });
+        let hits_before = COVERING_READS.with(Cell::get);
+        let empty_out = super::try_read(&runtime.db(), &empty_query, runtime.index_store_ref())
+            .expect("empty IN try_read");
+        assert!(empty_out.is_none());
+        assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 0);
+    }
+
+    #[test]
+    fn covering_in_ordered_on_in_column_visits_only_matching_probes() {
+        use super::COVERING_POSTINGS_VISITED;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("in_order_on_bucket.rdb");
+        let runtime = open_persistent(path.clone());
+        run(
+            &runtime,
+            "CREATE TABLE items (id INTEGER, bucket INTEGER, rank INTEGER, payload TEXT)",
+        );
+        run(
+            &runtime,
+            "CREATE INDEX idx_items_bucket_rank_id ON items (bucket, rank, id) USING BTREE",
+        );
+        for id in 1..=1_000_i64 {
+            let bucket = id % 100;
+            let rank = (id * 37) % 1_000;
+            run(
+                &runtime,
+                &format!(
+                    "INSERT INTO items (id, bucket, rank, payload) VALUES ({id}, {bucket}, {rank}, 'payload-{id}')"
+                ),
+            );
+        }
+        runtime.flush().expect("flush");
+        drop(runtime);
+        let runtime = open_persistent(path);
+        install_zero_heap_guard(&runtime, "items");
+
+        let cases: &[(&str, u64)] = &[
+            (
+                "SELECT id, bucket, rank FROM items WHERE bucket IN (70, 10, 40) ORDER BY bucket ASC LIMIT 12",
+                // Only probe bucket=10 (10 rows) + probe bucket=40 (10 rows) = 20 postings; bucket=70 not touched.
+                25,
+            ),
+            (
+                "SELECT id, bucket, rank FROM items WHERE bucket IN (70, 10, 40) ORDER BY bucket DESC LIMIT 8",
+                // Only probe bucket=70 (10 rows) = 10 postings; bucket=40 and bucket=10 not touched.
+                15,
+            ),
+            (
+                "SELECT id, bucket, rank FROM items WHERE bucket IN (70, 10, 40) ORDER BY bucket DESC, rank DESC LIMIT 12 OFFSET 5",
+                // Probe bucket=70 (10 rows) + probe bucket=40 (10 rows) = 20 postings.
+                25,
+            ),
+            (
+                "SELECT id, bucket, rank FROM items WHERE bucket = 70 OR bucket = 10 OR bucket = 40 ORDER BY bucket ASC, id DESC LIMIT 15",
+                25,
+            ),
+        ];
+        for &(sql, max_postings) in cases {
+            HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
+            HEAP_POINT_FETCHES.with(|c| c.set(0));
+            let hits_before = COVERING_READS.with(Cell::get);
+            let postings_before = COVERING_POSTINGS_VISITED.with(Cell::get);
+            let actual = query_tuples(&runtime, sql, &["id", "bucket", "rank"]);
+            let hits = COVERING_READS.with(Cell::get) - hits_before;
+            let postings = COVERING_POSTINGS_VISITED.with(Cell::get) - postings_before;
+            assert_eq!(hits, 1, "expected covering OrderedPrefixProbes for: {sql}");
+            assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0, "{sql}");
+            assert!(
+                postings <= max_postings,
+                "expected <= {max_postings} postings visited (not 1000 full index), got {postings} for: {sql}"
+            );
+            let expected = query_full_scan_reference(&runtime, sql, &["id", "bucket", "rank"]);
+            assert_eq!(actual, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn covering_in_kway_merge_trailing_order_ties_nulls_and_overlay_dml() {
+        use super::COVERING_POSTINGS_VISITED;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("in_kway_merge.rdb");
+        let runtime = open_persistent(path.clone());
+        run(
+            &runtime,
+            "CREATE TABLE threads (
+                id INTEGER,
+                project_id TEXT,
+                updated_at INTEGER,
+                title TEXT,
+                payload_json TEXT
+            )",
+        );
+        run(
+            &runtime,
+            "CREATE INDEX idx_threads_proj_upd_id_title ON threads (project_id, updated_at, id, title) USING BTREE",
+        );
+        let projects = [
+            "proj-a", "proj-b", "proj-c", "proj-d", "proj-e", "proj-f", "proj-g", "proj-h",
+        ];
+        for id in 1..=800_i64 {
+            let project = projects[(id as usize) % projects.len()];
+            // Deliberately create cross-project ties on updated_at and NULLs on some projects.
+            let updated_sql = if id % 47 == 0 && (project == "proj-a" || project == "proj-c") {
+                "NULL".to_string()
+            } else {
+                (1_700_000_000 + ((id * 17) % 60)).to_string()
+            };
+            run(
+                &runtime,
+                &format!(
+                    "INSERT INTO threads (id, project_id, updated_at, title, payload_json)
+                     VALUES ({id}, '{project}', {updated_sql}, 'title-{id:04}', 'payload-{id}')"
+                ),
+            );
+        }
+        runtime.flush().expect("flush");
+        drop(runtime);
+        let runtime = open_persistent(path);
+        install_zero_heap_guard(&runtime, "threads");
+
+        let cols = &["id", "project_id", "updated_at", "title"];
+        let queries = [
+            "SELECT id, project_id, updated_at, title FROM threads WHERE project_id IN ('proj-a', 'proj-b', 'proj-c') ORDER BY updated_at DESC LIMIT 20",
+            "SELECT id, project_id, updated_at, title FROM threads WHERE project_id IN ('proj-a', 'proj-b', 'proj-c') ORDER BY updated_at DESC LIMIT 15 OFFSET 7",
+            "SELECT id, project_id, updated_at, title FROM threads WHERE project_id IN ('proj-a', 'proj-b', 'proj-c') ORDER BY updated_at ASC LIMIT 20 OFFSET 5",
+            // Cross-project secondary ORDER BY tie-breaking at boundary.
+            "SELECT id, project_id, updated_at, title FROM threads WHERE project_id IN ('proj-a', 'proj-b', 'proj-c') ORDER BY updated_at DESC, id ASC LIMIT 18 OFFSET 4",
+            "SELECT id, project_id, updated_at, title FROM threads WHERE project_id IN ('proj-a', 'proj-b', 'proj-c') ORDER BY updated_at ASC, title DESC LIMIT 18 OFFSET 3",
+            // NULLS FIRST and NULLS LAST in both directions.
+            "SELECT id, project_id, updated_at, title FROM threads WHERE project_id IN ('proj-a', 'proj-b', 'proj-c') ORDER BY updated_at DESC NULLS LAST LIMIT 20",
+            "SELECT id, project_id, updated_at, title FROM threads WHERE project_id IN ('proj-a', 'proj-b', 'proj-c') ORDER BY updated_at DESC NULLS FIRST LIMIT 20",
+            "SELECT id, project_id, updated_at, title FROM threads WHERE project_id IN ('proj-a', 'proj-b', 'proj-c') ORDER BY updated_at ASC NULLS FIRST LIMIT 20",
+            "SELECT id, project_id, updated_at, title FROM threads WHERE project_id IN ('proj-a', 'proj-b', 'proj-c') ORDER BY updated_at ASC NULLS LAST LIMIT 20",
+            // Trailing range after IN prefix.
+            "SELECT id, project_id, updated_at, title FROM threads WHERE project_id IN ('proj-a', 'proj-b', 'proj-c') AND updated_at >= 1700000020 AND updated_at <= 1700000045 ORDER BY updated_at DESC, id ASC LIMIT 15",
+            // Same-column OR equality disjunction parity.
+            "SELECT id, project_id, updated_at, title FROM threads WHERE (project_id = 'proj-a' OR project_id = 'proj-b' OR project_id = 'proj-c') ORDER BY updated_at DESC, id ASC LIMIT 15",
+        ];
+        for sql in queries {
+            HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
+            HEAP_POINT_FETCHES.with(|c| c.set(0));
+            let hits_before = COVERING_READS.with(Cell::get);
+            let postings_before = COVERING_POSTINGS_VISITED.with(Cell::get);
+            let actual = query_tuples(&runtime, sql, cols);
+            let hits = COVERING_READS.with(Cell::get) - hits_before;
+            let postings = COVERING_POSTINGS_VISITED.with(Cell::get) - postings_before;
+            assert_eq!(hits, 1, "expected covering K-way merge for: {sql}");
+            assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0, "{sql}");
+            assert!(
+                postings < 250,
+                "expected bounded K-way merge postings (not 800 full index), got {postings} for: {sql}"
+            );
+            let expected = query_full_scan_reference(&runtime, sql, cols);
+            assert_eq!(actual, expected, "{sql}");
+        }
+
+        // Mixed published + uncheckpointed overlay DML (insert, update across projects, update to NULL, delete).
+        HEAP_SCANS_FORBIDDEN.with(|f| f.set(false));
+        run(
+            &runtime,
+            "INSERT INTO threads (id, project_id, updated_at, title, payload_json)
+             VALUES (9001, 'proj-b', 1700009999, 'hot-insert-b', '{}'),
+                    (9002, 'proj-a', 1700009999, 'hot-insert-a-tie', '{}'),
+                    (9003, 'proj-c', NULL, 'hot-null-c', '{}')",
+        );
+        // Move a row from proj-d (outside IN) into proj-a (inside IN) with a high updated_at.
+        run(
+            &runtime,
+            "UPDATE threads SET project_id = 'proj-a', updated_at = 1700009998 WHERE id = 3",
+        );
+        // Move a row from proj-a to proj-b (both inside IN).
+        run(
+            &runtime,
+            "UPDATE threads SET project_id = 'proj-b', updated_at = 1700009997 WHERE id = 8",
+        );
+        // Delete a row in proj-c.
+        run(&runtime, "DELETE FROM threads WHERE id = 2");
+
+        for sql in queries {
+            HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
+            let hits_before = COVERING_READS.with(Cell::get);
+            let dirty_before = COVERING_DIRTY_RECONCILED.with(Cell::get);
+            let actual = query_tuples(&runtime, sql, cols);
+            assert_eq!(
+                COVERING_READS.with(Cell::get) - hits_before,
+                1,
+                "expected covering K-way merge with overlay for: {sql}"
+            );
+            assert!(
+                COVERING_DIRTY_RECONCILED.with(Cell::get) > dirty_before,
+                "expected dirty overlay reconciliation for: {sql}"
+            );
+            let expected = query_full_scan_reference(&runtime, sql, cols);
+            assert_eq!(actual, expected, "overlay DML parity: {sql}");
+        }
+    }
+
+    #[test]
+    fn covering_prefix_eq_plus_second_col_in_and_ordered_end_non_covered_parity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("prefix_eq_in_and_oe.rdb");
+        let runtime = open_persistent(path.clone());
+        run(
+            &runtime,
+            "CREATE TABLE jobs (
+                id INTEGER,
+                a INTEGER,
+                b TEXT,
+                c INTEGER,
+                payload TEXT
+            )",
+        );
+        run(
+            &runtime,
+            "CREATE INDEX idx_jobs_a_b_c_id ON jobs (a, b, c, id) USING BTREE",
+        );
+        let b_vals = ["w", "x", "y", "z"];
+        for id in 1..=600_i64 {
+            let a = id % 4;
+            let b = b_vals[((id / 4) as usize) % b_vals.len()];
+            let c = (id * 29) % 120;
+            run(
+                &runtime,
+                &format!(
+                    "INSERT INTO jobs (id, a, b, c, payload) VALUES ({id}, {a}, '{b}', {c}, 'payload-blob-{id}')"
+                ),
+            );
+        }
+        runtime.flush().expect("flush");
+        drop(runtime);
+        let runtime = open_persistent(path);
+        install_zero_heap_guard(&runtime, "jobs");
+
+        // 1. Covering scan: prefix '=' + second-col IN + trailing ORDER BY (+ 2-col Cartesian IN).
+        let covering_queries = [
+            "SELECT id, a, b, c FROM jobs WHERE a = 1 AND b IN ('x', 'y') ORDER BY c DESC LIMIT 15",
+            "SELECT id, a, b, c FROM jobs WHERE a = 1 AND b IN ('x', 'y') ORDER BY c ASC LIMIT 12 OFFSET 4",
+            "SELECT id, a, b, c FROM jobs WHERE a = 1 AND b IN ('x', 'y') ORDER BY c DESC, id ASC LIMIT 15 OFFSET 2",
+            "SELECT id, a, b, c FROM jobs WHERE a = 1 AND (b = 'x' OR b = 'y') ORDER BY c DESC LIMIT 15",
+            "SELECT id, a, b, c FROM jobs WHERE a IN (1, 2) AND b IN ('x', 'y') ORDER BY c DESC, id ASC LIMIT 20",
+        ];
+        for sql in covering_queries {
+            HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
+            HEAP_POINT_FETCHES.with(|c| c.set(0));
+            let hits_before = COVERING_READS.with(Cell::get);
+            let actual = query_tuples(&runtime, sql, &["id", "a", "b", "c"]);
+            assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 1, "{sql}");
+            assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0, "{sql}");
+            let expected = query_full_scan_reference(&runtime, sql, &["id", "a", "b", "c"]);
+            assert_eq!(actual, expected, "{sql}");
+        }
+
+        // 2. Non-covered payload column -> Covering scan declines, OrderedEnd multi-prefix fires!
+        let ordered_end_queries = [
+            "SELECT id, a, b, c, payload FROM jobs WHERE a = 1 AND b IN ('x', 'y') ORDER BY c DESC LIMIT 15",
+            "SELECT id, a, b, c, payload FROM jobs WHERE a = 1 AND b IN ('x', 'y') ORDER BY c ASC LIMIT 12 OFFSET 4",
+            "SELECT id, a, b, c, payload FROM jobs WHERE a = 1 AND b IN ('x', 'y') ORDER BY c DESC, id ASC LIMIT 15 OFFSET 2",
+            "SELECT id, a, b, c, payload FROM jobs WHERE a = 1 AND (b = 'x' OR b = 'y') ORDER BY c DESC LIMIT 15",
+            "SELECT id, a, b, c, payload FROM jobs WHERE a IN (1, 2) AND b IN ('x', 'y') ORDER BY c DESC LIMIT 20",
+        ];
+        for sql in ordered_end_queries {
+            HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
+            HEAP_POINT_FETCHES.with(|c| c.set(0));
+            let cov_before = COVERING_READS.with(Cell::get);
+            let oe_before = super::super::tests::READS.with(Cell::get);
+            let actual = query_tuples(&runtime, sql, &["id", "a", "b", "c", "payload"]);
+            assert_eq!(
+                COVERING_READS.with(Cell::get) - cov_before,
+                0,
+                "non-covered query must not use covering scan: {sql}"
+            );
+            assert_eq!(
+                super::super::tests::READS.with(Cell::get) - oe_before,
+                1,
+                "expected multi-prefix OrderedEnd to fire: {sql}"
+            );
+            // Must fetch O(top + ties) heap rows, far less than all 600 table rows.
+            assert!(
+                HEAP_POINT_FETCHES.with(Cell::get) < 120,
+                "OrderedEnd fetched too many heap rows ({}) for: {sql}",
+                HEAP_POINT_FETCHES.with(Cell::get)
+            );
+            let expected =
+                query_full_scan_reference(&runtime, sql, &["id", "a", "b", "c", "payload"]);
+            assert_eq!(actual, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn covering_in_and_or_mixed_numeric_text_family_fails_closed_safely() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mixed_family.rdb");
+        let runtime = open_persistent(path.clone());
+        run(
+            &runtime,
+            "CREATE TABLE mixed_entries (id INTEGER, bucket INTEGER, val INTEGER)",
+        );
+        run(
+            &runtime,
+            "CREATE INDEX idx_mixed_entries ON mixed_entries (bucket, val, id) USING BTREE",
+        );
+        for id in 1..=80_i64 {
+            run(
+                &runtime,
+                &format!(
+                    "INSERT INTO mixed_entries (id, bucket, val) VALUES ({id}, {}, {})",
+                    id % 5,
+                    id * 10
+                ),
+            );
+        }
+        runtime.flush().expect("flush");
+        drop(runtime);
+        let runtime = open_persistent(path);
+
+        // Numeric/text mixed literal OR/IN disjunction fails closed on covering scan and matches ground truth.
+        for sql in [
+            "SELECT id, bucket, val FROM mixed_entries WHERE bucket = 1 OR bucket = 'not-a-number' ORDER BY val DESC LIMIT 10",
+            "SELECT id, bucket, val FROM mixed_entries WHERE bucket IN (1, 'not-a-number') ORDER BY val DESC LIMIT 10",
+            "SELECT id, bucket, val FROM mixed_entries WHERE bucket IN (1, 'not-a-number')",
+        ] {
+            let hits_before = COVERING_READS.with(Cell::get);
+            let mut actual = query_tuples(&runtime, sql, &["id", "bucket", "val"]);
+            if !sql.contains("ORDER BY") {
+                assert_eq!(
+                    COVERING_READS.with(Cell::get) - hits_before,
+                    0,
+                    "unordered mixed numeric/text IN must not take covering scan: {sql}"
+                );
+            }
+            let mut expected = query_full_scan_reference(&runtime, sql, &["id", "bucket", "val"]);
+            if !sql.contains("ORDER BY") {
+                actual.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+                expected.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            }
+            assert_eq!(actual, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn partial_covering_and_ordered_end_serve_multiprobe_in_with_stripped_predicates() {
+        use super::COVERING_POSTINGS_VISITED;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("partial_in_multiprobe.rdb");
+        let runtime = open_persistent(path.clone());
+        run(
+            &runtime,
+            "CREATE TABLE threads (
+                id INTEGER,
+                project_id TEXT,
+                deleted_at INTEGER,
+                updated_at INTEGER,
+                title TEXT,
+                payload_json TEXT
+            )",
+        );
+        // Partial covering index excludes deleted_at from the key while filtering active rows.
+        run(
+            &runtime,
+            "CREATE INDEX idx_active_proj_upd ON threads (project_id, updated_at, id, title)
+             WHERE deleted_at IS NULL",
+        );
+        let projects = ["proj-a", "proj-b", "proj-c", "proj-d", "proj-e", "proj-f"];
+        for id in 1..=600_i64 {
+            let project = projects[(id as usize) % projects.len()];
+            let deleted_sql = if id % 3 == 0 {
+                (1_700_000_000 + id).to_string()
+            } else {
+                "NULL".to_string()
+            };
+            let updated_at = 1_700_000_000 + ((id * 19) % 80);
+            run(
+                &runtime,
+                &format!(
+                    "INSERT INTO threads (id, project_id, deleted_at, updated_at, title, payload_json)
+                     VALUES ({id}, '{project}', {deleted_sql}, {updated_at}, 'title-{id:04}', 'payload-{id}')"
+                ),
+            );
+        }
+        runtime.flush().expect("flush");
+        drop(runtime);
+        let runtime = open_persistent(path);
+        install_zero_heap_guard(&runtime, "threads");
+
+        // 1. Implied partial covering K-way merge over IN (...): zero heap fetches!
+        for sql in [
+            "SELECT id, project_id, updated_at, title FROM threads WHERE deleted_at IS NULL AND project_id IN ('proj-a', 'proj-b', 'proj-c') ORDER BY updated_at DESC, id ASC LIMIT 20 OFFSET 4",
+            "SELECT id, project_id, updated_at, title FROM threads WHERE deleted_at IS NULL AND project_id IN ('proj-a', 'proj-b', 'proj-c') ORDER BY updated_at ASC LIMIT 15",
+            "SELECT id, project_id, updated_at, title FROM threads WHERE deleted_at IS NULL AND project_id IN ('proj-a', 'proj-b', 'proj-c') ORDER BY project_id DESC LIMIT 12",
+        ] {
+            HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
+            HEAP_POINT_FETCHES.with(|c| c.set(0));
+            let hits_before = COVERING_READS.with(Cell::get);
+            let postings_before = COVERING_POSTINGS_VISITED.with(Cell::get);
+            let actual =
+                query_tuples(&runtime, sql, &["id", "project_id", "updated_at", "title"]);
+            assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 1, "{sql}");
+            assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0, "{sql}");
+            assert!(
+                COVERING_POSTINGS_VISITED.with(Cell::get) - postings_before < 200,
+                "expected bounded postings for partial multi-probe: {sql}"
+            );
+            let expected = query_full_scan_reference(
+                &runtime,
+                sql,
+                &["id", "project_id", "updated_at", "title"],
+            );
+            assert_eq!(actual, expected, "{sql}");
+        }
+
+        // 2. Non-covered payload column -> partial multi-prefix OrderedEnd fires!
+        let oe_sql = "SELECT id, project_id, updated_at, payload_json FROM threads \
+                      WHERE deleted_at IS NULL AND project_id IN ('proj-a', 'proj-b', 'proj-c') \
+                      ORDER BY updated_at DESC, id ASC LIMIT 15";
+        HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
+        HEAP_POINT_FETCHES.with(|c| c.set(0));
+        let cov_before = COVERING_READS.with(Cell::get);
+        let oe_before = super::super::tests::READS.with(Cell::get);
+        let actual_oe = query_tuples(
+            &runtime,
+            oe_sql,
+            &["id", "project_id", "updated_at", "payload_json"],
+        );
+        assert_eq!(COVERING_READS.with(Cell::get) - cov_before, 0);
+        assert_eq!(super::super::tests::READS.with(Cell::get) - oe_before, 1);
+        assert!(HEAP_POINT_FETCHES.with(Cell::get) < 120);
+        let expected_oe = query_full_scan_reference(
+            &runtime,
+            oe_sql,
+            &["id", "project_id", "updated_at", "payload_json"],
+        );
+        assert_eq!(actual_oe, expected_oe);
+
+        // 3. Non-implied query MUST NOT use the partial index and MUST return deleted rows too!
+        HEAP_SCANS_FORBIDDEN.with(|f| f.set(false));
+        let non_implied = "SELECT id, project_id, updated_at, title FROM threads \
+                           WHERE project_id IN ('proj-a', 'proj-b', 'proj-c') \
+                           ORDER BY updated_at DESC, id ASC LIMIT 20";
+        let hits_before = COVERING_READS.with(Cell::get);
+        let oe_before = super::super::tests::READS.with(Cell::get);
+        let actual_all = query_tuples(
+            &runtime,
+            non_implied,
+            &["id", "project_id", "updated_at", "title"],
+        );
+        assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 0);
+        assert_eq!(super::super::tests::READS.with(Cell::get) - oe_before, 0);
+        let expected_all = query_full_scan_reference(
+            &runtime,
+            non_implied,
+            &["id", "project_id", "updated_at", "title"],
+        );
+        assert_eq!(actual_all, expected_all);
     }
 }
