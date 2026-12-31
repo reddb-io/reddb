@@ -1,10 +1,15 @@
+use std::fmt;
 use std::io::{self, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use parking_lot::RwLock;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
-use rustls::server::WebPkiClientVerifier;
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 #[derive(Debug, Clone)]
@@ -53,16 +58,191 @@ impl HttpTlsProfile {
     }
 }
 
+pub struct ReloadableCertResolver {
+    current: Arc<RwLock<Arc<CertifiedKey>>>,
+    provider: Arc<CryptoProvider>,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    generation: AtomicU64,
+    reload_failures_total: AtomicU64,
+}
+
+impl fmt::Debug for ReloadableCertResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReloadableCertResolver")
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .field("generation", &self.generation())
+            .field("reload_failures_total", &self.reload_failures_total())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReloadableCertResolver {
+    pub fn from_files(
+        cert_path: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
+    ) -> Result<Self, String> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        Self::from_files_with_provider(cert_path, key_path, provider)
+    }
+
+    pub fn from_files_with_provider(
+        cert_path: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Self, String> {
+        let cert_path = cert_path.into();
+        let key_path = key_path.into();
+        let (certified_key, _fingerprint) =
+            load_certified_key_from_files(&cert_path, &key_path, &provider)?;
+        Ok(Self::from_certified_key(
+            certified_key,
+            provider,
+            cert_path,
+            key_path,
+        ))
+    }
+
+    fn from_certified_key(
+        certified_key: Arc<CertifiedKey>,
+        provider: Arc<CryptoProvider>,
+        cert_path: PathBuf,
+        key_path: PathBuf,
+    ) -> Self {
+        Self {
+            current: Arc::new(RwLock::new(certified_key)),
+            provider,
+            cert_path,
+            key_path,
+            generation: AtomicU64::new(1),
+            reload_failures_total: AtomicU64::new(0),
+        }
+    }
+
+    pub fn reload(&self) -> Result<u64, String> {
+        self.reload_from_files(&self.cert_path, &self.key_path)?;
+        Ok(self.generation())
+    }
+
+    pub fn reload_from_files(&self, cert_path: &Path, key_path: &Path) -> Result<(), String> {
+        match load_certified_key_from_files(cert_path, key_path, &self.provider) {
+            Ok((certified_key, fingerprint)) => {
+                {
+                    let mut guard = self.current.write();
+                    *guard = certified_key;
+                }
+                let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                tracing::info!(
+                    target: "reddb::http_tls",
+                    cert = %cert_path.display(),
+                    sha256 = %fingerprint,
+                    generation,
+                    "TLS server certificate reloaded"
+                );
+                Ok(())
+            }
+            Err(err) => {
+                let failures = self.reload_failures_total.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::error!(
+                    target: "reddb::http_tls",
+                    cert = %cert_path.display(),
+                    reload_failures_total = failures,
+                    error = %err,
+                    "TLS server certificate reload failed; preserving active certificate"
+                );
+                Err(err)
+            }
+        }
+    }
+
+    pub fn current_cert_key(&self) -> Arc<CertifiedKey> {
+        Arc::clone(&self.current.read())
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn reload_failures_total(&self) -> u64 {
+        self.reload_failures_total.load(Ordering::Relaxed)
+    }
+
+    pub fn cert_path(&self) -> &Path {
+        &self.cert_path
+    }
+
+    pub fn key_path(&self) -> &Path {
+        &self.key_path
+    }
+
+    pub fn register_reload_hook(
+        self: &Arc<Self>,
+        name: impl Into<String>,
+    ) -> crate::server::tls_reload::TlsReloadGuard {
+        let resolver = Arc::clone(self);
+        crate::server::tls_reload::register_tls_reload_hook(name, move || {
+            resolver.reload().map(|_| ())
+        })
+    }
+}
+
+impl ResolvesServerCert for ReloadableCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.current.read()))
+    }
+}
+
+fn load_certified_key_from_files(
+    cert_path: &Path,
+    key_path: &Path,
+    provider: &CryptoProvider,
+) -> Result<(Arc<CertifiedKey>, String), String> {
+    let cert_pem = std::fs::read(cert_path)
+        .map_err(|err| format!("read TLS cert {}: {err}", cert_path.display()))?;
+    let key_pem = std::fs::read(key_path)
+        .map_err(|err| format!("read TLS key {}: {err}", key_path.display()))?;
+    let certs = rustls_pemfile::certs(&mut BufReader::new(&cert_pem[..]))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("decode cert PEM: {err}"))?;
+    crate::bail_if!(
+        certs.is_empty(),
+        "TLS cert PEM contained no certificates".to_string()
+    );
+    let key = rustls_pemfile::private_key(&mut BufReader::new(&key_pem[..]))
+        .map_err(|err| format!("decode key PEM: {err}"))?
+        .ok_or_else(|| "TLS key PEM contained no private key".to_string())?;
+    let fingerprint = sha256_fingerprint_hex(&certs[0]);
+    let certified_key = CertifiedKey::from_der(certs, key, provider)
+        .map_err(|err| format!("install TLS cert/key: {err}"))?;
+    Ok((Arc::new(certified_key), fingerprint))
+}
+
 pub fn build_server_config(
     config: &HttpTlsConfig,
 ) -> Result<Arc<ServerConfig>, Box<dyn std::error::Error>> {
     build_server_config_with_profile(config, HttpTlsProfile::Default)
 }
 
+pub fn build_reloadable_server_config(
+    config: &HttpTlsConfig,
+) -> Result<(Arc<ServerConfig>, Arc<ReloadableCertResolver>), Box<dyn std::error::Error>> {
+    build_reloadable_server_config_with_profile(config, HttpTlsProfile::Default)
+}
+
 pub(crate) fn build_server_config_with_profile(
     config: &HttpTlsConfig,
     profile: HttpTlsProfile,
 ) -> Result<Arc<ServerConfig>, Box<dyn std::error::Error>> {
+    build_reloadable_server_config_with_profile(config, profile)
+        .map(|(server_config, _)| server_config)
+}
+
+pub(crate) fn build_reloadable_server_config_with_profile(
+    config: &HttpTlsConfig,
+    profile: HttpTlsProfile,
+) -> Result<(Arc<ServerConfig>, Arc<ReloadableCertResolver>), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let builder = match profile {
         HttpTlsProfile::Default => ServerConfig::builder(),
@@ -86,21 +266,9 @@ pub(crate) fn build_server_config_with_profile(
             return Err(PQ_BUILD_REQUIRED.into());
         }
     };
-    let cert_pem = std::fs::read(&config.cert_path)
-        .map_err(|err| format!("read TLS cert {}: {err}", config.cert_path.display()))?;
-    let key_pem = std::fs::read(&config.key_path)
-        .map_err(|err| format!("read TLS key {}: {err}", config.key_path.display()))?;
-    let certs = rustls_pemfile::certs(&mut BufReader::new(&cert_pem[..]))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("decode cert PEM: {err}"))?;
-    crate::bail_if!(
-        certs.is_empty(),
-        "TLS cert PEM contained no certificates".into()
-    );
-    let key = rustls_pemfile::private_key(&mut BufReader::new(&key_pem[..]))
-        .map_err(|err| format!("decode key PEM: {err}"))?
-        .ok_or("TLS key PEM contained no private key")?;
-    let fingerprint = sha256_fingerprint_hex(&certs[0]);
+    let provider = Arc::clone(builder.crypto_provider());
+    let (certified_key, fingerprint) =
+        load_certified_key_from_files(&config.cert_path, &config.key_path, &provider)?;
     tracing::info!(
         target: "reddb::http_tls",
         cert = %config.cert_path.display(),
@@ -108,6 +276,14 @@ pub(crate) fn build_server_config_with_profile(
         profile = ?profile,
         "HTTP TLS certificate loaded"
     );
+    let resolver = Arc::new(ReloadableCertResolver::from_certified_key(
+        certified_key,
+        provider,
+        config.cert_path.clone(),
+        config.key_path.clone(),
+    ));
+    let resolver_handle = Arc::clone(&resolver);
+    let cert_resolver: Arc<dyn ResolvesServerCert> = resolver_handle;
     let mut server_config = if let Some(ca_path) = &config.client_ca_path {
         let ca_pem = std::fs::read(ca_path)
             .map_err(|err| format!("read mTLS client CA {}: {err}", ca_path.display()))?;
@@ -136,16 +312,14 @@ pub(crate) fn build_server_config_with_profile(
         );
         builder
             .with_client_cert_verifier(verifier)
-            .with_single_cert(certs, key)
-            .map_err(|err| format!("install TLS cert/key: {err}"))?
+            .with_cert_resolver(cert_resolver)
     } else {
         builder
             .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|err| format!("install TLS cert/key: {err}"))?
+            .with_cert_resolver(cert_resolver)
     };
     server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(Arc::new(server_config))
+    Ok((Arc::new(server_config), resolver))
 }
 
 pub fn auto_generate_dev_cert(dir: &Path) -> Result<HttpTlsConfig, Box<dyn std::error::Error>> {
@@ -174,7 +348,7 @@ pub fn auto_generate_dev_cert(dir: &Path) -> Result<HttpTlsConfig, Box<dyn std::
     })
 }
 
-fn sha256_fingerprint_hex(cert: &CertificateDer<'_>) -> String {
+pub(crate) fn sha256_fingerprint_hex(cert: &CertificateDer<'_>) -> String {
     let digest = crate::crypto::sha256(cert.as_ref());
     let mut out = String::with_capacity(64 + 31);
     for (i, byte) in digest.iter().enumerate() {
@@ -531,5 +705,111 @@ mod tests {
             std::env::remove_var("RED_HTTP_TLS_DEV");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn reloadable_cert_resolver_rotates_on_disk_and_rolls_back_on_corrupted_pem() {
+        let (directory, config, cert1_der) = tls_fixture();
+        let (server_config, resolver) =
+            build_reloadable_server_config(&config).expect("initial reloadable server config");
+        assert_eq!(resolver.generation(), 1);
+        assert_eq!(resolver.reload_failures_total(), 0);
+        assert_eq!(resolver.cert_path(), config.cert_path.as_path());
+        assert_eq!(resolver.key_path(), config.key_path.as_path());
+
+        // Handshake succeeds against cert 1 before rotation.
+        let client_cert1 = fixture_client(
+            rustls::crypto::ring::default_provider(),
+            &rustls::version::TLS13,
+            cert1_der.clone(),
+            None,
+        );
+        assert!(handshake(Arc::clone(&server_config), client_cert1).is_ok());
+
+        // Write rotated cert 2 + key 2 to disk and reload live.
+        let rcgen::CertifiedKey {
+            cert: cert2,
+            signing_key: key2,
+        } = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert2");
+        let cert2_der = cert2.der().clone();
+        std::fs::write(&config.cert_path, cert2.pem()).expect("write cert2");
+        std::fs::write(&config.key_path, key2.serialize_pem()).expect("write key2");
+
+        resolver
+            .reload_from_files(&config.cert_path, &config.key_path)
+            .expect("reload to cert2");
+        assert_eq!(resolver.generation(), 2);
+        assert_eq!(resolver.reload_failures_total(), 0);
+        assert_eq!(
+            resolver.current_cert_key().cert[0].as_ref(),
+            cert2_der.as_ref()
+        );
+
+        // New connections now receive cert 2; clients trusting only cert 1 fail verification.
+        let client_cert2 = fixture_client(
+            rustls::crypto::ring::default_provider(),
+            &rustls::version::TLS13,
+            cert2_der.clone(),
+            None,
+        );
+        assert!(handshake(Arc::clone(&server_config), client_cert2).is_ok());
+        let stale_client = fixture_client(
+            rustls::crypto::ring::default_provider(),
+            &rustls::version::TLS13,
+            cert1_der,
+            None,
+        );
+        assert!(handshake(Arc::clone(&server_config), stale_client).is_err());
+
+        // Corrupt PEM on disk: reload must fail atomically and preserve cert 2.
+        std::fs::write(&config.cert_path, b"corrupted pem bytes").expect("corrupt cert");
+        let err = resolver
+            .reload_from_files(&config.cert_path, &config.key_path)
+            .expect_err("corrupted cert must fail reload");
+        assert!(err.contains("no certificates"), "{err}");
+        assert_eq!(resolver.generation(), 2);
+        assert_eq!(resolver.reload_failures_total(), 1);
+        assert_eq!(
+            resolver.current_cert_key().cert[0].as_ref(),
+            cert2_der.as_ref()
+        );
+
+        // Missing file must also fail atomically and preserve cert 2.
+        let missing = directory.path().join("does-not-exist.crt");
+        assert!(resolver
+            .reload_from_files(&missing, &config.key_path)
+            .is_err());
+        assert_eq!(resolver.generation(), 2);
+        assert_eq!(resolver.reload_failures_total(), 2);
+
+        // Handshake with cert 2 still succeeds after both failed reloads.
+        let client_cert2_after = fixture_client(
+            rustls::crypto::ring::default_provider(),
+            &rustls::version::TLS13,
+            cert2_der,
+            None,
+        );
+        assert!(handshake(server_config, client_cert2_after).is_ok());
+    }
+    #[test]
+    fn reloadable_cert_resolver_rejects_mismatched_key_pair_without_swapping() {
+        let (_directory, config, cert1_der) = tls_fixture();
+        let (_server_config, resolver) =
+            build_reloadable_server_config(&config).expect("initial reloadable server config");
+
+        let rcgen::CertifiedKey { cert: cert2, .. } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert2");
+        // Write cert2 while leaving key1 in place -> SPKI mismatch.
+        std::fs::write(&config.cert_path, cert2.pem()).expect("write mismatched cert2");
+
+        let err = resolver
+            .reload()
+            .expect_err("mismatched cert and key must fail reload");
+        assert!(err.contains("install TLS cert/key"), "{err}");
+        assert_eq!(resolver.generation(), 1);
+        assert_eq!(resolver.reload_failures_total(), 1);
+        assert_eq!(
+            resolver.current_cert_key().cert[0].as_ref(),
+            cert1_der.as_ref()
+        );
     }
 }

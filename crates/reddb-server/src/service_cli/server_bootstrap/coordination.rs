@@ -1,6 +1,7 @@
 use super::{build_sharded_supervisor_config, require_supervisor_secret};
 use crate::operational_bootstrap::OperationalTopology;
 use crate::replication::supervisor::{SupervisorConfig, SupervisorNode};
+use crate::server::tls_reload::{GrpcClientTlsFiles, ReloadableGrpcClientTls};
 use crate::RedDBRuntime;
 use std::sync::Arc;
 
@@ -66,6 +67,14 @@ impl Coordination {
     }
 }
 
+pub(super) fn resolve_coordination_grpc_client_tls(
+) -> Result<Option<ReloadableGrpcClientTls>, String> {
+    let Some(files) = GrpcClientTlsFiles::from_env()? else {
+        return Ok(None);
+    };
+    ReloadableGrpcClientTls::load(files).map(Some)
+}
+
 pub(super) fn start_coordination(
     coordination: Coordination,
     runtime: &RedDBRuntime,
@@ -73,6 +82,15 @@ pub(super) fn start_coordination(
     http_addr: &str,
     redwire_addr: &str,
 ) -> Result<Arc<SupervisorNode>, String> {
+    if let Some(client_tls) = resolve_coordination_grpc_client_tls()? {
+        tracing::info!(
+            target: "reddb::cluster",
+            ca = %client_tls.files().ca_cert_path.display(),
+            mtls = client_tls.files().client_cert_path.is_some(),
+            generation = client_tls.generation(),
+            "validated outbound gRPC client TLS configuration for peer coordination"
+        );
+    }
     let default_node_id = runtime.node_id();
     let default_advertise = format!("http://{bind_addr}");
     let profile = runtime.db().options().replication.failover_profile;
