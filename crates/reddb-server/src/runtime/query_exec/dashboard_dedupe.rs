@@ -656,6 +656,7 @@ fn build_eligible_dedupe_key(
     if !snap_ctx.own_xids.is_empty()
         || snap_ctx.branch.is_some()
         || snap_ctx.serializable_reader.is_some()
+        || snap_ctx.hlc_read.is_some()
     {
         return None;
     }

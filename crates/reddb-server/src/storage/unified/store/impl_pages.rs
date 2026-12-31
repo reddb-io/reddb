@@ -1701,6 +1701,8 @@ impl UnifiedStore {
             checkpoint_compression: Default::default(),
             embedded_commit_session: Default::default(),
             disk_room: Default::default(),
+            write_hlc: reddb_engine::hlc::HybridLogicalClock::new(),
+            hlc_stamping_enabled: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             test_fail_deferred_wal_append: Default::default(),
             #[cfg(test)]
@@ -3344,7 +3346,7 @@ impl UnifiedStore {
                     }
                     let mut normalized = std::borrow::Cow::Borrowed(entity);
                     if normalize_xmax {
-                        normalized.to_mut().xmax = 0;
+                        normalized.to_mut().set_xmax(0);
                     }
                     if normalize_branch {
                         normalized

@@ -514,6 +514,7 @@ fn shared_entity_reads_use_native_persisted_rows_and_timestamps() {
             hidden_writers_only: false,
             is_as_of: false,
             serializable_reader: None,
+            hlc_read: None,
         };
         let store = runtime.db().store();
         for history in [false, true] {
@@ -557,6 +558,7 @@ fn native_moderation_gate_stays_ahead_of_shared_mvcc_reads() {
         hidden_writers_only: false,
         is_as_of: false,
         serializable_reader: None,
+        hlc_read: None,
     };
     for status in ["pending", "rejected", ""] {
         let mut row = UnifiedEntity::table_row(EntityId::new(1024), "moderated", 1, vec![]);

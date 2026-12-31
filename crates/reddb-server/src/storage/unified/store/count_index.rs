@@ -663,7 +663,9 @@ impl UnifiedStore {
         snapshot: Option<&SnapshotContext>,
     ) -> Result<Option<u64>, StoreError> {
         if snapshot.is_some_and(|context| {
-            context.serializable_reader.is_some() || context.branch.is_some()
+            context.serializable_reader.is_some()
+                || context.branch.is_some()
+                || context.hlc_read.is_some()
         }) {
             return Ok(None);
         }

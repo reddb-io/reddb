@@ -332,6 +332,7 @@ mod tests {
             hidden_writers_only: false,
             is_as_of: false,
             serializable_reader: None,
+            hlc_read: None,
         };
         assert!(manager
             .scan_resident_if_all_visible(Some(&snapshot), |entity| {
@@ -372,6 +373,7 @@ mod tests {
             hidden_writers_only: false,
             is_as_of: false,
             serializable_reader: None,
+            hlc_read: None,
         };
         let decoy = SnapshotContext {
             branch: None,
@@ -385,6 +387,7 @@ mod tests {
             hidden_writers_only: false,
             is_as_of: false,
             serializable_reader: None,
+            hlc_read: None,
         };
         let row_ids = |entities: Vec<UnifiedEntity>| -> HashSet<u64> {
             entities

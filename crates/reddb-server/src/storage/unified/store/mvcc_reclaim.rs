@@ -675,7 +675,7 @@ mod tests {
                 .try_get(EntityId::new(2), usize::MAX)
                 .unwrap()
                 .unwrap();
-            revived.xmax = 0;
+            revived.set_xmax(0);
             manager.update(revived).unwrap();
             let mut cursor = store.mvcc_reclaim_cursor("rows".into()).unwrap();
             let mut reclaimed = 0;

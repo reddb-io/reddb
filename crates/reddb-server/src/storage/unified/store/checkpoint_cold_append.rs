@@ -1416,7 +1416,7 @@ impl UnifiedStore {
                                 {
                                     image = PublishedImage::WithoutPendingDelete;
                                     let mut normalized = entity.clone();
-                                    normalized.xmax = 0;
+                                    normalized.set_xmax(0);
                                     if keys.indexed {
                                         after_key = key_posting(&normalized);
                                     }

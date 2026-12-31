@@ -1339,6 +1339,7 @@ impl<'a> Parser<'a> {
             query.having_expr = Some(filter_to_expr(&having));
             query.having = Some(having);
         }
+        self.try_parse_trailing_as_of_system_time(query)?;
         let latest = self.is_latest_on()?;
         if latest {
             if !allow_latest {
@@ -1350,6 +1351,7 @@ impl<'a> Parser<'a> {
             self.parse_latest_on(query)?;
         }
         self.parse_select_output_clauses(query)?;
+        self.try_parse_trailing_as_of_system_time(query)?;
         if self.consume(&Token::With)? && self.consume_ident_ci("EXPAND")? {
             if latest {
                 return Err(ParseError::new(
@@ -1455,6 +1457,28 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
+    fn try_parse_trailing_as_of_system_time(
+        &mut self,
+        query: &mut TableQuery,
+    ) -> Result<(), ParseError> {
+        if query.as_of.is_some()
+            || !self.check(&Token::As)
+            || !matches!(self.peek_next()?, Token::Of)
+        {
+            return Ok(());
+        }
+        self.expect(Token::As)?;
+        self.expect(Token::Of)?;
+        let clause = self.parse_as_of_spec()?;
+        if !matches!(clause, crate::ast::AsOfClause::SystemTime(_)) {
+            return Err(ParseError::new(
+                "trailing AS OF after WHERE/ORDER BY/LIMIT is only supported for AS OF SYSTEM TIME",
+                self.position(),
+            ));
+        }
+        query.as_of = Some(clause);
+        Ok(())
+    }
     fn parse_as_of_spec(&mut self) -> Result<crate::ast::AsOfClause, ParseError> {
         use crate::ast::AsOfClause;
         let keyword = match self.peek() {
@@ -1469,7 +1493,7 @@ impl<'a> Parser<'a> {
             }
             other => {
                 return Err(ParseError::expected(
-                    vec!["COMMIT", "BRANCH", "TAG", "TIMESTAMP", "SNAPSHOT"],
+                    vec!["COMMIT", "BRANCH", "TAG", "TIMESTAMP", "SNAPSHOT", "SYSTEM"],
                     other,
                     self.position(),
                 ));
@@ -1502,10 +1526,58 @@ impl<'a> Parser<'a> {
                 }
                 Ok(AsOfClause::Snapshot(value as u64))
             }
+            "SYSTEM" => {
+                if !self.consume_ident_ci("TIME")? {
+                    return Err(ParseError::expected(
+                        vec!["TIME"],
+                        self.peek(),
+                        self.position(),
+                    ));
+                }
+                let expr = self.parse_system_time_expr()?;
+                Ok(AsOfClause::SystemTime(expr))
+            }
             other => Err(ParseError::expected(
-                vec!["COMMIT", "BRANCH", "TAG", "TIMESTAMP", "SNAPSHOT"],
+                vec!["COMMIT", "BRANCH", "TAG", "TIMESTAMP", "SNAPSHOT", "SYSTEM"],
                 &Token::Ident(other.into()),
                 self.position(),
+            )),
+        }
+    }
+    fn parse_system_time_expr(&mut self) -> Result<crate::ast::SystemTimeExpr, ParseError> {
+        use crate::ast::SystemTimeExpr;
+        let pos = self.position();
+        match self.peek() {
+            Token::String(_) => {
+                let raw = self.parse_string()?;
+                parse_system_time_string(&raw, pos)
+            }
+            Token::Integer(ms) => {
+                let ms = *ms;
+                self.advance()?;
+                if ms < 0 {
+                    return Err(ParseError::new(
+                        "AS OF SYSTEM TIME epoch milliseconds must be non-negative",
+                        pos,
+                    ));
+                }
+                Ok(SystemTimeExpr::AbsoluteUnixMs(ms))
+            }
+            Token::Ident(name) if name.eq_ignore_ascii_case("follower_read_timestamp") => {
+                self.advance()?;
+                self.expect(Token::LParen)?;
+                self.expect(Token::RParen)?;
+                Ok(SystemTimeExpr::FollowerReadTimestamp)
+            }
+            other => Err(ParseError::expected(
+                vec![
+                    "relative offset string (e.g. '-5s')",
+                    "RFC3339 timestamp string",
+                    "epoch milliseconds integer",
+                    "follower_read_timestamp()",
+                ],
+                other,
+                pos,
             )),
         }
     }
@@ -1725,6 +1797,65 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(literal)
+    }
+}
+
+fn parse_system_time_string(
+    raw: &str,
+    pos: crate::lexer::Position,
+) -> Result<crate::ast::SystemTimeExpr, ParseError> {
+    use crate::ast::SystemTimeExpr;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ParseError::new(
+            "AS OF SYSTEM TIME requires a non-empty timestamp or relative offset",
+            pos,
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let duration_parts = if lower.ends_with("ms") {
+        Some((&trimmed[..trimmed.len() - 2], 1_i64))
+    } else if lower.ends_with('s') {
+        Some((&trimmed[..trimmed.len() - 1], 1_000_i64))
+    } else if lower.ends_with('m') {
+        Some((&trimmed[..trimmed.len() - 1], 60_000_i64))
+    } else if lower.ends_with('h') {
+        Some((&trimmed[..trimmed.len() - 1], 3_600_000_i64))
+    } else {
+        None
+    };
+    if let Some((num_str, multiplier_ms)) = duration_parts {
+        let count = num_str.trim().parse::<i64>().map_err(|_| {
+            ParseError::new(format!("invalid AS OF SYSTEM TIME duration '{raw}'"), pos)
+        })?;
+        if count > 0 {
+            return Err(ParseError::new(
+                format!(
+                    "AS OF SYSTEM TIME relative offset must be <= 0 (future offset '{raw}' is not allowed)"
+                ),
+                pos,
+            ));
+        }
+        let offset_ms = count.checked_mul(multiplier_ms).ok_or_else(|| {
+            ParseError::new(
+                format!("AS OF SYSTEM TIME duration '{raw}' overflows i64 milliseconds"),
+                pos,
+            )
+        })?;
+        return Ok(SystemTimeExpr::RelativeOffsetMs(offset_ms));
+    }
+    match reddb_types::coerce::coerce(trimmed, reddb_types::types::DataType::TimestampMs, None) {
+        Ok(Value::TimestampMs(ms)) if ms >= 0 => Ok(SystemTimeExpr::AbsoluteUnixMs(ms)),
+        Ok(Value::TimestampMs(_)) => Err(ParseError::new(
+            format!("AS OF SYSTEM TIME timestamp '{raw}' must be non-negative"),
+            pos,
+        )),
+        _ => Err(ParseError::new(
+            format!(
+                "invalid AS OF SYSTEM TIME expression '{raw}': expected relative offset (e.g. '-5s', '-500ms') or RFC3339 timestamp"
+            ),
+            pos,
+        )),
     }
 }
 
@@ -2277,6 +2408,103 @@ mod tests {
         ));
         assert!(crate::parser::parse("SELECT * FROM users AS OF SNAPSHOT -1").is_err());
         assert!(crate::parser::parse("SELECT * FROM users AS OF UNKNOWN 'x'").is_err());
+    }
+    #[test]
+    fn as_of_system_time_parsing_covers_relative_absolute_helper_trailing_and_rejections() {
+        use crate::ast::SystemTimeExpr;
+
+        let rel_sec = parse_table("SELECT * FROM accounts AS OF SYSTEM TIME '-5s' WHERE id = 1");
+        assert_eq!(
+            rel_sec.as_of,
+            Some(AsOfClause::SystemTime(SystemTimeExpr::RelativeOffsetMs(
+                -5_000
+            )))
+        );
+        assert!(rel_sec.filter.is_some());
+
+        let rel_ms = parse_table("SELECT * FROM accounts AS OF SYSTEM TIME '-500ms'");
+        assert_eq!(
+            rel_ms.as_of,
+            Some(AsOfClause::SystemTime(SystemTimeExpr::RelativeOffsetMs(
+                -500
+            )))
+        );
+
+        let rel_min = parse_table("SELECT * FROM accounts AS OF SYSTEM TIME '-2m'");
+        assert_eq!(
+            rel_min.as_of,
+            Some(AsOfClause::SystemTime(SystemTimeExpr::RelativeOffsetMs(
+                -120_000
+            )))
+        );
+
+        let rel_hour = parse_table("SELECT * FROM accounts AS OF SYSTEM TIME '-1h'");
+        assert_eq!(
+            rel_hour.as_of,
+            Some(AsOfClause::SystemTime(SystemTimeExpr::RelativeOffsetMs(
+                -3_600_000
+            )))
+        );
+
+        let rfc = parse_table("SELECT * FROM accounts AS OF SYSTEM TIME '2026-12-31T00:00:00Z'");
+        assert_eq!(
+            rfc.as_of,
+            Some(AsOfClause::SystemTime(SystemTimeExpr::AbsoluteUnixMs(
+                1_798_675_200_000
+            )))
+        );
+
+        let epoch = parse_table("SELECT * FROM accounts AS OF SYSTEM TIME 1710000000000");
+        assert_eq!(
+            epoch.as_of,
+            Some(AsOfClause::SystemTime(SystemTimeExpr::AbsoluteUnixMs(
+                1_710_000_000_000
+            )))
+        );
+
+        let helper =
+            parse_table("SELECT * FROM accounts AS OF SYSTEM TIME follower_read_timestamp()");
+        assert_eq!(
+            helper.as_of,
+            Some(AsOfClause::SystemTime(
+                SystemTimeExpr::FollowerReadTimestamp
+            ))
+        );
+
+        let trailing_after_where =
+            parse_table("SELECT * FROM accounts WHERE id = 1 AS OF SYSTEM TIME '-5s'");
+        assert_eq!(
+            trailing_after_where.as_of,
+            Some(AsOfClause::SystemTime(SystemTimeExpr::RelativeOffsetMs(
+                -5_000
+            )))
+        );
+        assert!(trailing_after_where.filter.is_some());
+
+        let trailing_after_limit = parse_table(
+            "SELECT * FROM accounts WHERE id = 1 ORDER BY id DESC LIMIT 10 AS OF SYSTEM TIME '-5s'",
+        );
+        assert_eq!(
+            trailing_after_limit.as_of,
+            Some(AsOfClause::SystemTime(SystemTimeExpr::RelativeOffsetMs(
+                -5_000
+            )))
+        );
+        assert_eq!(trailing_after_limit.limit, Some(10));
+
+        // Future / positive relative offsets and malformed inputs must be rejected.
+        assert!(crate::parser::parse("SELECT * FROM accounts AS OF SYSTEM TIME '+5s'").is_err());
+        assert!(crate::parser::parse("SELECT * FROM accounts AS OF SYSTEM TIME '5s'").is_err());
+        assert!(crate::parser::parse("SELECT * FROM accounts AS OF SYSTEM TIME '+500ms'").is_err());
+        assert!(crate::parser::parse("SELECT * FROM accounts AS OF SYSTEM TIME ''").is_err());
+        assert!(
+            crate::parser::parse("SELECT * FROM accounts AS OF SYSTEM TIME 'invalid'").is_err()
+        );
+        assert!(crate::parser::parse("SELECT * FROM accounts AS OF SYSTEM '-5s'").is_err());
+        assert!(
+            crate::parser::parse("SELECT * FROM accounts WHERE id = 1 AS OF BRANCH 'main'")
+                .is_err()
+        );
     }
     #[test]
     fn select_items_accept_bare_aliases_without_consuming_clauses() {

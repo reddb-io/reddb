@@ -1211,6 +1211,42 @@ impl UnifiedStore {
         }])?;
         Ok(())
     }
+    pub fn set_hlc_stamping_enabled(&self, enabled: bool) {
+        self.hlc_stamping_enabled.store(enabled, Ordering::Release);
+    }
+    #[inline]
+    pub fn hlc_stamping_enabled(&self) -> bool {
+        self.hlc_stamping_enabled.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub(crate) fn should_stamp_write_hlc(&self) -> bool {
+        self.hlc_stamping_enabled()
+            && self.format_version() >= reddb_file::native_store::STORE_VERSION_V14
+    }
+    pub(crate) fn next_write_hlc(&self) -> reddb_engine::hlc::HlcTimestamp {
+        match self.write_hlc.now() {
+            Ok(ts) => ts,
+            Err(_) => {
+                let now_ms =
+                    u64::try_from(reddb_engine::query::runtime::temporal::current_unix_ms())
+                        .unwrap_or(0);
+                reddb_engine::hlc::HlcTimestamp::new(now_ms, 0)
+            }
+        }
+    }
+    pub(crate) fn observe_write_hlc(&self, ts: reddb_engine::hlc::HlcTimestamp) {
+        if !ts.is_zero() {
+            let _ = self.write_hlc.observe(ts);
+        }
+    }
+    #[inline]
+    fn ensure_commit_hlc(&self, entity: &mut UnifiedEntity) {
+        match entity.commit_hlc() {
+            Some(ts) => self.observe_write_hlc(ts),
+            None if self.should_stamp_write_hlc() => entity.set_commit_hlc(self.next_write_hlc()),
+            None => {}
+        }
+    }
     pub fn insert(&self, collection: &str, entity: UnifiedEntity) -> Result<EntityId, StoreError> {
         let collection = Self::canonical_collection(collection);
         super::config_keys::validate_config_entity(collection, &entity)?;
@@ -1234,6 +1270,7 @@ impl UnifiedStore {
             }
         }
         entity.ensure_table_logical_id();
+        self.ensure_commit_hlc(&mut entity);
         let graph_node_label: Option<String> = if let EntityKind::GraphNode(ref node) = entity.kind
         {
             Some(node.label.clone())
@@ -1348,6 +1385,8 @@ impl UnifiedStore {
         } else {
             0..0
         };
+        let stamp_hlc = self.should_stamp_write_hlc();
+        let mut batch_hlc: Option<reddb_engine::hlc::HlcTimestamp> = None;
         for entity in &mut entities {
             if entity.id.raw() == 0 {
                 let next = entity_id_range
@@ -1367,6 +1406,14 @@ impl UnifiedStore {
                 }
             }
             entity.ensure_table_logical_id();
+            match entity.commit_hlc() {
+                Some(ts) => self.observe_write_hlc(ts),
+                None if stamp_hlc => {
+                    let ts = *batch_hlc.get_or_insert_with(|| self.next_write_hlc());
+                    entity.set_commit_hlc(ts);
+                }
+                None => {}
+            }
         }
         let t_assign_ids = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         let graph_labels: Vec<(String, EntityId)> = entities
@@ -1832,6 +1879,7 @@ impl UnifiedStore {
             }
         }
         entity.ensure_table_logical_id();
+        self.ensure_commit_hlc(&mut entity);
         let graph_node_label: Option<String> = if let EntityKind::GraphNode(ref node) = entity.kind
         {
             Some(node.label.clone())
@@ -1968,6 +2016,7 @@ impl UnifiedStore {
             }
         }
         entity.ensure_table_logical_id();
+        self.ensure_commit_hlc(&mut entity);
         let graph_node_label: Option<String> = if let EntityKind::GraphNode(ref node) = entity.kind
         {
             Some(node.label.clone())
@@ -2438,7 +2487,7 @@ impl UnifiedStore {
     pub(crate) fn install_versioned_table_row_update_enqueued_with_cold_hint(
         &self,
         collection: &str,
-        old_version: UnifiedEntity,
+        mut old_version: UnifiedEntity,
         mut new_version: UnifiedEntity,
         metadata: Option<&Metadata>,
         cold_old_hint: Option<(Option<Metadata>, u64)>,
@@ -2447,6 +2496,38 @@ impl UnifiedStore {
         super::config_keys::validate_config_entity(collection, &new_version)?;
         self.ensure_entity_replicable(&new_version)?;
         super::secret_guard::ensure_update_protected(collection, &old_version, &new_version)?;
+        new_version.clear_delete_hlc();
+        if self.should_stamp_write_hlc()
+            || old_version.commit_hlc().is_some()
+            || new_version.commit_hlc().is_some()
+        {
+            let prev_commit = old_version.commit_hlc();
+            let update_hlc = match new_version.commit_hlc() {
+                Some(ts) if prev_commit.is_none_or(|prev| ts > prev) => {
+                    self.observe_write_hlc(ts);
+                    ts
+                }
+                _ => {
+                    let mut ts = self.next_write_hlc();
+                    if let Some(prev) = prev_commit {
+                        if ts <= prev {
+                            ts = prev.next_logical().unwrap_or_else(|| {
+                                reddb_engine::hlc::HlcTimestamp::new(
+                                    prev.physical_ms.saturating_add(1),
+                                    0,
+                                )
+                            });
+                            self.observe_write_hlc(ts);
+                        }
+                    }
+                    new_version.set_commit_hlc(ts);
+                    ts
+                }
+            };
+            if old_version.xmax != 0 {
+                old_version.set_delete_hlc(update_hlc);
+            }
+        }
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
