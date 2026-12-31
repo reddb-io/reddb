@@ -1623,9 +1623,9 @@ impl RedDBServer {
         self.http_request_metrics().render(&mut body);
         crate::server::resource_metrics::render_resource_metrics(&mut body, &self.runtime);
         {
-            let (local_handled, forwarded_requests, doc_direct_partial_agg_legs) = self
-                .runtime
-                .cluster_coordinator()
+            let cluster_coord = self.runtime.cluster_coordinator();
+            let (local_handled, forwarded_requests, doc_direct_partial_agg_legs) = cluster_coord
+                .as_ref()
                 .map(|coord| {
                     (
                         coord.local_handled_total(),
@@ -1664,6 +1664,9 @@ impl RedDBServer {
                 body,
                 "reddb_document_direct_partial_agg_legs_total {doc_direct_partial_agg_legs}"
             );
+            if let Some(coord) = cluster_coord.as_deref() {
+                write_cluster_metrics(&mut body, coord);
+            }
             let (
                 ht_zone_blocks_total,
                 ht_zone_blocks_candidate_total,
@@ -1924,5 +1927,226 @@ fn write_serverless_archive_metrics(
         let _ = writeln!(body, "# HELP {name} {help}");
         let _ = writeln!(body, "# TYPE {name} counter");
         let _ = writeln!(body, "{name} {}", value.load(Ordering::Acquire));
+    }
+}
+
+fn write_cluster_metrics(body: &mut String, coord: &crate::cluster::LiveClusterCoordinator) {
+    let metrics = coord.prometheus_metrics_snapshot();
+    render_cluster_prometheus_metrics(body, &metrics);
+}
+
+fn render_cluster_prometheus_metrics(
+    body: &mut String,
+    metrics: &crate::cluster::live_coordinator::ClusterPrometheusMetrics,
+) {
+    use std::fmt::Write as _;
+
+    let usize_to_u64 = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+    let scalars: [(&str, &str, &str, u64); 14] = [
+        (
+            "reddb_cluster_supervisor_term",
+            "gauge",
+            "Current cluster supervisor consensus term observed by this node.",
+            metrics.supervisor_term,
+        ),
+        (
+            "reddb_cluster_is_leader",
+            "gauge",
+            "1 when this node holds cluster control-plane leadership, 0 otherwise.",
+            u64::from(metrics.is_leader),
+        ),
+        (
+            "reddb_cluster_lease_valid",
+            "gauge",
+            "1 when this node holds a valid cluster quorum lease, 0 otherwise.",
+            u64::from(metrics.lease_valid),
+        ),
+        (
+            "reddb_cluster_admitted",
+            "gauge",
+            "1 when this node is admitted into the active cluster membership, 0 otherwise.",
+            u64::from(metrics.admitted),
+        ),
+        (
+            "reddb_cluster_control_plane_commit_index",
+            "gauge",
+            "Highest committed cluster control-plane log index observed by this node.",
+            metrics.control_plane_commit_index,
+        ),
+        (
+            "reddb_cluster_control_plane_applied_index",
+            "gauge",
+            "Highest cluster control-plane log index applied to the local ownership catalog.",
+            metrics.control_plane_applied_index,
+        ),
+        (
+            "reddb_cluster_peers_total",
+            "gauge",
+            "Total admitted cluster peers currently tracked by this node.",
+            usize_to_u64(metrics.peers_total),
+        ),
+        (
+            "reddb_cluster_ranges_total",
+            "gauge",
+            "Total shard ranges currently present in the local ownership catalog.",
+            usize_to_u64(metrics.ranges_total),
+        ),
+        (
+            "reddb_cluster_degraded_ranges",
+            "gauge",
+            "Shard ranges currently below their desired replication factor.",
+            usize_to_u64(metrics.degraded_ranges),
+        ),
+        (
+            "reddb_cluster_healed_ranges_total",
+            "counter",
+            "Total degraded ranges healed by background repair since process start.",
+            metrics.healed_ranges_total,
+        ),
+        (
+            "reddb_cluster_evicted_range_rows_total",
+            "counter",
+            "Total stale range rows evicted after ownership moves or splits since process start.",
+            metrics.evicted_range_rows_total,
+        ),
+        (
+            "reddb_cluster_auto_splits_total",
+            "counter",
+            "Total automatic range splits completed since process start.",
+            metrics.auto_splits_total,
+        ),
+        (
+            "reddb_cluster_snapshot_apply_in_flight",
+            "gauge",
+            "Number of inbound range snapshot applies currently holding an apply slot.",
+            usize_to_u64(metrics.snapshot_apply_in_flight),
+        ),
+        (
+            "reddb_cluster_snapshot_apply_limit",
+            "gauge",
+            "Configured concurrency limit for simultaneous inbound range snapshot applies.",
+            usize_to_u64(metrics.snapshot_apply_limit),
+        ),
+    ];
+    for (name, kind, help, value) in scalars {
+        let _ = writeln!(body, "# HELP {name} {help}");
+        let _ = writeln!(body, "# TYPE {name} {kind}");
+        let _ = writeln!(body, "{name} {value}");
+    }
+
+    let directional: [(&str, &str, &str, u64, u64); 4] = [
+        (
+            "reddb_cluster_snapshot_throttle_limit_bytes_per_sec",
+            "gauge",
+            "Configured snapshot streaming bandwidth ceiling in bytes/sec (0 = unlimited).",
+            metrics.snapshot_send.max_bytes_per_sec,
+            metrics.snapshot_recv.max_bytes_per_sec,
+        ),
+        (
+            "reddb_cluster_snapshot_bytes_total",
+            "counter",
+            "Total snapshot payload bytes passed through the snapshot bandwidth limiter.",
+            metrics.snapshot_send.bytes_passed_total,
+            metrics.snapshot_recv.bytes_passed_total,
+        ),
+        (
+            "reddb_cluster_snapshot_chunks_paced_total",
+            "counter",
+            "Total snapshot chunks delayed by the snapshot bandwidth token bucket.",
+            metrics.snapshot_send.chunks_paced_total,
+            metrics.snapshot_recv.chunks_paced_total,
+        ),
+        (
+            "reddb_cluster_snapshot_throttle_wait_ms_total",
+            "counter",
+            "Cumulative wait time in milliseconds spent pacing snapshot chunks.",
+            metrics.snapshot_send.wait_ms_total,
+            metrics.snapshot_recv.wait_ms_total,
+        ),
+    ];
+    for (name, kind, help, send_value, recv_value) in directional {
+        let _ = writeln!(body, "# HELP {name} {help}");
+        let _ = writeln!(body, "# TYPE {name} {kind}");
+        let _ = writeln!(body, "{name}{{direction=\"send\"}} {send_value}");
+        let _ = writeln!(body, "{name}{{direction=\"recv\"}} {recv_value}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::live_coordinator::{ClusterPrometheusMetrics, SnapshotThrottleMetrics};
+
+    #[test]
+    fn render_cluster_prometheus_metrics_emits_all_core_and_snapshot_series() {
+        let snapshot = ClusterPrometheusMetrics {
+            supervisor_term: 7,
+            is_leader: true,
+            lease_valid: true,
+            admitted: true,
+            control_plane_commit_index: 42,
+            control_plane_applied_index: 41,
+            peers_total: 3,
+            ranges_total: 16,
+            degraded_ranges: 1,
+            healed_ranges_total: 5,
+            evicted_range_rows_total: 1_250,
+            auto_splits_total: 2,
+            snapshot_send: SnapshotThrottleMetrics {
+                max_bytes_per_sec: 134_217_728,
+                bytes_passed_total: 8_388_608,
+                chunks_paced_total: 4,
+                wait_ms_total: 62,
+            },
+            snapshot_recv: SnapshotThrottleMetrics {
+                max_bytes_per_sec: 134_217_728,
+                bytes_passed_total: 4_194_304,
+                chunks_paced_total: 2,
+                wait_ms_total: 31,
+            },
+            snapshot_apply_in_flight: 1,
+            snapshot_apply_limit: 4,
+        };
+        let mut body = String::new();
+        render_cluster_prometheus_metrics(&mut body, &snapshot);
+
+        for needle in [
+            "# TYPE reddb_cluster_supervisor_term gauge\nreddb_cluster_supervisor_term 7\n",
+            "# TYPE reddb_cluster_is_leader gauge\nreddb_cluster_is_leader 1\n",
+            "# TYPE reddb_cluster_lease_valid gauge\nreddb_cluster_lease_valid 1\n",
+            "# TYPE reddb_cluster_admitted gauge\nreddb_cluster_admitted 1\n",
+            "# TYPE reddb_cluster_control_plane_commit_index gauge\nreddb_cluster_control_plane_commit_index 42\n",
+            "# TYPE reddb_cluster_control_plane_applied_index gauge\nreddb_cluster_control_plane_applied_index 41\n",
+            "# TYPE reddb_cluster_peers_total gauge\nreddb_cluster_peers_total 3\n",
+            "# TYPE reddb_cluster_ranges_total gauge\nreddb_cluster_ranges_total 16\n",
+            "# TYPE reddb_cluster_degraded_ranges gauge\nreddb_cluster_degraded_ranges 1\n",
+            "# TYPE reddb_cluster_healed_ranges_total counter\nreddb_cluster_healed_ranges_total 5\n",
+            "# TYPE reddb_cluster_evicted_range_rows_total counter\nreddb_cluster_evicted_range_rows_total 1250\n",
+            "# TYPE reddb_cluster_auto_splits_total counter\nreddb_cluster_auto_splits_total 2\n",
+            "# TYPE reddb_cluster_snapshot_apply_in_flight gauge\nreddb_cluster_snapshot_apply_in_flight 1\n",
+            "# TYPE reddb_cluster_snapshot_apply_limit gauge\nreddb_cluster_snapshot_apply_limit 4\n",
+            "reddb_cluster_snapshot_throttle_limit_bytes_per_sec{direction=\"send\"} 134217728\n",
+            "reddb_cluster_snapshot_throttle_limit_bytes_per_sec{direction=\"recv\"} 134217728\n",
+            "reddb_cluster_snapshot_bytes_total{direction=\"send\"} 8388608\n",
+            "reddb_cluster_snapshot_bytes_total{direction=\"recv\"} 4194304\n",
+            "reddb_cluster_snapshot_chunks_paced_total{direction=\"send\"} 4\n",
+            "reddb_cluster_snapshot_chunks_paced_total{direction=\"recv\"} 2\n",
+            "reddb_cluster_snapshot_throttle_wait_ms_total{direction=\"send\"} 62\n",
+            "reddb_cluster_snapshot_throttle_wait_ms_total{direction=\"recv\"} 31\n",
+        ] {
+            assert!(body.contains(needle), "missing expected metric block: {needle}");
+        }
+    }
+
+    #[test]
+    fn standalone_handle_metrics_omits_cluster_coordinator_metrics() {
+        let runtime =
+            crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
+                .expect("in-memory runtime");
+        let server = RedDBServer::new(runtime);
+        let response = server.handle_metrics();
+        let body = String::from_utf8(response.body.to_vec()).expect("utf8 metrics body");
+        assert!(!body.contains("reddb_cluster_supervisor_term"));
+        assert!(!body.contains("reddb_cluster_snapshot_apply_limit"));
     }
 }

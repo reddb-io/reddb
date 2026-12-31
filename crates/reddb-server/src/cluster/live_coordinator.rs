@@ -113,6 +113,10 @@ mod repair_slots;
 pub mod single_range_txn;
 mod snapshot_batches;
 mod snapshot_installs;
+mod snapshot_throttle;
+pub use snapshot_throttle::{
+    SnapshotBandwidthLimiter, SnapshotThrottleConfig, SnapshotThrottleMetrics,
+};
 mod voter_ops;
 pub use voter_ops::VoterStatusReport;
 pub mod strict_recovery;
@@ -1564,6 +1568,7 @@ pub struct ClusterConfig {
     pub allow_single_node_dev: bool,
     pub failure_domains: BTreeMap<String, crate::cluster::failure_domain::FailureDomainMap>,
     pub regional_failover: crate::cluster::regional_failover::RegionalFailoverConfig,
+    pub snapshot_throttle: SnapshotThrottleConfig,
 }
 
 impl ClusterConfig {
@@ -1595,6 +1600,7 @@ impl ClusterConfig {
             allow_single_node_dev: false,
             failure_domains: BTreeMap::new(),
             regional_failover: crate::cluster::regional_failover::RegionalFailoverConfig::default(),
+            snapshot_throttle: SnapshotThrottleConfig::default(),
         }
     }
     pub fn with_replication_factor(mut self, rf: usize) -> Self {
@@ -1645,6 +1651,10 @@ impl ClusterConfig {
         regional_failover: crate::cluster::regional_failover::RegionalFailoverConfig,
     ) -> Self {
         self.regional_failover = regional_failover;
+        self
+    }
+    pub fn with_snapshot_throttle(mut self, snapshot_throttle: SnapshotThrottleConfig) -> Self {
+        self.snapshot_throttle = snapshot_throttle;
         self
     }
     pub fn validate_layout(&self, voters: Option<&BTreeSet<String>>) -> Result<(), String> {
@@ -1845,6 +1855,7 @@ impl ClusterConfig {
                 };
             }
         }
+        cfg.snapshot_throttle = SnapshotThrottleConfig::from_env();
         Ok(cfg)
     }
     pub fn data_peers_sorted(&self) -> Vec<ClusterPeerInfo> {
@@ -3286,7 +3297,15 @@ fn frame_mirror_batch_parts(
     )
 }
 
-const MAX_CONCURRENT_SNAPSHOT_APPLIES: usize = 2;
+fn snapshot_batch_payload_bytes(req: &ClusterRangeBatchRequest) -> u64 {
+    let json_bytes: usize = req.change_records_json.iter().map(Vec::len).sum();
+    let total = req
+        .change_records_binary
+        .len()
+        .saturating_add(json_bytes)
+        .saturating_add(req.op_dedup_snapshot.len());
+    u64::try_from(total).unwrap_or(u64::MAX)
+}
 
 struct SnapshotApplyGate {
     active: Mutex<usize>,
@@ -3371,6 +3390,26 @@ pub struct ClusterReadinessSnapshot {
     pub start_copies_done: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterPrometheusMetrics {
+    pub supervisor_term: u64,
+    pub is_leader: bool,
+    pub lease_valid: bool,
+    pub admitted: bool,
+    pub control_plane_commit_index: u64,
+    pub control_plane_applied_index: u64,
+    pub peers_total: usize,
+    pub ranges_total: usize,
+    pub degraded_ranges: usize,
+    pub healed_ranges_total: u64,
+    pub evicted_range_rows_total: u64,
+    pub auto_splits_total: u64,
+    pub snapshot_send: SnapshotThrottleMetrics,
+    pub snapshot_recv: SnapshotThrottleMetrics,
+    pub snapshot_apply_in_flight: usize,
+    pub snapshot_apply_limit: usize,
+}
+
 pub struct LiveClusterCoordinator {
     config: ClusterConfig,
     cluster_id: ClusterId,
@@ -3450,6 +3489,8 @@ pub struct LiveClusterCoordinator {
     evicted_range_rows_total: Arc<AtomicU64>,
     background_eviction_lock: Arc<Mutex<()>>,
     snapshot_apply_gate: SnapshotApplyGate,
+    snapshot_send_limiter: Arc<SnapshotBandwidthLimiter>,
+    snapshot_recv_limiter: Arc<SnapshotBandwidthLimiter>,
     install_progress: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     healed_ranges_total: AtomicU64,
     range_archives: RwLock<BTreeMap<String, WireRangeArchiveManifest>>,
@@ -3517,6 +3558,10 @@ impl LiveClusterCoordinator {
             }
         };
         let regional_failover_cfg = config.regional_failover;
+        let snapshot_throttle_cfg = config.snapshot_throttle;
+        let snapshot_apply_limit = snapshot_throttle_cfg.clamped_max_concurrent_applies();
+        let snapshot_send_limiter = Arc::new(SnapshotBandwidthLimiter::new(snapshot_throttle_cfg));
+        let snapshot_recv_limiter = Arc::new(SnapshotBandwidthLimiter::new(snapshot_throttle_cfg));
         let coord = Arc::new(Self {
             config,
             cluster_id,
@@ -3600,7 +3645,9 @@ impl LiveClusterCoordinator {
             lag_first_seen: Mutex::new(HashMap::new()),
             evicted_range_rows_total: Arc::new(AtomicU64::new(0)),
             background_eviction_lock: Arc::new(Mutex::new(())),
-            snapshot_apply_gate: SnapshotApplyGate::new(MAX_CONCURRENT_SNAPSHOT_APPLIES),
+            snapshot_apply_gate: SnapshotApplyGate::new(snapshot_apply_limit),
+            snapshot_send_limiter,
+            snapshot_recv_limiter,
             install_progress: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
             healed_ranges_total: AtomicU64::new(0),
             range_archives: RwLock::new(BTreeMap::new()),
@@ -3671,6 +3718,58 @@ impl LiveClusterCoordinator {
             start_copies_done: self.start_copies_done(),
         }
     }
+    pub fn prometheus_metrics_snapshot(&self) -> ClusterPrometheusMetrics {
+        let (peers_total, admitted, data_peers) = {
+            let peers = self.peers.read();
+            (
+                peers.len(),
+                peers.contains_key(&self.config.node_id),
+                peers.values().filter(|peer| !peer.is_witness).count(),
+            )
+        };
+        let (ranges_total, degraded_ranges) = {
+            let catalog = self.catalog.read();
+            let mut total = 0usize;
+            let mut degraded = 0usize;
+            for range in catalog.entries() {
+                total += 1;
+                if data_peers > 1 {
+                    let desired_rf = range
+                        .placement()
+                        .replication_factor()
+                        .min(data_peers)
+                        .max(1);
+                    if 1usize.saturating_add(range.hot_mirror_replicas().len()) < desired_rf {
+                        degraded += 1;
+                    }
+                }
+            }
+            (total, degraded)
+        };
+        let control_plane_applied_index = self.applied_cp_index.load(Ordering::Acquire);
+        let control_plane_commit_index = self
+            .supervisor
+            .cached_control_plane_commit_index()
+            .max(control_plane_applied_index);
+        ClusterPrometheusMetrics {
+            supervisor_term: self.supervisor.current_term(),
+            is_leader: self.supervisor.is_control_leader(),
+            lease_valid: self.supervisor.has_valid_cluster_lease(),
+            admitted,
+            control_plane_commit_index,
+            control_plane_applied_index,
+            peers_total,
+            ranges_total,
+            degraded_ranges,
+            healed_ranges_total: self.healed_ranges_total(),
+            evicted_range_rows_total: self.evicted_range_rows_total(),
+            auto_splits_total: self.auto_splits_total(),
+            snapshot_send: self.snapshot_send_limiter.snapshot_metrics(),
+            snapshot_recv: self.snapshot_recv_limiter.snapshot_metrics(),
+            snapshot_apply_in_flight: self.snapshot_apply_gate.active_count(),
+            snapshot_apply_limit: self.snapshot_apply_gate.current_limit(),
+        }
+    }
     pub fn singleflight_read_metrics(&self) -> (u64, u64) {
         self.read_coalescer.metrics()
     }
@@ -3694,9 +3793,16 @@ impl LiveClusterCoordinator {
         }
         let tag = self.effective_entity_id_node_tag();
         runtime.db().store().set_cluster_entity_id_prefix(tag);
-        let tuning = runtime.auto_tuning_plan();
-        self.snapshot_apply_gate
-            .set_limit(tuning.snapshot_apply_concurrency);
+        if self.config.snapshot_throttle.max_concurrent_applies
+            == snapshot_throttle::DEFAULT_SNAPSHOT_MAX_CONCURRENT_APPLIES
+            && std::env::var_os(snapshot_throttle::ENV_SNAPSHOT_MAX_CONCURRENT_APPLIES).is_none()
+        {
+            let tuning = runtime.auto_tuning_plan();
+            self.snapshot_apply_gate
+                .set_limit(snapshot_throttle::clamp_max_concurrent_applies(
+                    tuning.snapshot_apply_concurrency,
+                ));
+        }
         let _ = self.runtime.set(runtime.clone());
         let _ = self.tokio_handle.set(handle);
         self.causal_range_watermarks
@@ -9866,6 +9972,10 @@ impl LiveClusterCoordinator {
         for (idx, req) in batches.enumerate() {
             let req = req?;
             let is_final = req.snapshot_final;
+            let chunk_bytes = snapshot_batch_payload_bytes(&req);
+            if chunk_bytes > 0 {
+                self.snapshot_send_limiter.acquire(chunk_bytes).await;
+            }
             let reply = self
                 .supervisor
                 .send_replicate_range_batch_rpc(target_grpc_addr, req, SNAPSHOT_CHUNK_TIMEOUT)
@@ -23425,6 +23535,16 @@ impl LiveClusterCoordinator {
                 (1, 1, None)
             }
         };
+        if req.is_range_snapshot {
+            let batch_bytes = snapshot_batch_payload_bytes(&req);
+            if batch_bytes > 0 {
+                self.snapshot_recv_limiter
+                    .acquire_blocking(batch_bytes, || self.supervisor.is_stopped());
+                if self.supervisor.is_stopped() {
+                    return Self::stopped_batch_reply();
+                }
+            }
+        }
         let _snapshot_apply_permit = if req.is_range_snapshot
             && (!req.change_records_binary.is_empty() || !req.change_records_json.is_empty())
         {
