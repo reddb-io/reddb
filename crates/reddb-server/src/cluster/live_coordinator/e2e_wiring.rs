@@ -623,6 +623,11 @@ mod tests {
         coord
             .attach_runtime(rt.clone(), tokio_rt.handle().clone())
             .expect("invariant: attach runtime");
+        let _ = tokio_rt.block_on(coord.supervisor.run_election_round());
+        assert!(
+            coord.supervisor.is_control_leader(),
+            "invariant: single-node supervisor must elect itself leader"
+        );
         (tokio_rt, rt, coord)
     }
 
@@ -711,14 +716,13 @@ mod tests {
     #[test]
     fn create_table_declarative_geo_list_partitioning_populates_catalog_and_policies() {
         let (_tokio_rt, rt, coord) = make_live_single_node("e2e-geo-ddl", Some("us-east"), false);
-        rt.execute_query_with_params(
+        rt.execute_client_query(
             "CREATE TABLE geo_orders (id INT PRIMARY KEY, region TEXT, amount INT) \
              PARTITION BY LIST (region) ( \
                PARTITION us VALUES ('us-east') WITH (PRIMARY_REGION = 'us-east'), \
                PARTITION eu VALUES ('eu-west') WITH (PRIMARY_REGION = 'eu-west') \
              ) \
              WITH (PRIMARY_REGION = 'us-east')",
-            &[],
         )
         .expect("CREATE TABLE with declarative LIST partitioning and placement succeeds");
 
@@ -778,9 +782,8 @@ mod tests {
         assert_eq!(coord.catalog_snapshot().ranges_for(&coll_id).count(), 2);
 
         // Backward compatibility: PARTITION BY LIST without inline definitions keeps empty default.
-        rt.execute_query_with_params(
+        rt.execute_client_query(
             "CREATE TABLE legacy_list (id INT PRIMARY KEY, region TEXT) PARTITION BY LIST (region)",
-            &[],
         )
         .expect("legacy list partitioning without inline definitions stays compatible");
         let legacy_spec = coord
@@ -798,19 +801,17 @@ mod tests {
     #[test]
     fn alter_table_set_placement_updates_live_policy_store_json() {
         let (_tokio_rt, rt, coord) = make_live_single_node("e2e-alter-ddl", Some("us-east"), false);
-        rt.execute_query_with_params(
+        rt.execute_client_query(
             "CREATE TABLE regional_items (id INT PRIMARY KEY, region TEXT) \
              PARTITION BY LIST (region) ( \
                PARTITION us VALUES ('us-east') WITH (PRIMARY_REGION = 'us-east'), \
                PARTITION eu VALUES ('eu-west') WITH (PRIMARY_REGION = 'eu-west') \
              )",
-            &[],
         )
         .expect("create regional_items");
 
-        rt.execute_query_with_params(
+        rt.execute_client_query(
             "ALTER TABLE regional_items SET PLACEMENT (PRIMARY_REGION = 'eu-west', MIN_REPLICAS = 2)",
-            &[],
         )
         .expect("ALTER TABLE SET PLACEMENT succeeds");
 
@@ -836,9 +837,8 @@ mod tests {
             Some(2)
         );
 
-        rt.execute_query_with_params(
+        rt.execute_client_query(
             "ALTER TABLE regional_items PARTITION us SET PLACEMENT (PRIMARY_REGION = 'us-east', MIN_REPLICAS = 3)",
-            &[],
         )
         .expect("partition-level ALTER TABLE SET PLACEMENT succeeds");
         let part_json = coord
@@ -856,10 +856,7 @@ mod tests {
         let (_peer_tokio, peer_rt, peer_coord) =
             make_live_single_node("e2e-alter-peer", Some("eu-west"), false);
         peer_rt
-            .execute_query_with_params(
-                "CREATE TABLE regional_items (id INT PRIMARY KEY, region TEXT)",
-                &[],
-            )
+            .execute_client_query("CREATE TABLE regional_items (id INT PRIMARY KEY, region TEXT)")
             .expect("create table on peer");
         let reply = peer_coord.handle_replicate_range_ddl(ClusterDdlSyncRequest {
             collection: "regional_items".to_owned(),
@@ -962,22 +959,20 @@ mod tests {
     fn sql_2pc_commit_returns_rbm2_bookmark_with_min_hlc_and_advances_safe_time() {
         let (_tokio_rt, rt, coord) =
             make_live_single_node("e2e-2pc-sql-hlc", Some("us-east"), true);
-        rt.execute_query_with_params(
+        rt.execute_client_query(
             "CREATE TABLE ledger (id BIGINT PRIMARY KEY, delta BIGINT) \
              PARTITION BY HASH (id) PARTITIONS 2",
-            &[],
         )
         .expect("create 2-partition hash ledger");
         let (k1, k2) = find_two_range_keys(&coord, "ledger");
 
-        rt.execute_query_with_params("BEGIN", &[]).expect("BEGIN");
-        rt.execute_query_with_params(
-            &format!("INSERT INTO ledger (id, delta) VALUES ({k1}, 100), ({k2}, -100)"),
-            &[],
-        )
+        rt.execute_client_query("BEGIN").expect("BEGIN");
+        rt.execute_client_query(&format!(
+            "INSERT INTO ledger (id, delta) VALUES ({k1}, 100), ({k2}, -100)"
+        ))
         .expect("stage multi-range SQL insert");
         let commit_res = rt
-            .execute_query_with_params("COMMIT", &[])
+            .execute_client_query("COMMIT")
             .expect("2PC SQL COMMIT succeeds");
         let sql_token = commit_res
             .bookmark
@@ -1126,10 +1121,9 @@ mod tests {
     #[test]
     fn e2e_wiring_kill_invalid_placement_ddl_fails_closed_without_partial_state() {
         let (_tokio_rt, rt, coord) = make_live_single_node("e2e-kill-ddl", Some("us-east"), false);
-        rt.execute_query_with_params(
+        rt.execute_client_query(
             "CREATE TABLE safe_orders (id INT PRIMARY KEY, region TEXT) \
              WITH (REGIONS = ('us-east'), PRIMARY_REGION = 'us-east')",
-            &[],
         )
         .expect("baseline valid collection creates cleanly");
         let baseline_policies = coord.placement_policies().read().clone();
@@ -1203,10 +1197,9 @@ mod tests {
 
         // 3. Topology-impossible live SQL CREATE TABLE rolls back declarative placement & scheme cleanly.
         assert!(
-            rt.execute_query_with_params(
+            rt.execute_client_query(
                 "CREATE TABLE impossible_geo (id INT PRIMARY KEY) \
                  WITH (REGIONS = ('us-east', 'eu-west'), SURVIVE = 'region', MIN_REPLICAS = 2)",
-                &[],
             )
             .is_err(),
             "single-node cluster must reject SURVIVE='region' MIN_REPLICAS=2"
