@@ -313,6 +313,27 @@ mod tests {
     #[test]
     fn blob_cache_worker_reclaims_unread_expired_entries() {
         let runtime = RedDBRuntime::mem();
+        assert_cache_swept(&runtime);
+    }
+    #[test]
+    fn embedded_driver_shares_cache_sweep_and_defers_topology() {
+        let options = RedDBOptions::temporary().for_embedded_driver();
+        let runtime = RedDBRuntime::with_options(options).expect("");
+        {
+            let tasks = runtime.background_tasks.as_ref().expect("");
+            let workers = tasks.workers.lock();
+            let running = |name| workers.iter().any(|w| w.thread().name() == Some(name));
+            assert!(running("reddb-retention-sweeper"));
+            assert!(running("reddb-maintenance"));
+            assert!(!running("reddb-cache-sweeper"));
+        }
+        let topology = crate::application::topology_collections::CLUSTER;
+        assert!(runtime.db().store().get_collection(topology).is_none());
+        crate::application::topology_collections::ensure(&runtime).unwrap();
+        assert!(runtime.db().store().get_collection(topology).is_some());
+        assert_cache_swept(&runtime);
+    }
+    fn assert_cache_swept(runtime: &RedDBRuntime) {
         runtime
             .result_blob_cache()
             .put(

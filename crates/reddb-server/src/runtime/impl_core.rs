@@ -547,7 +547,6 @@ impl RedDBRuntime {
             Ok(value)
         });
         self.finish_collection_description_transaction(&result);
-        let elapsed = started.elapsed();
         let kind = match result.as_ref().map(|r| r.statement_type) {
             Ok("select") => QueryKind::Select,
             Ok("insert") => QueryKind::Insert,
@@ -555,18 +554,7 @@ impl RedDBRuntime {
             Ok("delete") => QueryKind::Delete,
             _ => QueryKind::Internal,
         };
-        self.inner
-            .slow_query_logger
-            .record_lazy(kind, elapsed.as_millis() as u64, || {
-                (redact_sql_for_slow_log(query), self.ai_scope())
-            });
-        self.inner
-            .query_latency_telemetry
-            .observe(kind, elapsed.as_secs_f64());
-        if result.is_err() {
-            self.inner.node_load_telemetry.record_query_failure();
-        }
-        self.inner.node_load_telemetry.query_finish();
+        self.finish_query_telemetry(query, started, kind, result.is_err());
         if let Ok(ref mut qr) = result {
             if matches!(qr.statement_type, "insert" | "update" | "delete" | "commit")
                 || (qr.statement_type == "create" && commit_lsn.is_some())
@@ -581,6 +569,27 @@ impl RedDBRuntime {
             }
         }
         result
+    }
+    pub(super) fn finish_query_telemetry(
+        &self,
+        query: &str,
+        started: std::time::Instant,
+        kind: QueryKind,
+        failed: bool,
+    ) {
+        let elapsed = started.elapsed();
+        self.inner
+            .slow_query_logger
+            .record_lazy(kind, elapsed.as_millis() as u64, || {
+                (redact_sql_for_slow_log(query), self.ai_scope())
+            });
+        self.inner
+            .query_latency_telemetry
+            .observe(kind, elapsed.as_secs_f64());
+        if failed {
+            self.inner.node_load_telemetry.record_query_failure();
+        }
+        self.inner.node_load_telemetry.query_finish();
     }
     fn bind_query_params(&self, query: &str, params: &[Value]) -> RedDBResult<QueryExpr> {
         let (parsed, vectors) = self.parameterized_query_ast(query)?;

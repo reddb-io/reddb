@@ -2152,6 +2152,7 @@ dependencies = [
  "napi-derive",
  "reddb-io",
  "reddb-io-types",
+ "smallvec",
 ]
 
 [[package]]

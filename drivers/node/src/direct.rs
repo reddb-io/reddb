@@ -769,12 +769,19 @@ pub(crate) fn execute_with_cached_plan(
     Ok(DirectQueryOutcome::Direct(Box::new(result)))
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum PreparedTransaction {
+    None,
+    Sql(ResultShape),
+    Rpc,
+}
+
 pub(crate) fn execute_prepared_handle(
     runtime: &RedDBRuntime,
     registry: &PreparedRegistry,
     handle: &PreparedHandle,
     params: &[Value],
-    in_tx: bool,
+    tx: PreparedTransaction,
 ) -> Result<DirectQueryOutcome> {
     if !params.is_empty() {
         if let FastInsertSlot::Compiled { epoch, token } = &handle.fast_insert {
@@ -790,7 +797,7 @@ pub(crate) fn execute_prepared_handle(
                 }
             }
         }
-        if !in_tx {
+        if tx == PreparedTransaction::None {
             if let FastUpdateSlot::Compiled { epoch, token } = &handle.fast_update {
                 if *epoch == handle.ddl_epoch {
                     if let Some(result) =
@@ -806,12 +813,19 @@ pub(crate) fn execute_prepared_handle(
             }
         }
     }
-    if !in_tx && params.len() == 1 {
+    if params.len() == 1 {
         if let FastSelectSlot::Compiled { epoch, token } = &handle.fast_select {
             if *epoch == handle.ddl_epoch {
-                if let Some(result) =
-                    runtime.try_execute_prepared_fast_select_token(token.as_ref(), params)
-                {
+                let result = match tx {
+                    PreparedTransaction::None => {
+                        runtime.try_execute_prepared_fast_select_token(token.as_ref(), params)
+                    }
+                    PreparedTransaction::Sql(ResultShape::GetRaw | ResultShape::GetObject) => {
+                        runtime.try_execute_prepared_tx_point(registry, handle.prepared_id, params)
+                    }
+                    _ => None,
+                };
+                if let Some(result) = result {
                     let (columns, rows, _is_document) = result.map_err(map_runtime_error)?;
                     return Ok(DirectQueryOutcome::FastSelect { columns, rows });
                 }
@@ -834,17 +848,19 @@ pub(crate) fn execute_prepared_handle(
     Ok(DirectQueryOutcome::Direct(Box::new(result)))
 }
 
+pub(crate) type BindValues = smallvec::SmallVec<[Value; 4]>;
+
 pub(crate) fn decode_js_params(
     env: sys::napi_env,
     params: Option<Unknown<'_>>,
-) -> Result<Vec<Value>> {
+) -> Result<BindValues> {
     let Some(unknown) = params else {
-        return Ok(Vec::new());
+        return Ok(BindValues::new());
     };
     let raw = unknown.raw();
     let value_type = napi_typeof(env, raw)?;
     if matches!(value_type, ValueType::Undefined | ValueType::Null) {
-        return Ok(Vec::new());
+        return Ok(BindValues::new());
     }
     let mut is_array = false;
     check_status!(unsafe { sys::napi_is_array(env, raw, &mut is_array) })?;
@@ -853,11 +869,8 @@ pub(crate) fn decode_js_params(
     }
     let mut count: u32 = 0;
     check_status!(unsafe { sys::napi_get_array_length(env, raw, &mut count) })?;
-    if count == 0 {
-        return Ok(Vec::new());
-    }
     let count_usize = usize::try_from(count).expect("invariant: u32 fits in usize");
-    let mut out = Vec::with_capacity(count_usize);
+    let mut out = BindValues::with_capacity(count_usize);
     let mut object_proto_cache: Option<sys::napi_value> = None;
     for index in 0..count {
         let mut elem = ptr::null_mut();
@@ -877,7 +890,7 @@ fn decode_single_param(
         ValueType::Boolean => Ok(Value::Boolean(napi_get_bool(env, val)?)),
         ValueType::Number => Ok(decode_js_number(napi_get_f64(env, val)?)),
         ValueType::BigInt => decode_js_bigint(env, val),
-        ValueType::String => Ok(Value::text(napi_get_string(env, val)?)),
+        ValueType::String => decode_text_param(env, val),
         ValueType::Object => decode_js_object_param(env, val, object_proto_cache),
         other => Err(reddb_error(
             "UNSUPPORTED_PARAM",
@@ -1423,10 +1436,17 @@ fn build_fast_select_first_row(
     } else {
         let row_obj = create_object(env)?;
         for (col_idx, col_name) in columns.iter().enumerate() {
-            let js_key = create_string(env, col_name)?;
             let value = row_values.get(col_idx).unwrap_or(&Value::Null);
             let js_val = value_to_napi(env, value)?;
-            set_property(env, row_obj, js_key, js_val)?;
+            let mut name = [0u8; 64];
+            if col_name.len() < name.len() && !col_name.as_bytes().contains(&0) {
+                name[..col_name.len()].copy_from_slice(col_name.as_bytes());
+                check_status!(unsafe {
+                    sys::napi_set_named_property(env, row_obj, name.as_ptr().cast(), js_val)
+                })?;
+            } else {
+                set_property(env, row_obj, create_string(env, col_name)?, js_val)?;
+            }
         }
         Ok(row_obj)
     }
@@ -1994,6 +2014,20 @@ fn napi_get_f64(env: sys::napi_env, val: sys::napi_value) -> Result<f64> {
     let mut out = 0.0;
     check_status!(unsafe { sys::napi_get_value_double(env, val, &mut out) })?;
     Ok(out)
+}
+
+fn decode_text_param(env: sys::napi_env, val: sys::napi_value) -> Result<Value> {
+    let mut buf = [0u8; 64];
+    let mut copied = 0;
+    check_status!(unsafe {
+        sys::napi_get_value_string_utf8(env, val, buf.as_mut_ptr().cast(), buf.len(), &mut copied)
+    })?;
+    if buf.len() - 1 - copied < char::MAX.len_utf8() {
+        return Ok(Value::text(napi_get_string(env, val)?));
+    }
+    let text = std::str::from_utf8(&buf[..copied])
+        .map_err(|err| reddb_error("INVALID_PARAMS", format!("invalid UTF-8 string: {err}")))?;
+    Ok(Value::text_str(text))
 }
 
 fn napi_get_string(env: sys::napi_env, val: sys::napi_value) -> Result<String> {

@@ -21,6 +21,7 @@ napi = { version = "3", features = ["napi6"] }
 napi-derive = "3"
 reddb = { package = "reddb-io", version = "1.0", path = "../.." }
 reddb-types = { package = "reddb-io-types", version = "1.0", path = "../../crates/reddb-types" }
+smallvec = "1"
 
 [build-dependencies]
 napi-build = "2"
