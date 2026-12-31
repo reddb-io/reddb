@@ -63,6 +63,8 @@ helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml" \
   --set grpc.tls.clientCa.secretName=reddb-grpc-ca
 helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" >"${TMP}/standalone.yaml"
 helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" \
+  --set config.startupPolicy=lazy >"${TMP}/standalone-lazy.yaml"
+helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" \
   --set primary.persistence.existingClaim=restored.data >"${TMP}/existing-claim.yaml"
 helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" \
   --set primary.persistence.enabled=false >"${TMP}/ephemeral.yaml"
@@ -139,6 +141,10 @@ helm template smoke "${CHART}" --namespace reddb-test \
   --set grpc.tls.secretName=reddb-grpc-tls \
   --set grpc.tls.clientCa.secretName=reddb-grpc-ca >"${TMP}/cluster-router-tls.yaml"
 assert_grep 'value: "embedded"' "${TMP}/standalone.yaml"
+assert_not_grep 'name: REDDB_STARTUP_POLICY' "${TMP}/standalone.yaml"
+assert_grep 'name: REDDB_STARTUP_POLICY' "${TMP}/standalone-lazy.yaml"
+assert_grep 'value: "lazy"' "${TMP}/standalone-lazy.yaml"
+assert_template_fails 'startupPolicy|value must be one of' "${VAULT[@]}" --set config.startupPolicy=invalid
 assert_grep 'value: "primary-replica-production-ha"' "${TMP}/primary-replica.yaml"
 assert_grep 'name: smoke-reddb-replica' "${TMP}/primary-replica.yaml"
 assert_not_grep 'app.kubernetes.io/component: replica' "${TMP}/primary-replica-zero.yaml"

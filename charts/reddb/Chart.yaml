@@ -44,7 +44,7 @@ annotations:
       url: https://github.com/reddb-io/reddb/releases
   artifacthub.io/images: |
     - name: reddb
-      image: ghcr.io/reddb-io/reddb:1.62.20
+      image: ghcr.io/reddb-io/reddb:1.65.0
   artifacthub.io/changes: |
     - kind: added
       description: Add optional cluster witness tier StatefulSet (cluster.witness.*) with automatic |witness peer/voter wiring and NetworkPolicy isolation.
@@ -52,3 +52,5 @@ annotations:
       description: Add PrometheusRule alerting rules (monitoring.prometheusRule.*) and Grafana cluster overview dashboard ConfigMap (monitoring.grafanaDashboard.*).
     - kind: added
       description: Add router region affinity (router.region), gRPC TLS mounts/env vars, and dedicated router ServiceMonitor scraping.
+    - kind: added
+      description: Expose config.startupPolicy (adaptive|eager|lazy) mapped to REDDB_STARTUP_POLICY and keep artifacthub.io/images synced with appVersion.

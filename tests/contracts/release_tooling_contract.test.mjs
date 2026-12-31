@@ -437,15 +437,31 @@ test("the Helm chart's appVersion is synced, not hand-maintained", () => {
   assert.match(sync, /charts\/reddb\/Chart\.yaml/, "the chart must be a sync target");
   assert.match(sync, /type: 'helm-chart'/, "the chart needs its own target type");
   assert.match(sync, /\^appVersion: "/, "the helm-chart type must rewrite appVersion");
+  assert.match(sync, /ghcr\\\.io\\\/reddb-io\\\/reddb:/, "the helm-chart type must rewrite artifacthub.io/images");
   const chart = read("charts/reddb/Chart.yaml");
   const workspace = read("Cargo.toml");
   const appVersion = chart.match(/^appVersion: "(.+?)"/m)?.[1];
+  const artifactHubImageVersion = chart.match(/^\s+image:\s+ghcr\.io\/reddb-io\/reddb:([^\s]+)$/m)?.[1];
   const version = workspace.match(/^version = "(.+?)"/m)?.[1];
   assert.ok(appVersion, "Chart.yaml must declare appVersion");
   assert.equal(
     appVersion,
     version,
     "Chart.yaml appVersion must match the workspace version, or helm pulls a tag that was never published",
+  );
+  assert.equal(
+    artifactHubImageVersion,
+    version,
+    "Chart.yaml artifacthub.io/images tag must match the workspace version",
+  );
+});
+test("non-Linux release builds use release-pgo for the red server binary", () => {
+  const workflow = read(".github/workflows/release.yml");
+  const buildJob = workflowJob(workflow, "build");
+  assert.match(
+    buildJob,
+    /else\s+#[^\n]*release-pgo[^\n]*\n\s+cargo build --locked --profile release-pgo --target \$\{\{ matrix\.target \}\} --bin red/,
+    "Windows/macOS release builds must compile red with --profile release-pgo instead of plain --release",
   );
 });
 test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-attempt cache", () => {

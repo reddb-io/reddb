@@ -221,6 +221,7 @@
       "type": "object",
       "properties": {
         "logLevel": { "type": "string" },
+        "startupPolicy": { "type": "string", "enum": ["", "adaptive", "eager", "lazy"] },
         "vault": { "type": "boolean" },
         "file": { "type": "object" },
         "extraEnvFrom": { "type": "array" },

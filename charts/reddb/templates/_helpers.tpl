@@ -943,6 +943,10 @@ Common environment variables for all RedDB pods.
 {{- define "reddb.commonEnv" -}}
 - name: RUST_LOG
   value: {{ .Values.config.logLevel | quote }}
+{{- with .Values.config.startupPolicy }}
+- name: REDDB_STARTUP_POLICY
+  value: {{ . | quote }}
+{{- end }}
 - name: REDDB_DATA_PATH
   value: /data/data.rdb
 - name: REDDB_VAULT

@@ -106,6 +106,10 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.config.logLevel | quote }}
+            {{- with .Values.config.startupPolicy }}
+            - name: REDDB_STARTUP_POLICY
+              value: {{ . | quote }}
+            {{- end }}
             - name: REDDB_TOPOLOGY
               value: {{ .Values.mode | quote }}
             - name: REDDB_NODE_ROLE
