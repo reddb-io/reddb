@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -4856,14 +4856,6 @@ struct RouterChangefeedCreateBody {
 }
 
 #[derive(Debug, Deserialize)]
-struct RouterChangefeedEventsQuery {
-    #[serde(default)]
-    after_seq: u64,
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
 struct RouterMultiRaftProposeBody {
     collection: String,
     range_id: u64,
@@ -5238,10 +5230,34 @@ async fn http_cluster_changefeeds_create(
     forward_router_changefeed_admin_rpc(&router, &ChangefeedAdminRpc::Create { spec }).await
 }
 
+fn parse_changefeed_events_query(raw_query: Option<&str>) -> (u64, usize) {
+    let mut after_seq = 0u64;
+    let mut limit: Option<usize> = None;
+    if let Some(q) = raw_query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "after_seq" {
+                    if let Ok(parsed) = v.parse::<u64>() {
+                        after_seq = parsed;
+                    }
+                } else if k == "limit" {
+                    if let Ok(parsed) = v.parse::<usize>() {
+                        limit = Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+    let resolved_limit = limit
+        .filter(|&v| v > 0)
+        .unwrap_or(crate::cluster::changefeed::DEFAULT_POLL_EVENTS_LIMIT);
+    (after_seq, resolved_limit)
+}
+
 async fn http_cluster_changefeeds_events(
     State(router): State<Arc<StatelessRouterNode>>,
     Path(job_id): Path<String>,
-    Query(query): Query<RouterChangefeedEventsQuery>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     extensions: axum::http::Extensions,
 ) -> Response {
@@ -5254,15 +5270,12 @@ async fn http_cluster_changefeeds_events(
             "changefeed job_id must not be empty".to_owned(),
         ));
     }
-    let limit = query
-        .limit
-        .filter(|&v| v > 0)
-        .unwrap_or(crate::cluster::changefeed::DEFAULT_POLL_EVENTS_LIMIT);
+    let (after_seq, limit) = parse_changefeed_events_query(uri.query());
     forward_router_changefeed_admin_rpc(
         &router,
         &crate::cluster::changefeed::ChangefeedAdminRpc::PollEvents {
             job_id: trimmed.to_owned(),
-            after_seq: query.after_seq,
+            after_seq,
             limit,
         },
     )
