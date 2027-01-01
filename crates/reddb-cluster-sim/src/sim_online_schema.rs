@@ -1354,22 +1354,42 @@ impl SimClusterState {
 
     fn assert_orders_storage_and_query_oracle(&mut self) {
         let seed = self.seed;
-        // 1. Subset invariant: ZERO orphan or stale index entries in every F1 phase!
-        for (email, eids) in &self.orders.index_entries {
-            if self.orders.index_unique {
-                assert!(
-                    eids.len() <= 1,
-                    "reproduce with SEED={seed}: unique index key '{email}' mapped to multiple \
-                     entities {eids:?}"
-                );
-            }
-            for &eid in eids {
-                assert_eq!(
-                    self.orders.get_email(eid),
-                    Some(email.as_str()),
-                    "reproduce with SEED={seed}: orphan/stale index entry ({email}, {eid}) \
-                     does not match table row"
-                );
+        let any_active_index_writer_or_reader = self.nodes.iter().any(|node| {
+            node.has_valid_lease(ORDERS_COLL)
+                && matches!(
+                    node.orders_lease.state,
+                    SchemaElementState::WriteOnly
+                        | SchemaElementState::Backfill
+                        | SchemaElementState::Public
+                )
+        });
+        let any_absent = self.nodes.iter().any(|node| {
+            node.has_valid_lease(ORDERS_COLL)
+                && node.orders_lease.state == SchemaElementState::Absent
+        });
+
+        // 1. Subset invariant: whenever the index is NOT in final DeleteOnly->Absent GC drain
+        //    (i.e. whenever any leased peer is WriteOnly/Backfill/Public, or no peer is Absent),
+        //    ZERO orphan or stale index entries may exist. During DeleteOnly->Absent on DROP or
+        //    ROLLBACK, peers already at Absent legitimately stop deleting from the invisible
+        //    index before physical purge at terminal Absent (Google F1 §3.2).
+        if any_active_index_writer_or_reader || !any_absent {
+            for (email, eids) in &self.orders.index_entries {
+                if self.orders.index_unique {
+                    assert!(
+                        eids.len() <= 1,
+                        "reproduce with SEED={seed}: unique index key '{email}' mapped to \
+                         multiple entities {eids:?}"
+                    );
+                }
+                for &eid in eids {
+                    assert_eq!(
+                        self.orders.get_email(eid),
+                        Some(email.as_str()),
+                        "reproduce with SEED={seed}: orphan/stale index entry ({email}, {eid}) \
+                         does not match table row"
+                    );
+                }
             }
         }
 

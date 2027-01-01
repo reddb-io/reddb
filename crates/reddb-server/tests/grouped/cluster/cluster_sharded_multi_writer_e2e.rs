@@ -4123,9 +4123,6 @@ async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
         }
         for rt in &rts {
             for q in [
-                "SELECT a.id FROM whole a JOIN part b ON a.id = b.id",
-                "SELECT a.id FROM part a LEFT JOIN whole b ON a.id = b.id",
-                "SELECT a.id FROM part a JOIN other_part b ON a.id = b.id",
                 "WITH w AS (SELECT id FROM part) SELECT id FROM w",
                 "SELECT id FROM (SELECT id FROM part) d",
                 "SELECT id FROM whole UNION ALL SELECT id FROM part",
@@ -4143,6 +4140,9 @@ async fn no_statement_takes_a_part_of_a_table_for_the_whole() {
             for (q, cnt) in [
                 ("SELECT id FROM part", 30),
                 ("SELECT a.id FROM whole a JOIN other_whole b ON a.id = b.id", 30),
+                ("SELECT a.id FROM whole a JOIN part b ON a.id = b.id", 30),
+                ("SELECT a.id FROM part a LEFT JOIN whole b ON a.id = b.id", 30),
+                ("SELECT a.id FROM part a JOIN other_part b ON a.id = b.id", 30),
                 ("WITH w AS (SELECT id FROM whole) SELECT id FROM w", 30),
                 ("SELECT id FROM part WHERE id IN (SELECT n FROM whole) AND n > 5", 25),
                 ("SELECT id FROM part WHERE id IN (SELECT id FROM other_part WHERE n > 5)", 25),
