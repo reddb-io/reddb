@@ -178,9 +178,22 @@ pub fn sim_gossip_anti_entropy_convergence(seed: u64) -> GossipSimSummary {
     // Verify strict bounded memory under heavy churn with a tiny cap.
     verify_gossip_bounded_memory_cap(seed);
 
-    // Phase 2: heal all partitions and converge cleanly.
+    // Phase 2: heal all partitions, drain delayed Phase 1 frames, advance clock past the
+    // 60s relay TTL for unversioned TopologyHints so old cached endpoints age out cleanly,
+    // and converge all peers to the final version and endpoint.
     net.heal_all();
     net.set_profile(FaultProfile::ideal());
+    while let Some(env) = net.pop_next_deliverable(&clock) {
+        signals_ingested += ingest_gossip_envelope(
+            &mut nodes[env.to],
+            &env.payload,
+            clock.now_ms(),
+            cfg.max_tracked_members,
+            seed,
+            &mut digest,
+        );
+    }
+    clock.advance_by(65_000);
     let final_version = author_version.saturating_add(1);
     nodes[0].grpc_addr = format!("10.1.0.1:{}", 7400 + final_version);
     let final_endpoint = nodes[0].grpc_addr.clone();

@@ -442,14 +442,16 @@ impl MultiRaftClusterSim {
                 }
             }
 
-            // Invariant 3: Leader Completeness — every committed entry for this group MUST exist
-            // in the log of every active Leader for this group.
+            // Invariant 3: Leader Completeness (Raft §5.4) — every committed entry MUST exist
+            // in the log of every leader elected for that entry's term or any higher term
+            // (`rep.current_term >= committed_entry.term`). A partitioned stale leader still in
+            // an older term cannot yet observe entries committed in a strictly newer term.
             for rep in replicas {
                 if rep.role != RaftRole::Leader {
                     continue;
                 }
                 for ((oracle_gid, idx), committed_entry) in &self.committed_oracle {
-                    if oracle_gid != gid {
+                    if oracle_gid != gid || rep.current_term < committed_entry.term {
                         continue;
                     }
                     assert_eq!(
