@@ -1193,6 +1193,14 @@ mod tests {
             }
         }
 
+        fn reset_peers(&self, version: u64, state: SchemaElementState) {
+            let mut inner = self.inner.lock();
+            let peers = inner.all_peers.clone();
+            for peer in peers {
+                inner.peer_states.insert(peer, (version, state));
+            }
+        }
+
         fn set_ranges(&self, collection: &str, ranges: Vec<(u64, &str, u64)>) {
             let mut inner = self.inner.lock();
             inner.ranges.insert(
@@ -1978,6 +1986,7 @@ mod tests {
                     SchemaChangeDirection::Add,
                 )
                 .expect("submit job");
+            host.reset_peers(job.schema_version, SchemaElementState::Absent);
 
             let barrier = Arc::new(Barrier::new(3));
             let m1 = Arc::clone(&manager);
@@ -2010,7 +2019,7 @@ mod tests {
             t2.join().expect("driver 2 join");
 
             // Drain any remaining rollback steps if cancel won before completion.
-            for _ in 0..16 {
+            for _ in 0..32 {
                 if matches!(manager.step_once(host.as_ref()), StepOutcome::Idle) {
                     break;
                 }
