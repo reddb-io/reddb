@@ -1571,12 +1571,13 @@ fn run_topology_split_and_move_sim(
         let updated = catalog
             .range(&orders, chosen_id)
             .expect("invariant: updated range exists");
+        let updated_epoch = updated.epoch();
         let recorded = max_epoch_by_range[&chosen_id];
         assert!(
-            updated.epoch() > recorded,
+            updated_epoch > recorded,
             "reproduce with SEED={seed}: range {chosen_id} epoch did not advance strictly"
         );
-        max_epoch_by_range.insert(chosen_id, updated.epoch());
+        max_epoch_by_range.insert(chosen_id, updated_epoch);
         if let Some(sample_key) = midpoint_key_in_bounds(updated.bounds()) {
             let old_write =
                 catalog.admit_public_write(chosen.owner(), &orders, &sample_key, prev_epoch);
@@ -1605,7 +1606,7 @@ fn run_topology_split_and_move_sim(
             "reproduce with SEED={seed}: stale-epoch run_transition must fail"
         );
         verify_ordered_keyspace_tiling(&catalog, &orders, rng, seed);
-        digest.mix_u64(updated.epoch().value());
+        digest.mix_u64(updated_epoch.value());
     }
 
     (splits_applied, moves_completed, interrupted_recoveries)
