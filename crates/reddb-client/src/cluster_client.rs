@@ -515,6 +515,8 @@ mod tests {
         let topo_polls = Arc::new(AtomicUsize::new(0));
         let bad_queries = Arc::new(AtomicUsize::new(0));
         let uncertain = Arc::new(AtomicUsize::new(0));
+        let missing_range = Arc::new(AtomicUsize::new(0));
+        let missing_range_srv = Arc::clone(&missing_range);
         let fenced = Arc::new(AtomicUsize::new(0));
         let fenced_srv = Arc::clone(&fenced);
         let uncertain_srv = Arc::clone(&uncertain);
@@ -524,7 +526,7 @@ mod tests {
         let dead_addr_srv = dead_addr.clone();
         let server = std::thread::spawn(move || {
             live_listener.set_nonblocking(false).unwrap();
-            for _ in 0..16 {
+            for _ in 0..20 {
                 let Ok((mut stream, _)) = live_listener.accept() else {
                     break;
                 };
@@ -578,6 +580,13 @@ mod tests {
                     && fenced_srv.fetch_add(1, Ordering::SeqCst) < 2
                 {
                     ("400 Bad Request", r#"{"ok":false,"error":"query error: read-only violation: cluster owner lease expired for clientes/10 — self-fenced until quorum is restored"}"#.into())
+                } else if req.contains("RANGE_PENDING")
+                    && missing_range_srv.fetch_add(1, Ordering::SeqCst) < 3
+                {
+                    (
+                        "503 Service Unavailable",
+                        r#"{"ok":false,"code":"range_unavailable"}"#.into(),
+                    )
                 } else if req.contains("QUORUM_UNKNOWN") {
                     bad_queries_srv.fetch_add(1, Ordering::SeqCst);
                     (
@@ -644,6 +653,14 @@ mod tests {
         assert_eq!(fenced.load(Ordering::SeqCst), 1);
         seeds.query_any_idempotent("OWNER_FENCED", None).unwrap();
         assert_eq!(fenced.load(Ordering::SeqCst), 3);
+        client
+            .query_for_key("kv", b"k1", "RANGE_PENDING", None)
+            .unwrap_err();
+        assert_eq!(missing_range.load(Ordering::SeqCst), 1);
+        seeds.query_any("RANGE_PENDING", None).unwrap_err();
+        assert_eq!(missing_range.load(Ordering::SeqCst), 2);
+        seeds.query_any_idempotent("RANGE_PENDING", None).unwrap();
+        assert_eq!(missing_range.load(Ordering::SeqCst), 4);
         drop(server);
     }
 }
