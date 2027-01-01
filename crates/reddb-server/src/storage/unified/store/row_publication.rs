@@ -482,6 +482,7 @@ impl UnifiedStore {
                 None,
                 None,
                 early,
+                false,
             );
             let published = match logged {
                 Ok(logged) if early => {
@@ -558,7 +559,7 @@ impl UnifiedStore {
         unanswered
     }
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(rows, &[], None, None, false)
+        self.publish_row_group_with_transients(rows, &[], None, None, false, false)
             .map(|_| ())
     }
     pub(super) fn publish_control_rows(
@@ -566,7 +567,22 @@ impl UnifiedStore {
         rows: RowPublication,
         replay_wal: DeferredStoreWalActions,
     ) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal), None, false)
+        self.publish_row_group_with_transients(
+            vec![rows],
+            &[],
+            Some(replay_wal),
+            None,
+            false,
+            false,
+        )
+        .map(|_| ())
+    }
+    pub(super) fn publish_replica_control_rows(
+        &self,
+        rows: RowPublication,
+        replay_wal: DeferredStoreWalActions,
+    ) -> Result<(), StoreError> {
+        self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal), None, false, true)
             .map(|_| ())
     }
     pub(crate) fn publish_keyed_chain(
@@ -606,7 +622,7 @@ impl UnifiedStore {
         }
         generation.fetch_add(1, Ordering::AcqRel);
         let _chain = EndChain(generation);
-        self.publish_row_group_with_transients(rows, &ids, None, None, false)?;
+        self.publish_row_group_with_transients(rows, &ids, None, None, false, false)?;
         Ok(true)
     }
     pub(crate) fn publish_rows_with_outbox(
@@ -615,8 +631,15 @@ impl UnifiedStore {
         commit: impl FnOnce(DeferredStoreWalActions) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
-        self.publish_row_group_with_transients(vec![rows], &[], None, Some(Box::new(commit)), false)
-            .map(|_| ())
+        self.publish_row_group_with_transients(
+            vec![rows],
+            &[],
+            None,
+            Some(Box::new(commit)),
+            false,
+            false,
+        )
+        .map(|_| ())
     }
     fn publish_row_group_with_transients(
         &self,
@@ -627,6 +650,7 @@ impl UnifiedStore {
             Box<dyn FnOnce(DeferredStoreWalActions) -> Result<(), StoreError> + '_>,
         >,
         early: bool,
+        wal_only_control: bool,
     ) -> Result<Logged, StoreError> {
         let _publication = self.vault_publication_lock.lock();
         for request in &rows {
@@ -839,13 +863,23 @@ impl UnifiedStore {
             if let Some(commit) = self
                 .commit
                 .as_ref()
-                .filter(|_| !durable_control && !self.is_read_only())
+                .filter(|_| (!durable_control || wal_only_control) && !self.is_read_only())
             {
+                let _room = if wal_only_control {
+                    self.full_compact_clean.store(false, Ordering::Release);
+                    self.ensure_pager_writeback_available()?;
+                    self.take_disk_room(&actions.actions)?
+                } else {
+                    None
+                };
                 let mode = self.effective_durability_mode();
                 let track = self.config.resident_memory_bytes_max.is_some()
                     || !durable_updates.is_empty()
                     || self.immutable_paged_base()?;
-                if early && durable_updates.is_empty() && mode == DurabilityMode::WalDurableGrouped
+                if early
+                    && !durable_control
+                    && durable_updates.is_empty()
+                    && mode == DurabilityMode::WalDurableGrouped
                 {
                     let queued =
                         self.enqueue_grouped_actions_with_projection(&actions.actions, track)?;
@@ -872,6 +906,9 @@ impl UnifiedStore {
                 }
                 if let Some(guard) = epoch_guard {
                     guard.commit();
+                }
+                if durable_control && mode == DurabilityMode::Async {
+                    self.sync_control_metadata()?;
                 }
                 Ok(Logged::OnDisk)
             } else {

@@ -482,7 +482,7 @@ struct FlatIdRun {
     len: usize,
 }
 
-const FLAT_ID_RUNS_MAX: usize = 256;
+const FLAT_ID_RUNS_MAX: usize = 2_048;
 
 pub struct GrowingSegment {
     id: SegmentId,
@@ -697,9 +697,25 @@ impl GrowingSegment {
             .all(|e| !header_match(&FlatRowHeader::from_entity(e)) || !live(e.id) || f(e))
     }
     #[inline]
-    pub(super) fn live_flat_slice(&self) -> Option<&[UnifiedEntity]> {
-        (self.use_flat && self.entities.is_empty() && self.deleted.is_empty())
-            .then_some(self.flat_entities.as_slice())
+    pub(super) fn flat_slice_and_has_deleted(&self) -> Option<(&[UnifiedEntity], bool)> {
+        (self.use_flat && !self.flat_entities.is_empty())
+            .then_some((self.flat_entities.as_slice(), !self.deleted.is_empty()))
+    }
+    #[inline]
+    pub(super) fn is_deleted_id(&self, id: EntityId) -> bool {
+        !self.deleted.is_empty() && self.deleted.contains_key(&id)
+    }
+    #[inline]
+    pub(super) fn for_each_overflow_fast<F>(&self, mut f: F) -> bool
+    where
+        F: FnMut(&UnifiedEntity) -> bool,
+    {
+        if self.entities.is_empty() {
+            return true;
+        }
+        let live =
+            |e: &&UnifiedEntity| self.deleted.is_empty() || !self.deleted.contains_key(&e.id);
+        self.entities.values().filter(live).all(&mut f)
     }
     #[inline]
     pub fn for_each_fast<F>(&self, mut f: F) -> bool
@@ -859,7 +875,7 @@ impl GrowingSegment {
         }
     }
     #[inline]
-    fn note_full_walk(&self) {
+    pub(super) fn note_full_walk(&self) {
         self.note_walk(self.flat_entities.len() + self.entities.len());
     }
     #[inline]

@@ -764,7 +764,7 @@ impl UnifiedStore {
             self.try_set_key_value_tree("red.storage.metadata", key, value, Some(&mut rows))?;
         }
         self.try_set_key_value_tree("red.config", "replication", config, Some(&mut rows))?;
-        let result = self.publish_control_rows(rows, replay_wal);
+        let result = self.publish_replica_control_rows(rows, replay_wal);
         self.config_reads.write().clear();
         result
     }
@@ -785,7 +785,7 @@ impl UnifiedStore {
             )?;
         }
         self.try_set_key_value_tree("red.config", "replication", config, Some(&mut rows))?;
-        let result = self.publish_control_rows(rows, replay_wal);
+        let result = self.publish_replica_control_rows(rows, replay_wal);
         self.config_reads.write().clear();
         result
     }
@@ -1676,6 +1676,37 @@ impl UnifiedStore {
         }
         Ok(ids)
     }
+    pub(crate) fn validate_bulk_insert_entities(
+        &self,
+        collection: &str,
+        entities: &[UnifiedEntity],
+    ) -> Result<(), StoreError> {
+        let collection = Self::canonical_collection(collection);
+        for entity in entities {
+            self.ensure_entity_format_supported(entity)?;
+            super::secret_guard::ensure_protected(collection, entity)?;
+        }
+        Ok(())
+    }
+    fn bulk_insert_btree_slices(&self, collection: &str, keys: &[[u8; 8]], values: &[&[u8]]) {
+        let Some(pager) = &self.pager else {
+            return;
+        };
+        let batch: Vec<(&[u8], &[u8])> = keys
+            .iter()
+            .zip(values.iter())
+            .map(|(k, v)| (k.as_slice(), *v))
+            .collect();
+        let mut btree_indices = self.btree_indices.write();
+        let btree = btree_indices
+            .entry(collection.to_string())
+            .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
+        let root_before = btree.root_page_id();
+        let _ = btree.bulk_insert_sorted_slices(&batch);
+        if root_before != btree.root_page_id() {
+            self.mark_paged_registry_dirty();
+        }
+    }
     pub(crate) fn bulk_insert_preserialized_staged(
         &self,
         collection: &str,
@@ -1684,9 +1715,37 @@ impl UnifiedStore {
         pre_serialized: Option<Vec<Vec<u8>>>,
     ) -> Result<(Vec<EntityId>, Option<StoreWalAction>), StoreError> {
         let collection = Self::canonical_collection(collection);
-        for entity in &entities {
-            self.ensure_entity_format_supported(entity)?;
-            super::secret_guard::ensure_protected(collection, entity)?;
+        self.validate_bulk_insert_entities(collection, &entities)?;
+        let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        super::commit::note_deferred_insert(collection, &ids);
+        self.announced_rows_arrived(collection, ids.len());
+        let immutable_base = self.immutable_paged_base()?;
+        let needs_btree =
+            !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();
+        if needs_btree {
+            if let Some(records) = pre_serialized.as_ref() {
+                let keys: Vec<[u8; 8]> = ids.iter().map(|id| id.raw().to_be_bytes()).collect();
+                let values: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+                self.bulk_insert_btree_slices(collection, &keys, &values);
+            }
+        }
+        let row_action = pre_serialized.map(|records| StoreWalAction::BulkUpsertEntityRecords {
+            collection: collection.to_string(),
+            records,
+        });
+        Ok((ids, row_action))
+    }
+    pub(crate) fn bulk_insert_preframed_staged(
+        &self,
+        collection: &str,
+        manager: &Arc<SegmentManager>,
+        entities: Vec<UnifiedEntity>,
+        prepared: Option<&super::checkpoint_wal::PreparedBulkWalAction>,
+        prevalidated: bool,
+    ) -> Result<Vec<EntityId>, StoreError> {
+        let collection = Self::canonical_collection(collection);
+        if !prevalidated {
+            self.validate_bulk_insert_entities(collection, &entities)?;
         }
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
         super::commit::note_deferred_insert(collection, &ids);
@@ -1695,28 +1754,21 @@ impl UnifiedStore {
         let needs_btree =
             !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();
         if needs_btree {
-            if let (Some(pager), Some(records)) = (&self.pager, pre_serialized.as_ref()) {
-                let batch: Vec<(Vec<u8>, Vec<u8>)> = ids
-                    .iter()
-                    .zip(records.iter())
-                    .map(|(id, rec)| (id.raw().to_be_bytes().to_vec(), rec.clone()))
-                    .collect();
-                let mut btree_indices = self.btree_indices.write();
-                let btree = btree_indices
-                    .entry(collection.to_string())
-                    .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
-                let root_before = btree.root_page_id();
-                let _ = btree.bulk_insert_sorted(&batch);
-                if root_before != btree.root_page_id() {
-                    self.mark_paged_registry_dirty();
+            if let Some(prep) = prepared {
+                debug_assert_eq!(prep.row_refs.len(), ids.len());
+                let bytes = prep.action_bytes();
+                let mut keys = Vec::with_capacity(prep.row_refs.len());
+                let mut values = Vec::with_capacity(prep.row_refs.len());
+                for r in &prep.row_refs {
+                    if let Some(slice) = bytes.get(r.offset..r.offset + r.length as usize) {
+                        keys.push(r.entity_id.raw().to_be_bytes());
+                        values.push(slice);
+                    }
                 }
+                self.bulk_insert_btree_slices(collection, &keys, &values);
             }
         }
-        let row_action = pre_serialized.map(|records| StoreWalAction::BulkUpsertEntityRecords {
-            collection: collection.to_string(),
-            records,
-        });
-        Ok((ids, row_action))
+        Ok(ids)
     }
     #[allow(clippy::type_complexity)]
     pub(crate) fn bulk_insert_preframed_enqueued(
@@ -1736,10 +1788,7 @@ impl UnifiedStore {
         StoreError,
     > {
         let collection = Self::canonical_collection(collection);
-        for entity in &entities {
-            self.ensure_entity_format_supported(entity)?;
-            super::secret_guard::ensure_protected(collection, entity)?;
-        }
+        self.validate_bulk_insert_entities(collection, &entities)?;
         let publication = self.lock_publication_for_collection(collection);
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
         super::commit::note_deferred_insert(collection, &ids);
@@ -1748,25 +1797,17 @@ impl UnifiedStore {
         let needs_btree =
             !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();
         if needs_btree {
-            if let (Some(pager), Some(prep)) = (&self.pager, prepared.as_ref()) {
+            if let Some(prep) = prepared.as_ref() {
                 let bytes = prep.action_bytes();
-                let batch: Vec<(Vec<u8>, Vec<u8>)> = prep
-                    .row_refs
-                    .iter()
-                    .filter_map(|r| {
-                        let slice = bytes.get(r.offset..r.offset + r.length as usize)?;
-                        Some((r.entity_id.raw().to_be_bytes().to_vec(), slice.to_vec()))
-                    })
-                    .collect();
-                let mut btree_indices = self.btree_indices.write();
-                let btree = btree_indices
-                    .entry(collection.to_string())
-                    .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
-                let root_before = btree.root_page_id();
-                let _ = btree.bulk_insert_sorted(&batch);
-                if root_before != btree.root_page_id() {
-                    self.mark_paged_registry_dirty();
+                let mut keys = Vec::with_capacity(prep.row_refs.len());
+                let mut values = Vec::with_capacity(prep.row_refs.len());
+                for r in &prep.row_refs {
+                    if let Some(slice) = bytes.get(r.offset..r.offset + r.length as usize) {
+                        keys.push(r.entity_id.raw().to_be_bytes());
+                        values.push(slice);
+                    }
                 }
+                self.bulk_insert_btree_slices(collection, &keys, &values);
             }
         }
         let Some(prep) = prepared else {

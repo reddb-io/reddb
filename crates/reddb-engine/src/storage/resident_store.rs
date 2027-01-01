@@ -541,9 +541,19 @@ impl ResidentStore {
         manager_config: &ManagerConfig,
     ) -> Result<EntityId, StoreError> {
         self.create_collection_in_memory(collection, manager_config)?;
-        let (mut entity, metadata) =
+        let (entity, metadata) =
             super::metadata_codec::deserialize_entity_record(record, format_version)
                 .map_err(StoreError::Serialization)?;
+        self.apply_prepared_upsert_entity(collection, entity, metadata, manager_config)
+    }
+    pub fn apply_prepared_upsert_entity(
+        &self,
+        collection: &str,
+        mut entity: UnifiedEntity,
+        metadata: Option<crate::storage::metadata::Metadata>,
+        manager_config: &ManagerConfig,
+    ) -> Result<EntityId, StoreError> {
+        self.create_collection_in_memory(collection, manager_config)?;
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;

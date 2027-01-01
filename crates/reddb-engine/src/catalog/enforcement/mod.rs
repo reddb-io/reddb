@@ -298,6 +298,75 @@ pub fn normalize_row_fields_for_contract_at(
     )
 }
 
+pub fn normalize_columnar_batch_direct(
+    contract: &CollectionContract,
+    collection: &str,
+    schema: &[String],
+    rows: &mut [Vec<Value>],
+) -> ContractResult<Option<bool>> {
+    if !contract.declared_model.is_table() {
+        return Ok(Some(true));
+    }
+    let Some(table_def) = contract.table_def.as_ref() else {
+        if contract.declared_columns.is_empty() {
+            return Ok(Some(true));
+        }
+        return Ok(None);
+    };
+    if table_def.columns.is_empty() {
+        if contract.declared_columns.is_empty() {
+            return Ok(Some(true));
+        }
+        return Ok(None);
+    }
+    if contract.timestamps_enabled
+        || has_contract_expressions(contract)
+        || contract
+            .declared_columns
+            .iter()
+            .any(|c| c.generated.is_some())
+        || table_def.columns.len() != schema.len()
+        || !table_def
+            .columns
+            .iter()
+            .zip(schema)
+            .all(|(col, name)| col.name == *name && col.data_type != DataType::Vector)
+    {
+        return Ok(None);
+    }
+    for row in rows.iter_mut() {
+        if row.len() != schema.len() {
+            return Ok(Some(false));
+        }
+        for (slot, col) in row.iter_mut().zip(&table_def.columns) {
+            match (col.data_type, &*slot) {
+                (_, Value::Null) => {
+                    if !col.nullable {
+                        return Err(ContractError::Query(format!(
+                            "column '{}' in collection '{}' cannot be null",
+                            col.name, collection
+                        )));
+                    }
+                }
+                (target, val) if value_matches_declared_type(val, target) => {}
+                (DataType::BigInt, Value::Integer(n)) => *slot = Value::BigInt(*n),
+                (DataType::Integer, Value::BigInt(n)) => *slot = Value::Integer(*n),
+                (DataType::UnsignedInteger, Value::Integer(n) | Value::BigInt(n)) if *n >= 0 => {
+                    *slot = Value::UnsignedInteger(*n as u64);
+                }
+                (DataType::Float, Value::Integer(n) | Value::BigInt(n)) => {
+                    *slot = Value::Float(*n as f64);
+                }
+                (DataType::Timestamp, Value::TimestampMs(ms)) => {
+                    *slot = Value::Timestamp(ms.div_euclid(1000));
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+    Ok(Some(true))
+}
+
 pub struct InsertNormalizer<'a> {
     contract: &'a CollectionContract,
     collection: &'a str,
@@ -1101,6 +1170,14 @@ fn normalize_contract_value(
         return Ok(value);
     }
     match (target, &value) {
+        (DataType::BigInt, Value::Integer(n)) => return Ok(Value::BigInt(*n)),
+        (DataType::Integer, Value::BigInt(n)) => return Ok(Value::Integer(*n)),
+        (DataType::UnsignedInteger, Value::Integer(n) | Value::BigInt(n)) if *n >= 0 => {
+            return Ok(Value::UnsignedInteger(*n as u64));
+        }
+        (DataType::Float, Value::Integer(n) | Value::BigInt(n)) => {
+            return Ok(Value::Float(*n as f64));
+        }
         (DataType::Timestamp, Value::TimestampMs(ms)) => {
             return Ok(Value::Timestamp(ms.div_euclid(1000)));
         }
