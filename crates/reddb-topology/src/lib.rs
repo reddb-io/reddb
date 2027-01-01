@@ -26,6 +26,7 @@ pub mod demand_telemetry;
 pub mod failure_domain;
 pub mod identity;
 pub mod membership;
+pub mod multi_raft;
 pub mod online_schema;
 pub mod ownership;
 pub mod ownership_transition;
@@ -52,6 +53,11 @@ pub use identity::{
 pub use membership::{
     AdmissionOutcome, BaselineAssessment, ClusterId, ClusterIdError, ClusterMember, MemberKind,
     MemberState, MembershipCatalog, RESILIENT_DATA_MEMBER_BASELINE,
+};
+pub use multi_raft::{
+    JointVoterSet, MultiRaftError, MultiRaftRouter, RaftRole, RangeGroupId, RangeGroupSplitPlan,
+    RangeLogEntry, RangeRaftCommand, RangeRaftMessage, RangeRaftOutbox, RangeRaftPersistentState,
+    RangeRaftReplica,
 };
 pub use online_schema::{
     compute_lease_barrier_deadline_ms, lease_barrier_satisfied, next_add_state, next_drop_state,
