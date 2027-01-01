@@ -499,6 +499,36 @@ impl UnifiedStore {
         }
         Ok(Some(tree))
     }
+    pub(crate) fn has_pending_deferred_count_builds(&self) -> bool {
+        if self.commit.is_none() || self.is_read_only() {
+            return false;
+        }
+        let _publication = self.vault_publication_lock.lock();
+        let trees = self.btree_indices.read();
+        let keys = self.key_indices.read();
+        let specs = self.secondary_index_specs.read();
+        specs.iter().any(|(collection, indices)| {
+            let Some(spec) = indices.get(NAME) else {
+                return false;
+            };
+            if !spec.deferred {
+                return false;
+            }
+            let Some(source) = trees.get(collection) else {
+                return false;
+            };
+            if source.root_page_id() == 0 {
+                return false;
+            }
+            keys.get(collection).is_some_and(|generation| {
+                generation.source.ptr_eq(&Arc::downgrade(source))
+                    && !generation.secondary.get(NAME).is_some_and(|published| {
+                        published.identity == spec.identity
+                            || spec.predecessors.contains(&published.identity)
+                    })
+            })
+        })
+    }
     pub(crate) fn start_count_build(
         &self,
         collection: &str,

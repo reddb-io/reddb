@@ -45,7 +45,9 @@ impl RedDBRuntime {
             }
         }
     }
-    pub(crate) fn apply_control_events_retention(&self) -> RedDBResult<Option<u64>> {
+    pub(super) fn pending_control_events_retention_contract(
+        &self,
+    ) -> (Option<u64>, Option<crate::physical::CollectionContract>) {
         let window = self.control_events_retention_ms();
         let db = self.inner.db.snapshot();
         if db.is_replica_role()
@@ -54,22 +56,29 @@ impl RedDBRuntime {
                 .get_collection(CONTROL_EVENTS_COLLECTION)
                 .is_none()
         {
-            return Ok(window);
+            return (window, None);
         }
         let mut contract = match db.collection_contract(CONTROL_EVENTS_COLLECTION) {
             Some(contract) => contract,
-            None if window.is_none() => return Ok(window),
+            None if window.is_none() => return (window, None),
             None => super::impl_lifecycle::system_keyed_collection_contract(
                 CONTROL_EVENTS_COLLECTION,
                 crate::catalog::CollectionModel::TABLE,
             ),
         };
         if contract.timestamps_enabled && contract.retention_duration_ms == window {
-            return Ok(window);
+            return (window, None);
         }
         contract.timestamps_enabled = true;
         contract.retention_duration_ms = window;
         contract.updated_at_unix_ms = crate::utils::now_unix_millis() as u128;
+        (window, Some(contract))
+    }
+    pub(crate) fn apply_control_events_retention(&self) -> RedDBResult<Option<u64>> {
+        let (window, Some(contract)) = self.pending_control_events_retention_contract() else {
+            return Ok(self.control_events_retention_ms());
+        };
+        let db = self.inner.db.snapshot();
         if db.options().read_only {
             db.cache_read_only_bootstrap_contract(contract);
             return Ok(window);

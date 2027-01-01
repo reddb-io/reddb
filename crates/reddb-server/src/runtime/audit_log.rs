@@ -507,6 +507,7 @@ pub struct AuditLogger {
     max_bytes: u64,
     fsync_mode: FsyncMode,
     stream_url: Option<String>,
+    writer_started: AtomicBool,
     writer_alive: Arc<AtomicBool>,
     pending: Arc<AtomicU64>,
     handle: Mutex<Option<JoinHandle<()>>>,
@@ -525,7 +526,17 @@ impl AuditLogger {
     ) -> Self {
         use crate::storage::layout::LogDestination;
         match dest {
-            LogDestination::File(path) => Self::with_path(path.clone()),
+            LogDestination::File(path) => {
+                if !path.as_os_str().is_empty() {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = reddb_file::host::create_private_dir(parent);
+                        }
+                    }
+                    let _ = open_active(path);
+                }
+                Self::with_path(path.clone())
+            }
             LogDestination::Stderr => Self::for_data_path(fallback_data_path),
             LogDestination::Syslog => {
                 tracing::warn!(
@@ -567,7 +578,7 @@ impl AuditLogger {
             }
         }
         let last_hash = Arc::new(Mutex::new(seed));
-        let logger = Self {
+        Self {
             path,
             tx: Mutex::new(None),
             fallback_lock: Mutex::new(()),
@@ -575,15 +586,11 @@ impl AuditLogger {
             max_bytes,
             fsync_mode,
             stream_url,
+            writer_started: AtomicBool::new(false),
             writer_alive: Arc::clone(&writer_alive),
             pending: Arc::clone(&pending),
             handle: Mutex::new(None),
-        };
-        #[cfg(not(target_family = "wasm"))]
-        if !logger.path.as_os_str().is_empty() {
-            logger.start_writer_thread();
         }
-        logger
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -591,9 +598,16 @@ impl AuditLogger {
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
     }
-    fn start_writer_thread(&self) {
+    #[cfg(not(target_family = "wasm"))]
+    fn ensure_writer_started_locked(&self, tx_slot: &mut Option<mpsc::SyncSender<WriterMsg>>) {
+        if tx_slot.is_some()
+            || self.path.as_os_str().is_empty()
+            || self.writer_started.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
         let (tx, rx) = mpsc::sync_channel::<WriterMsg>(1024);
-        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        *tx_slot = Some(tx);
         let path = self.path.clone();
         let max_bytes = self.max_bytes;
         let fsync_mode = self.fsync_mode;
@@ -637,7 +651,7 @@ impl AuditLogger {
             let remaining = deadline.saturating_duration_since(Instant::now());
             return back_rx.recv_timeout(remaining).is_ok();
         }
-        false
+        !self.path.as_os_str().is_empty() && !self.writer_started.load(Ordering::Acquire)
     }
     pub fn record(
         &self,
@@ -652,7 +666,10 @@ impl AuditLogger {
     }
     pub fn record_event(&self, event: AuditEvent) {
         let event = event.with_login();
-        let tx_guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        #[allow(unused_mut)]
+        let mut tx_guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(not(target_family = "wasm"))]
+        self.ensure_writer_started_locked(&mut tx_guard);
         let recovered_event: AuditEvent;
         if let Some(tx) = tx_guard.as_ref() {
             self.pending.fetch_add(1, Ordering::SeqCst);
@@ -1058,6 +1075,20 @@ mod tests {
     }
     fn drain(logger: &AuditLogger) {
         assert!(logger.wait_idle(Duration::from_secs(30)));
+    }
+    #[test]
+    fn lazy_writer_starts_only_on_first_event() {
+        let data = temp_data_path("lazy-start");
+        let logger = AuditLogger::for_data_path(&data);
+        assert!(!logger.writer_started.load(Ordering::Acquire));
+        assert!(logger.wait_idle(Duration::from_secs(1)));
+        assert!(!logger.path().exists());
+        logger.record("admin/ping", "op", "instance", "ok", JsonValue::Null);
+        assert!(logger.writer_started.load(Ordering::Acquire));
+        drain(&logger);
+        let body = std::fs::read_to_string(logger.path()).unwrap();
+        assert_eq!(body.lines().count(), 1);
+        assert!(body.contains("\"action\":\"admin/ping\""));
     }
     #[test]
     fn record_writes_one_line_per_call() {

@@ -1,13 +1,22 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Weak};
+
+use parking_lot::RwLock;
 
 use crate::runtime::audit_log::{
     AuditAuthSource, AuditEvent, AuditField, AuditFieldEscaper, AuditLogger, Outcome,
 };
 
-static GLOBAL_SINK: OnceLock<Arc<AuditLogger>> = OnceLock::new();
+static GLOBAL_SINK: RwLock<Option<Weak<AuditLogger>>> = RwLock::new(None);
+
+fn install_sink_slot(slot: &RwLock<Option<Weak<AuditLogger>>>, logger: Arc<AuditLogger>) {
+    let mut guard = slot.write();
+    if guard.as_ref().map_or(0, Weak::strong_count) == 0 {
+        *guard = Some(Arc::downgrade(&logger));
+    }
+}
 
 pub fn install_global_audit_sink(logger: Arc<AuditLogger>) {
-    let _ = GLOBAL_SINK.set(logger);
+    install_sink_slot(&GLOBAL_SINK, logger);
 }
 
 #[derive(Debug)]
@@ -186,7 +195,8 @@ impl OperatorEvent {
         }
     }
     pub fn emit_global(self) {
-        match GLOBAL_SINK.get() {
+        let logger = GLOBAL_SINK.read().as_ref().and_then(Weak::upgrade);
+        match logger {
             Some(logger) => self.emit(logger.as_ref()),
             None => {
                 let (_, _, summary) = self.decompose();
@@ -1021,5 +1031,28 @@ mod tests {
         let v = read_last_line(&path);
         assert_eq!(v.get("outcome").and_then(|x| x.as_str()), Some("error"));
         assert_eq!(v.get("source").and_then(|x| x.as_str()), Some("system"));
+    }
+    #[test]
+    fn global_audit_sink_does_not_pin_dropped_logger() {
+        let slot: RwLock<Option<Weak<AuditLogger>>> = RwLock::new(None);
+        let (first, _first_path) = make_logger();
+        let first = Arc::new(first);
+        let first_weak = Arc::downgrade(&first);
+        install_sink_slot(&slot, Arc::clone(&first));
+        assert!(slot.read().as_ref().and_then(Weak::upgrade).is_some());
+        drop(first);
+        assert!(
+            first_weak.upgrade().is_none(),
+            "sink slot must not keep a closed AuditLogger alive"
+        );
+        let (second, _second_path) = make_logger();
+        let second = Arc::new(second);
+        install_sink_slot(&slot, Arc::clone(&second));
+        let upgraded = slot
+            .read()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .expect("replacement logger installed after first dropped");
+        assert!(Arc::ptr_eq(&upgraded, &second));
     }
 }

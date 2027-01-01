@@ -291,13 +291,18 @@ mod tests {
             })
     }
     fn free_pages(store: &UnifiedStore) -> std::collections::HashSet<u32> {
+        let pager = store.pager().expect("");
+        let mut free: std::collections::HashSet<u32> = pager
+            .reserve_free_pages(usize::MAX)
+            .expect("")
+            .into_iter()
+            .collect();
         for _ in 0..3 {
             store.flush_paged_registry().expect("");
+            free.extend(pager.reserve_free_pages(usize::MAX).expect(""));
         }
-        let pager = store.pager().expect("");
         assert_eq!(pager.held_pages().expect(""), Vec::<u32>::new());
-        let free = pager.reserve_free_pages(usize::MAX).expect("");
-        free.into_iter().collect()
+        free
     }
     #[test]
     fn a_kill_beside_the_row_leaves_every_page_with_one_owner() {

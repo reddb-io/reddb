@@ -368,14 +368,29 @@ impl UnifiedStore {
     pub(crate) fn checkpoint_missing_secondary_indices(&self) -> Result<(), StoreError> {
         let missing = {
             let _publication = self.vault_publication_lock.lock();
+            let trees = self.btree_indices.read();
+            let keys = self.key_indices.read();
             let specs = self.secondary_index_specs.read();
             specs.iter().any(|(collection, indices)| {
+                let Some(data) = trees.get(collection) else {
+                    return false;
+                };
+                if data.root_page_id() == 0 {
+                    return false;
+                }
+                let same_gen = keys
+                    .get(collection)
+                    .filter(|generation| weak_matches_arc(&generation.source, data));
                 indices.iter().any(|(name, spec)| {
-                    !spec.deferred
-                        && !spec.optional
-                        && self
-                            .secondary_index(collection, name, &spec.identity)
-                            .is_none()
+                    if spec.deferred || spec.optional {
+                        return false;
+                    }
+                    !same_gen
+                        .and_then(|generation| generation.secondary.get(name))
+                        .is_some_and(|published| {
+                            published.identity == spec.identity
+                                || spec.predecessors.contains(&published.identity)
+                        })
                 })
             })
         };

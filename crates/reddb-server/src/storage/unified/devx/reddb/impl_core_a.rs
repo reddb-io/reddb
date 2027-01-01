@@ -385,6 +385,7 @@ fn operational_store_from_embedded_artifact(
             None,
             true,
             true,
+            false,
         )?;
         let mut metadata = staged.load_or_bootstrap_physical_metadata(false)?;
         metadata.collection_contracts = contracts;
@@ -541,6 +542,15 @@ impl RedDB {
         timings: &mut RecoveryTimings,
         precomputed_plan: Option<BootTuning>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with_timings_plan_and_defer(options, timings, precomputed_plan, false)
+            .map(|(db, _)| db)
+    }
+    pub(crate) fn open_with_timings_plan_and_defer(
+        options: &RedDBOptions,
+        timings: &mut RecoveryTimings,
+        precomputed_plan: Option<BootTuning>,
+        defer_fresh_bootstrap: bool,
+    ) -> Result<(Self, bool), Box<dyn std::error::Error>> {
         if options.mode == StorageMode::InMemory {
             crate::bail_if!(
                 options.data_path.is_some()
@@ -566,7 +576,9 @@ impl RedDB {
                 Some(&plan),
                 false,
                 false,
-            );
+                false,
+            )
+            .map(|db| (db, false));
         }
         crate::bail_if!(
             options.read_only
@@ -815,6 +827,11 @@ impl RedDB {
         let store_config = store_config_from_options_with_plan(options, budget, &tuning_plan);
         let sniffed = sniff_store_format(&path_buf)?;
         let file_exists = sniffed != SniffedStoreFormat::Missing;
+        let defer_fresh_paged = defer_fresh_bootstrap
+            && !file_exists
+            && !options.read_only
+            && options.replication.role == ReplicationRole::Standalone
+            && replica_bootstrap.is_none();
         let create_paged = store_config.automatic_resident_bytes.is_some() && !file_exists;
         let embedded_store_config = if options.read_only {
             store_config.clone()
@@ -872,9 +889,20 @@ impl RedDB {
                     true,
                 )
             };
-            if !existed_before && !options.read_only && store.list_collections().is_empty() {
+            let uninitialized_empty_paged = !options.read_only
+                && store.list_collections().is_empty()
+                && (!existed_before
+                    || store.pager().is_some_and(|pager| {
+                        pager
+                            .manifest_reference()
+                            .ok()
+                            .is_some_and(|r| r.page_id == 0)
+                    }));
+            if uninitialized_empty_paged {
                 store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
-                store.flush_paged_registry()?;
+                if !defer_fresh_paged {
+                    store.flush_paged_registry()?;
+                }
             }
             Some((
                 store,
@@ -1066,18 +1094,27 @@ impl RedDB {
                         )
                     }
                 } else {
-                    (
-                        UnifiedStore::open_paged_timed(
-                            &path_buf,
-                            store_config.clone(),
-                            None,
-                            timings,
-                        )?,
-                        Some(path_buf),
-                        true,
-                        true,
-                        true,
-                    )
+                    let store = UnifiedStore::open_paged_timed(
+                        &path_buf,
+                        store_config.clone(),
+                        None,
+                        timings,
+                    )?;
+                    if !options.read_only
+                        && store.list_collections().is_empty()
+                        && store.pager().is_some_and(|pager| {
+                            pager
+                                .manifest_reference()
+                                .ok()
+                                .is_some_and(|r| r.page_id == 0)
+                        })
+                    {
+                        store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
+                        if !defer_fresh_paged {
+                            store.flush_paged_registry()?;
+                        }
+                    }
+                    (store, Some(path_buf), true, true, true)
                 }
             } else {
                 crate::bail_if!(
@@ -1091,10 +1128,13 @@ impl RedDB {
                 let store = UnifiedStore::open_paged_timed(&path_buf, store_config, None, timings)?;
                 if !options.read_only && store.list_collections().is_empty() {
                     store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
-                    store.flush_paged_registry()?;
+                    if !defer_fresh_paged {
+                        store.flush_paged_registry()?;
+                    }
                 }
                 (store, Some(path_buf), true, true, true)
             };
+        let fresh_paged_boot = defer_fresh_paged && paged_mode;
         Self::finish_open(
             options,
             store,
@@ -1105,7 +1145,9 @@ impl RedDB {
             Some(&tuning_plan),
             config_keys_normalized,
             result_cache_epoch_loaded,
+            fresh_paged_boot,
         )
+        .map(|db| (db, fresh_paged_boot))
     }
     #[allow(clippy::too_many_arguments)]
     fn finish_open(
@@ -1118,6 +1160,7 @@ impl RedDB {
         tuning_plan: Option<&crate::utils::AutoTuningPlan>,
         config_keys_normalized: bool,
         result_cache_epoch_loaded: bool,
+        defer_fresh_bootstrap: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if options.read_only {
             crate::bail_if!(
@@ -1243,12 +1286,15 @@ impl RedDB {
             unwritten_header: std::sync::OnceLock::new(),
             _ephemeral_cleanup: ephemeral_cleanup,
         }
-        .with_initialized_metadata()
+        .with_initialized_metadata_mode(defer_fresh_bootstrap)
         .map_err(|err| format!("initialize RedDB metadata: {err}"))?;
         if replica_bootstrap.is_some() {
             db.flush_local_only()?;
         }
         Ok(db)
+    }
+    pub(crate) fn is_paged_mode(&self) -> bool {
+        self.paged_mode
     }
     pub fn flush(&self) -> Result<(), Box<dyn std::error::Error>> {
         if self.options.read_only {

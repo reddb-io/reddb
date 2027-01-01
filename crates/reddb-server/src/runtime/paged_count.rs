@@ -6,13 +6,45 @@ impl super::RedDBRuntime {
         }
         let collections = store.list_collections();
         store.register_count_indices_deferred(&collections)?;
+        #[cfg(not(test))]
+        self.ensure_count_projection_worker();
         Ok(())
     }
     #[cfg(not(test))]
-    pub(super) fn start_count_projection_worker(&self) {
+    pub(super) fn ensure_count_projection_worker(&self) {
         use std::sync::atomic::Ordering;
+        if self
+            .inner
+            .count_projection_worker_started
+            .load(Ordering::Acquire)
+        {
+            return;
+        }
+        let db = self.db();
+        let store = db.store();
+        if store.config().resident_memory_bytes_max.is_none()
+            || db.options().read_only
+            || !store.has_pending_deferred_count_builds()
+        {
+            return;
+        }
+        let Some(tasks) = self.background_tasks.as_ref().cloned().or_else(|| {
+            self.inner
+                .background_tasks_ref
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+        }) else {
+            return;
+        };
+        if self
+            .inner
+            .count_projection_worker_started
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
         let weak = std::sync::Arc::downgrade(&self.inner);
-        self.background_tasks.as_ref().expect("").spawn(
+        tasks.spawn(
             std::thread::Builder::new().name("reddb-count-projection".into()),
             move |stopped| {
                 let mut build = None;

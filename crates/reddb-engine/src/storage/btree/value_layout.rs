@@ -214,7 +214,7 @@ fn encode_batch_inner<P: PageStore>(
     let prepared: Vec<PreparedCodecItem> = {
         #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
         {
-            if values.len() >= 64 {
+            if values.len() >= 64 && values.iter().any(|v| try_compression(v)) {
                 use rayon::prelude::*;
                 values.par_iter().map(|v| prepare_value_codec(v)).collect()
             } else {

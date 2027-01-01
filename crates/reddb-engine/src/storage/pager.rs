@@ -1350,7 +1350,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let digests: Vec<(u32, [u8; 32])> = if compute_digests {
             #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
             {
-                if pages.len() >= 16 {
+                if pages.len() >= 128 {
                     use rayon::prelude::*;
                     pages
                         .par_iter_mut()
@@ -1382,7 +1382,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         } else {
             #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
             {
-                if pages.len() >= 16 {
+                if pages.len() >= 128 {
                     use rayon::prelude::*;
                     pages.par_iter_mut().for_each(|page| {
                         page.update_checksum();

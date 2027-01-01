@@ -323,7 +323,7 @@ mod tests {
             let tasks = runtime.background_tasks.as_ref().expect("");
             let workers = tasks.workers.lock();
             let running = |name| workers.iter().any(|w| w.thread().name() == Some(name));
-            assert!(running("reddb-retention-sweeper"));
+            assert!(!running("reddb-retention-sweeper"));
             assert!(running("reddb-maintenance"));
             assert!(!running("reddb-cache-sweeper"));
         }
@@ -332,6 +332,20 @@ mod tests {
         crate::application::topology_collections::ensure(&runtime).unwrap();
         assert!(runtime.db().store().get_collection(topology).is_some());
         assert_cache_swept(&runtime);
+        runtime.exec("CREATE TABLE ttl_embedded (id INTEGER)");
+        runtime.exec("INSERT INTO ttl_embedded (id) VALUES (1) WITH EXPIRES AT 1");
+        let manager = runtime
+            .db()
+            .store()
+            .get_collection("ttl_embedded")
+            .expect("");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while manager.scheduled_metadata_expiry_count() != 0 && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(manager.scheduled_metadata_expiry_count(), 0);
+        assert!(runtime.rows("SELECT id FROM ttl_embedded").is_empty());
     }
     fn assert_cache_swept(runtime: &RedDBRuntime) {
         runtime

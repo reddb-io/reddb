@@ -14,6 +14,13 @@ impl UnifiedStore {
         &self,
         f: impl FnOnce() -> T,
     ) -> Result<T, StoreError> {
+        self.with_batched_config_seed_mode(true, f)
+    }
+    pub(crate) fn with_batched_config_seed_mode<T>(
+        &self,
+        flush_registry: bool,
+        f: impl FnOnce() -> T,
+    ) -> Result<T, StoreError> {
         if self.is_read_only() || Self::deferred_store_wal_capture_active() {
             return Ok(f());
         }
@@ -39,7 +46,11 @@ impl UnifiedStore {
             self.finish_paged_write(actions.actions)?;
         }
         if needs_registry_flush {
-            self.flush_paged_registry()?;
+            if flush_registry {
+                self.flush_paged_registry()?;
+            } else {
+                self.mark_paged_registry_dirty();
+            }
         }
         Ok(out)
     }

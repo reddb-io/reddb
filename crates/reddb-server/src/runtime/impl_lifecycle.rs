@@ -377,10 +377,11 @@ impl RedDBRuntime {
             claim_scratch()?
         };
         let mut timings = RecoveryTimings::default();
-        let mut raw_db = RedDB::open_with_timings_and_plan(
+        let (mut raw_db, fresh_paged_boot) = RedDB::open_with_timings_plan_and_defer(
             &options,
             &mut timings,
             Some((memory_budget, auto_tuning_plan)),
+            true,
         )
         .map_err(|err| match err.downcast::<crate::storage::StoreError>() {
             Ok(store_err) => RedDBError::from(*store_err),
@@ -808,9 +809,20 @@ impl RedDBRuntime {
                 cluster_coordinator: parking_lot::RwLock::new(None),
                 #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
                 fast_lookup_sim_hook: parking_lot::Mutex::new(None),
+                #[cfg(not(test))]
+                background_tasks_ref: std::sync::OnceLock::new(),
+                #[cfg(not(test))]
+                count_projection_worker_started: std::sync::atomic::AtomicBool::new(false),
                 _scratch_dir: scratch_dir,
             }),
         };
+        #[cfg(not(test))]
+        if let Some(tasks) = runtime.background_tasks.as_ref() {
+            let _ = runtime
+                .inner
+                .background_tasks_ref
+                .set(Arc::downgrade(tasks));
+        }
         runtime.install_hash_candidate_admission();
         crate::telemetry::operator_event::install_global_audit_sink(Arc::clone(
             &runtime.inner.audit_log,
@@ -889,8 +901,8 @@ impl RedDBRuntime {
                 .is_ok(),
             "a new runtime owns the store transaction outcomes"
         );
-        runtime
-            .bootstrap_system_keyed_collections()
+        let deferred_system_contracts = runtime
+            .bootstrap_system_keyed_collections_with_defer(fresh_paged_boot)
             .map_err(|err| crate::err!(Internal, "bootstrap system collections: {err}"))?;
         runtime.rehydrate_declared_column_schemas();
         runtime.rehydrate_fts_indexes()?;
@@ -930,6 +942,7 @@ impl RedDBRuntime {
                 runtime.validate_replica_relay_history(&replica_id)?;
             }
         }
+        let needs_final_boot_publish = fresh_paged_boot || !deferred_system_contracts.is_empty();
         let overlay_written = {
             let store = runtime.inner.db.snapshot().store();
             let config_already_seeded = store
@@ -942,7 +955,7 @@ impl RedDBRuntime {
                 || boot_config.get("system.os").is_none();
             let written = store
                 .with_non_data_publication(|| {
-                    store.with_batched_config_seed(|| {
+                    store.with_batched_config_seed_mode(!needs_final_boot_publish, || {
                         if write_system_info {
                             let sys = SystemInfo::collect();
                             store.set_config_tree(
@@ -1168,7 +1181,13 @@ impl RedDBRuntime {
                     &overlay_path,
                     !config_already_seeded,
                 );
-                if config_already_seeded && deploy_matches && vcs_seeded && overlay_written == 0 {
+                runtime.seed_initial_durability_in_batch();
+                if config_already_seeded
+                    && deploy_matches
+                    && vcs_seeded
+                    && overlay_written == 0
+                    && boot_config.get("durability.mode").is_some()
+                {
                     crate::runtime::config_matrix::heal_critical_keys_with_snapshot(
                         store.as_ref(),
                         &boot_config,
@@ -1179,7 +1198,19 @@ impl RedDBRuntime {
                 overlay_written
                 })
             })
-            .unwrap_or(0);
+            .map_err(RedDBError::from)?;
+            let mut deferred_system_contracts = deferred_system_contracts;
+            if needs_final_boot_publish {
+                let db = runtime.inner.db.snapshot();
+                if !db.options().read_only {
+                    if let (_, Some(contract)) = runtime.pending_control_events_retention_contract()
+                    {
+                        deferred_system_contracts.push(contract);
+                    }
+                }
+                db.persist_metadata_with_contracts(&deferred_system_contracts)
+                    .map_err(|err| crate::err!(Internal, "persist initial metadata: {err}"))?;
+            }
             let lehman_yao = runtime.config_bool("storage.btree.lehman_yao", true);
             crate::storage::engine::btree::lehman_yao::set_enabled(lehman_yao);
             if lehman_yao {
@@ -1281,6 +1312,7 @@ impl RedDBRuntime {
         }
         {
             let weak = Arc::downgrade(&runtime.inner);
+            let retention_interval = std::time::Duration::from_millis(500);
             runtime
                 .background_tasks
                 .as_ref()
@@ -1296,6 +1328,7 @@ impl RedDBRuntime {
                         let tick = std::time::Duration::from_millis(200);
                         let work_interval = std::time::Duration::from_secs(60);
                         let mut last_work = std::time::Instant::now();
+                        let mut last_retention = std::time::Instant::now();
                         #[cfg(all(feature = "server", not(target_family = "wasm")))]
                         let (mut retry_checkpoint, mut next_delta) = (std::time::Instant::now(), None);
                         #[cfg(all(feature = "server", not(target_family = "wasm")))]
@@ -1372,6 +1405,23 @@ impl RedDBRuntime {
                             allocator_pressure.tick(&rt);
                             rt.tick_memory_line();
                             rt.find_wanted_value_types(&stopped);
+                            if stopped.load(AtomicOrdering::Acquire) {
+                                break;
+                            }
+                            if embedded_driver {
+                                rt.sweep_result_cache_tick();
+                                if last_retention.elapsed() >= retention_interval {
+                                    if !rt.write_gate().is_read_only() {
+                                        rt.sweep_retention_tick(
+                                            crate::runtime::retention_sweeper::DEFAULT_SWEEPER_BATCH,
+                                        );
+                                        rt.sweep_individual_ttl_tick(
+                                            crate::runtime::retention_sweeper::DEFAULT_SWEEPER_BATCH,
+                                        );
+                                    }
+                                    last_retention = std::time::Instant::now();
+                                }
+                            }
                         }
                     },
                 );
@@ -1457,7 +1507,7 @@ impl RedDBRuntime {
             .is_some()
             && !runtime.db().options().read_only
         {
-            runtime.start_count_projection_worker();
+            runtime.ensure_count_projection_worker();
             runtime.start_old_index_check();
         }
         if !options
@@ -1466,16 +1516,46 @@ impl RedDBRuntime {
         {
             runtime.enable_view_scheduler(options.startup_policy.materialized_views());
         }
-        {
+        if embedded_driver {
+            let mut unlisted = runtime.tables_with_unlisted_chunks();
+            if !unlisted.is_empty() {
+                let weak_inner = Arc::downgrade(&runtime.inner);
+                runtime
+                    .background_tasks
+                    .as_ref()
+                    .expect("foreground runtime")
+                    .spawn(
+                        std::thread::Builder::new()
+                            .name("reddb-chunk-lister".into())
+                            .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES),
+                        move |stopped| {
+                            while let Some(table) = unlisted.pop() {
+                                if stopped.load(AtomicOrdering::Acquire) {
+                                    break;
+                                }
+                                let Some(inner) = weak_inner.upgrade() else {
+                                    break;
+                                };
+                                let rt = RedDBRuntime {
+                                    background_tasks: None,
+                                    inner,
+                                };
+                                let stop = || stopped.load(AtomicOrdering::Acquire);
+                                if let Err(error) = rt.list_all_chunks(&table, stop) {
+                                    tracing::warn!(
+                                        collection = %table,
+                                        error = %error,
+                                        "the chunk list stays incomplete, so queries read more rows"
+                                    );
+                                }
+                            }
+                        },
+                    );
+            }
+        } else {
             let weak_inner = Arc::downgrade(&runtime.inner);
             let mut unlisted = runtime.tables_with_unlisted_chunks();
             let retention_interval = std::time::Duration::from_millis(500);
-            let interval = if embedded_driver {
-                std::time::Duration::from_millis(250)
-            } else {
-                retention_interval
-            };
-            let mut last_retention = std::time::Instant::now();
             runtime
                 .background_tasks
                 .as_ref()
@@ -1485,7 +1565,7 @@ impl RedDBRuntime {
                         .name("reddb-retention-sweeper".into())
                         .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES),
                     move |stopped| loop {
-                        std::thread::park_timeout(interval);
+                        std::thread::park_timeout(retention_interval);
                         if stopped.load(AtomicOrdering::Acquire) {
                             break;
                         }
@@ -1496,13 +1576,6 @@ impl RedDBRuntime {
                             background_tasks: None,
                             inner,
                         };
-                        if embedded_driver {
-                            rt.sweep_result_cache_tick();
-                            if last_retention.elapsed() < retention_interval {
-                                continue;
-                            }
-                            last_retention = std::time::Instant::now();
-                        }
                         if let Some(table) = unlisted.pop() {
                             let stop = || stopped.load(AtomicOrdering::Acquire);
                             if let Err(error) = rt.list_all_chunks(&table, stop) {
@@ -1617,6 +1690,13 @@ impl RedDBRuntime {
         Ok(())
     }
     pub(super) fn bootstrap_system_keyed_collections(&self) -> RedDBResult<()> {
+        let _ = self.bootstrap_system_keyed_collections_with_defer(false)?;
+        Ok(())
+    }
+    fn bootstrap_system_keyed_collections_with_defer(
+        &self,
+        defer_publish: bool,
+    ) -> RedDBResult<Vec<CollectionContract>> {
         let mut collections_created = false;
         let mut missing_contracts = Vec::new();
         for (name, model) in [
@@ -1654,29 +1734,27 @@ impl RedDBRuntime {
                 }
             }
         }
+        let db = self.inner.db.snapshot();
+        if defer_publish && db.is_paged_mode() && !db.options().read_only {
+            return Ok(missing_contracts);
+        }
         let saved_contracts = !missing_contracts.is_empty();
+        if (collections_created || saved_contracts) && db.is_paged_mode() && !db.options().read_only
+        {
+            db.persist_metadata_with_contracts(&missing_contracts)
+                .map_err(RedDBError::internal)?;
+            return Ok(Vec::new());
+        }
         if saved_contracts {
-            self.inner
-                .db
-                .snapshot()
-                .save_collection_contracts_batch(missing_contracts)
+            db.save_collection_contracts_batch(missing_contracts)
                 .map_err(RedDBError::internal)?;
         }
         if (collections_created || saved_contracts)
-            && !(saved_contracts
-                && self
-                    .inner
-                    .db
-                    .snapshot()
-                    .contract_save_publishes_immediately())
+            && !(saved_contracts && db.contract_save_publishes_immediately())
         {
-            self.inner
-                .db
-                .snapshot()
-                .persist_metadata()
-                .map_err(RedDBError::internal)?;
+            db.persist_metadata().map_err(RedDBError::internal)?;
         }
-        Ok(())
+        Ok(Vec::new())
     }
     pub fn db(&self) -> Arc<RedDB> {
         self.inner.db.read_noncausal()
@@ -1868,6 +1946,117 @@ mod startup_tests {
             .store()
             .get_collection(topology::CLUSTER)
             .is_some());
+    }
+
+    #[test]
+    fn fresh_paged_boot_persists_system_contracts_config_and_durability_without_extra_flush() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fresh-boot.rdb");
+        let options = RedDBOptions::persistent(&path).for_embedded_driver();
+        {
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("fresh open");
+            assert!(runtime.db().collection_contract("red.config").is_some());
+            assert!(runtime.db().collection_contract("red.vault").is_some());
+            assert!(runtime
+                .db()
+                .collection_contract(
+                    crate::runtime::continuous_materialized_view::CATALOG_COLLECTION
+                )
+                .is_some());
+            let control_events_contract = runtime
+                .db()
+                .collection_contract(crate::runtime::control_events::CONTROL_EVENTS_COLLECTION)
+                .expect("control events retention contract");
+            assert!(control_events_contract.timestamps_enabled);
+            assert!(control_events_contract.retention_duration_ms.is_some());
+            assert!(!runtime.db().store().has_pending_deferred_count_builds());
+            assert!(runtime.db().store().get_config("durability.mode").is_some());
+            assert!(runtime
+                .db()
+                .store()
+                .get_config("storage.page_size")
+                .is_some());
+        }
+        let reopened =
+            RedDBRuntime::with_options(options.clone()).expect("reopen without explicit flush");
+        assert!(reopened.db().collection_contract("red.config").is_some());
+        assert!(reopened.db().collection_contract("red.vault").is_some());
+        assert!(reopened
+            .db()
+            .collection_contract(crate::runtime::continuous_materialized_view::CATALOG_COLLECTION)
+            .is_some());
+        let reopened_control_events = reopened
+            .db()
+            .collection_contract(crate::runtime::control_events::CONTROL_EVENTS_COLLECTION)
+            .expect("reopened control events retention contract");
+        assert!(reopened_control_events.timestamps_enabled);
+        assert!(reopened_control_events.retention_duration_ms.is_some());
+        assert!(reopened
+            .db()
+            .store()
+            .get_config("durability.mode")
+            .is_some());
+        assert!(reopened
+            .db()
+            .store()
+            .get_config("storage.page_size")
+            .is_some());
+        assert!(reopened.db().store().get_config("system.os").is_some());
+        assert_eq!(
+            reopened.db().store().format_version(),
+            reddb_file::STORE_VERSION_CURRENT
+        );
+        drop(reopened);
+
+        let clean_path = dir.path().join("clean-boot.rdb");
+        let clean_options = RedDBOptions::persistent(&clean_path).for_embedded_driver();
+        {
+            let clean =
+                RedDBRuntime::with_options(clean_options.clone()).expect("clean fresh open");
+            assert!(!clean.db().store().has_pending_deferred_count_builds());
+            clean.flush().expect("clean flush");
+        }
+        let clean_reopened = RedDBRuntime::with_options(clean_options).expect("clean reopen");
+        assert!(!clean_reopened
+            .db()
+            .store()
+            .has_pending_deferred_count_builds());
+    }
+
+    #[test]
+    fn uninitialized_one_page_file_from_failed_boot_retains_current_format_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("failed-fresh-boot.rdb");
+        {
+            let pager = crate::storage::engine::Pager::open(
+                &path,
+                crate::storage::engine::PagerConfig {
+                    disk_residency: true,
+                    ..crate::storage::engine::PagerConfig::default()
+                },
+            )
+            .expect("create uninitialized 1-page file");
+            pager
+                .fence_required_capabilities(
+                    reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS
+                        | reddb_file::file_format::FILE_CAPABILITY_DWB_PUBLICATION
+                        | reddb_file::file_format::FILE_CAPABILITY_DISK_RESIDENCY,
+                )
+                .expect("fence capabilities");
+        }
+        let options = RedDBOptions::persistent(&path).for_embedded_driver();
+        {
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("open after failure");
+            assert_eq!(
+                runtime.db().store().format_version(),
+                reddb_file::STORE_VERSION_CURRENT
+            );
+        }
+        let reopened = RedDBRuntime::with_options(options).expect("reopen after recovery");
+        assert_eq!(
+            reopened.db().store().format_version(),
+            reddb_file::STORE_VERSION_CURRENT
+        );
     }
 }
 
@@ -2069,7 +2258,9 @@ mod cache_boot_tests {
                 )
                 .expect("");
         }
-        runtime.checkpoint().expect("");
+        for _ in 0..2 {
+            runtime.checkpoint().expect("");
+        }
         let pages_after_reuse = pager.page_count().expect("");
         let in_use_after_reuse = pages_after_reuse - pager.free_page_count().expect("");
         assert!(
