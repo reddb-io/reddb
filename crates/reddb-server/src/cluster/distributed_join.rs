@@ -6502,38 +6502,45 @@ fn compute_multiway_pruned_columns(
         }
     }
 
-    let mut record = |field: &JoinFieldRef, scope_len: usize| {
-        if field.table.is_empty() && all_using.contains(&field.column) {
-            for set in cols.iter_mut().take(scope_len) {
-                set.insert(field.column.clone());
-            }
-            return;
-        }
-        match resolve_table_in_scope(&tables[..scope_len], &field.table) {
-            Some(tidx) => {
-                cols[tidx].insert(field.column.clone());
-            }
-            None => ambiguous = true,
-        }
-    };
-
     if let Some(pred) = stage0_residual {
-        visit_predicate_fields(pred, &mut |f| record(f, 2));
+        visit_predicate_fields(pred, &mut |f| {
+            record_multiway_field_col(&mut cols, &mut ambiguous, tables, &all_using, f, 2);
+        });
     }
     for raw in raw_stages {
         let tidx = raw.stage_index.saturating_add(1);
         for key in &raw.equi_keys {
-            record(&key.left_field, tidx);
+            record_multiway_field_col(
+                &mut cols,
+                &mut ambiguous,
+                tables,
+                &all_using,
+                &key.left_field,
+                tidx,
+            );
             cols[tidx].insert(key.right_column.clone());
         }
         if let Some(pred) = &raw.stage_filter {
-            visit_predicate_fields(pred, &mut |f| record(f, tidx.saturating_add(1)));
+            visit_predicate_fields(pred, &mut |f| {
+                record_multiway_field_col(
+                    &mut cols,
+                    &mut ambiguous,
+                    tables,
+                    &all_using,
+                    f,
+                    tidx.saturating_add(1),
+                );
+            });
         }
     }
     if let Some(pred) = outer_residual {
-        visit_predicate_fields(pred, &mut |f| record(f, num_tables));
+        visit_predicate_fields(pred, &mut |f| {
+            record_multiway_field_col(&mut cols, &mut ambiguous, tables, &all_using, f, num_tables);
+        });
     }
-    record_outer_clause_fields(projections, agg, top_n, &mut |f| record(f, num_tables));
+    record_outer_clause_fields(projections, agg, top_n, &mut |f| {
+        record_multiway_field_col(&mut cols, &mut ambiguous, tables, &all_using, f, num_tables);
+    });
 
     if ambiguous {
         return vec![None; num_tables];
@@ -6541,6 +6548,28 @@ fn compute_multiway_pruned_columns(
     cols.into_iter()
         .map(|set| Some(set.into_iter().collect()))
         .collect()
+}
+
+fn record_multiway_field_col(
+    cols: &mut [BTreeSet<String>],
+    ambiguous: &mut bool,
+    tables: &[JoinTableSpec],
+    all_using: &BTreeSet<String>,
+    field: &JoinFieldRef,
+    scope_len: usize,
+) {
+    if field.table.is_empty() && all_using.contains(&field.column) {
+        for set in cols.iter_mut().take(scope_len) {
+            set.insert(field.column.clone());
+        }
+        return;
+    }
+    match resolve_table_in_scope(&tables[..scope_len], &field.table) {
+        Some(tidx) => {
+            cols[tidx].insert(field.column.clone());
+        }
+        None => *ambiguous = true,
+    }
 }
 
 fn record_outer_clause_fields(
@@ -10016,8 +10045,9 @@ mod tests {
         let cfg = DistributedJoinConfig::default();
         let mut expr = QueryExpr::Table(TableQuery::new("t0"));
         for idx in 1..=MAX_MULTIWAY_JOIN_TABLES {
-            let mut rhs = TableQuery::new(format!("t{idx}"));
-            rhs.alias = Some(format!("a{idx}"));
+            let mut rhs = TableQuery::new(&format!("t{idx}"));
+            let alias = format!("a{idx}");
+            rhs.alias = Some(alias.clone());
             let prev = if idx == 1 {
                 "t0".to_owned()
             } else {
@@ -10027,8 +10057,8 @@ mod tests {
                 expr,
                 QueryExpr::Table(rhs),
                 JoinCondition::new(
-                    FieldRef::column(prev, "id"),
-                    FieldRef::column(format!("a{idx}"), "id"),
+                    FieldRef::column(&prev, "id"),
+                    FieldRef::column(&alias, "id"),
                 ),
             ));
         }

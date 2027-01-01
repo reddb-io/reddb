@@ -286,7 +286,7 @@ impl LiveClusterCoordinator {
     }
     #[allow(clippy::too_many_arguments)]
     fn execute_scatter_write_local_ranges(
-        &self,
+        self: &Arc<Self>,
         coll_id: &CollectionId,
         shard_col: &str,
         time_bucket_ns: Option<u64>,
