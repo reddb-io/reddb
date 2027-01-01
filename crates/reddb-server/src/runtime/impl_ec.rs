@@ -266,7 +266,7 @@ impl RedDBRuntime {
         self.drain_counters()
     }
     fn drain_counters(&self) -> RedDBResult<u64> {
-        consolidation::consolidate_all_with(self.inner.ec_registry.all_configs(), |config| {
+        consolidation::consolidate_all_with(self.ec_registry().all_configs(), |config| {
             self.consolidate_counter(config, None)
                 .map_err(|error| error.to_string())
         })
@@ -397,10 +397,10 @@ impl RedDBRuntime {
     }
     pub fn ec_register_field(&self, config: EcFieldConfig) {
         let cutover = self.inner.replication_state.swap_cutover_lock.write();
-        self.inner.ec_registry.register(config);
+        self.ec_registry().register(config);
         self.start_ec_worker_if_needed(&cutover);
     }
-    pub(super) fn start_ec_worker_if_needed(
+    pub(crate) fn start_ec_worker_if_needed(
         &self,
         _cutover: &parking_lot::RwLockWriteGuard<'_, ()>,
     ) {
@@ -408,8 +408,8 @@ impl RedDBRuntime {
         if !self.is_replica()
             && !db.options().read_only
             && db.options().background_work
-            && !self.inner.ec_worker.is_running()
-            && !self.inner.ec_registry.async_configs().is_empty()
+            && !self.ec_worker().is_running()
+            && !self.ec_registry().async_configs().is_empty()
         {
             let gate = self.write_gate_arc();
             self.start_counter_worker(move || gate.check(WriteKind::Dml).is_ok());
@@ -417,9 +417,8 @@ impl RedDBRuntime {
     }
     fn start_counter_worker(&self, can_write: impl Fn() -> bool + Send + 'static) {
         let runtime = super::WeakRuntime(std::sync::Arc::downgrade(&self.inner));
-        self.inner
-            .ec_worker
-            .start_when(self.inner.ec_registry.clone(), can_write, move |config| {
+        self.ec_worker()
+            .start_when(self.ec_registry().clone(), can_write, move |config| {
                 let runtime = runtime.upgrade().ok_or("counter runtime stopped")?;
                 runtime
                     .consolidate_counter(config, None)
@@ -428,7 +427,7 @@ impl RedDBRuntime {
     }
     pub fn ec_global_status(&self) -> Vec<crate::ec::consolidation::EcStatus> {
         let _cutover = self.inner.replication_state.swap_cutover_lock.read();
-        let configs = self.inner.ec_registry.all_configs();
+        let configs = self.ec_registry().all_configs();
         let mut statuses = Vec::new();
         for config in configs {
             let tx_collection = config.tx_collection_name();
@@ -458,7 +457,7 @@ impl RedDBRuntime {
     }
     pub fn ec_shutdown(&self) -> RedDBResult<u64> {
         let _cutover = self.inner.replication_state.swap_cutover_lock.write();
-        self.inner.ec_worker.stop();
+        self.ec_worker().stop();
         if self.write_gate().is_read_only() {
             return Ok(0);
         }
@@ -466,8 +465,7 @@ impl RedDBRuntime {
         self.drain_counters()
     }
     fn ec_config_or_default(&self, collection: &str, field: &str) -> EcFieldConfig {
-        self.inner
-            .ec_registry
+        self.ec_registry()
             .get(collection, field)
             .unwrap_or_else(|| EcFieldConfig::new(collection, field))
     }
@@ -505,8 +503,8 @@ mod tests {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory().with_background_work(false))
             .expect("");
         rt.ec_register_field(EcFieldConfig::new("wallets", "balance"));
-        assert_eq!(rt.inner.ec_registry.async_configs().len(), 1);
-        assert!(!rt.inner.ec_worker.is_running());
+        assert_eq!(rt.ec_registry().async_configs().len(), 1);
+        assert!(!rt.ec_worker().is_running());
     }
     #[test]
     fn demotion_drains_an_admitted_counter_before_publishing_the_replica_role() {
@@ -526,8 +524,8 @@ mod tests {
             .expect("")
             .raw();
         rt.ec_add("wallets", "balance", id, 7.0, None).expect("");
-        let worker = &rt.inner.ec_worker;
-        let registry = rt.inner.ec_registry.clone();
+        let worker = rt.ec_worker();
+        let registry = rt.ec_registry().clone();
         registry.register(EcFieldConfig::new("wallets", "balance"));
         let gate = rt.write_gate_arc();
         let timeout = Duration::from_secs(5);
@@ -592,7 +590,7 @@ mod tests {
         }
         let rt = RedDBRuntime::with_options(options.with_replication(ReplicationConfig::primary()))
             .expect("");
-        let worker = &rt.inner.ec_worker;
+        let worker = rt.ec_worker();
         assert!(worker.is_running());
         let id = rt
             .db()
@@ -663,7 +661,7 @@ mod tests {
         assert!(applier.last_applied_lsn() > after);
         let before = rt.ec_status("wallets", "balance", id);
         assert_eq!(before.reducer, "sum");
-        assert!(rt.inner.ec_registry.is_ec_field("wallets", "manual"));
+        assert!(rt.ec_registry().is_ec_field("wallets", "manual"));
         assert!(!worker.is_running());
         assert_eq!(
             (before.consolidated, before.pending_transactions),
@@ -1147,7 +1145,7 @@ mod tests {
             .demote_to_replica_in_process("127.0.0.1:1".into(), 2)
             .expect("");
         let replica = open_cold(replica_options);
-        assert!(!replica.inner.ec_worker.is_running());
+        assert!(!replica.ec_worker().is_running());
         let wallets = replica.db().store().get_collection("wallets").expect("");
         assert!(wallets.has_backing() && wallets.get(id).is_none());
         let check = |rt: &RedDBRuntime, expected, applied| {
@@ -1171,7 +1169,7 @@ mod tests {
         assert!(wallets.has_backing() && wallets.get(id).is_none());
         drop(wallets);
         let before = replica.primary_logical_head_lsn();
-        replica.inner.ec_worker.wake_for_test();
+        replica.ec_worker().wake_for_test();
         let deadline = Instant::now() + Duration::from_secs(5);
         while replica
             .ec_status("wallets", "balance", id.raw())
@@ -1181,7 +1179,7 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        replica.inner.ec_worker.stop();
+        replica.ec_worker().stop();
         check(&replica, (17.0, 0), true);
         let update = one_change(&replica, before);
         assert_eq!(update.operation, ChangeOperation::Transaction);
@@ -1465,13 +1463,13 @@ mod tests {
             if saved {
                 let read_only =
                     RedDBRuntime::with_options(options.clone().with_read_only(true)).expect("");
-                assert!(read_only.inner.ec_registry.is_ec_field("wallets", "peak"));
-                assert!(!read_only.inner.ec_worker.is_running());
+                assert!(read_only.ec_registry().is_ec_field("wallets", "peak"));
+                assert!(!read_only.ec_worker().is_running());
                 read_only.ec_register_field(EcFieldConfig::new("wallets", "manual"));
-                assert!(!read_only.inner.ec_worker.is_running());
+                assert!(!read_only.ec_worker().is_running());
             }
             let rt = open();
-            let registry = &rt.inner.ec_registry;
+            let registry = rt.ec_registry();
             let balance = registry.get("wallets", "balance").expect("");
             assert_eq!(balance.mode, EcMode::Sync);
             assert_eq!(balance.consolidation_interval_secs, 120);
@@ -1479,7 +1477,7 @@ mod tests {
             assert_eq!(peak.mode, EcMode::Async);
             assert_eq!(peak.reducer, EcReducer::Max);
             assert_eq!(peak.consolidation_interval_secs, 3600);
-            assert!(rt.inner.ec_worker.is_running());
+            assert!(rt.ec_worker().is_running());
             let id = rt
                 .db()
                 .row(
@@ -1497,7 +1495,7 @@ mod tests {
             );
             rt.ec_add("wallets", "peak", id, 7.0, None).expect("");
             rt.checkpoint().expect("");
-            rt.inner.ec_worker.stop();
+            rt.ec_worker().stop();
             drop(rt);
             for first in [true, false] {
                 let rt = open();
@@ -1521,8 +1519,8 @@ mod tests {
                 );
                 let peak = rt.ec_status("wallets", "peak", id);
                 assert_eq!((peak.consolidated, peak.pending_transactions), (7.0, 0));
-                assert!(rt.inner.ec_worker.is_running());
-                rt.inner.ec_worker.stop();
+                assert!(rt.ec_worker().is_running());
+                rt.ec_worker().stop();
             }
         }
     }

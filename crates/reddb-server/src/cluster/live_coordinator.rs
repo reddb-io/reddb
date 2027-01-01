@@ -824,6 +824,7 @@ impl ClusterScatterReadScopeGuard {
             entities_checked: 0,
             entities_accepted: 0,
         };
+        crate::server_ports::install_server_ports();
         let prev = CLUSTER_SCATTER_READ_SCOPE.with(|cell| cell.borrow_mut().replace(scope));
         Self { prev }
     }
@@ -1368,6 +1369,7 @@ impl ClusterRangeWriteScopeGuard {
             ordered_filter,
             matched_entity_ids: HashSet::new(),
         };
+        crate::server_ports::install_server_ports();
         let prev = CLUSTER_RANGE_WRITE_SCOPE.with(|cell| cell.borrow_mut().replace(scope));
         Self { prev }
     }
@@ -1486,6 +1488,7 @@ impl Drop for LocalExecGuard {
 }
 
 pub(crate) fn enter_cluster_local_exec() -> LocalExecGuard {
+    crate::server_ports::install_server_ports();
     LocalExecGuard::enter()
 }
 

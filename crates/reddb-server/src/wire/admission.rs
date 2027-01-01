@@ -87,6 +87,7 @@ pub(crate) async fn with_connection_peer<F: std::future::Future>(
     peer: Option<std::net::IpAddr>,
     future: F,
 ) -> F::Output {
+    crate::runtime::ports::register_connection_peer_resolver(connection_peer);
     CONNECTION_PEER.scope(peer, future).await
 }
 

@@ -917,13 +917,12 @@ fn apply_setting(
             }
         }
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     if settings.keys().any(|key| key.starts_with("ec.")) {
-        if let Some(replica) = runtime.filter(|rt| rt.is_replica()) {
-            replica
-                .inner
-                .ec_registry
-                .try_load_from_config_store(&store)?;
+        if let Some(ec) = runtime
+            .filter(|rt| rt.is_replica())
+            .and_then(|rt| rt.ec_port())
+        {
+            ec.try_load_from_config_store(&store)?;
         }
     }
     Ok(())

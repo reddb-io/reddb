@@ -1463,19 +1463,14 @@ struct RuntimeInner {
     rmw_locks: RmwLockTable,
     row_reservations: row_reservation::RowReservations,
     planner_dirty_tables: parking_lot::RwLock<HashSet<String>>,
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    ec_registry: Arc<crate::ec::config::EcRegistry>,
+    ec_port: Option<Arc<dyn ports::EcPort>>,
     #[cfg(all(feature = "server", not(target_family = "wasm")))]
     ec_pending_sizes: parking_lot::Mutex<HashMap<String, impl_ec::PendingSizes>>,
     config_registry: Arc<crate::auth::registry::ConfigRegistry>,
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    ec_worker: crate::ec::worker::EcWorker,
     auth_store: parking_lot::RwLock<Option<Arc<crate::auth::store::AuthStore>>>,
     auth_store_present: std::sync::atomic::AtomicBool,
     oauth_validator: parking_lot::RwLock<Option<Arc<crate::auth::oauth::OAuthValidator>>>,
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    browser_token_authority:
-        parking_lot::RwLock<Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>>>,
+    browser_token_port: parking_lot::RwLock<Option<Arc<dyn ports::BrowserTokenPort>>>,
     views: lock_order::SharedViews,
     materialized_views: parking_lot::RwLock<crate::storage::cache::result::MaterializedViewCache>,
     view_scheduler: Arc<parking_lot::Mutex<impl_materialized_view::ViewScheduler>>,
@@ -1567,9 +1562,7 @@ struct RuntimeInner {
     routing_primary_endpoints: parking_lot::RwLock<reddb_wire::routing::RoutingEndpoints>,
     #[cfg(all(feature = "server", not(target_family = "wasm")))]
     volume_observations: parking_lot::Mutex<impl_volume_topology::Observations>,
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    replica_link_metrics:
-        std::sync::LazyLock<Arc<crate::replication::reconnect::ReplicaLinkMetrics>>,
+    replica_link_metrics: Option<Arc<dyn ports::ReplicaLinkMetricsPort>>,
     replica_watermark_signal:
         std::sync::LazyLock<Arc<crate::replication::lsn_wait::LsnWaitRegistry>>,
     replication_state: impl_failover::RuntimeReplicationState,
@@ -1607,11 +1600,8 @@ struct RuntimeInner {
     integrity_tombstones:
         parking_lot::Mutex<Vec<crate::runtime::integrity_tombstone::TombstoneRange>>,
     integrity_tombstones_state: std::sync::atomic::AtomicU8,
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     has_cluster_coordinator: std::sync::atomic::AtomicBool,
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    cluster_coordinator:
-        parking_lot::RwLock<Option<Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>>>,
+    cluster_port: parking_lot::RwLock<Option<Arc<dyn ports::ClusterPort>>>,
     #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
     fast_lookup_sim_hook: parking_lot::Mutex<
         Option<crate::cluster::live_coordinator::deterministic_sim::ActorHandle>,
@@ -1800,37 +1790,29 @@ impl RedDBRuntime {
     pub(crate) fn set_execution_admission_gate_disabled(&self, disabled: bool) {
         self.execution_admission().set_gate_disabled(disabled);
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    pub fn attach_cluster_coordinator(
-        &self,
-        coordinator: Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>,
-    ) {
+    pub(crate) fn attach_cluster_port(&self, port: Arc<dyn ports::ClusterPort>) {
         let weak = Arc::downgrade(&self.inner);
         let _ = self
             .db()
             .store()
             .checkpoint_compression
             .set(Box::new(move |name| {
-                let coordinator = weak.upgrade()?.cluster_coordinator.read().clone()?;
-                coordinator.third_replica_rows(name)
+                let port = weak.upgrade()?.cluster_port.read().clone()?;
+                port.third_replica_rows(name)
             }));
-        *self.inner.cluster_coordinator.write() = Some(coordinator);
+        *self.inner.cluster_port.write() = Some(port);
         self.inner
             .has_cluster_coordinator
             .store(true, AtomicOrdering::Release);
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    pub fn detach_cluster_coordinator(&self) {
+    pub(crate) fn detach_cluster_port(&self) {
         self.inner
             .has_cluster_coordinator
             .store(false, AtomicOrdering::Release);
-        *self.inner.cluster_coordinator.write() = None;
+        *self.inner.cluster_port.write() = None;
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[inline]
-    pub fn cluster_coordinator(
-        &self,
-    ) -> Option<Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>> {
+    pub(crate) fn cluster_port(&self) -> Option<Arc<dyn ports::ClusterPort>> {
         if !self
             .inner
             .has_cluster_coordinator
@@ -1838,20 +1820,33 @@ impl RedDBRuntime {
         {
             return None;
         }
-        self.inner.cluster_coordinator.read().clone()
+        self.inner.cluster_port.read().clone()
     }
     #[inline]
     pub(crate) fn has_cluster_coordinator(&self) -> bool {
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        {
-            self.inner
-                .has_cluster_coordinator
-                .load(AtomicOrdering::Acquire)
-        }
-        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-        {
-            false
-        }
+        self.inner
+            .has_cluster_coordinator
+            .load(AtomicOrdering::Acquire)
+    }
+    pub(crate) fn set_browser_token_port(&self, port: Option<Arc<dyn ports::BrowserTokenPort>>) {
+        *self.inner.browser_token_port.write() = port;
+    }
+    pub(crate) fn browser_token_port(&self) -> Option<Arc<dyn ports::BrowserTokenPort>> {
+        self.inner.browser_token_port.read().clone()
+    }
+    pub(crate) fn require_live_browser_login(
+        &self,
+        credential: &(dyn std::any::Any + Send + Sync),
+        now_ms: u128,
+    ) -> RedDBResult<()> {
+        let port = self
+            .browser_token_port()
+            .ok_or_else(|| RedDBError::query("browser token authority is unavailable"))?;
+        port.require_live_opaque(credential, now_ms)
+    }
+    #[inline]
+    pub(crate) fn ec_port(&self) -> Option<&Arc<dyn ports::EcPort>> {
+        self.inner.ec_port.as_ref()
     }
 }
 
@@ -2130,6 +2125,7 @@ pub use impl_index_integrity::IndexIntegrityFinding;
 mod impl_search;
 mod impl_serverless;
 mod impl_timeseries;
+pub(crate) mod ports;
 mod table_projection;
 pub(crate) use impl_timeseries::{
     intern_timeseries_series, load_timeseries_series_tags_map, resolve_timeseries_series_tags,
@@ -2145,7 +2141,7 @@ mod impl_tree;
 mod impl_vcs;
 mod index_columns;
 mod index_rights;
-mod index_store;
+pub(crate) mod index_store;
 #[cfg(test)]
 mod insert_admission_tests;
 pub(crate) mod lock_order;

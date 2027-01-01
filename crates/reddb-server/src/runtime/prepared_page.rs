@@ -256,8 +256,7 @@ impl Page {
         let Some(last) = first.checked_add(self.count as i64 - 1) else {
             return Ok(None);
         };
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        if rt.cluster_coordinator().is_some() {
+        if rt.has_cluster_coordinator() {
             return Ok(None);
         }
         let table = &self.table;

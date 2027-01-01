@@ -117,6 +117,7 @@ pub(super) fn capture_insert<T>(
             CAPTURE.set(self.0.take());
         }
     }
+    crate::server_ports::install_server_ports();
     let _restore = Restore(CAPTURE.replace(Some(Capture {
         table: table.into(),
         shard: shard.into(),

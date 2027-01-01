@@ -1,7 +1,5 @@
 use crate::api::{RedDBError, RedDBResult};
 use crate::catalog::CollectionModel;
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-use crate::cluster::range_causal_wait::IndexedWatermarkProvider;
 use crate::storage::transaction::snapshot::Snapshot;
 use crate::storage::unified::hash_index::{HashCandidates, ShardedHashIndex};
 use crate::storage::{EntityData, EntityKind, RedDB, StoreError, UnifiedEntity};
@@ -2151,22 +2149,6 @@ impl IndexLifecycleState {
     #[inline]
     pub const fn accepts_deletes(self) -> bool {
         matches!(self, Self::DeleteOnly | Self::WriteOnly | Self::Public)
-    }
-
-    /// Maps a cluster F1 [`reddb_topology::online_schema::SchemaElementState`] to its
-    /// local runtime [`IndexLifecycleState`].
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    #[inline]
-    pub const fn from_schema_element_state(
-        state: reddb_topology::online_schema::SchemaElementState,
-    ) -> Option<Self> {
-        match state {
-            reddb_topology::online_schema::SchemaElementState::Absent => None,
-            reddb_topology::online_schema::SchemaElementState::DeleteOnly => Some(Self::DeleteOnly),
-            reddb_topology::online_schema::SchemaElementState::WriteOnly
-            | reddb_topology::online_schema::SchemaElementState::Backfill => Some(Self::WriteOnly),
-            reddb_topology::online_schema::SchemaElementState::Public => Some(Self::Public),
-        }
     }
 
     #[inline]
@@ -5899,16 +5881,6 @@ impl Default for IndexStore {
     }
 }
 
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-impl IndexedWatermarkProvider for IndexStore {
-    fn collection_indexed_lsn(&self, collection: &str) -> u64 {
-        IndexStore::collection_indexed_lsn(self, collection)
-    }
-    fn collection_indexed_notify(&self, collection: &str) -> Arc<tokio::sync::Notify> {
-        IndexStore::collection_indexed_notify(self, collection)
-    }
-}
-
 impl IndexStore {
     pub fn resolve_index_field_value(
         &self,
@@ -7408,9 +7380,13 @@ mod indexed_lsn_tests {
         prepared.record_collection_indexed_lsn("orders", 14);
         store.replace_collection_from("orders", prepared);
         assert_eq!(store.collection_indexed_lsn("orders"), 14);
-        let provider: &dyn IndexedWatermarkProvider = &store;
-        assert_eq!(provider.collection_indexed_lsn("orders"), 14);
-        assert_eq!(provider.collection_indexed_lsn("users"), 0);
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+        {
+            use crate::cluster::range_causal_wait::IndexedWatermarkProvider;
+            let provider: &dyn IndexedWatermarkProvider = &store;
+            assert_eq!(provider.collection_indexed_lsn("orders"), 14);
+            assert_eq!(provider.collection_indexed_lsn("users"), 0);
+        }
     }
     #[tokio::test]
     async fn wait_for_collection_indexed_lsn_wakes_immediately_without_polling() {

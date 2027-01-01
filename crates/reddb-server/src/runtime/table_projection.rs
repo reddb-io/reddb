@@ -109,8 +109,7 @@ fn bind_schema(hash: &mut blake3::Hasher, contract: &CollectionContract) {
 }
 
 pub(super) fn eligible(rt: &RedDBRuntime, c: &CollectionContract, rows: usize) -> bool {
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    if rt.cluster_coordinator().is_some() {
+    if rt.has_cluster_coordinator() {
         return false;
     }
     let db = rt.db();

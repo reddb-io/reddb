@@ -236,8 +236,10 @@ impl RedDBRuntime {
         let db = self.db();
         let store = db.store();
         self.validate_replica_relay_history(actor_id)?;
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        let settings = crate::ec::config::EcRegistry::read_settings(&store)?;
+        let ec_settings = self
+            .ec_port()
+            .map(|ec| ec.read_settings_opaque(&store))
+            .transpose()?;
         let adopted_term = self.adopt_replication_term(new_term)?;
         let history = self.record_verified_failover_timeline_promotion(actor_id, applied_lsn)?;
         let timeline = history
@@ -290,11 +292,13 @@ impl RedDBRuntime {
         self.inner
             .write_gate
             .assume_primary_replica_owner(&owner_subject, adopted_term)?;
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        self.inner.ec_registry.replace_settings(settings);
+        if let (Some(ec), Some(settings)) = (self.ec_port(), ec_settings) {
+            ec.replace_settings_opaque(settings);
+        }
         self.inner.write_gate.set_role(ReplicationRole::Primary);
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        self.start_ec_worker_if_needed(&_cutover);
+        if let Some(ec) = self.ec_port() {
+            ec.start_worker_if_needed(self, &_cutover);
+        }
         #[cfg(all(feature = "server", not(target_family = "wasm")))]
         {
             *self.inner.routing_primary_endpoints.write() = Default::default();
@@ -335,8 +339,9 @@ impl RedDBRuntime {
         self.inner.write_gate.begin_demotion();
         {
             let _cutover = self.inner.replication_state.swap_cutover_lock.write();
-            #[cfg(all(feature = "server", not(target_family = "wasm")))]
-            self.inner.ec_worker.stop();
+            if let Some(ec) = self.ec_port() {
+                ec.stop_worker();
+            }
             self.inner.write_gate.set_role(new_role);
         }
         let new_owner_subject = owner_subject_for_actor(&primary_addr);
@@ -542,10 +547,10 @@ impl RedDBRuntime {
         };
         let open_replacement = || -> RedDBResult<_> {
             let fresh = open_fresh(&reopen_options)?;
-            #[cfg(all(feature = "server", not(target_family = "wasm")))]
-            let settings = crate::ec::config::EcRegistry::read_settings(&fresh.store())?;
-            #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-            let settings = ();
+            let settings = self
+                .ec_port()
+                .map(|ec| ec.read_settings_opaque(&fresh.store()))
+                .transpose()?;
             Ok((fresh, settings))
         };
         let close_old_first = cfg!(windows)
@@ -661,10 +666,9 @@ impl RedDBRuntime {
                 swapped_fresh.expect("successful exclusive swap installed the replacement")
             }
         };
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        self.inner.ec_registry.replace_settings(settings);
-        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-        let _ = settings;
+        if let (Some(ec), Some(settings)) = (self.ec_port(), settings) {
+            ec.replace_settings_opaque(settings);
+        }
         let new_store = fresh_db.store();
         self.inner
             .result_blob_cache
@@ -1062,8 +1066,8 @@ mod tests {
                 .with_replica_loop_enabled(false),
         )
         .expect("");
-        let registry = &runtime.inner.ec_registry;
-        let worker = &runtime.inner.ec_worker;
+        let registry = runtime.ec_registry();
+        let worker = runtime.ec_worker();
         assert!(!worker.is_running());
         let mut manual = EcFieldConfig::new("wallets", "manual");
         manual.mode = EcMode::Sync;

@@ -1,5 +1,3 @@
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-use crate::auth::browser_token::{BrowserTokenError, VerifiedBrowserCredential};
 use crate::auth::store::AccountWatch;
 use crate::catalog::CollectionModel;
 use crate::physical::CollectionContract;
@@ -104,8 +102,7 @@ pub(crate) struct QueueCaller {
     pub(crate) auth_principal: Option<crate::auth::UserId>,
     pub(crate) tenant: Option<String>,
     pub(crate) account: Option<AccountWatch>,
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    pub(crate) browser_login: Option<Arc<VerifiedBrowserCredential>>,
+    pub(crate) browser_login: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl QueueCaller {
@@ -126,13 +123,9 @@ impl QueueCaller {
         set(pid, pp);
         out
     }
-    fn check_login(&self, _rt: &Rt) -> Res {
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+    fn check_login(&self, rt: &Rt) -> Res {
         if let Some(login) = &self.browser_login {
-            _rt.browser_token_authority()
-                .ok_or(BrowserTokenError::Unavailable)
-                .and_then(|a| a.require_live(login, crate::auth::now_ms()))
-                .map_err(RedDBError::query)?;
+            rt.require_live_browser_login(login.as_ref(), crate::auth::now_ms())?;
         }
         check_waiting_account(&self.account)
     }
@@ -147,15 +140,7 @@ fn check_waiting_account(account: &Option<AccountWatch>) -> Res {
 }
 
 fn is_clustered(rt: &Rt) -> bool {
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    {
-        rt.cluster_coordinator().is_some()
-    }
-    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-    {
-        let _ = rt;
-        false
-    }
+    rt.has_cluster_coordinator()
 }
 
 fn clamp_park_deadline(max_deadline: Instant, next_at_ns: Option<u64>) -> Instant {
@@ -402,8 +387,7 @@ impl RedDBRuntime {
         sql: &str,
         expr: QueryExpr,
     ) -> RedDBResult<RuntimeQueryResult> {
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        if let Some(c) = self.cluster_coordinator() {
+        if let Some(c) = self.cluster_port() {
             if let Some(res) = c.intercept_query_with_expr(sql, &[], Some(&expr), None, 0, false)? {
                 return Ok(res);
             }

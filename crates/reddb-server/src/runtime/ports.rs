@@ -1,0 +1,541 @@
+//! Architectural port traits and hook registries owned by the embedded runtime core.
+//!
+//! Server-only modules (`cluster`, `ec`, `auth::browser_token`, `wire`, `replication::reconnect`)
+//! implement these ports from the upper server layer (`crate::server_ports`), keeping the runtime
+//! core free of upward imports into server-only crates and modules.
+
+use std::any::Any;
+use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use reddb_rql::ast::{InsertQuery, PartitionSpec, PlacementOptionsSpec, QueryExpr};
+use reddb_types::Value;
+
+use crate::api::{RedDBError, RedDBResult};
+use crate::replication::CommitPolicy;
+use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
+use crate::storage::unified::store::{BootConfigSnapshot, DenseCheckpointRows};
+use crate::storage::unified::{EntityId, UnifiedEntity, UnifiedStore};
+
+pub(crate) type ConnectionPeerResolver = fn() -> Option<IpAddr>;
+
+static CONNECTION_PEER_RESOLVER: OnceLock<ConnectionPeerResolver> = OnceLock::new();
+
+pub(crate) fn register_connection_peer_resolver(resolver: ConnectionPeerResolver) {
+    let _ = CONNECTION_PEER_RESOLVER.set(resolver);
+}
+
+#[inline]
+pub(crate) fn resolve_ingress_peer_ip() -> Option<IpAddr> {
+    CONNECTION_PEER_RESOLVER
+        .get()
+        .and_then(|resolver| resolver())
+}
+
+pub(crate) trait ClusterExecHooks: Send + Sync {
+    fn in_cluster_local_exec(&self) -> bool;
+    fn is_scatter_read_scoped(&self, table: &str) -> bool;
+    fn reset_scatter_read_attempt(&self, table: &str);
+    fn scatter_read_accepts_entity(
+        &self,
+        table: &str,
+        entity: &UnifiedEntity,
+        fallback_schema: Option<&[String]>,
+    ) -> bool;
+    fn mark_scatter_read_enforced(&self, table: &str);
+    fn record_scatter_read_hash_probe(&self, table: &str);
+    fn record_scatter_read_sorted_probe(&self, table: &str);
+    fn is_range_write_scoped(&self, table: &str) -> bool;
+    fn filter_range_write_targets(
+        &self,
+        store: &UnifiedStore,
+        table: &str,
+        ids: Vec<EntityId>,
+    ) -> RedDBResult<Vec<EntityId>>;
+    fn record_skipped_row(&self, query: &InsertQuery, id: EntityId);
+    fn capture_insert_ids(&self, query: &InsertQuery) -> bool;
+    fn record_insert_ids(&self, ids: &mut dyn Iterator<Item = EntityId>);
+    fn value_to_shard_key_bytes(&self, value: &Value) -> Vec<u8>;
+    fn validate_alter_placement(&self, options: &PlacementOptionsSpec) -> RedDBResult<()>;
+    fn validate_create_table_placement(
+        &self,
+        table_name: &str,
+        placement: Option<&PlacementOptionsSpec>,
+        partition_by: Option<&PartitionSpec>,
+    ) -> RedDBResult<()>;
+    fn is_bloom_shadow_config_key(&self, key: &str) -> bool;
+    fn parse_bloom_shadow_config_value(
+        &self,
+        key: &str,
+        value: &Value,
+    ) -> RedDBResult<Box<dyn Any + Send>>;
+}
+
+static CLUSTER_EXEC_HOOKS: OnceLock<&'static dyn ClusterExecHooks> = OnceLock::new();
+
+pub(crate) fn register_cluster_exec_hooks(hooks: &'static dyn ClusterExecHooks) {
+    let _ = CLUSTER_EXEC_HOOKS.set(hooks);
+}
+
+#[inline]
+pub(crate) fn in_cluster_local_exec() -> bool {
+    CLUSTER_EXEC_HOOKS
+        .get()
+        .is_some_and(|hooks| hooks.in_cluster_local_exec())
+}
+
+#[inline]
+pub(crate) fn is_cluster_scatter_read_scoped(table: &str) -> bool {
+    CLUSTER_EXEC_HOOKS
+        .get()
+        .is_some_and(|hooks| hooks.is_scatter_read_scoped(table))
+}
+
+#[inline]
+pub(crate) fn reset_cluster_scatter_read_attempt(table: &str) {
+    if let Some(hooks) = CLUSTER_EXEC_HOOKS.get() {
+        hooks.reset_scatter_read_attempt(table);
+    }
+}
+
+#[inline]
+pub(crate) fn cluster_scatter_read_accepts_entity(
+    table: &str,
+    entity: &UnifiedEntity,
+    fallback_schema: Option<&[String]>,
+) -> bool {
+    CLUSTER_EXEC_HOOKS
+        .get()
+        .is_none_or(|hooks| hooks.scatter_read_accepts_entity(table, entity, fallback_schema))
+}
+
+#[inline]
+pub(crate) fn mark_cluster_scatter_read_enforced(table: &str) {
+    if let Some(hooks) = CLUSTER_EXEC_HOOKS.get() {
+        hooks.mark_scatter_read_enforced(table);
+    }
+}
+
+#[inline]
+pub(crate) fn record_cluster_scatter_read_hash_probe(table: &str) {
+    if let Some(hooks) = CLUSTER_EXEC_HOOKS.get() {
+        hooks.record_scatter_read_hash_probe(table);
+    }
+}
+
+#[inline]
+pub(crate) fn record_cluster_scatter_read_sorted_probe(table: &str) {
+    if let Some(hooks) = CLUSTER_EXEC_HOOKS.get() {
+        hooks.record_scatter_read_sorted_probe(table);
+    }
+}
+
+#[inline]
+pub(crate) fn is_cluster_range_write_scoped(table: &str) -> bool {
+    CLUSTER_EXEC_HOOKS
+        .get()
+        .is_some_and(|hooks| hooks.is_range_write_scoped(table))
+}
+
+#[inline]
+pub(crate) fn filter_cluster_range_write_targets(
+    store: &UnifiedStore,
+    table: &str,
+    ids: Vec<EntityId>,
+) -> RedDBResult<Vec<EntityId>> {
+    match CLUSTER_EXEC_HOOKS.get() {
+        Some(hooks) => hooks.filter_range_write_targets(store, table, ids),
+        None => Ok(ids),
+    }
+}
+
+#[inline]
+pub(crate) fn record_skipped_row(query: &InsertQuery, id: EntityId) {
+    if let Some(hooks) = CLUSTER_EXEC_HOOKS.get() {
+        hooks.record_skipped_row(query, id);
+    }
+}
+
+#[inline]
+pub(crate) fn capture_insert_ids(query: &InsertQuery) -> bool {
+    CLUSTER_EXEC_HOOKS
+        .get()
+        .is_some_and(|hooks| hooks.capture_insert_ids(query))
+}
+
+#[inline]
+pub(crate) fn record_insert_ids(ids: impl Iterator<Item = EntityId>) {
+    if let Some(hooks) = CLUSTER_EXEC_HOOKS.get() {
+        let mut iter = ids;
+        hooks.record_insert_ids(&mut iter);
+    }
+}
+
+#[inline]
+pub(crate) fn value_to_shard_key_bytes(value: &Value) -> Vec<u8> {
+    match CLUSTER_EXEC_HOOKS.get() {
+        Some(hooks) => hooks.value_to_shard_key_bytes(value),
+        None => Vec::new(),
+    }
+}
+
+pub(crate) fn validate_alter_placement(options: &PlacementOptionsSpec) -> RedDBResult<()> {
+    match CLUSTER_EXEC_HOOKS.get() {
+        Some(hooks) => hooks.validate_alter_placement(options),
+        None if !options.is_empty() => Err(RedDBError::query(
+            "table placement policies require RedDB built with the `server` feature",
+        )),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn validate_create_table_placement(
+    table_name: &str,
+    placement: Option<&PlacementOptionsSpec>,
+    partition_by: Option<&PartitionSpec>,
+) -> RedDBResult<()> {
+    match CLUSTER_EXEC_HOOKS.get() {
+        Some(hooks) => hooks.validate_create_table_placement(table_name, placement, partition_by),
+        None => {
+            if placement.is_some_and(|p| !p.is_empty()) {
+                return Err(RedDBError::query(
+                    "table placement policies require RedDB built with the `server` feature",
+                ));
+            }
+            if partition_by.is_some_and(|spec| {
+                spec.list_partitions
+                    .iter()
+                    .any(|def| def.placement.as_ref().is_some_and(|p| !p.is_empty()))
+            }) {
+                return Err(RedDBError::query(
+                    "partition placement policies require RedDB built with the `server` feature",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn parse_bloom_shadow_config_if_matching(
+    key: &str,
+    value: &Value,
+) -> RedDBResult<Option<Box<dyn Any + Send>>> {
+    let Some(hooks) = CLUSTER_EXEC_HOOKS.get() else {
+        return Ok(None);
+    };
+    if !hooks.is_bloom_shadow_config_key(key) {
+        return Ok(None);
+    }
+    hooks.parse_bloom_shadow_config_value(key, value).map(Some)
+}
+
+pub(crate) trait ClusterPort: Send + Sync + Any {
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
+    fn third_replica_rows(&self, collection: &str) -> Option<DenseCheckpointRows>;
+    fn intercept_query(
+        &self,
+        sql: &str,
+        params: &[Value],
+        commit_policy: Option<CommitPolicy>,
+        incoming_hops: u8,
+        allow_internal: bool,
+    ) -> RedDBResult<Option<RuntimeQueryResult>>;
+    fn intercept_query_with_expr(
+        &self,
+        sql: &str,
+        params: &[Value],
+        preparsed: Option<&QueryExpr>,
+        commit_policy: Option<CommitPolicy>,
+        incoming_hops: u8,
+        allow_internal: bool,
+    ) -> RedDBResult<Option<RuntimeQueryResult>>;
+    fn in_usable_transaction(&self, runtime: &RedDBRuntime) -> bool;
+    fn has_copy_of_every_range(&self, collection: &str) -> bool;
+    fn local_node_owns_collection_range(&self, collection: &str, key: Option<&[u8]>) -> bool;
+    fn local_node_owns_entity(&self, collection: &str, entity: &UnifiedEntity) -> bool;
+    fn placed_shard_column(&self, collection: &str) -> Option<String>;
+    fn repair_active(&self) -> bool;
+    fn degraded_or_installing_active(&self) -> bool;
+    fn initial_delta_checkpoint_threshold(&self, base_rows: usize) -> usize;
+    fn checkpoint_quiet_period(&self) -> Option<Duration>;
+    fn apply_bloom_shadow_config_value(&self, parsed: Box<dyn Any + Send>);
+}
+
+pub(crate) trait BrowserTokenPort: Send + Sync + Any {
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
+    fn revoke_all_for(&self, username: &str, tenant: Option<&str>) -> RedDBResult<()>;
+    fn require_live_opaque(
+        &self,
+        credential: &(dyn Any + Send + Sync),
+        now_ms: u128,
+    ) -> RedDBResult<()>;
+}
+
+pub(crate) trait EcPort: Send + Sync + Any {
+    fn as_any(&self) -> &(dyn Any + Send + Sync);
+    fn load_from_boot_config(&self, boot_config: &BootConfigSnapshot);
+    fn try_load_from_config_store(&self, store: &UnifiedStore) -> RedDBResult<()>;
+    fn read_settings_opaque(&self, store: &UnifiedStore) -> RedDBResult<Box<dyn Any + Send>>;
+    fn replace_settings_opaque(&self, settings: Box<dyn Any + Send>);
+    fn start_worker_if_needed(
+        &self,
+        runtime: &RedDBRuntime,
+        cutover: &parking_lot::RwLockWriteGuard<'_, ()>,
+    );
+    fn stop_worker(&self);
+}
+
+pub(crate) type EcPortFactory = fn() -> Arc<dyn EcPort>;
+
+static EC_PORT_FACTORY: OnceLock<EcPortFactory> = OnceLock::new();
+
+pub(crate) fn register_ec_port_factory(factory: EcPortFactory) {
+    let _ = EC_PORT_FACTORY.set(factory);
+}
+
+pub(crate) fn create_ec_port() -> Option<Arc<dyn EcPort>> {
+    EC_PORT_FACTORY.get().map(|factory| factory())
+}
+
+pub(crate) trait ReplicaLinkMetricsPort: Send + Sync + Any {
+    fn reconnects_total(&self) -> u64;
+    fn observe_state(&self, state: &str);
+}
+
+pub(crate) type ReplicaLinkMetricsFactory = fn() -> Arc<dyn ReplicaLinkMetricsPort>;
+
+static REPLICA_LINK_METRICS_FACTORY: OnceLock<ReplicaLinkMetricsFactory> = OnceLock::new();
+
+pub(crate) fn register_replica_link_metrics_factory(factory: ReplicaLinkMetricsFactory) {
+    let _ = REPLICA_LINK_METRICS_FACTORY.set(factory);
+}
+
+pub(crate) fn create_replica_link_metrics() -> Option<Arc<dyn ReplicaLinkMetricsPort>> {
+    REPLICA_LINK_METRICS_FACTORY.get().map(|factory| factory())
+}
+
+#[cfg(test)]
+mod boundary_audit_tests {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    const SERVER_MODULE_PREFIXES: &[&str] = &[
+        "crate::cluster",
+        "crate::grpc",
+        "crate::ec",
+        "crate::wire",
+        "crate::server",
+        "crate::server_ports",
+        "crate::mcp",
+        "crate::acp",
+        "crate::edge_sync",
+        "crate::backup_bootstrap",
+        "crate::streams",
+        "crate::notifications",
+        "crate::modules",
+        "crate::document_migration",
+        "crate::pager_zone_migration",
+        "crate::service_cli",
+        "crate::service_router",
+        "crate::cli",
+        "crate::regress",
+        "crate::auth::browser_token",
+        "crate::replication::election",
+        "crate::replication::failover",
+        "crate::replication::reconnect",
+        "crate::replication::topology_advertiser",
+    ];
+
+    const SERVER_CRATE_PREFIXES: &[&str] = &[
+        "reddb_topology::",
+        "reddb_grpc_proto::",
+        "tonic::",
+        "axum::",
+        "hyper::",
+        "prost::",
+    ];
+
+    /// Strict shrinking allowlist of files under `runtime/` and `storage/` that still hold
+    /// direct non-test references to server-only modules or crates.
+    /// Core SQL/DML/DDL/index/query/MVCC/KV/queue/authz/lifecycle/failover/fast-path files
+    /// must depend exclusively on `crate::runtime::ports` instead.
+    const UPWARD_SERVER_REF_ALLOWLIST: &[&str] = &[
+        "runtime.rs",
+        "runtime/impl_ask.rs",
+        "runtime/impl_ec.rs",
+        "runtime/impl_lifecycle.rs",
+        "runtime/impl_primary_replica_file.rs",
+        "runtime/impl_replica_loop.rs",
+        "runtime/impl_volume_topology.rs",
+        "runtime/write_gate.rs",
+        "storage/unified/devx/reddb.rs",
+        "storage/unified/devx/reddb/impl_core_a.rs",
+        "storage/unified/devx/reddb/impl_ec.rs",
+        "storage/unified/store/op_dedup_store.rs",
+    ];
+
+    const TEST_ONLY_MODULES: &[&str] = &["runtime/cold_keyed_models.rs"];
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn is_ident_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn contains_token(line: &str, token: &str) -> bool {
+        let bytes = line.as_bytes();
+        let tbytes = token.as_bytes();
+        let mut start = 0;
+        while let Some(pos) = line[start..].find(token) {
+            let abs = start + pos;
+            let before_ok = abs == 0 || !is_ident_char(bytes[abs - 1]);
+            let after = abs + tbytes.len();
+            let after_ok =
+                token.ends_with("::") || after >= bytes.len() || !is_ident_char(bytes[after]);
+            if before_ok && after_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+        false
+    }
+
+    fn has_upward_server_ref(source: &str) -> Option<(usize, String)> {
+        let lines: Vec<&str> = source.lines().collect();
+        let mut skip_next_test_item = false;
+        let mut test_item_brace_depth: usize = 0;
+        let mut skipping_test_item_braces = false;
+
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with('"') {
+                continue;
+            }
+            if skipping_test_item_braces {
+                for ch in trimmed.chars() {
+                    if ch == '{' {
+                        test_item_brace_depth += 1;
+                    } else if ch == '}' {
+                        test_item_brace_depth = test_item_brace_depth.saturating_sub(1);
+                    }
+                }
+                if test_item_brace_depth == 0 {
+                    skipping_test_item_braces = false;
+                }
+                continue;
+            }
+            if trimmed.starts_with("#[cfg(") && trimmed.contains("test") {
+                if let Some(next) = lines.get(idx + 1).map(|l| l.trim()) {
+                    if next.starts_with("mod ") || next.starts_with("pub mod ") {
+                        break;
+                    }
+                }
+                skip_next_test_item = true;
+                continue;
+            }
+            if skip_next_test_item {
+                if trimmed.starts_with("#[") {
+                    continue;
+                }
+                if trimmed.contains('{') {
+                    let opens = trimmed.chars().filter(|&c| c == '{').count();
+                    let closes = trimmed.chars().filter(|&c| c == '}').count();
+                    if opens > closes {
+                        skipping_test_item_braces = true;
+                        test_item_brace_depth = opens - closes;
+                    }
+                    skip_next_test_item = false;
+                    continue;
+                }
+                if trimmed.ends_with(';') || trimmed.ends_with(',') {
+                    skip_next_test_item = false;
+                }
+                continue;
+            }
+
+            let code = trimmed.split("//").next().unwrap_or("");
+            for prefix in SERVER_MODULE_PREFIXES
+                .iter()
+                .chain(SERVER_CRATE_PREFIXES.iter())
+            {
+                if contains_token(code, prefix) {
+                    return Some((idx + 1, format!("{prefix} in `{code}`")));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn runtime_and_storage_upward_server_refs_confined_to_allowlist() {
+        let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src_root.join("runtime.rs")];
+        collect_rs_files(&src_root.join("runtime"), &mut files);
+        collect_rs_files(&src_root.join("storage"), &mut files);
+        files.sort();
+
+        let allowlist: BTreeSet<&str> = UPWARD_SERVER_REF_ALLOWLIST.iter().copied().collect();
+        let test_only: BTreeSet<&str> = TEST_ONLY_MODULES.iter().copied().collect();
+        let mut found_in_allowlist = BTreeSet::new();
+        let mut violations = Vec::new();
+
+        for path in files {
+            let rel = path
+                .strip_prefix(&src_root)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.ends_with("_tests.rs")
+                || rel.ends_with("_test.rs")
+                || test_only.contains(rel.as_str())
+            {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).expect("read source");
+            if rel == "runtime/ports.rs" {
+                let prod_section = content.split("#[cfg(test)]").next().unwrap_or(&content);
+                assert!(
+                    !prod_section.contains(r#"feature = "server""#),
+                    "runtime/ports.rs must remain feature-agnostic"
+                );
+            }
+            if let Some((line, detail)) = has_upward_server_ref(&content) {
+                if allowlist.contains(rel.as_str()) {
+                    found_in_allowlist.insert(rel);
+                } else {
+                    violations.push(format!("{rel}:{line}: {detail}"));
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "unexpected upward server references outside UPWARD_SERVER_REF_ALLOWLIST \
+             (route new server hooks through crate::runtime::ports):\n{}",
+            violations.join("\n")
+        );
+
+        let stale: Vec<&str> = allowlist
+            .iter()
+            .copied()
+            .filter(|entry| !found_in_allowlist.contains(*entry))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "remove cleaned files from UPWARD_SERVER_REF_ALLOWLIST so the boundary ratchet tightens: {stale:?}"
+        );
+    }
+}

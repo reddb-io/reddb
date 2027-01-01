@@ -342,14 +342,11 @@ impl RedDBRuntime {
                 .set_password_by_admin(&target, new_password)
                 .map_err(RedDBError::query)?;
         }
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if (enable_change == Some(false) || new_password_change.is_some())
             && auth_store.credential_registry.read().is_none()
         {
-            if let Some(authority) = self.browser_token_authority() {
-                authority
-                    .revoke_all_for(&target.username, target.tenant.as_deref())
-                    .map_err(RedDBError::query)?;
+            if let Some(authority) = self.browser_token_port() {
+                authority.revoke_all_for(&target.username, target.tenant.as_deref())?;
             }
         }
         tracing::info!(

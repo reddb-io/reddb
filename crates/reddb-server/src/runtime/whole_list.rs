@@ -26,11 +26,7 @@ impl RedDBRuntime {
         write: impl FnOnce() -> Result<T, E>,
     ) -> RedDBResult<Result<T, E>> {
         self.check_batch_size(count)?;
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        let elsewhere = self.has_cluster_coordinator()
-            && !crate::cluster::live_coordinator::in_cluster_local_exec();
-        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-        let elsewhere = false;
+        let elsewhere = self.has_cluster_coordinator() && !super::ports::in_cluster_local_exec();
         if count < 2 || elsewhere {
             return Ok(write());
         }

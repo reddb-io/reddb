@@ -38,26 +38,19 @@ fn record_segment_scan_stats(stats: SegmentScanStats) {
 }
 
 macro_rules! scatter_fn {
-    ($vis:vis fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)? = $target:ident | $wasm:expr) => {
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+    ($vis:vis fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)? = $target:ident) => {
         #[inline]
         $vis fn $name($($arg: $ty),*) $(-> $ret)? {
-            crate::cluster::live_coordinator::$target($($arg),*)
-        }
-        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-        #[inline]
-        $vis fn $name($($arg: $ty),*) $(-> $ret)? {
-            $(let _ = $arg;)*
-            $wasm
+            crate::runtime::ports::$target($($arg),*)
         }
     };
 }
-scatter_fn!(pub(super) fn cluster_scatter_read_scoped(table: &str) -> bool = is_cluster_scatter_read_scoped | false);
-scatter_fn!(fn cluster_scatter_read_reset(table: &str) = reset_cluster_scatter_read_attempt | ());
-scatter_fn!(fn cluster_scatter_read_accepts(table: &str, entity: &UnifiedEntity, fallback_schema: Option<&[String]>) -> bool = cluster_scatter_read_accepts_entity | true);
-scatter_fn!(fn cluster_scatter_read_mark_enforced(table: &str) = mark_cluster_scatter_read_enforced | ());
-scatter_fn!(fn cluster_scatter_read_record_hash_probe(table: &str) = record_cluster_scatter_read_hash_probe | ());
-scatter_fn!(fn cluster_scatter_read_record_sorted_probe(table: &str) = record_cluster_scatter_read_sorted_probe | ());
+scatter_fn!(pub(super) fn cluster_scatter_read_scoped(table: &str) -> bool = is_cluster_scatter_read_scoped);
+scatter_fn!(fn cluster_scatter_read_reset(table: &str) = reset_cluster_scatter_read_attempt);
+scatter_fn!(fn cluster_scatter_read_accepts(table: &str, entity: &UnifiedEntity, fallback_schema: Option<&[String]>) -> bool = cluster_scatter_read_accepts_entity);
+scatter_fn!(fn cluster_scatter_read_mark_enforced(table: &str) = mark_cluster_scatter_read_enforced);
+scatter_fn!(fn cluster_scatter_read_record_hash_probe(table: &str) = record_cluster_scatter_read_hash_probe);
+scatter_fn!(fn cluster_scatter_read_record_sorted_probe(table: &str) = record_cluster_scatter_read_sorted_probe);
 
 fn compile_entity_filter(
     filter: &Filter,
