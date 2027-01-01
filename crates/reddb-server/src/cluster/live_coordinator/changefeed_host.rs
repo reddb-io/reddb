@@ -80,10 +80,10 @@ fn value_to_serde_json(val: &Value) -> serde_json::Value {
         Value::Float(f) => serde_json::Number::from_f64(*f)
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         Value::Text(s) => serde_json::Value::String(s.to_string()),
-        other => {
-            let rendered = crate::json::to_string(&other.to_json());
-            serde_json::from_str(&rendered).unwrap_or(serde_json::Value::Null)
-        }
+        other => crate::json::to_string(&other.to_json())
+            .ok()
+            .and_then(|rendered| serde_json::from_str(&rendered).ok())
+            .unwrap_or(serde_json::Value::Null),
     }
 }
 

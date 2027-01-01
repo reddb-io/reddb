@@ -2615,7 +2615,8 @@ mod tests {
         let cluster =
             boot_three_node_block3_cluster("merge3", 1, MultiRaftRuntimeConfig::default()).await;
 
-        let topo_str = crate::json::to_string(&cluster.coords[0].topology_json(""));
+        let topo_str = crate::json::to_string(&cluster.coords[0].topology_json(""))
+            .expect("serialize topology json");
         let topo: serde_json::Value = serde_json::from_str(&topo_str).expect("valid topology json");
         assert_eq!(topo["cluster_protocol_version"], serde_json::json!(4));
         let caps = topo["active_capabilities"]
