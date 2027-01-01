@@ -683,6 +683,7 @@ impl RedDBServer {
             "ops.cluster.gossip" => "cluster-gossip",
             "ops.cluster.placement.advice" => "cluster-placement-advice",
             "ops.cluster.placement.reconciler" => "cluster-placement-reconciler",
+            "ops.cluster.schema_changes.list" => "cluster-schema-changes",
             "ops.cluster.status" => "cluster-status",
             "ops.cluster.voters" => "cluster-voters",
             "ops.ec.status" => "eventual-consistency",

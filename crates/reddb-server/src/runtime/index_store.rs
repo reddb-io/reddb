@@ -2769,7 +2769,7 @@ impl IndexStore {
             .await
             .unwrap_or_else(|_| watermark.indexed_lsn.load(Ordering::Acquire) >= min_lsn)
     }
-    pub(super) fn bind_uuid_columns(&self, collection: &str, db: &RedDB) {
+    pub(crate) fn bind_uuid_columns(&self, collection: &str, db: &RedDB) {
         let names = declared_uuid_columns(db, collection);
         let mut columns = self.uuid_columns.write();
         if names.is_empty() {

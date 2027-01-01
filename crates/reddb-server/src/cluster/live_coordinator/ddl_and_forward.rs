@@ -1110,6 +1110,36 @@ impl LiveClusterCoordinator {
             || verified_identity
                 .as_ref()
                 .is_some_and(|(_, role)| !role.can_write());
+        if let Some(reply) =
+            online_schema_host::handle_inbound_schema_admin_rpc(self, &req.sql, peer_authenticated)
+        {
+            return reply;
+        }
+        if let Some(reply) = online_schema_host::handle_inbound_schema_backfill_rpc(self, &req.sql)
+        {
+            return reply;
+        }
+        if req
+            .sql
+            .starts_with(crate::cluster::distributed_join::INTERNAL_DIST_JOIN_PREFIX)
+        {
+            let _fwd_ctx_guard = self.runtime_ref().ok().map(|rt| {
+                ForwardedContextGuard::enter(
+                    rt,
+                    verified_identity.clone(),
+                    req.anonymous_request,
+                    forwarded_tenant.clone(),
+                    client_ip,
+                    read_pref,
+                    true,
+                )
+            });
+            if let Some(reply) =
+                distributed_join_host::handle_inbound_join_fragment_rpc(self, &req.sql)
+            {
+                return reply;
+            }
+        }
         let (unwrapped_policy_envelope, remote_txn_conn_id) =
             match decode_remote_txn_v1(&req.commit_policy) {
                 Ok(Some((inner, conn_id))) => (inner, Some(conn_id)),

@@ -9,6 +9,7 @@ pub mod network;
 pub mod rng;
 pub mod scenarios;
 pub mod sim_multi_raft;
+pub mod sim_online_schema;
 pub mod sim_wave2;
 
 pub use clock::{NodeClock, SimClock};
@@ -20,6 +21,7 @@ pub use scenarios::{
     PlacementSimSummary, TwoPcSimSummary,
 };
 pub use sim_multi_raft::{sim_multi_raft_range_groups, MultiRaftSimSummary};
+pub use sim_online_schema::{sim_online_schema_change_f1, OnlineSchemaSimSummary};
 pub use sim_wave2::{
     sim_follower_read_hlc_safe_time, sim_gossip_anti_entropy_convergence,
     sim_topology_split_move_and_reconciler, sim_voter_joint_quorum_and_regional_failover,

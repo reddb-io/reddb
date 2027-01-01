@@ -466,6 +466,9 @@ pub(super) enum ClusterStatement {
         k: usize,
         is_hybrid: bool,
     },
+    DistributedJoin {
+        tables: Vec<String>,
+    },
     Unsupported(String),
 }
 
@@ -1351,8 +1354,18 @@ where
                 }
             }
         }
+        QueryExpr::Join(_) => {
+            let tables: Vec<String> = crate::runtime::impl_core::collect_table_refs(&bound_expr)
+                .into_iter()
+                .filter(|table| !is_system_collection(table))
+                .collect();
+            if tables.is_empty() {
+                ClusterStatement::LocalOnly
+            } else {
+                ClusterStatement::DistributedJoin { tables }
+            }
+        }
         QueryExpr::Graph(_)
-        | QueryExpr::Join(_)
         | QueryExpr::Path(_)
         | QueryExpr::GraphCommand(_)
         | QueryExpr::SearchCommand(_)
