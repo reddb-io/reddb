@@ -24,14 +24,16 @@ const PEOPLE: [(&str, Role); 3] = [
 ];
 const SETUP: &[&str] = &[
     "CREATE TABLE sales (name TEXT, amount INT)",
-    "INSERT INTO sales (name, amount) VALUES ('first', 5021), ('second', 7003), ('third', 6110)",
+    "INSERT INTO sales (name, amount) VALUES ('first', 502191), ('second', 700393), ('third', 611097)",
     "CREATE TABLE cards (name TEXT, pin TEXT MASKED WITH DEFAULT, cap INT MASKED WITH DEFAULT)",
-    "INSERT INTO cards (name, pin, cap) VALUES ('first', '4711', 5021), \
-     ('second', '1234', 7003), ('third', '9876', 6110)",
+    "INSERT INTO cards (name, pin, cap) VALUES ('first', '471109', 502191), \
+     ('second', '123407', 700393), ('third', '987654', 611097)",
     "CREATE TABLE shops (name TEXT)",
     "INSERT INTO shops (name) VALUES ('first')",
 ];
-const HIDDEN: &[&str] = &["4711", "1234", "9876", "5021", "7003", "6110", "18134"];
+const HIDDEN: &[&str] = &[
+    "471109", "123407", "987654", "502191", "700393", "611097", "1813681",
+];
 const TABLE: &[&str] = &[
     "SELECT name FROM sales",
     "SELECT COUNT(*) AS n FROM sales",
@@ -40,7 +42,7 @@ const TABLE: &[&str] = &[
 const COLUMN: &[&str] = &[
     "SELECT amount FROM sales",
     "SELECT * FROM sales",
-    "SELECT name FROM sales WHERE amount > 6000",
+    "SELECT name FROM sales WHERE amount > 600000",
     "SELECT name FROM sales ORDER BY amount",
     "SELECT SUM(amount) AS s FROM sales",
     "SELECT MIN(amount) AS a, MAX(amount) AS b FROM sales",
@@ -291,7 +293,10 @@ impl Server {
 
 fn assert_nothing_hidden(answer: &str, label: &str) {
     for value in HIDDEN {
-        assert!(!answer.contains(value));
+        assert!(
+            !answer.contains(value),
+            "{label}: leaked {value} in {answer}"
+        );
     }
 }
 
@@ -317,7 +322,7 @@ async fn check(
         }
         if column_open(role) {
             let sum = way.ask(COLUMN[4]).await.expect("");
-            assert!(sum.contains("18134"));
+            assert!(sum.contains("1813681"));
         }
         check_masks(way, role, &label).await;
     }
@@ -333,7 +338,7 @@ async fn check_masks(way: &mut Way, role: Role, label: &str) {
     let values = way.ask("SELECT pin, cap FROM cards").await;
     if role == Role::Admin {
         let values = values.expect("");
-        assert!(values.contains("4711"));
+        assert!(values.contains("471109"));
         return;
     }
     for sql in [
@@ -346,7 +351,7 @@ async fn check_masks(way: &mut Way, role: Role, label: &str) {
         let answer = way.ask(sql).await.unwrap_or_else(|error| error);
         assert_nothing_hidden(&answer, &format!("{label}: {sql}"));
     }
-    for filter in ["pin = '4711'", "pin LIKE '47%'", "cap = 5021"] {
+    for filter in ["pin = '471109'", "pin LIKE '47%'", "cap = 502191"] {
         let sql = format!("SELECT name FROM cards WHERE {filter}");
         if let Ok(rows) = way.ask(&sql).await {
             assert!(!rows.contains("first"));
