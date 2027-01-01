@@ -1,6 +1,10 @@
 pub mod archive_recovery;
 pub mod bootstrap_authority;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub mod changefeed;
+#[cfg(not(all(feature = "server", not(target_family = "wasm"))))]
+pub use reddb_topology::changefeed;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod cluster_backup;
 pub mod commit_resolution;
 pub mod control_plane;
@@ -66,6 +70,20 @@ pub use bootstrap_authority::{
     authorize_vault_bootstrap_with_owner_proof, authorize_with_owner_proof, is_cluster_shaped,
     plan_vault_bootstrap, AuthBootstrapInput, BootstrapDisposition, SystemRangeOwnerProof,
     VaultBootstrapPlan,
+};
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub use changefeed::{
+    changefeed_to_hlc, decode_changefeed_admin_reply, decode_changefeed_admin_rpc,
+    decode_changefeed_scan_reply, decode_changefeed_scan_request, encode_changefeed_admin_reply,
+    encode_changefeed_admin_rpc, encode_changefeed_scan_reply, encode_changefeed_scan_request,
+    hlc_to_changefeed, ChangefeedAdminRpc, ChangefeedAdminRpcReply, ChangefeedCatalogEvent,
+    ChangefeedControlError, ChangefeedMetrics, ChangefeedMetricsSnapshot, ChangefeedScanRangeReply,
+    ChangefeedScanRangeRequest, ChangefeedScannedChange, ChangefeedSinkDispatcher,
+    ChangefeedStepOutcome, ClusterChangefeedHost, ClusterChangefeedManager, NdjsonFileSink,
+    WebhookSink, CHANGEFEED_ADMIN_REPLY_COLUMN, CHANGEFEED_SCAN_REPLY_COLUMN,
+    DEFAULT_POLL_BUFFER_CAPACITY, DEFAULT_POLL_EVENTS_LIMIT, DEFAULT_WEBHOOK_TIMEOUT_MS,
+    INTERNAL_CHANGEFEED_ADMIN_PREFIX, INTERNAL_CHANGEFEED_SCAN_PREFIX,
+    MAX_RETAINED_CHANGEFEED_JOBS,
 };
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use cluster_backup::{
@@ -142,6 +160,14 @@ pub use ownership_lease::{
     admit_durable_write, DurableWriteReject, FenceReason, LeaseClockConfigError, LeaseClockSample,
     LeaseFenceRejection, LeasedOwner, OwnerWriteMode, OwnershipLease, OwnershipLeaseClockConfig,
     RangeRequest, SupervisorTerm,
+};
+pub use reddb_topology::changefeed::{
+    compute_global_resolved_hlc, reconcile_range_merge, reconcile_range_split, ChangefeedEnvelope,
+    ChangefeedEventKind, ChangefeedHlc, ChangefeedJob, ChangefeedJobStatus, ChangefeedSinkKind,
+    ChangefeedSpec, RangeChangefeedCursor, ResolvedTimestampTracker,
+    DEFAULT_CHANGEFEED_MAX_BATCH_ROWS, DEFAULT_CHANGEFEED_RESOLVED_INTERVAL_MS,
+    MAX_CHANGEFEED_BATCH_ROWS, MAX_CHANGEFEED_RESOLVED_INTERVAL_MS,
+    MIN_CHANGEFEED_RESOLVED_INTERVAL_MS,
 };
 pub use reddb_topology::cross_range::{
     ConsistentReadLeg, ConsistentReadPlan, ConsistentReadReject, ExactClaimPlan, ExactClaimReject,

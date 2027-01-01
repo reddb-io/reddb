@@ -21,6 +21,7 @@ macro_rules! bail_if {
 }
 pub(crate) use bail_if;
 
+pub mod changefeed;
 pub mod cross_range;
 pub mod demand_telemetry;
 pub mod failure_domain;
@@ -41,6 +42,14 @@ pub mod routing;
 pub mod slot;
 pub mod topology;
 
+pub use changefeed::{
+    compute_global_resolved_hlc, reconcile_range_merge, reconcile_range_split, ChangefeedEnvelope,
+    ChangefeedEventKind, ChangefeedHlc, ChangefeedJob, ChangefeedJobStatus, ChangefeedSinkKind,
+    ChangefeedSpec, RangeChangefeedCursor, ResolvedTimestampTracker,
+    DEFAULT_CHANGEFEED_MAX_BATCH_ROWS, DEFAULT_CHANGEFEED_RESOLVED_INTERVAL_MS,
+    MAX_CHANGEFEED_BATCH_ROWS, MAX_CHANGEFEED_RESOLVED_INTERVAL_MS,
+    MIN_CHANGEFEED_RESOLVED_INTERVAL_MS,
+};
 pub use cross_range::{
     ConsistentReadLeg, ConsistentReadPlan, ConsistentReadReject, ExactClaimPlan, ExactClaimReject,
     GlobalReadWatermark, KeyTarget, PinnedTarget, RangeParticipant, ReadFanout, ReadFanoutBudget,
