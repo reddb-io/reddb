@@ -277,7 +277,7 @@ impl Page {
         if self.count > materialization_limit::max_materialized_rows(&rt.db())? {
             return Ok(None);
         }
-        let snapshots = rt.snapshot_manager();
+        let snapshots = rt.inner.transaction_state.snapshot_manager_ref();
         let indexes = rt.index_store_ref();
         let cur_gen = || {
             self.collection_mutation
@@ -302,36 +302,25 @@ impl Page {
         let mut owned_ids: Option<HashCandidates> = None;
         if indexes.hash.topology_generation() == self.hash_index_gen {
             query_budget::charge(self.count as u64)?;
-            let mut resident_complete = true;
-            for (slot_idx, key_val) in (first..=last).enumerate() {
-                let bytes = key_val.to_le_bytes();
-                let mut found = None;
-                let fast = self.hash_index.lookup_resident_with(&bytes, |slice| {
-                    if slice.len() == 1 {
-                        found = Some(slice[0]);
+            match self
+                .hash_index
+                .lookup_resident_integer_range(first, &mut stack_ids[..self.count])
+            {
+                Some(true) => {}
+                Some(false) => return Ok(None),
+                None => {
+                    let Some(ids) = self
+                        .hash_index
+                        .lookup_paged_integer_range_candidates(first..=last)
+                        .map_err(|error| RedDBError::Internal(error.to_string()))?
+                    else {
+                        return Ok(None);
+                    };
+                    if ids.len() != self.count {
+                        return Ok(None);
                     }
-                });
-                if fast.is_none() {
-                    resident_complete = false;
-                    break;
+                    owned_ids = Some(ids);
                 }
-                let Some(id) = found else {
-                    return Ok(None);
-                };
-                stack_ids[slot_idx] = id;
-            }
-            if !resident_complete {
-                let Some(ids) = self
-                    .hash_index
-                    .lookup_paged_integer_range(first..=last)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?
-                else {
-                    return Ok(None);
-                };
-                if ids.len() != self.count {
-                    return Ok(None);
-                }
-                owned_ids = Some(ids);
             }
         } else {
             let key = &self.schema[self.key];

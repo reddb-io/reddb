@@ -954,19 +954,10 @@ impl UnifiedStore {
         let Some(manager) = self.get_collection("red.config") else {
             return Ok(None);
         };
-        let current_stamp = || {
-            (
-                Arc::as_ptr(&manager) as usize,
-                manager.backing_root_page(),
-                manager.backing_read_bytes_max(),
-                manager.count(),
-                manager.checkpoint_revisions(),
-            )
-        };
-        let stamp = current_stamp();
+        let stamp = Self::collection_stamp(&manager);
         {
             let cached = self.config_reads.read();
-            if cached.stamp.as_ref() == Some(&stamp) {
+            if cached.stamp == Some(stamp) {
                 if let Some(value) = cached.values.get(key) {
                     return Ok(value.clone());
                 }
@@ -976,13 +967,13 @@ impl UnifiedStore {
             }
         }
         let read = Self::newest_with_key(&manager, key).ok();
-        let entity = match read.filter(|_| current_stamp() == stamp) {
+        let entity = match read.filter(|_| Self::collection_stamp(&manager) == stamp) {
             Some(entity) => entity,
             None => self.try_get_key_value_entity("red.config", key)?,
         };
         let value = entity.and_then(Self::key_value_of);
         let mut cached = self.config_reads.write();
-        if cached.stamp.as_ref() != Some(&stamp) {
+        if cached.stamp != Some(stamp) {
             cached.clear();
             cached.stamp = Some(stamp);
         }
@@ -1865,7 +1856,7 @@ impl UnifiedStore {
         metadata: Option<Metadata>,
     ) -> Result<EntityId, StoreError> {
         let (id, mut pending) =
-            self.insert_auto_enqueued_with_metadata(collection, entity, metadata)?;
+            self.insert_auto_enqueued_with_metadata(collection, None, entity, metadata)?;
         if let Some((mut wal_pending, actions, unversioned_before)) = pending.take() {
             if let Err(error) = self.complete_grouped_actions(&mut wal_pending, &actions) {
                 let _publication = self.vault_publication_lock.lock();
@@ -1905,12 +1896,32 @@ impl UnifiedStore {
         ),
         StoreError,
     > {
-        self.insert_auto_enqueued_with_metadata(collection, entity, None)
+        self.insert_auto_enqueued_with_metadata(collection, None, entity, None)
+    }
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn insert_auto_enqueued_with_manager(
+        &self,
+        collection: &str,
+        manager: &Arc<SegmentManager>,
+        entity: UnifiedEntity,
+    ) -> Result<
+        (
+            EntityId,
+            Option<(
+                super::commit::PendingResultCacheAppend,
+                Vec<StoreWalAction>,
+                Option<(Arc<SegmentManager>, Vec<(u64, u64)>)>,
+            )>,
+        ),
+        StoreError,
+    > {
+        self.insert_auto_enqueued_with_metadata(collection, Some(manager), entity, None)
     }
     #[allow(clippy::type_complexity)]
     fn insert_auto_enqueued_with_metadata(
         &self,
         collection: &str,
+        cached_manager: Option<&Arc<SegmentManager>>,
         entity: UnifiedEntity,
         metadata: Option<Metadata>,
     ) -> Result<
@@ -1930,7 +1941,14 @@ impl UnifiedStore {
         self.ensure_entity_format_supported(&entity)?;
         super::secret_guard::ensure_protected(collection, &entity)?;
         let mut publication = Some(self.lock_publication_for_collection(collection));
-        let manager = self.get_or_create_collection(collection);
+        let owned_manager;
+        let manager: &Arc<SegmentManager> = match cached_manager {
+            Some(mgr) => mgr,
+            None => {
+                owned_manager = self.get_or_create_collection(collection);
+                &owned_manager
+            }
+        };
         let mut entity = entity;
         entity.canonicalize_system_collection_names();
         if entity.id.raw() == 0 {
@@ -2018,7 +2036,7 @@ impl UnifiedStore {
                     drop(publication.take());
                     let unversioned_before = (unversioned
                         && !Self::deferred_store_wal_capture_active())
-                    .then(|| before.map(|b| (manager, b)))
+                    .then(|| before.map(|b| (Arc::clone(manager), b)))
                     .flatten();
                     return Ok((id, Some((pending, actions, unversioned_before))));
                 }
@@ -2052,7 +2070,7 @@ impl UnifiedStore {
         }
         if unversioned && !Self::deferred_store_wal_capture_active() {
             if let Some(before) = before {
-                self.note_paged_insert(collection, &manager, &before, id);
+                self.note_paged_insert(collection, manager, &before, id);
             }
         }
         Ok((id, None))
@@ -2639,7 +2657,71 @@ impl UnifiedStore {
             }
         }
         new_version.ensure_table_logical_id();
-        manager.insert(new_version.clone())?;
+        let needs_post_insert_entity = self
+            .resident
+            .context_index
+            .is_collection_enabled(collection)
+            || self.config.auto_index_refs;
+        if needs_post_insert_entity {
+            manager.insert(new_version.clone())?;
+        } else {
+            manager.insert(new_version)?;
+            // Dummy binding won't be accessed below because `needs_post_insert_entity` is false.
+            #[cfg(test)]
+            if self
+                .test_fail_versioned_update_phase
+                .compare_exchange(2, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Err(StoreError::Io(std::io::Error::other(
+                    "injected update failure after new version",
+                )));
+            }
+            let has_new_metadata = if let Some(metadata) = inherited_metadata {
+                manager.set_metadata(new_id, metadata)?;
+                true
+            } else {
+                false
+            };
+            let persist_record = self.pager.is_some()
+                || self.config.embedded_wal_path.is_some()
+                || Self::deferred_store_wal_capture_active();
+            if !persist_record {
+                if !self.is_read_only() {
+                    self.full_compact_clean.store(false, Ordering::Release);
+                    self.note_in_memory_result_mutation(collection)?;
+                }
+                return Ok(None);
+            }
+            let old_metadata = manager.get_metadata(old_id);
+            let new_metadata = if has_new_metadata {
+                manager.get_metadata(new_id)
+            } else {
+                None
+            };
+            let fv = self.format_version();
+            let records = vec![
+                manager
+                    .get_with(old_id, |entity| {
+                        Self::serialize_entity_record(entity, old_metadata.as_ref(), fv)
+                    })
+                    .ok_or(StoreError::EntityNotFound(old_id))?,
+                manager
+                    .get_with(new_id, |entity| {
+                        Self::serialize_entity_record(entity, new_metadata.as_ref(), fv)
+                    })
+                    .ok_or(StoreError::EntityNotFound(new_id))?,
+            ];
+            let actions = vec![StoreWalAction::BulkUpsertEntityRecords {
+                collection: collection.to_string(),
+                records,
+            }];
+            if let Some(pending) = self.enqueue_grouped_actions_with_projection(&actions, true)? {
+                return Ok(Some((pending, actions)));
+            }
+            self.finish_paged_write_for_projection(actions, true)?;
+            return Ok(None);
+        }
         #[cfg(test)]
         if self
             .test_fail_versioned_update_phase
@@ -2661,6 +2743,16 @@ impl UnifiedStore {
             .index_entity(collection, &new_version);
         if self.config.auto_index_refs {
             self.index_cross_refs(&new_version, collection)?;
+        }
+        let persist_record = self.pager.is_some()
+            || self.config.embedded_wal_path.is_some()
+            || Self::deferred_store_wal_capture_active();
+        if !persist_record {
+            if !self.is_read_only() {
+                self.full_compact_clean.store(false, Ordering::Release);
+                self.note_in_memory_result_mutation(collection)?;
+            }
+            return Ok(None);
         }
         let old_metadata = manager.get_metadata(old_id);
         let new_metadata = if has_new_metadata {

@@ -953,6 +953,60 @@ impl PagedHashIndex for RuntimeHashIndex {
         visit(spill.as_deref().unwrap_or(&stack_ids[..stack_len]));
         true
     }
+    fn try_lookup_fast_integer_range(&self, first: i64, out: &mut [EntityId]) -> Option<bool> {
+        if out.is_empty() {
+            return Some(true);
+        }
+        let span = i64::try_from(out.len() - 1).ok()?;
+        if first.checked_add(span).is_none() {
+            return Some(false);
+        }
+        let g1 = self
+            .stable_auth_gen()
+            .filter(|_| self.overlay.holds_every_row())?;
+        if out.len() <= 128 {
+            let mut order = [(0u8, 0u8); 128];
+            for (slot, dst) in order[..out.len()].iter_mut().enumerate() {
+                let k = (first.wrapping_add(slot as i64)) as u64;
+                let shard = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as u8;
+                *dst = (shard, slot as u8);
+            }
+            order[..out.len()].sort_unstable_by_key(|&(shard, _)| shard);
+            let mut pos = 0usize;
+            while pos < out.len() {
+                let shard_idx = order[pos].0 as usize;
+                let p_map = self.overlay.postings[shard_idx].map.read();
+                while pos < out.len() && order[pos].0 as usize == shard_idx {
+                    let slot = order[pos].1 as usize;
+                    let bytes = first.wrapping_add(slot as i64).to_le_bytes();
+                    let Some(postings) = p_map.get(&bytes[..]) else {
+                        return self.gen_matches(g1).then_some(false);
+                    };
+                    let slice = postings.as_slice();
+                    if slice.len() != 1 {
+                        return self.gen_matches(g1).then_some(false);
+                    }
+                    out[slot] = slice[0];
+                    pos += 1;
+                }
+            }
+        } else {
+            for (slot, dst) in out.iter_mut().enumerate() {
+                let bytes = first.wrapping_add(slot as i64).to_le_bytes();
+                let mut found = None;
+                self.overlay.with_postings(&bytes, |slice| {
+                    if slice.len() == 1 {
+                        found = Some(slice[0]);
+                    }
+                });
+                let Some(id) = found else {
+                    return self.gen_matches(g1).then_some(false);
+                };
+                *dst = id;
+            }
+        }
+        self.gen_matches(g1).then_some(true)
+    }
     fn try_contains_key(&self, key: &[u8]) -> Option<bool> {
         let g1 = self.stable_auth_gen()?;
         if self.overlay.contains_key(key) {
@@ -1399,6 +1453,128 @@ impl PagedHashIndex for RuntimeHashIndex {
         ids.sort_unstable();
         ids.dedup();
         Ok(Some(HashCandidates::owned(ids, Box::new(output))))
+    }
+    fn lookup_integer_range_candidates(
+        &self,
+        keys: std::ops::RangeInclusive<i64>,
+    ) -> Result<Option<HashCandidates>, HashIndexError> {
+        let Some(key_count) = bounded_integer_range_size(&keys) else {
+            return Ok(None);
+        };
+        if self.projection.key_order.as_slice() != [key_order::KeyOrder::Signed]
+            || self.projection.columns.len() != 1
+            || self.projection.is_document
+            || self.projection.predicate.is_some()
+        {
+            return self.lookup_integer_range(keys);
+        }
+        let runtime = self
+            .upgrade_runtime()
+            .ok_or_else(|| read_error("runtime closed"))?;
+        let store = runtime.db().store();
+        let manager = store
+            .get_collection(&self.collection)
+            .ok_or_else(|| read_error("indexed collection missing"))?;
+        let max_published = key_count.saturating_mul(2).max(key_count);
+        let Some(output) =
+            runtime.try_reserve_query_buffer_from_sample(max_published * OVERLAY_ID_BYTES)
+        else {
+            return Ok(None);
+        };
+        let (first, last) = (*keys.start(), *keys.end());
+        for _ in 0..UNFENCED_ATTEMPTS {
+            let g = self.generation.0.load(Ordering::Acquire);
+            if (g & 1) != 0 {
+                continue;
+            }
+            if !self.overlay.is_authoritative() {
+                return self.lookup_integer_range(keys);
+            }
+            let sptr = store.as_ref() as *const UnifiedStore as usize;
+            let rev = manager.backing_revision();
+            let epoch = secondary_index_mutation_epoch();
+            let same =
+                || manager.backing_revision() == rev && secondary_index_mutation_epoch() == epoch;
+            let cached = self
+                .cached_secondary
+                .with_read(|slot| {
+                    slot.as_ref()
+                        .filter(|e| {
+                            (
+                                e.store_ptr,
+                                e.backing_revision,
+                                e.secondary_epoch,
+                                e.hash_generation,
+                            ) == (sptr, rev, epoch, g)
+                                && e.data.strong_count() > 0
+                        })
+                        .and_then(|e| e.tree.upgrade())
+                })
+                .filter(|_| {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    same()
+                });
+            let tree = match cached {
+                Some(t) => t,
+                None => {
+                    let Some((t, tw, dw)) = store.resolve_secondary_index_unfenced_handles(
+                        &self.collection,
+                        &self.name,
+                        &self.identity,
+                    ) else {
+                        self.cached_secondary.with_write(|slot| *slot = None);
+                        return self.lookup_integer_range(keys);
+                    };
+                    if same() && self.gen_matches(g) {
+                        let entry = CachedSecondaryTree {
+                            store_ptr: sptr,
+                            backing_revision: rev,
+                            secondary_epoch: epoch,
+                            hash_generation: g,
+                            tree: tw,
+                            data: dw,
+                        };
+                        self.cached_secondary.with_write(|slot| *slot = Some(entry));
+                    }
+                    t
+                }
+            };
+            let mut ids = Vec::with_capacity(key_count);
+            let complete = SecondaryIndexRead::new(tree)
+                .collect_signed_i64_range_candidates(first, last, max_published, &mut ids)
+                .map_err(storage_error)?;
+            if !complete {
+                return self.lookup_integer_range(keys);
+            }
+            if self.retired_count.0.load(Ordering::Acquire) > 0 && !ids.is_empty() {
+                let r = self.retired.read();
+                ids.retain(|id| !r.contains(id));
+            }
+            ids.retain(|id| !self.overlay.is_touched(*id));
+            let o_min = self.overlay.i64_bounds.overlay_min.load(Ordering::Acquire);
+            let o_max = self.overlay.i64_bounds.overlay_max.load(Ordering::Acquire);
+            let overlay_may_overlap = !self
+                .overlay
+                .i64_bounds
+                .overlay_exact
+                .load(Ordering::Acquire)
+                || (o_min <= o_max && o_min <= last && o_max >= first);
+            if overlay_may_overlap {
+                for value in first..=last {
+                    let key_bytes = value.to_le_bytes();
+                    self.overlay.with_postings(&key_bytes, |slice| {
+                        ids.extend_from_slice(slice);
+                    });
+                }
+            }
+            if !self.overlay.is_authoritative() || !self.gen_matches(g) {
+                continue;
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            return Ok(Some(HashCandidates::owned(ids, Box::new(output))));
+        }
+        self.lookup_integer_range(keys)
     }
 }
 

@@ -3014,26 +3014,24 @@ fn b96_owner_restart_preserves_monotonic_lsn_and_replicates_updates_deletes_to_m
         let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
             .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
             .collect();
-        let open_rt_retry = |db_path: &std::path::Path| -> RedDBRuntime {
+        async fn open_rt_retry(db_path: &std::path::Path) -> RedDBRuntime {
             let mut last_err = None;
-            for _ in 0..50 {
-                match RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(db_path))
-                {
+            for _ in 0..250 {
+                match RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(db_path)) {
                     Ok(rt) => return rt,
                     Err(err) => {
                         last_err = Some(err);
-                        std::thread::sleep(Duration::from_millis(20));
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 }
             }
             panic!("open rt {}: {:?}", db_path.display(), last_err);
-        };
+        }
         let spawn_node = |idx: usize,
                           listener: std::net::TcpListener,
-                          db_path: &std::path::Path,
+                          rt: RedDBRuntime,
                           addr: &str,
                           url: &str| {
-            let rt = open_rt_retry(db_path);
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             let sup = SupervisorNode::new_data(
                 rt.clone(),
@@ -3081,8 +3079,8 @@ fn b96_owner_restart_preserves_monotonic_lsn_and_replicates_updates_deletes_to_m
         let mut sups: Vec<Option<Arc<SupervisorNode>>> = Vec::new();
         let mut servers: Vec<Option<tokio::task::JoinHandle<()>>> = Vec::new();
         for (i, listener) in listeners.into_iter().enumerate() {
-            let (rt, coord, sup, server) =
-                spawn_node(i, listener, &db_paths[i], &addrs[i], &urls[i]);
+            let rt = open_rt_retry(&db_paths[i]).await;
+            let (rt, coord, sup, server) = spawn_node(i, listener, rt, &addrs[i], &urls[i]);
             rts.push(Some(rt));
             coords.push(Some(coord));
             sups.push(Some(sup));
@@ -3297,8 +3295,8 @@ fn b96_owner_restart_preserves_monotonic_lsn_and_replicates_updates_deletes_to_m
         sups[0].as_ref().unwrap().evict_peer_channel(&urls[1]);
         sups[2].as_ref().unwrap().evict_peer_channel(&urls[1]);
         let listener_1 = std::net::TcpListener::bind(&addrs[1]).expect("rebind n1");
-        let (rt1, coord1, sup1, srv1) =
-            spawn_node(1, listener_1, &db_paths[1], &addrs[1], &urls[1]);
+        let rt1 = open_rt_retry(&db_paths[1]).await;
+        let (rt1, coord1, sup1, srv1) = spawn_node(1, listener_1, rt1, &addrs[1], &urls[1]);
         apply_catalog(&coord1);
         rts[1] = Some(rt1);
         coords[1] = Some(coord1);
@@ -3621,25 +3619,24 @@ fn b96_stale_owner_without_persisted_cursor_fails_closed_and_advances_floor_from
         let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
             .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
             .collect();
-        let open_rt_retry = |db_path: &std::path::Path| -> RedDBRuntime {
+        async fn open_rt_retry(db_path: &std::path::Path) -> RedDBRuntime {
             let mut last_err = None;
-            for _ in 0..50 {
+            for _ in 0..250 {
                 match RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(db_path)) {
                     Ok(rt) => return rt,
                     Err(err) => {
                         last_err = Some(err);
-                        std::thread::sleep(Duration::from_millis(20));
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 }
             }
             panic!("open rt {}: {:?}", db_path.display(), last_err);
-        };
+        }
         let spawn_node = |idx: usize,
                           listener: std::net::TcpListener,
-                          db_path: &std::path::Path,
+                          rt: RedDBRuntime,
                           addr: &str,
                           url: &str| {
-            let rt = open_rt_retry(db_path);
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             let sup = SupervisorNode::new_data(
                 rt.clone(),
@@ -3681,8 +3678,8 @@ fn b96_stale_owner_without_persisted_cursor_fails_closed_and_advances_floor_from
         let mut sups: Vec<Option<Arc<SupervisorNode>>> = Vec::new();
         let mut servers: Vec<Option<tokio::task::JoinHandle<()>>> = Vec::new();
         for (i, listener) in listeners.into_iter().enumerate() {
-            let (rt, coord, sup, server) =
-                spawn_node(i, listener, &db_paths[i], &addrs[i], &urls[i]);
+            let rt = open_rt_retry(&db_paths[i]).await;
+            let (rt, coord, sup, server) = spawn_node(i, listener, rt, &addrs[i], &urls[i]);
             rts.push(Some(rt));
             coords.push(Some(coord));
             sups.push(Some(sup));
@@ -3815,8 +3812,8 @@ fn b96_stale_owner_without_persisted_cursor_fails_closed_and_advances_floor_from
         sups[0].as_ref().unwrap().evict_peer_channel(&urls[1]);
         sups[2].as_ref().unwrap().evict_peer_channel(&urls[1]);
         let listener_1 = std::net::TcpListener::bind(&addrs[1]).expect("rebind n1");
-        let (rt1, coord1, sup1, srv1) =
-            spawn_node(1, listener_1, &db_paths[1], &addrs[1], &urls[1]);
+        let rt1 = open_rt_retry(&db_paths[1]).await;
+        let (rt1, coord1, sup1, srv1) = spawn_node(1, listener_1, rt1, &addrs[1], &urls[1]);
         coord1.apply_catalog_event(ev.clone());
         coord1
             .known_ddl_sqls

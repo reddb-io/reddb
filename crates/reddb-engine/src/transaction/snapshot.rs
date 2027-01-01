@@ -982,7 +982,7 @@ impl SnapshotManager {
         {
             return true;
         }
-        {
+        if snapshot.in_progress.iter().any(|xid| !own.contains(xid)) {
             let pool = self.autocommit_pool.lock();
             if snapshot.in_progress.iter().any(|xid| {
                 !own.contains(xid) && !pool.reserved(*xid) && state.may_change(*xid, collection)
@@ -1000,6 +1000,38 @@ impl SnapshotManager {
                     .get(collection)
                     .filter(|first| first.began == newest)
             });
+            match first_change {
+                Some(first) => newest = first.previous,
+                None => return true,
+            }
+        }
+        false
+    }
+    pub fn others_changed_one(&self, snapshot: &Snapshot, own_xid: Xid, collection: &str) -> bool {
+        if self.replays_changes.load(Ordering::Acquire) {
+            return true;
+        }
+        let state = self.state.read();
+        if self.last_unscoped_xid.load(Ordering::Acquire) > snapshot.xid
+            || !state.transactions.contains_key(&own_xid)
+        {
+            return true;
+        }
+        if snapshot.in_progress.iter().any(|&xid| xid != own_xid) {
+            let pool = self.autocommit_pool.lock();
+            if snapshot.in_progress.iter().any(|&xid| {
+                xid != own_xid && !pool.reserved(xid) && state.may_change(xid, collection)
+            }) {
+                return true;
+            }
+        }
+        let mut newest = state.last_scoped.get(collection).copied().unwrap_or(0);
+        while newest > snapshot.xid {
+            let first_change = state
+                .transactions
+                .get(&own_xid)
+                .and_then(|tx| tx.changed.get(collection))
+                .filter(|first| first.began == newest);
             match first_change {
                 Some(first) => newest = first.previous,
                 None => return true,

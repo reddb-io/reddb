@@ -555,8 +555,9 @@ impl SegmentManager {
             finished: false,
         }))
     }
+    #[inline]
     pub fn has_backing(&self) -> bool {
-        self.backing.read().is_some()
+        self.backing_revision.load(Ordering::Acquire) != 0
     }
     pub fn try_with_pinned_backing<T>(
         &self,
@@ -582,7 +583,7 @@ impl SegmentManager {
             .map(|base| Arc::clone(&base.source))
     }
     pub fn backing_revision(&self) -> u64 {
-        self.backing_revision.load(Ordering::Relaxed)
+        self.backing_revision.load(Ordering::Acquire)
     }
     pub fn backing_read_bytes_max(&self) -> Option<usize> {
         self.backing
@@ -992,7 +993,8 @@ impl SegmentManager {
         });
         self.backing_read_bytes_max
             .store(read_bytes_max, Ordering::Release);
-        self.backing_revision.fetch_add(1, Ordering::Relaxed);
+        self.backing_revision.fetch_add(1, Ordering::Release);
+        self.note_mutation();
         self.unconfirmed_removals.lock().clear();
         Some(())
     }
@@ -1055,7 +1057,7 @@ impl SegmentManager {
         {
             return None;
         }
-        self.backing_revision.fetch_add(1, Ordering::Relaxed);
+        self.backing_revision.fetch_add(1, Ordering::AcqRel);
         let (result, published) = update(backing.source.as_ref(), &backing.removed);
         if let Some((root_page, total_entities)) = published {
             backing.root_page = root_page;
@@ -1064,6 +1066,8 @@ impl SegmentManager {
             backing.removed.clear();
             backing.logged_removals.clear();
             self.unconfirmed_removals.lock().clear();
+            self.backing_revision.fetch_add(1, Ordering::Release);
+            self.note_mutation();
         }
         Some(result)
     }
@@ -3232,22 +3236,82 @@ impl SegmentManager {
         if ids.is_empty() {
             return Ok(());
         }
-        let mut first_cold = None;
-        for (position, &id) in ids.iter().enumerate() {
-            let effective_limit =
-                read_bytes_max.min(self.backing_read_bytes_max.load(Ordering::Acquire));
-            match self.try_visit_resident_id(id, position, effective_limit, visit)? {
-                Some(true) => continue,
-                Some(false) => return Ok(()),
-                None => {
-                    first_cold = Some(position);
-                    break;
+        let mut position = 0usize;
+        // Fast resident batch loop: hold growing segment read lock once across contiguous hits
+        // instead of re-acquiring growing + segment RwLocks for every EntityId.
+        while position < ids.len() {
+            let mut needs_schema: Option<(usize, UnifiedEntity)> = None;
+            let mut stopped = false;
+            let mut missed_growing = false;
+            {
+                let growing_guard = self.growing.read();
+                if let Some(growing_arc) = growing_guard.as_ref() {
+                    let growing = growing_arc.read();
+                    while position < ids.len() {
+                        let id = ids[position];
+                        let Some(entity) = growing.get(id) else {
+                            missed_growing = true;
+                            break;
+                        };
+                        let effective_limit =
+                            read_bytes_max.min(self.backing_read_bytes_max.load(Ordering::Acquire));
+                        if effective_limit != usize::MAX {
+                            let required_bytes = crate::storage::memory_size::entity_bytes(entity);
+                            if required_bytes > effective_limit {
+                                return Err(StoreError::ReadLimitExceeded {
+                                    required_bytes,
+                                    limit_bytes: effective_limit,
+                                });
+                            }
+                        }
+                        let row_needs_schema = matches!(
+                            &entity.data,
+                            crate::storage::entity::EntityData::Row(row)
+                                if row.named.is_none() && row.schema.is_none()
+                        );
+                        if row_needs_schema {
+                            needs_schema = Some((position, entity.clone()));
+                            position += 1;
+                            break;
+                        }
+                        if !visit(position, Some(std::borrow::Cow::Borrowed(entity)))? {
+                            stopped = true;
+                            break;
+                        }
+                        position += 1;
+                    }
+                } else {
+                    missed_growing = true;
+                }
+            }
+            if stopped {
+                return Ok(());
+            }
+            if let Some((pos, mut entity)) = needs_schema {
+                self.restore_owned_row_schemas(std::iter::once(&mut entity));
+                if !visit(pos, Some(std::borrow::Cow::Owned(entity)))? {
+                    return Ok(());
+                }
+                continue;
+            }
+            if missed_growing {
+                let id = ids[position];
+                let effective_limit =
+                    read_bytes_max.min(self.backing_read_bytes_max.load(Ordering::Acquire));
+                match self.try_visit_resident_id(id, position, effective_limit, visit)? {
+                    Some(true) => {
+                        position += 1;
+                        continue;
+                    }
+                    Some(false) => return Ok(()),
+                    None => break,
                 }
             }
         }
-        let Some(start_pos) = first_cold else {
+        if position >= ids.len() {
             return Ok(());
-        };
+        }
+        let start_pos = position;
         let source = self.backing_source();
         let mut probe = if ids.len() - start_pos >= 2 && ids[start_pos..].is_sorted() {
             source.as_ref().and_then(|s| s.sorted_record_probe())
@@ -3321,6 +3385,9 @@ impl SegmentManager {
         Ok(())
     }
     pub(super) fn reject_backing_duplicate(&self, id: EntityId) -> Result<(), SegmentError> {
+        if !self.has_backing() {
+            return Ok(());
+        }
         let backing = self.backing.read();
         let Some(backing) = backing.as_ref() else {
             return Ok(());
@@ -3515,6 +3582,7 @@ impl SegmentManager {
         self.with_restoration_segment(entity_id, |segment| {
             let segment_id = segment.id();
             segment.adopt_dirty_entity(entity, known_backed_metadata);
+            self.note_mutation();
             self.emit(LifecycleEvent::EntityInserted(entity_id, segment_id));
             Ok(())
         })?;
@@ -3531,6 +3599,7 @@ impl SegmentManager {
         if let Some(backing) = backing.as_mut() {
             backing.removed.insert(id);
             backing.logged_removals.remove(&id);
+            self.note_mutation();
             self.unconfirmed_removals
                 .lock()
                 .retain(|other| *other != id);

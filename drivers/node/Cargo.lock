@@ -1505,6 +1505,7 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "parking_lot",
  "reddb-io-server",
  "reddb-io-types",
 ]

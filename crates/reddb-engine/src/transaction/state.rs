@@ -275,6 +275,18 @@ impl TransactionState {
         self.contexts.read().get(&connection_id).cloned()
     }
     #[inline]
+    pub fn with_context<R>(
+        &self,
+        connection_id: u64,
+        visit: impl FnOnce(&TxnContext) -> R,
+    ) -> Option<R> {
+        if self.contexts_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let contexts = self.contexts.read();
+        contexts.get(&connection_id).map(visit)
+    }
+    #[inline]
     pub fn has_active_transactions(&self) -> bool {
         self.contexts_count.load(Ordering::Acquire) != 0
     }
@@ -346,6 +358,10 @@ impl TransactionState {
     }
     pub fn snapshot_manager(&self) -> Arc<SnapshotManager> {
         Arc::clone(&self.snapshot_manager)
+    }
+    #[inline]
+    pub fn snapshot_manager_ref(&self) -> &Arc<SnapshotManager> {
+        &self.snapshot_manager
     }
 }
 

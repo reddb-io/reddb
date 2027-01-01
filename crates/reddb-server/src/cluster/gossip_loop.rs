@@ -1139,18 +1139,32 @@ pub fn spawn_gossip_loop_on<H: GossipHost + Send + Sync + 'static>(
     handle: &tokio::runtime::Handle,
     host: Weak<H>,
 ) -> tokio::task::JoinHandle<()> {
-    handle.spawn(run_gossip_background_loop(host))
+    handle.spawn(run_gossip_background_loop(host, None))
 }
 
-async fn run_gossip_background_loop<H: GossipHost + Send + Sync + 'static>(host: Weak<H>) {
-    let client = {
-        let Some(live) = host.upgrade() else {
-            return;
-        };
-        if live.supervisor().is_stopped() || !live.gossip_state().config().enabled {
-            return;
+pub fn spawn_gossip_loop_with_client_on<H: GossipHost + Send + Sync + 'static>(
+    handle: &tokio::runtime::Handle,
+    host: Weak<H>,
+    client: Arc<GossipRpcClient>,
+) -> tokio::task::JoinHandle<()> {
+    handle.spawn(run_gossip_background_loop(host, Some(client)))
+}
+
+async fn run_gossip_background_loop<H: GossipHost + Send + Sync + 'static>(
+    host: Weak<H>,
+    provided_client: Option<Arc<GossipRpcClient>>,
+) {
+    let client = match provided_client {
+        Some(client) => client,
+        None => {
+            let Some(live) = host.upgrade() else {
+                return;
+            };
+            if live.supervisor().is_stopped() || !live.gossip_state().config().enabled {
+                return;
+            }
+            Arc::new(GossipRpcClient::from_supervisor(live.supervisor()))
         }
-        GossipRpcClient::from_supervisor(live.supervisor())
     };
     let mut round: u64 = 0;
     loop {

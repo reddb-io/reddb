@@ -1,12 +1,14 @@
 use std::any::Any;
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+use std::ffi::{c_void, CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use napi::bindgen_prelude::{Error, JsValue, Result, Status, Unknown};
 use napi::{check_status, sys, ValueType};
+use parking_lot::RwLock;
 use reddb_server::api::RedDBError;
 use reddb_server::json::{self, Map as JsonMap, Value as JsonValue};
 use reddb_server::runtime::query_request::{ParamValue, PreparedId, PreparedRegistry};
@@ -41,6 +43,257 @@ const KEY_CODE: &CStr = c"code";
 const KEY_HEX: &CStr = c"hex";
 const KEY_OBJECT: &CStr = c"Object";
 const KEY_PROTOTYPE: &CStr = c"prototype";
+const KEY_META: &CStr = c"meta";
+const KEY_TAGS: &CStr = c"tags";
+const KEY_NUMS: &CStr = c"nums";
+const KEY_STR_OFFS: &CStr = c"strOffs";
+
+const PACKED_MAX_CELLS: usize = 2048;
+const PACKED_MAX_TEXT_BYTES: usize = 65_536;
+
+const PACKED_TAG_NULL: u8 = 0;
+const PACKED_TAG_FALSE: u8 = 1;
+const PACKED_TAG_TRUE: u8 = 2;
+const PACKED_TAG_NUMBER: u8 = 3;
+const PACKED_TAG_ASCII_STR: u8 = 4;
+
+static NEXT_SCHEMA_VER: AtomicU32 = AtomicU32::new(1);
+
+fn next_schema_ver() -> u32 {
+    loop {
+        let ver = NEXT_SCHEMA_VER.fetch_add(1, Ordering::Relaxed);
+        if ver != 0 {
+            return ver;
+        }
+    }
+}
+
+const PACKED_META_LEN: usize = 8;
+
+pub(crate) struct PackedScratch {
+    in_use: AtomicBool,
+    meta: *mut i32,
+    tags: *mut u8,
+    nums: *mut f64,
+    str_offs: *mut i32,
+    text_buf: UnsafeCell<Vec<u8>>,
+}
+
+impl Drop for PackedScratch {
+    fn drop(&mut self) {
+        // SAFETY: Each pointer was allocated via `Box::into_raw(Box::new([_; N]))` in `new`,
+        // and `Drop` only runs after `OpenEngine` and all external ArrayBuffer finalizers have
+        // dropped their `Arc<PackedScratch>` handles.
+        unsafe {
+            drop(Box::from_raw(self.meta as *mut [i32; PACKED_META_LEN]));
+            drop(Box::from_raw(self.tags as *mut [u8; PACKED_MAX_CELLS]));
+            drop(Box::from_raw(self.nums as *mut [f64; PACKED_MAX_CELLS]));
+            drop(Box::from_raw(
+                self.str_offs as *mut [i32; PACKED_MAX_CELLS * 2],
+            ));
+        }
+    }
+}
+
+// SAFETY: Shared array pointers are immutable raw allocations owned by `Arc<PackedScratch>` and
+// written exclusively through raw pointer stores while holding `in_use` during synchronous
+// main-thread N-API calls; no `&mut` references to those shared allocations are ever formed.
+unsafe impl Send for PackedScratch {}
+unsafe impl Sync for PackedScratch {}
+
+struct PackedScratchGuard<'a> {
+    scratch: &'a PackedScratch,
+}
+
+impl Drop for PackedScratchGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.scratch.in_use.store(false, Ordering::Release);
+    }
+}
+
+unsafe extern "C" fn finalize_packed_scratch(
+    _env: sys::napi_env,
+    _finalize_data: *mut c_void,
+    finalize_hint: *mut c_void,
+) {
+    if !finalize_hint.is_null() {
+        unsafe { drop(Arc::from_raw(finalize_hint as *const PackedScratch)) };
+    }
+}
+
+impl PackedScratch {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            in_use: AtomicBool::new(false),
+            meta: Box::into_raw(Box::new([0i32; PACKED_META_LEN])).cast::<i32>(),
+            tags: Box::into_raw(Box::new([0u8; PACKED_MAX_CELLS])).cast::<u8>(),
+            nums: Box::into_raw(Box::new([0.0f64; PACKED_MAX_CELLS])).cast::<f64>(),
+            str_offs: Box::into_raw(Box::new([0i32; PACKED_MAX_CELLS * 2])).cast::<i32>(),
+            text_buf: UnsafeCell::new(Vec::with_capacity(4096)),
+        })
+    }
+    #[inline]
+    fn try_acquire(&self) -> Option<PackedScratchGuard<'_>> {
+        self.in_use
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| PackedScratchGuard { scratch: self })
+    }
+    #[inline]
+    unsafe fn write_meta(&self, rows: i32, width: i32, schema_ver: i32) {
+        self.meta.add(0).write(rows);
+        self.meta.add(1).write(width);
+        self.meta.add(2).write(schema_ver);
+    }
+    pub(crate) fn create_js_views<'env>(
+        self: &Arc<Self>,
+        env: sys::napi_env,
+    ) -> Result<Unknown<'env>> {
+        let make_typed = |data: *mut c_void,
+                          byte_len: usize,
+                          elem_len: usize,
+                          ty: sys::napi_typedarray_type|
+         -> Result<sys::napi_value> {
+            let hint = Arc::into_raw(Arc::clone(self)) as *mut c_void;
+            let mut ab = ptr::null_mut();
+            let status = unsafe {
+                sys::napi_create_external_arraybuffer(
+                    env,
+                    data,
+                    byte_len,
+                    Some(finalize_packed_scratch),
+                    hint,
+                    &mut ab,
+                )
+            };
+            if status != sys::Status::napi_ok {
+                unsafe { drop(Arc::from_raw(hint as *const PackedScratch)) };
+                check_status!(status)?;
+            }
+            let mut ta = ptr::null_mut();
+            check_status!(unsafe {
+                sys::napi_create_typedarray(env, ty, elem_len, ab, 0, &mut ta)
+            })?;
+            Ok(ta)
+        };
+        let js_meta = make_typed(
+            self.meta.cast::<c_void>(),
+            PACKED_META_LEN * std::mem::size_of::<i32>(),
+            PACKED_META_LEN,
+            sys::TypedarrayType::int32_array,
+        )?;
+        let js_tags = make_typed(
+            self.tags.cast::<c_void>(),
+            PACKED_MAX_CELLS,
+            PACKED_MAX_CELLS,
+            sys::TypedarrayType::uint8_array,
+        )?;
+        let js_nums = make_typed(
+            self.nums.cast::<c_void>(),
+            PACKED_MAX_CELLS * std::mem::size_of::<f64>(),
+            PACKED_MAX_CELLS,
+            sys::TypedarrayType::float64_array,
+        )?;
+        let js_offs = make_typed(
+            self.str_offs.cast::<c_void>(),
+            PACKED_MAX_CELLS * 2 * std::mem::size_of::<i32>(),
+            PACKED_MAX_CELLS * 2,
+            sys::TypedarrayType::int32_array,
+        )?;
+        let obj = create_object(env)?;
+        set_c_named_property(env, obj, KEY_META, js_meta)?;
+        set_c_named_property(env, obj, KEY_TAGS, js_tags)?;
+        set_c_named_property(env, obj, KEY_NUMS, js_nums)?;
+        set_c_named_property(env, obj, KEY_STR_OFFS, js_offs)?;
+        Ok(unsafe { Unknown::from_raw_unchecked(env, obj) })
+    }
+    #[inline]
+    unsafe fn pack_row(
+        &self,
+        slot: usize,
+        width: usize,
+        values: &[&Value],
+    ) -> std::result::Result<(), ()> {
+        let base = slot.checked_mul(width).ok_or(())?;
+        if base.checked_add(width).ok_or(())? > PACKED_MAX_CELLS || values.len() != width {
+            return Err(());
+        }
+        let tags = self.tags;
+        let nums = self.nums;
+        let offs = self.str_offs;
+        let text = &mut *self.text_buf.get();
+        for (col, value) in values.iter().enumerate() {
+            let cell = base + col;
+            match value {
+                Value::Null => {
+                    tags.add(cell).write(PACKED_TAG_NULL);
+                }
+                Value::Boolean(b) => {
+                    tags.add(cell).write(if *b {
+                        PACKED_TAG_TRUE
+                    } else {
+                        PACKED_TAG_FALSE
+                    });
+                }
+                Value::Integer(n)
+                | Value::BigInt(n)
+                | Value::TimestampMs(n)
+                | Value::Duration(n) => {
+                    if !(-MAX_JS_SAFE_INTEGER_I64..=MAX_JS_SAFE_INTEGER_I64).contains(n) {
+                        return Err(());
+                    }
+                    tags.add(cell).write(PACKED_TAG_NUMBER);
+                    #[allow(clippy::cast_precision_loss)]
+                    nums.add(cell).write(*n as f64);
+                }
+                Value::UnsignedInteger(n) => {
+                    if *n > MAX_JS_SAFE_INTEGER_U64 {
+                        return Err(());
+                    }
+                    tags.add(cell).write(PACKED_TAG_NUMBER);
+                    #[allow(clippy::cast_precision_loss)]
+                    nums.add(cell).write(*n as f64);
+                }
+                Value::Float(f) => {
+                    tags.add(cell).write(PACKED_TAG_NUMBER);
+                    nums.add(cell).write(*f);
+                }
+                Value::Text(s) => {
+                    let s: &str = s.as_ref();
+                    if !s.is_ascii() {
+                        return Err(());
+                    }
+                    let start = text.len();
+                    let end = start.checked_add(s.len()).ok_or(())?;
+                    if end > PACKED_MAX_TEXT_BYTES {
+                        return Err(());
+                    }
+                    text.extend_from_slice(s.as_bytes());
+                    tags.add(cell).write(PACKED_TAG_ASCII_STR);
+                    offs.add(cell * 2).write(start as i32);
+                    offs.add(cell * 2 + 1).write(end as i32);
+                }
+                Value::Email(s) | Value::Url(s) | Value::NodeRef(s) | Value::EdgeRef(s) => {
+                    if !s.is_ascii() {
+                        return Err(());
+                    }
+                    let start = text.len();
+                    let end = start.checked_add(s.len()).ok_or(())?;
+                    if end > PACKED_MAX_TEXT_BYTES {
+                        return Err(());
+                    }
+                    text.extend_from_slice(s.as_bytes());
+                    tags.add(cell).write(PACKED_TAG_ASCII_STR);
+                    offs.add(cell * 2).write(start as i32);
+                    offs.add(cell * 2 + 1).write(end as i32);
+                }
+                _ => return Err(()),
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn reddb_error(code: &str, message: impl std::fmt::Display) -> Error {
     Error::new(
@@ -427,7 +680,8 @@ impl PlanCache {
     pub(crate) fn get_or_resolve(&self, runtime: &RedDBRuntime, sql: &str) -> Arc<CachedPlanEntry> {
         let current_epoch = runtime.ddl_epoch();
         let tick = self.access_tick.fetch_add(1, Ordering::Relaxed);
-        if let Ok(guard) = self.entries.read() {
+        {
+            let guard = self.entries.read();
             if let Some(entry) = guard.get(sql) {
                 if !entry.needs_refresh(current_epoch) {
                     entry.last_used.store(tick, Ordering::Relaxed);
@@ -448,19 +702,16 @@ impl PlanCache {
             last_used: AtomicU64::new(tick),
         });
         if sql.len() <= 2048 {
-            if let Ok(mut guard) = self.entries.write() {
-                if !guard.contains_key(sql) && guard.len() >= PLAN_CACHE_CAPACITY {
-                    evict_lru_entry(&mut guard);
-                }
-                guard.insert(Arc::from(sql), Arc::clone(&entry));
+            let mut guard = self.entries.write();
+            if !guard.contains_key(sql) && guard.len() >= PLAN_CACHE_CAPACITY {
+                evict_lru_entry(&mut guard);
             }
+            guard.insert(Arc::from(sql), Arc::clone(&entry));
         }
         entry
     }
     pub(crate) fn clear(&self) {
-        if let Ok(mut guard) = self.entries.write() {
-            guard.clear();
-        }
+        self.entries.write().clear();
     }
 }
 
@@ -481,6 +732,8 @@ pub(crate) struct PreparedHandle {
     pub(crate) prepared_id: PreparedId,
     pub(crate) parameter_count: usize,
     pub(crate) ddl_epoch: u64,
+    pub(crate) schema_ver: u32,
+    pub(crate) packed_columns: OnceLock<Vec<String>>,
     pub(crate) fast_select: FastSelectSlot,
     pub(crate) fast_insert: FastInsertSlot,
     pub(crate) fast_update: FastUpdateSlot,
@@ -507,6 +760,8 @@ fn prepare_handle(
         prepared_id: prepared.id,
         parameter_count: prepared.parameter_count,
         ddl_epoch,
+        schema_ver: next_schema_ver(),
+        packed_columns: OnceLock::new(),
         fast_select,
         fast_insert,
         fast_update,
@@ -546,6 +801,8 @@ fn refresh_prepared_handle(
         prepared_id: new_prepared_id,
         parameter_count: new_param_count,
         ddl_epoch: new_epoch,
+        schema_ver: next_schema_ver(),
+        packed_columns: OnceLock::new(),
         fast_select,
         fast_insert,
         fast_update,
@@ -583,6 +840,50 @@ impl PreparedState {
     pub(crate) fn set_raw(&self, enabled: bool) {
         self.raw_mode.store(enabled, Ordering::Release);
     }
+    #[inline]
+    pub(crate) fn with_fresh<R>(
+        &self,
+        runtime: &RedDBRuntime,
+        registry: &PreparedRegistry,
+        run: impl FnOnce(&PreparedHandle) -> Result<R>,
+    ) -> Result<R> {
+        if self.is_closed() {
+            return Err(reddb_error(
+                "INVALID_ARGUMENT",
+                "prepared statement is closed",
+            ));
+        }
+        let current_epoch = runtime.ddl_epoch();
+        {
+            let guard = self.handle.read();
+            let existing = guard
+                .as_deref()
+                .ok_or_else(|| reddb_error("INVALID_ARGUMENT", "prepared statement is closed"))?;
+            if existing.ddl_epoch == current_epoch
+                && !matches!(existing.fast_select, FastSelectSlot::Unresolved)
+                && !matches!(existing.fast_insert, FastInsertSlot::Unresolved)
+                && !matches!(existing.fast_update, FastUpdateSlot::Unresolved)
+            {
+                return run(existing);
+            }
+        }
+        let fresh = self.get_fresh(runtime, registry)?;
+        run(&fresh)
+    }
+    pub(crate) fn packed_columns_js<'env>(&self, env: sys::napi_env) -> Result<Unknown<'env>> {
+        let guard = self.handle.read();
+        let handle = guard
+            .as_deref()
+            .ok_or_else(|| reddb_error("INVALID_ARGUMENT", "prepared statement is closed"))?;
+        let Some(cols) = handle.packed_columns.get() else {
+            return Ok(unsafe { Unknown::from_raw_unchecked(env, create_array(env, 0)?) });
+        };
+        let arr = create_array(env, cols.len())?;
+        for (idx, col) in cols.iter().enumerate() {
+            set_element(env, arr, idx, create_string(env, col)?)?;
+        }
+        Ok(unsafe { Unknown::from_raw_unchecked(env, arr) })
+    }
     pub(crate) fn get_fresh(
         &self,
         runtime: &RedDBRuntime,
@@ -596,10 +897,7 @@ impl PreparedState {
         }
         let current_epoch = runtime.ddl_epoch();
         let existing = {
-            let guard = self
-                .handle
-                .read()
-                .map_err(|_| reddb_error("INTERNAL_ERROR", "prepared state lock poisoned"))?;
+            let guard = self.handle.read();
             guard
                 .as_ref()
                 .cloned()
@@ -613,10 +911,7 @@ impl PreparedState {
             return Ok(existing);
         }
         let updated = refresh_prepared_handle(runtime, registry, &existing, needs_reprepare)?;
-        let mut guard = self
-            .handle
-            .write()
-            .map_err(|_| reddb_error("INTERNAL_ERROR", "prepared state lock poisoned"))?;
+        let mut guard = self.handle.write();
         if self.is_closed() || guard.is_none() {
             if updated.prepared_id != existing.prepared_id {
                 registry.release(updated.prepared_id);
@@ -640,10 +935,7 @@ impl PreparedState {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(false);
         }
-        let mut guard = self
-            .handle
-            .write()
-            .map_err(|_| reddb_error("INTERNAL_ERROR", "prepared state lock poisoned"))?;
+        let mut guard = self.handle.write();
         if let Some(handle) = guard.take() {
             if let Some(registry) = registry {
                 registry.release(handle.prepared_id);
@@ -674,11 +966,7 @@ impl PreparedTable {
     ) -> Result<u32> {
         let handle = prepare_handle(runtime, registry, sql)?;
         let stmt_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self
-            .handles
-            .write()
-            .map_err(|_| reddb_error("INTERNAL_ERROR", "prepared table lock poisoned"))?;
-        guard.insert(stmt_id, handle);
+        self.handles.write().insert(stmt_id, handle);
         Ok(stmt_id)
     }
     pub(crate) fn get_fresh(
@@ -689,10 +977,7 @@ impl PreparedTable {
     ) -> Result<Arc<PreparedHandle>> {
         let current_epoch = runtime.ddl_epoch();
         let existing = {
-            let guard = self
-                .handles
-                .read()
-                .map_err(|_| reddb_error("INTERNAL_ERROR", "prepared table lock poisoned"))?;
+            let guard = self.handles.read();
             guard.get(&stmt_id).cloned().ok_or_else(|| {
                 reddb_error(
                     "INVALID_PARAMS",
@@ -708,10 +993,7 @@ impl PreparedTable {
             return Ok(existing);
         }
         let updated = refresh_prepared_handle(runtime, registry, &existing, needs_reprepare)?;
-        let mut guard = self
-            .handles
-            .write()
-            .map_err(|_| reddb_error("INTERNAL_ERROR", "prepared table lock poisoned"))?;
+        let mut guard = self.handles.write();
         if let Some(slot) = guard.get_mut(&stmt_id) {
             let old_id = slot.prepared_id;
             *slot = Arc::clone(&updated);
@@ -730,10 +1012,7 @@ impl PreparedTable {
         }
     }
     pub(crate) fn release(&self, registry: &PreparedRegistry, stmt_id: u32) -> Result<bool> {
-        let mut guard = self
-            .handles
-            .write()
-            .map_err(|_| reddb_error("INTERNAL_ERROR", "prepared table lock poisoned"))?;
+        let mut guard = self.handles.write();
         match guard.remove(&stmt_id) {
             Some(handle) => {
                 registry.release(handle.prepared_id);
@@ -743,10 +1022,9 @@ impl PreparedTable {
         }
     }
     pub(crate) fn clear(&self, registry: &PreparedRegistry) {
-        if let Ok(mut guard) = self.handles.write() {
-            for (_, handle) in guard.drain() {
-                registry.release(handle.prepared_id);
-            }
+        let mut guard = self.handles.write();
+        for (_, handle) in guard.drain() {
+            registry.release(handle.prepared_id);
         }
     }
 }
@@ -803,6 +1081,232 @@ pub(crate) enum PreparedTransaction {
     Autocommit(ResultShape),
     Sql(ResultShape),
     Rpc,
+}
+
+pub(crate) fn try_sync_point_get_packed<'env>(
+    env: sys::napi_env,
+    runtime: &RedDBRuntime,
+    handle: &PreparedHandle,
+    scratch: &PackedScratch,
+    param: &Value,
+    in_sql_tx: bool,
+) -> Result<Option<Unknown<'env>>> {
+    if handle.parameter_count != 1 {
+        return Ok(None);
+    }
+    match &handle.fast_select {
+        FastSelectSlot::Compiled { epoch, token, .. } if *epoch == handle.ddl_epoch => {
+            let Some(_guard) = scratch.try_acquire() else {
+                return Ok(None);
+            };
+            unsafe { (*scratch.text_buf.get()).clear() };
+            let mut width = 0usize;
+            let Some(outcome) = runtime.try_visit_prepared_fast_get_token(
+                token.as_ref(),
+                param,
+                &handle.sql,
+                in_sql_tx,
+                |columns, values| {
+                    width = columns.len();
+                    if handle.packed_columns.get().is_none() {
+                        let _ = handle
+                            .packed_columns
+                            .set(columns.iter().map(|c| c.to_string()).collect());
+                    }
+                    unsafe { scratch.pack_row(0, width, values) }
+                },
+            ) else {
+                return Ok(None);
+            };
+            let Ok(res) = outcome else {
+                return Ok(None);
+            };
+            let found = res.map_err(map_runtime_error)?;
+            if !found {
+                return Ok(Some(unsafe {
+                    Unknown::from_raw_unchecked(env, create_undefined(env)?)
+                }));
+            }
+            unsafe {
+                scratch.write_meta(1, width as i32, handle.schema_ver as i32);
+                let text = &*scratch.text_buf.get();
+                let js_str = create_latin1_string(env, text)?;
+                Ok(Some(Unknown::from_raw_unchecked(env, js_str)))
+            }
+        }
+        FastSelectSlot::Page(token) if !in_sql_tx => {
+            let Some(_guard) = scratch.try_acquire() else {
+                return Ok(None);
+            };
+            unsafe { (*scratch.text_buf.get()).clear() };
+            let mut width = 0usize;
+            let mut got_first = false;
+            let Some(outcome) = runtime.try_visit_prepared_fast_page_token(
+                token.as_ref(),
+                param,
+                |slot, columns, values| {
+                    if slot != 0 {
+                        return Ok(());
+                    }
+                    width = columns.len();
+                    if handle.packed_columns.get().is_none() {
+                        let _ = handle
+                            .packed_columns
+                            .set(columns.iter().map(|c| c.to_string()).collect());
+                    }
+                    got_first = true;
+                    unsafe { scratch.pack_row(0, width, values) }
+                },
+            ) else {
+                return Ok(None);
+            };
+            let Ok(res) = outcome else {
+                return Ok(None);
+            };
+            let count = res.map_err(map_runtime_error)?;
+            if count == 0 || !got_first {
+                return Ok(Some(unsafe {
+                    Unknown::from_raw_unchecked(env, create_undefined(env)?)
+                }));
+            }
+            unsafe {
+                scratch.write_meta(1, width as i32, handle.schema_ver as i32);
+                let text = &*scratch.text_buf.get();
+                let js_str = create_latin1_string(env, text)?;
+                Ok(Some(Unknown::from_raw_unchecked(env, js_str)))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn try_sync_ordered_page_packed<'env>(
+    env: sys::napi_env,
+    runtime: &RedDBRuntime,
+    handle: &PreparedHandle,
+    scratch: &PackedScratch,
+    param: &Value,
+) -> Result<Option<Unknown<'env>>> {
+    let FastSelectSlot::Page(token) = &handle.fast_select else {
+        return Ok(None);
+    };
+    if handle.parameter_count != 1 {
+        return Ok(None);
+    }
+    let Some(_guard) = scratch.try_acquire() else {
+        return Ok(None);
+    };
+    unsafe { (*scratch.text_buf.get()).clear() };
+    let mut width = 0usize;
+    let Some(outcome) = runtime.try_visit_prepared_fast_page_token(
+        token.as_ref(),
+        param,
+        |slot, columns, values| {
+            if width == 0 {
+                width = columns.len();
+                if handle.packed_columns.get().is_none() {
+                    let _ = handle
+                        .packed_columns
+                        .set(columns.iter().map(|c| c.to_string()).collect());
+                }
+            } else if columns.len() != width {
+                return Err(());
+            }
+            unsafe { scratch.pack_row(slot, width, values) }
+        },
+    ) else {
+        return Ok(None);
+    };
+    let Ok(res) = outcome else {
+        return Ok(None);
+    };
+    let count = res.map_err(map_runtime_error)?;
+    unsafe {
+        scratch.write_meta(count as i32, width as i32, handle.schema_ver as i32);
+        let text = &*scratch.text_buf.get();
+        let js_str = create_latin1_string(env, text)?;
+        Ok(Some(Unknown::from_raw_unchecked(env, js_str)))
+    }
+}
+
+pub(crate) fn create_null_unknown<'env>(env: sys::napi_env) -> Result<Unknown<'env>> {
+    Ok(unsafe { Unknown::from_raw_unchecked(env, create_null(env)?) })
+}
+
+pub(crate) fn decode_single_js_value(env: sys::napi_env, val: Unknown<'_>) -> Result<Value> {
+    decode_single_param(env, val.raw(), &mut None, &mut None)
+}
+
+pub(crate) fn decode_two_js_values(
+    env: sys::napi_env,
+    a: Unknown<'_>,
+    b: Unknown<'_>,
+) -> Result<Vec<Value>> {
+    let mut object_proto_cache = None;
+    let v0 = decode_single_param(env, a.raw(), &mut object_proto_cache, &mut None)?;
+    let v1 = decode_single_param(env, b.raw(), &mut object_proto_cache, &mut None)?;
+    Ok(vec![v0, v1])
+}
+
+pub(crate) fn decode_four_js_values(
+    env: sys::napi_env,
+    a: Unknown<'_>,
+    b: Unknown<'_>,
+    c: Unknown<'_>,
+    d: Unknown<'_>,
+) -> Result<Vec<Value>> {
+    let mut object_proto_cache = None;
+    let v0 = decode_single_param(env, a.raw(), &mut object_proto_cache, &mut None)?;
+    let v1 = decode_single_param(env, b.raw(), &mut object_proto_cache, &mut None)?;
+    let v2 = decode_single_param(env, c.raw(), &mut object_proto_cache, &mut None)?;
+    let v3 = decode_single_param(env, d.raw(), &mut object_proto_cache, &mut None)?;
+    Ok(vec![v0, v1, v2, v3])
+}
+
+pub(crate) fn execute_prepared_handle_owned(
+    runtime: &RedDBRuntime,
+    registry: &PreparedRegistry,
+    handle: &PreparedHandle,
+    mut params: Vec<Value>,
+    tx: PreparedTransaction,
+) -> Result<DirectQueryOutcome> {
+    if !params.is_empty() {
+        if let FastInsertSlot::Compiled { epoch, token } = &handle.fast_insert {
+            if *epoch == handle.ddl_epoch {
+                let mut cow = std::borrow::Cow::Owned(std::mem::take(&mut params));
+                if let Some(result) =
+                    runtime.try_execute_prepared_fast_insert_binds(token.as_ref(), &mut cow)
+                {
+                    let affected_rows = result.map_err(map_runtime_error)?;
+                    return Ok(DirectQueryOutcome::FastDml {
+                        statement: "insert",
+                        affected_rows,
+                    });
+                }
+                params = cow.into_owned();
+            }
+        }
+        if matches!(tx, PreparedTransaction::Autocommit(_)) {
+            if let FastUpdateSlot::Compiled { epoch, token } = &handle.fast_update {
+                if *epoch == handle.ddl_epoch {
+                    if let Some(result) =
+                        runtime.try_execute_prepared_fast_update_token(token.as_ref(), &params)
+                    {
+                        let affected_rows = result.map_err(map_runtime_error)?;
+                        return Ok(DirectQueryOutcome::FastDml {
+                            statement: "update",
+                            affected_rows,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    execute_prepared_handle(runtime, registry, handle, &params, tx)
+}
+
+pub(crate) fn count_to_js_unknown<'env>(env: sys::napi_env, count: u64) -> Result<Unknown<'env>> {
+    Ok(unsafe { Unknown::from_raw_unchecked(env, count_to_js_number(env, count)?) })
 }
 
 pub(crate) fn try_sync_point_get<'env>(
@@ -2320,7 +2824,11 @@ fn value_to_napi(env: sys::napi_env, value: &Value) -> Result<sys::napi_value> {
 
 #[inline]
 fn i64_to_napi(env: sys::napi_env, value: i64) -> Result<sys::napi_value> {
-    if (-MAX_JS_SAFE_INTEGER_I64..=MAX_JS_SAFE_INTEGER_I64).contains(&value) {
+    if let Ok(small) = i32::try_from(value) {
+        let mut out = ptr::null_mut();
+        check_status!(unsafe { sys::napi_create_int32(env, small, &mut out) })?;
+        Ok(out)
+    } else if (-MAX_JS_SAFE_INTEGER_I64..=MAX_JS_SAFE_INTEGER_I64).contains(&value) {
         let mut out = ptr::null_mut();
         check_status!(unsafe { sys::napi_create_int64(env, value, &mut out) })?;
         Ok(out)
@@ -2333,7 +2841,11 @@ fn i64_to_napi(env: sys::napi_env, value: i64) -> Result<sys::napi_value> {
 
 #[inline]
 fn u64_to_napi(env: sys::napi_env, value: u64) -> Result<sys::napi_value> {
-    if value <= MAX_JS_SAFE_INTEGER_U64 {
+    if let Ok(small) = i32::try_from(value) {
+        let mut out = ptr::null_mut();
+        check_status!(unsafe { sys::napi_create_int32(env, small, &mut out) })?;
+        Ok(out)
+    } else if value <= MAX_JS_SAFE_INTEGER_U64 {
         let signed = i64::try_from(value).expect("invariant: value <= MAX_JS_SAFE_INTEGER_U64");
         let mut out = ptr::null_mut();
         check_status!(unsafe { sys::napi_create_int64(env, signed, &mut out) })?;
@@ -2567,7 +3079,11 @@ fn create_undefined(env: sys::napi_env) -> Result<sys::napi_value> {
 
 #[inline]
 fn count_to_js_number(env: sys::napi_env, count: u64) -> Result<sys::napi_value> {
-    if count <= MAX_JS_SAFE_INTEGER_U64 {
+    if let Ok(small) = i32::try_from(count) {
+        let mut out = ptr::null_mut();
+        check_status!(unsafe { sys::napi_create_int32(env, small, &mut out) })?;
+        Ok(out)
+    } else if count <= MAX_JS_SAFE_INTEGER_U64 {
         let signed = i64::try_from(count).expect("invariant: count <= MAX_JS_SAFE_INTEGER_U64");
         let mut out = ptr::null_mut();
         check_status!(unsafe { sys::napi_create_int64(env, signed, &mut out) })?;
@@ -2613,6 +3129,17 @@ fn create_string(env: sys::napi_env, text: &str) -> Result<sys::napi_value> {
         .map_err(|_| reddb_error("INTERNAL_ERROR", "string exceeds N-API length limit"))?;
     check_status!(unsafe {
         sys::napi_create_string_utf8(env, text.as_ptr().cast(), len, &mut out)
+    })?;
+    Ok(out)
+}
+
+#[inline]
+fn create_latin1_string(env: sys::napi_env, bytes: &[u8]) -> Result<sys::napi_value> {
+    let mut out = ptr::null_mut();
+    let len = isize::try_from(bytes.len())
+        .map_err(|_| reddb_error("INTERNAL_ERROR", "string exceeds N-API length limit"))?;
+    check_status!(unsafe {
+        sys::napi_create_string_latin1(env, bytes.as_ptr().cast(), len, &mut out)
     })?;
     Ok(out)
 }

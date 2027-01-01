@@ -1035,7 +1035,7 @@ impl RedDBRuntime {
                 }
                 blob_entries.6 = epoch;
             }
-            let mut retained_ranges = std::collections::HashSet::new();
+            let mut retained_ranges: Option<std::collections::HashSet<String>> = None;
             let mut has_match = false;
             let mut invalidate_namespace = blob_entries.2;
             let (ref mut entries, _, _, _, ref volatile_keys, ..) = *blob_entries;
@@ -1052,7 +1052,9 @@ impl RedDBRuntime {
                         })
                     {
                         entry.data_epoch = epoch;
-                        retained_ranges.insert(key.clone());
+                        retained_ranges
+                            .get_or_insert_with(std::collections::HashSet::new)
+                            .insert(key.clone());
                         return true;
                     }
                 }
@@ -1076,9 +1078,11 @@ impl RedDBRuntime {
                 .result_cache_revision
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if invalidate_namespace {
-                blob_entries
-                    .0
-                    .retain(|key, _| retained_ranges.contains(key));
+                blob_entries.0.retain(|key, _| {
+                    retained_ranges
+                        .as_ref()
+                        .is_some_and(|retained| retained.contains(key))
+                });
                 blob_entries.2 = self.invalidate_blob_result_namespace();
             }
             let (ref map, ref mut order, _, ref mut revision, ref mut volatile_keys, ..) =
@@ -1088,8 +1092,13 @@ impl RedDBRuntime {
                 volatile_keys.retain(|key| map.contains_key(key));
                 *revision = revision.wrapping_add(1);
             }
-            if has_match || !retained_ranges.is_empty() {
-                volatile_keys.extend(retained_ranges);
+            let has_retained = retained_ranges
+                .as_ref()
+                .is_some_and(|retained| !retained.is_empty());
+            if has_match || has_retained {
+                if let Some(retained) = retained_ranges {
+                    volatile_keys.extend(retained);
+                }
                 blob_entries.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
             }
             blob_entries.0.is_empty() && !blob_entries.2

@@ -252,6 +252,138 @@ impl<'rt> MutationEngine<'rt> {
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         self.apply_columnar_inner(collection, schema, rows, hints)
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_single_pk_columnar_row_fast(
+        &self,
+        plan: &crate::runtime::FastParamInsertPlan,
+        manager: &Arc<crate::storage::unified::SegmentManager>,
+        pk_hash_index: &Arc<crate::storage::unified::hash_index::ShardedHashIndex>,
+        pk_col_name: &str,
+        pk_key: &[u8],
+        row: &mut Vec<Value>,
+    ) -> RedDBResult<Option<(EntityId, Option<PendingSingleRowCommit>)>> {
+        let collection = &plan.table;
+        if self.runtime.participates_in_foreign_key(collection)
+            || self.runtime.can_fuse_autocommit_primary_insert()
+            || self.store.context_index().is_collection_enabled(collection)
+            || self.runtime.db().hypertables().get(collection).is_some()
+        {
+            return Ok(None);
+        }
+        let Some(target_schema) = manager.column_schema() else {
+            return Ok(None);
+        };
+        if target_schema.as_slice() != plan.column_names.as_slice() {
+            return Ok(None);
+        }
+        self.runtime.admit_row_insert(collection)?;
+        let idx_store = self.runtime.index_store_ref();
+        let topology_lock = idx_store.collection_topology_lock(collection);
+        let topology_guard = topology_lock.read();
+        if self.runtime.ddl_epoch() != plan.ddl_epoch
+            || idx_store.hash.topology_generation() != plan.pk_hash_index_gen
+            || self.needs_auto_id_index(collection, &plan.column_names)
+        {
+            return Ok(None);
+        }
+        let row_slice = std::slice::from_ref(row);
+        let growth_bytes = crate::runtime::memory_admission::estimate_columnar_rows_growth(
+            &plan.column_names,
+            row_slice,
+        )
+        .saturating_add(idx_store.estimate_columnar_insert_growth(
+            collection,
+            &plan.column_names,
+            row_slice,
+            self.store.config().auto_index_id,
+        ));
+        self.runtime.check_memory_line(collection, growth_bytes)?;
+        let _reservation = self.runtime.admit_non_evictable_growth_lazy(
+            MemoryPool::SegmentArena,
+            || format!("insert into {collection}"),
+            growth_bytes,
+        )?;
+        let current_xid = self
+            .runtime
+            .write_xid_closing(collection, None)
+            .unwrap_or_else(|| self.runtime.snapshot_manager().allocate_committed_xid());
+        let cdc_item_kind = self.collection_cdc_item_kind_for_fields(collection, None);
+        let pk_val_for_rollback = row
+            .get(
+                plan.single_pk_stripe
+                    .as_ref()
+                    .expect("invariant: single pk plan")
+                    .col_slot,
+            )
+            .cloned()
+            .unwrap_or(Value::Null);
+        let values = std::mem::take(row);
+        let mut row_data = RowData::new(values);
+        row_data.schema = Some(target_schema);
+        let mut entity = UnifiedEntity::new_at_with_bloom(
+            EntityId::new(0),
+            EntityKind::TableRow {
+                table: Arc::clone(&plan.table_arc),
+                row_id: 0,
+            },
+            EntityData::Row(row_data),
+            UnifiedEntity::now_unix_secs(),
+            plan.schema_bloom,
+        );
+        entity.set_xmin(current_xid);
+        let publication = idx_store.begin_insert_publication(collection, current_xid);
+        let (id, deferred_wal) = self
+            .store
+            .insert_auto_enqueued_with_manager(collection, manager, entity)
+            .map_err(entity_write_error)?;
+        if let Err(err) = pk_hash_index
+            .insert_single_direct(pk_key, id)
+            .map_err(|e| RedDBError::Internal(e.to_string()))
+        {
+            let _pub_guard = self.store.vault_publication_lock.lock();
+            let _ = self.store.apply_replayed_action(
+                &StoreWalAction::DeleteEntityRecord {
+                    collection: collection.clone(),
+                    entity_id: id.raw(),
+                },
+                true,
+            );
+            return Err(err);
+        }
+        drop(publication);
+        drop(topology_guard);
+        if let Some((wal_pending, wal_actions, _unversioned_before)) = deferred_wal {
+            return Ok(Some((
+                id,
+                Some(PendingSingleRowCommit {
+                    collection: collection.clone(),
+                    id,
+                    fields: vec![(pk_col_name.to_string(), pk_val_for_rollback)],
+                    cdc_item_kind,
+                    suppress_events: self.suppress_events,
+                    wal_pending: Some(wal_pending),
+                    wal_actions,
+                    primary_outbox: None,
+                    already_durable_primary: None,
+                    keyed_previous: None,
+                    keyed_rollback_before: None,
+                    keyed_previous_fields: None,
+                }),
+            )));
+        }
+        let lsn = self.runtime.cdc_emit_with_replaced_id(
+            ChangeOperation::Insert,
+            collection,
+            id.raw(),
+            cdc_item_kind,
+            None,
+        )?;
+        if !self.suppress_events {
+            self.runtime
+                .emit_insert_events_for_collection(collection, &[id], &[lsn])?;
+        }
+        Ok(Some((id, None)))
+    }
     fn apply_columnar_inner(
         &self,
         collection: String,

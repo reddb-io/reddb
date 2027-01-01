@@ -125,6 +125,15 @@ pub(crate) trait PagedHashIndex: Send + Sync {
     ) -> Result<Option<HashCandidates>, HashIndexError> {
         Ok(None)
     }
+    fn lookup_integer_range_candidates(
+        &self,
+        keys: RangeInclusive<i64>,
+    ) -> Result<Option<HashCandidates>, HashIndexError> {
+        self.lookup_integer_range(keys)
+    }
+    fn try_lookup_fast_integer_range(&self, _first: i64, _out: &mut [EntityId]) -> Option<bool> {
+        None
+    }
     fn memory_bytes(&self) -> usize;
     fn note_retired(&self, _entity_id: EntityId) {}
     fn clear_retired(&self, _deferred: DeferredRows<'_>) {}
@@ -1293,6 +1302,86 @@ impl ShardedHashIndex {
             Some(provider) => provider.lookup_integer_range(keys),
             None => Ok(None),
         }
+    }
+    pub(crate) fn lookup_paged_integer_range_candidates(
+        &self,
+        keys: RangeInclusive<i64>,
+    ) -> Result<Option<HashCandidates>, HashIndexError> {
+        match &self.paged {
+            Some(provider) => provider.lookup_integer_range_candidates(keys),
+            None => Ok(None),
+        }
+    }
+    /// Looks up a dense contiguous range of `out.len()` unique `i64` keys starting at `first`
+    /// from resident memory.
+    ///
+    /// Returns:
+    /// - `None` if a paged provider cannot satisfy the range from resident state.
+    /// - `Some(false)` if any key in the range is missing or has more than one posting.
+    /// - `Some(true)` if every key resolved to a single `EntityId` written into `out`.
+    pub(crate) fn lookup_resident_integer_range(
+        &self,
+        first: i64,
+        out: &mut [EntityId],
+    ) -> Option<bool> {
+        if out.is_empty() {
+            return Some(true);
+        }
+        let span = i64::try_from(out.len() - 1).ok()?;
+        if first.checked_add(span).is_none() {
+            return Some(false);
+        }
+        if let Some(provider) = &self.paged {
+            return provider.try_lookup_fast_integer_range(first, out);
+        }
+        if out.len() <= 128 {
+            let mut order = [(0u8, 0u8); 128];
+            for (slot, dst) in order[..out.len()].iter_mut().enumerate() {
+                let k = (first.wrapping_add(slot as i64)) as u64;
+                let shard = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as u8;
+                *dst = (shard, slot as u8);
+            }
+            order[..out.len()].sort_unstable_by_key(|&(shard, _)| shard);
+            let mut pos = 0usize;
+            while pos < out.len() {
+                let shard_idx = order[pos].0 as usize;
+                let guard = self.shards[shard_idx].0.read();
+                while pos < out.len() && order[pos].0 as usize == shard_idx {
+                    let slot = order[pos].1 as usize;
+                    let bytes = first.wrapping_add(slot as i64).to_le_bytes();
+                    let slice = guard.get(&bytes);
+                    if slice.len() != 1 {
+                        return Some(false);
+                    }
+                    out[slot] = slice[0];
+                    pos += 1;
+                }
+            }
+            return Some(true);
+        }
+        for (slot, dst) in out.iter_mut().enumerate() {
+            let bytes = first.wrapping_add(slot as i64).to_le_bytes();
+            let shard = self.shard_for(&bytes).read();
+            let slice = shard.get(&bytes);
+            if slice.len() != 1 {
+                return Some(false);
+            }
+            *dst = slice[0];
+        }
+        Some(true)
+    }
+    #[inline]
+    pub(crate) fn insert_single_direct(
+        &self,
+        key: &[u8],
+        entity_id: EntityId,
+    ) -> Result<(), HashIndexError> {
+        if let Some(provider) = &self.paged {
+            provider.overlay_insert_raw(key, entity_id);
+            return Ok(());
+        }
+        let mut shard = self.shard_for(key).write();
+        shard.insert_slice(key, entity_id)
     }
     pub(crate) fn try_lookup_paged_entities_direct(
         &self,

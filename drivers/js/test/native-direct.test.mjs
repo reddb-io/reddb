@@ -1263,3 +1263,124 @@ test('db.transactionSync commits, rolls back, and preserves txActive state end-t
     await db.close()
   }
 })
+
+test('packed scratch buffer handles ASCII, nulls, booleans, floats, raw mode, fallback UTF-8/BigInt/Blob, and DDL refresh', nativeOpts, async () => {
+  const db = await connect('memory://')
+  try {
+    db.querySync(
+      'CREATE TABLE pack_t (id INTEGER PRIMARY KEY, name TEXT, flag BOOLEAN, score FLOAT, extra TEXT, raw_bin BLOB)',
+    )
+    const ins = db.prepare(
+      'INSERT INTO pack_t (id, name, flag, score, extra, raw_bin) VALUES ($1, $2, $3, $4, $5, $6)',
+    )
+    ins.runSync(1, 'alice', true, 12.5, 'e1', null)
+    ins.runSync(2, null, false, -3.25, '', null)
+    ins.runSync(3, 'café-🚀', true, 0, 'utf8', null)
+    ins.runSync(4, 'blob-row', false, 1.5, 'e4', new Uint8Array([1, 2, 3, 255]))
+    for (let i = 5; i <= 30; i++) {
+      ins.runSync(i, `row-${i}`, i % 2 === 0, i * 0.5, `x${i}`, null)
+    }
+
+    const q1 = db.prepare('SELECT name FROM pack_t WHERE id = $1')
+    const q2 = db.prepare('SELECT id, flag FROM pack_t WHERE id = $1')
+    const q3 = db.prepare('SELECT id, name, score FROM pack_t WHERE id = $1')
+    const q4 = db.prepare('SELECT id, name, flag, score FROM pack_t WHERE id = $1')
+    const q5 = db.prepare('SELECT id, name, flag, score, extra FROM pack_t WHERE id = $1')
+    const qBlob = db.prepare('SELECT id, name, raw_bin FROM pack_t WHERE id = $1')
+    const page3 = db.prepare('SELECT id, name, score FROM pack_t WHERE id >= $1 ORDER BY id LIMIT 25')
+    const page5 = db.prepare('SELECT id, name, flag, score, extra FROM pack_t WHERE id >= $1 ORDER BY id LIMIT 5')
+
+    // 1..5 col ASCII/null/bool/float packed hits + misses
+    assert.deepEqual(q1.getSync(1), { name: 'alice' })
+    assert.deepEqual(q1.getSync(2), { name: null })
+    assert.equal(q1.getSync(999), undefined)
+    assert.deepEqual(q2.getSync(1), { id: 1, flag: true })
+    assert.deepEqual(q2.getSync(2), { id: 2, flag: false })
+    assert.deepEqual(q3.getSync(1), { id: 1, name: 'alice', score: 12.5 })
+    assert.deepEqual(q4.getSync(2), { id: 2, name: null, flag: false, score: -3.25 })
+    assert.deepEqual(q5.getSync(1), { id: 1, name: 'alice', flag: true, score: 12.5, extra: 'e1' })
+
+    // Raw mode toggle on packed statements
+    assert.deepEqual(q4.raw(true).getSync(1), [1, 'alice', true, 12.5])
+    assert.deepEqual(q4.raw(false).getSync(1), { id: 1, name: 'alice', flag: true, score: 12.5 })
+
+    // Graceful fallback for non-ASCII UTF-8 and Blob values
+    assert.deepEqual(q3.getSync(3), { id: 3, name: 'café-🚀', score: 0 })
+    const bRow = qBlob.getSync(4)
+    assert.equal(bRow.id, 4)
+    assert.equal(bRow.name, 'blob-row')
+    assert.deepEqual(Array.from(bRow.raw_bin), [1, 2, 3, 255])
+
+    // Ordered page packed hits (pure ASCII slice 5..29) + fallback slice containing UTF-8 (1..25)
+    const asciiPage = page3.allSync(5)
+    assert.equal(asciiPage.length, 25)
+    assert.deepEqual(asciiPage[0], { id: 5, name: 'row-5', score: 2.5 })
+    assert.deepEqual(asciiPage[24], { id: 29, name: 'row-29', score: 14.5 })
+    const asciiRaw = page3.raw(true).allSync(5)
+    assert.deepEqual(asciiRaw[0], [5, 'row-5', 2.5])
+    assert.deepEqual(asciiRaw[24], [29, 'row-29', 14.5])
+    page3.raw(false)
+
+    const utf8Page = page3.allSync(1)
+    assert.equal(utf8Page.length, 25)
+    assert.deepEqual(utf8Page[2], { id: 3, name: 'café-🚀', score: 0 })
+
+    const fiveColPage = page5.allSync(5)
+    assert.equal(fiveColPage.length, 5)
+    assert.deepEqual(fiveColPage[0], { id: 5, name: 'row-5', flag: false, score: 2.5, extra: 'x5' })
+
+    // Fast 2-arg UPDATE + 4-arg INSERT count path + duplicate error wrapping
+    db.querySync(
+      'CREATE TABLE fast_w (id INTEGER PRIMARY KEY, name TEXT NOT NULL, amount INTEGER NOT NULL, region TEXT NOT NULL)',
+    )
+    const ins4 = db.prepare('INSERT INTO fast_w (id, name, amount, region) VALUES ($1, $2, $3, $4)')
+    const upd2 = db.prepare('UPDATE fast_w SET amount = $1 WHERE id = $2')
+    assert.deepEqual(ins4.runSync(1, 'p1', 100, 'r01'), { changes: 1, affected: 1 })
+    assert.throws(
+      () => ins4.runSync(1, 'dup', 200, 'r02'),
+      (err) => err instanceof RedDBError,
+    )
+    assert.deepEqual(upd2.runSync(-55, 1), { changes: 1, affected: 1 })
+    const selW = db.prepare('SELECT id, name, amount, region FROM fast_w WHERE id = $1')
+    assert.deepEqual(selW.getSync(1), { id: 1, name: 'p1', amount: -55, region: 'r01' })
+
+    // Clean insideTx packed reads + DDL schema refresh
+    db.transactionSync(() => {
+      assert.deepEqual(selW.getSync(1), { id: 1, name: 'p1', amount: -55, region: 'r01' })
+      assert.equal(selW.getSync(999), undefined)
+    })
+
+    // Single-row fast insert must preserve unique B-tree indexes (range scans see inserted rows).
+    db.querySync('CREATE TABLE btree_pk (id INTEGER PRIMARY KEY, val TEXT NOT NULL)')
+    db.querySync('CREATE UNIQUE INDEX idx_btree_pk_id ON btree_pk USING BTREE (id)')
+    const insB = db.prepare('INSERT INTO btree_pk (id, val) VALUES ($1, $2)')
+    insB.runSync(10, 'ten')
+    insB.runSync(20, 'twenty')
+    insB.runSync(15, 'fifteen')
+    const selB = db.prepare('SELECT id, val FROM btree_pk WHERE id >= 10 AND id <= 20 ORDER BY id')
+    assert.deepEqual(selB.allSync(), [
+      { id: 10, val: 'ten' },
+      { id: 15, val: 'fifteen' },
+      { id: 20, val: 'twenty' },
+    ])
+    selB.close()
+    insB.close()
+
+    // Special column names (__proto__, duplicates) must define own properties safely via fallback
+    const qProto = db.prepare('SELECT id AS "__proto__", name FROM pack_t WHERE id = $1')
+    const protoRow = qProto.getSync(1)
+    assert.equal(Object.getPrototypeOf(protoRow), Object.prototype)
+    assert.equal(Object.prototype.hasOwnProperty.call(protoRow, '__proto__'), true)
+    assert.equal(protoRow.__proto__, 1)
+    assert.equal(protoRow.name, 'alice')
+    const qDup = db.prepare('SELECT id, id FROM pack_t WHERE id = $1')
+    assert.deepEqual(qDup.getSync(1), { id: 1 })
+    assert.deepEqual(qDup.raw(true).getSync(1), [1, 1])
+    qProto.close()
+    qDup.close()
+
+    for (const s of [ins, q1, q2, q3, q4, q5, qBlob, page3, page5, ins4, upd2, selW]) s.close()
+  } finally {
+    await db.close()
+  }
+})

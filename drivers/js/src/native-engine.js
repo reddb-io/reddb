@@ -282,6 +282,8 @@ export class NativeRpcClient {
     this.supportsDirectQuery = typeof engine.queryDirect === 'function'
     this.supportsDirectQuerySync = typeof engine.queryDirectSync === 'function'
     this.supportsNativeStatement = typeof engine.prepareStatement === 'function'
+    this.supportsPacked = typeof engine.initPackedBuffer === 'function'
+    this.packed = null
     this.supportsPrepared =
       this.supportsNativeStatement ||
       (typeof engine.prepare === 'function' &&
@@ -381,6 +383,9 @@ export class NativeRpcClient {
     }
     const info = classifySqlCached(this.sqlClassifyCache, sql)
     try {
+      if (this.supportsPacked && this.packed === null) {
+        this.packed = this.engine.initPackedBuffer()
+      }
       const handle = this.engine.prepareStatement(sql)
       return { handle, info }
     } catch (err) {
