@@ -1170,6 +1170,7 @@ class Step04MtlsAndRollingUpgradeTest(unittest.TestCase):
                 server_ctx.load_cert_chain(certfile=str(node_cert2), keyfile=str(node_key2))
                 server_ctx.load_verify_locations(cafile=str(ca_cert))
                 server_ctx.verify_mode = ssl.CERT_REQUIRED
+                server_ctx.num_tickets = 0
 
                 srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 srv_sock.bind(("127.0.0.1", 0))

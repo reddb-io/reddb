@@ -44,6 +44,31 @@ Rejected writes must be absent and all copies must agree on uncertain writes.
 A missed fault fails the run. Process kills on one host do not simulate
 power loss or a regional outage.
 
+## Blank disk replacement under live writes
+
+Use the same dependencies and binary as for regional owner loss. Run both
+cases serially in a fresh directory. Neither is part of the short `--ci` run.
+
+```sh
+python -B tests/cluster-chaos/qualify.py target/debug/red /tmp/reddb-rejoin-001 --suite rejoin --commit "$(git rev-parse HEAD)"
+```
+
+Each case seeds 30,000 rows across 12 ranges and checks all three endpoints.
+The runner kills a range owner other than the supervisor leader and saves
+its directory as `old-disk`. A writer starts on the survivors and keeps
+writing while the same node ID rejoins with an empty directory.
+
+- `--scenario rejoin.delayed_blank` waits for the survivors to own every range.
+- `--scenario rejoin.rapid_blank` restarts immediately. The replacement must
+  answer HTTP within the 1,500 ms failover window or the run misses the fault.
+
+The per-case `evidence.json` separates HTTP startup from replication convergence.
+The first count after the writer stops may be refused while recovering.
+A successful response with a partial count fails even if the cluster later heals.
+Compare the online checks with the standalone reads of each recovered disk.
+Both must match every confirmed ID, group and payload exactly once. The old
+directory is retained for diagnosis and never used to restore the cluster.
+
 ## Live process failures on K3s
 
 Run this opt-in gate on an isolated Linux Docker host with cgroup v2, Python 3.10+,
