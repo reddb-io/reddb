@@ -7,9 +7,10 @@ use crate::storage::{SegmentManager, StoreError, UnifiedEntity, UnifiedStore};
 use crate::{RedDBError, RedDBResult};
 use std::collections::HashMap;
 
-use super::transactional_replication::{MAX_PENDING_BYTES, MAX_PENDING_RECORDS};
-use super::write_gate::WriteKind;
-use super::RedDBRuntime;
+use crate::runtime::queue_records;
+use crate::runtime::transactional_replication::{MAX_PENDING_BYTES, MAX_PENDING_RECORDS};
+use crate::runtime::write_gate::WriteKind;
+use crate::runtime::RedDBRuntime;
 
 #[derive(PartialEq)]
 struct LogRevision {
@@ -47,7 +48,7 @@ impl MarkerSize {
     }
 }
 
-pub(super) struct PendingSizes {
+pub(crate) struct PendingSizes {
     revision: LogRevision,
     groups: HashMap<u64, MarkerSize>,
 }
@@ -126,11 +127,11 @@ impl RedDBRuntime {
         operation: EcOperation,
         source: Option<&str>,
     ) -> RedDBResult<u64> {
-        let _cutover = self.inner.replication_state.swap_cutover_lock.read();
+        let _cutover = self.swap_cutover_lock().read();
         self.check_write(WriteKind::Dml)?;
         let config = self.ec_config_or_default(collection, field);
         let tx_collection = config.tx_collection_name();
-        let store = self.inner.db.snapshot().store();
+        let store = self.db().store();
         self.check_counter_publication()?;
         let publication = store.vault_publication_lock.lock();
         let target =
@@ -160,7 +161,7 @@ impl RedDBRuntime {
             },
         )?;
         if let Some((manager, size)) = admitted {
-            if let Some(log) = self.inner.ec_pending_sizes.lock().get_mut(&tx_collection) {
+            if let Some(log) = self.ec_pending_sizes().lock().get_mut(&tx_collection) {
                 log.groups.insert(target_id, size);
                 log.revision = LogRevision::read(&store, &manager);
             }
@@ -205,8 +206,7 @@ impl RedDBRuntime {
         let revision = LogRevision::read(store, manager);
         let mut cacheable = marker.publication.is_none();
         let cached = self
-            .inner
-            .ec_pending_sizes
+            .ec_pending_sizes()
             .lock()
             .get(&collection)
             .filter(|log| cacheable && log.revision == revision)
@@ -235,7 +235,7 @@ impl RedDBRuntime {
                 }
             }
             let group = groups.get(&target_id).copied().unwrap_or_default();
-            let mut logs = self.inner.ec_pending_sizes.lock();
+            let mut logs = self.ec_pending_sizes().lock();
             if cacheable {
                 logs.insert(collection, PendingSizes { revision, groups });
             } else {
@@ -246,7 +246,7 @@ impl RedDBRuntime {
         group.add(update_bytes(marker));
         crate::bail_if!(group.count >= MAX_PENDING_RECORDS
             || group.bytes.saturating_add(update_bytes(balance))
-                > super::queue_records::transaction_byte_limit(), RedDBError::invalid_op("counter amount not saved: the pending group would exceed the replication transaction limit"));
+                > queue_records::transaction_byte_limit(), RedDBError::invalid_op("counter amount not saved: the pending group would exceed the replication transaction limit"));
         Ok(group)
     }
     pub fn ec_consolidate(
@@ -255,13 +255,13 @@ impl RedDBRuntime {
         field: &str,
         target_id: Option<u64>,
     ) -> RedDBResult<consolidation::ConsolidationResult> {
-        let _cutover = self.inner.replication_state.swap_cutover_lock.read();
+        let _cutover = self.swap_cutover_lock().read();
         self.check_write(WriteKind::Dml)?;
         let config = self.ec_config_or_default(collection, field);
         self.consolidate_counter(&config, target_id)
     }
     pub(crate) fn ec_consolidate_all(&self) -> RedDBResult<u64> {
-        let _cutover = self.inner.replication_state.swap_cutover_lock.read();
+        let _cutover = self.swap_cutover_lock().read();
         self.check_write(WriteKind::Dml)?;
         self.drain_counters()
     }
@@ -278,7 +278,7 @@ impl RedDBRuntime {
         target_id: Option<u64>,
     ) -> RedDBResult<consolidation::ConsolidationResult> {
         self.check_counter_publication()?;
-        let store = self.inner.db.snapshot().store();
+        let store = self.db().store();
         let publication = store.vault_publication_lock.lock();
         let collection = config.tx_collection_name();
         let manager = store.get_collection(&collection);
@@ -293,7 +293,7 @@ impl RedDBRuntime {
         .map_err(RedDBError::Internal)?;
         if result.errors == 0 && result.transactions_applied != 0 {
             if let Some(manager) = manager {
-                let mut logs = self.inner.ec_pending_sizes.lock();
+                let mut logs = self.ec_pending_sizes().lock();
                 if let Some(log) = logs
                     .get_mut(&collection)
                     .filter(|log| before.as_ref() == Some(&log.revision))
@@ -358,7 +358,7 @@ impl RedDBRuntime {
         }
         let mut last_lsn = 0;
         if statement.is_some() {
-            let records = super::queue_records::join(self.counter_records(&rows)?);
+            let records = queue_records::join(self.counter_records(&rows)?);
             crate::bail_if!(records.len() != 1, RedDBError::invalid_op("counter consolidation exceeds the replication transaction limit. Amounts remain pending"));
             store.publish_rows_with_outbox(rows, |actions| {
                 last_lsn = UnifiedStore::without_deferred_fsyncs(|| {
@@ -373,7 +373,7 @@ impl RedDBRuntime {
         }
         let mut previous = None;
         for (operation, collection, id) in &changes {
-            self.inner.cdc.emit(*operation, collection, id.raw(), "row");
+            self.cdc_buffer().emit(*operation, collection, id.raw(), "row");
             if previous != Some(collection) {
                 self.invalidate_result_cache_for_table(collection);
                 previous = Some(collection);
@@ -387,16 +387,12 @@ impl RedDBRuntime {
         field: &str,
         target_id: u64,
     ) -> consolidation::EcStatus {
-        let _cutover = self.inner.replication_state.swap_cutover_lock.read();
+        let _cutover = self.swap_cutover_lock().read();
         let config = self.ec_config_or_default(collection, field);
-        consolidation::get_ec_status(
-            self.inner.db.snapshot().store().as_ref(),
-            &config,
-            target_id,
-        )
+        consolidation::get_ec_status(self.db().store().as_ref(), &config, target_id)
     }
     pub fn ec_register_field(&self, config: EcFieldConfig) {
-        let cutover = self.inner.replication_state.swap_cutover_lock.write();
+        let cutover = self.swap_cutover_lock().write();
         self.ec_registry().register(config);
         self.start_ec_worker_if_needed(&cutover);
     }
@@ -416,7 +412,7 @@ impl RedDBRuntime {
         }
     }
     fn start_counter_worker(&self, can_write: impl Fn() -> bool + Send + 'static) {
-        let runtime = super::WeakRuntime(std::sync::Arc::downgrade(&self.inner));
+        let runtime = self.weak_runtime();
         self.ec_worker()
             .start_when(self.ec_registry().clone(), can_write, move |config| {
                 let runtime = runtime.upgrade().ok_or("counter runtime stopped")?;
@@ -426,13 +422,13 @@ impl RedDBRuntime {
             });
     }
     pub fn ec_global_status(&self) -> Vec<crate::ec::consolidation::EcStatus> {
-        let _cutover = self.inner.replication_state.swap_cutover_lock.read();
+        let _cutover = self.swap_cutover_lock().read();
         let configs = self.ec_registry().all_configs();
         let mut statuses = Vec::new();
         for config in configs {
             let tx_collection = config.tx_collection_name();
             let pending = consolidation::pending_for_status(
-                self.inner.db.snapshot().store().as_ref(),
+                self.db().store().as_ref(),
                 &tx_collection,
                 None,
             );
@@ -456,7 +452,7 @@ impl RedDBRuntime {
         statuses
     }
     pub fn ec_shutdown(&self) -> RedDBResult<u64> {
-        let _cutover = self.inner.replication_state.swap_cutover_lock.write();
+        let _cutover = self.swap_cutover_lock().write();
         self.ec_worker().stop();
         if self.write_gate().is_read_only() {
             return Ok(0);
@@ -1263,7 +1259,7 @@ mod tests {
             let child = std::process::Command::new(std::env::current_exe().expect(""))
                 .args([
                     "--exact",
-                    "runtime::impl_ec::tests::cold_counter_recovers_both_sides_of_the_outbox_commit",
+                    "ec::runtime_ext::tests::cold_counter_recovers_both_sides_of_the_outbox_commit",
                     "--nocapture",
                 ])
                 .env(CHILD, &path)

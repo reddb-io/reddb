@@ -553,7 +553,7 @@ impl RedDBRuntime {
         Ok(lsn)
     }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prebuilt_record(
+    pub(crate) fn prebuilt_record(
         &self,
         lsn: u64,
         operation: crate::replication::cdc::ChangeOperation,

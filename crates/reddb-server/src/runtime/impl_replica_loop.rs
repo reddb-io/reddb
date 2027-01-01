@@ -236,7 +236,7 @@ fn resolve_replica_endpoint(endpoint: &str) -> String {
 }
 
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
-pub(super) async fn connect_replica_client(endpoint: &str) -> Result<GrpcClient, String> {
+pub(crate) async fn connect_replica_client(endpoint: &str) -> Result<GrpcClient, String> {
     let ep = tonic::transport::Endpoint::from_shared(resolve_replica_endpoint(endpoint))
         .map_err(|e| format!("{e}"))?
         .connect_timeout(REPLICA_CONNECT_TIMEOUT)

@@ -44,7 +44,7 @@ impl QueueRecords {
     }
 }
 
-pub(super) fn join(records: Vec<ChangeRecord>) -> Vec<ChangeRecord> {
+pub(crate) fn join(records: Vec<ChangeRecord>) -> Vec<ChangeRecord> {
     if records.len() < 2 {
         return records;
     }
@@ -55,7 +55,7 @@ pub(super) fn join(records: Vec<ChangeRecord>) -> Vec<ChangeRecord> {
     vec![ChangeRecord::for_transaction(0, timestamp, records).with_term(term)]
 }
 
-pub(super) fn transaction_byte_limit() -> usize {
+pub(crate) fn transaction_byte_limit() -> usize {
     let limit = crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024) / 4;
     limit.min(MAX_PENDING_BYTES)
 }

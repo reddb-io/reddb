@@ -462,18 +462,15 @@ impl RedDB {
         }
         Ok(options.remote_key.clone())
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
+    #[cfg(not(target_family = "wasm"))]
     fn bootstrap_replica_snapshot(
+        port: &dyn crate::runtime::ports::ReplicaBootstrapPort,
         primary_addr: &str,
         local_path: &Path,
         replica_id: &str,
-        request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
     ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
         let endpoint = reddb_wire::grpc_endpoint(primary_addr)
             .map_err(|message| format!("address of the primary: {message}"))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
         let folder = local_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -491,21 +488,7 @@ impl RedDB {
         let mut image = tempfile::Builder::new()
             .prefix(&prefix)
             .tempfile_in(folder)?;
-        let copy = runtime.block_on(async {
-            use crate::grpc::proto::red_db_client::RedDbClient;
-            let max_message_bytes = crate::transport::grpc_max_message_bytes();
-            let mut client = RedDbClient::connect(endpoint)
-                .await?
-                .max_decoding_message_size(max_message_bytes)
-                .max_encoding_message_size(max_message_bytes);
-            crate::replication::replica::fetch_first_copy(
-                &mut client,
-                replica_id,
-                request_auth,
-                image.as_file_mut(),
-            )
-            .await
-        })?;
+        let copy = port.fetch_first_copy(&endpoint, replica_id, image.as_file_mut())?;
         let Some(copy) = copy else {
             return Ok(None);
         };
@@ -616,43 +599,50 @@ impl RedDB {
         }
         #[allow(unused_mut)]
         let mut replica_bootstrap = None;
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+        #[cfg(not(target_family = "wasm"))]
         if let ReplicationRole::Replica { primary_addr } = &options.replication.role {
-            let request_auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()?;
-            let local_path = options.resolved_path(reddb_file::default_database_path());
-            let is_ephemeral = options
-                .metadata
-                .get(crate::api::EPHEMERAL_RUNTIME_METADATA_KEY)
-                .is_some_and(|v| v == "true");
-            if options.replica_loop_enabled && !local_path.exists() {
-                let replica_id = request_auth
-                    .principal()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| crate::crypto::uuid::Uuid::new_v4().to_string());
-                let started = std::time::Instant::now();
-                let snapshot = Self::bootstrap_replica_snapshot(
-                    primary_addr,
-                    &local_path,
-                    &replica_id,
-                    &request_auth,
-                );
-                trace_startup_phase(&local_path, "replica_snapshot_bootstrap", started);
-                if request_auth.principal().is_some() {
-                    let snapshot_lsn = snapshot
-                        .map_err(|_| "authenticated replica snapshot bootstrap failed")?
-                        .ok_or("authenticated replica snapshot was unavailable")?;
-                    replica_bootstrap = Some((snapshot_lsn, replica_id));
-                } else if is_ephemeral {
-                    if let Ok(Some(snapshot_lsn)) = snapshot {
+            if let Some(port) = crate::runtime::ports::replica_bootstrap_port() {
+                let principal = port.validate_env()?;
+                let local_path = options.resolved_path(reddb_file::default_database_path());
+                let is_ephemeral = options
+                    .metadata
+                    .get(crate::api::EPHEMERAL_RUNTIME_METADATA_KEY)
+                    .is_some_and(|v| v == "true");
+                if options.replica_loop_enabled && !local_path.exists() {
+                    let replica_id = principal
+                        .clone()
+                        .unwrap_or_else(|| crate::crypto::uuid::Uuid::new_v4().to_string());
+                    let started = std::time::Instant::now();
+                    let snapshot = Self::bootstrap_replica_snapshot(
+                        port,
+                        primary_addr,
+                        &local_path,
+                        &replica_id,
+                    );
+                    trace_startup_phase(&local_path, "replica_snapshot_bootstrap", started);
+                    if principal.is_some() {
+                        let snapshot_lsn = snapshot
+                            .map_err(|_| "authenticated replica snapshot bootstrap failed")?
+                            .ok_or("authenticated replica snapshot was unavailable")?;
+                        replica_bootstrap = Some((snapshot_lsn, replica_id));
+                    } else if is_ephemeral {
+                        if let Ok(Some(snapshot_lsn)) = snapshot {
+                            replica_bootstrap = Some((snapshot_lsn, replica_id));
+                        }
+                    } else {
+                        let snapshot_lsn = snapshot?.ok_or("replica snapshot was unavailable")?;
                         replica_bootstrap = Some((snapshot_lsn, replica_id));
                     }
-                } else {
-                    let snapshot_lsn = snapshot?.ok_or("replica snapshot was unavailable")?;
-                    replica_bootstrap = Some((snapshot_lsn, replica_id));
                 }
+            } else if options.replica_loop_enabled
+                && !options
+                    .resolved_path(reddb_file::default_database_path())
+                    .exists()
+            {
+                return Err("replica bootstrap requires a server transport".into());
             }
         }
-        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+        #[cfg(target_family = "wasm")]
         if matches!(options.replication.role, ReplicationRole::Replica { .. })
             && options.replica_loop_enabled
             && !options
@@ -1272,8 +1262,7 @@ impl RedDB {
             remote_key,
             replication,
             quorum,
-            #[cfg(all(feature = "server", not(target_family = "wasm")))]
-            ec_registry: std::sync::Arc::new(crate::ec::config::EcRegistry::new()),
+            ec_registry_slot: std::sync::OnceLock::new(),
             ml_runtime: std::sync::OnceLock::new(),
             semantic_cache: std::sync::OnceLock::new(),
             hypertables: std::sync::OnceLock::new(),

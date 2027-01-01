@@ -40,7 +40,101 @@ pub(crate) fn install_server_ports() {
         ports::register_cluster_exec_hooks(&LIVE_CLUSTER_EXEC_HOOKS);
         ports::register_ec_port_factory(|| Arc::new(ServerEcPort::new()));
         ports::register_replica_link_metrics_factory(|| Arc::new(ReplicaLinkMetrics::default()));
+        ports::register_replica_bootstrap_port(&SERVER_REPLICA_BOOTSTRAP_PORT);
+        ports::register_ask_side_effects_forwarder(submit_ask_side_effects_grpc);
     });
+}
+
+struct ServerReplicaBootstrapPort;
+
+static SERVER_REPLICA_BOOTSTRAP_PORT: ServerReplicaBootstrapPort = ServerReplicaBootstrapPort;
+
+impl ports::ReplicaBootstrapPort for ServerReplicaBootstrapPort {
+    fn validate_env(&self) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        let auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()?;
+        Ok(auth.principal().map(str::to_string))
+    }
+
+    fn fetch_first_copy(
+        &self,
+        endpoint: &str,
+        replica_id: &str,
+        dest: &mut std::fs::File,
+    ) -> Result<Option<ports::FetchedReplicaCopy>, Box<dyn std::error::Error>> {
+        let request_auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let endpoint = endpoint.to_string();
+        let copy = runtime.block_on(async move {
+            use crate::grpc::proto::red_db_client::RedDbClient;
+            let max_message_bytes = crate::transport::grpc_max_message_bytes();
+            let mut client = RedDbClient::connect(endpoint)
+                .await?
+                .max_decoding_message_size(max_message_bytes)
+                .max_encoding_message_size(max_message_bytes);
+            crate::replication::replica::fetch_first_copy(
+                &mut client,
+                replica_id,
+                &request_auth,
+                dest,
+            )
+            .await
+        })?;
+        Ok(copy.map(|copy| ports::FetchedReplicaCopy {
+            snapshot_lsn: copy.snapshot_lsn,
+            metadata_binary: copy.metadata_binary,
+            metadata_json: copy.metadata_json,
+        }))
+    }
+}
+
+fn ask_primary_refusal(status: tonic::Status, daily_cost_cap_field: &str) -> RedDBError {
+    if status.code() == tonic::Code::ResourceExhausted
+        && status.message().contains(daily_cost_cap_field)
+    {
+        return RedDBError::QuotaExceeded(status.message().to_string());
+    }
+    crate::err!(Query, "ask_primary_sync_unavailable: {status}")
+}
+
+fn submit_ask_side_effects_grpc(
+    endpoint: String,
+    payload_json: String,
+    daily_cost_cap_field: &'static str,
+) -> RedDBResult<()> {
+    let auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()
+        .map_err(RedDBError::invalid_config)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(RedDBError::internal)?;
+    let send = async move {
+        use crate::grpc::proto::red_db_client::RedDbClient;
+        use crate::grpc::proto::JsonPayloadRequest;
+        let mut client = RedDbClient::connect(endpoint.clone())
+            .await
+            .map_err(|err| {
+                crate::err!(
+                    Query,
+                    "ask_primary_sync_unavailable: connect {endpoint}: {err}"
+                )
+            })?;
+        client
+            .submit_ask_side_effects(auth.request(JsonPayloadRequest { payload_json }))
+            .await
+            .map_err(|status| ask_primary_refusal(status, daily_cost_cap_field))?;
+        Ok::<(), RedDBError>(())
+    };
+    runtime.block_on(async move {
+        tokio::time::timeout(Duration::from_secs(5), send)
+            .await
+            .unwrap_or_else(|_| {
+                Err(RedDBError::query(
+                    "ask_primary_sync_unavailable: no answer within 5 seconds",
+                ))
+            })
+    })
 }
 
 struct LiveClusterExecHooks;
@@ -313,6 +407,8 @@ impl BrowserTokenPort for BrowserTokenAuthority {
 pub(crate) struct ServerEcPort {
     pub(crate) registry: Arc<EcRegistry>,
     pub(crate) worker: EcWorker,
+    pub(crate) pending_sizes:
+        parking_lot::Mutex<std::collections::HashMap<String, crate::ec::runtime_ext::PendingSizes>>,
 }
 
 impl ServerEcPort {
@@ -320,6 +416,7 @@ impl ServerEcPort {
         Self {
             registry: Arc::new(EcRegistry::new()),
             worker: EcWorker::new(),
+            pending_sizes: parking_lot::Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -423,6 +520,54 @@ impl RedDBRuntime {
 
     pub(crate) fn ec_worker(&self) -> &EcWorker {
         &self.server_ec_port().worker
+    }
+
+    pub(crate) fn ec_pending_sizes(
+        &self,
+    ) -> &parking_lot::Mutex<std::collections::HashMap<String, crate::ec::runtime_ext::PendingSizes>>
+    {
+        &self.server_ec_port().pending_sizes
+    }
+
+    pub(crate) fn volume_observations(
+        &self,
+    ) -> &parking_lot::Mutex<crate::grpc::volume_topology::Observations> {
+        self.volume_observations_slot()
+            .get_or_init(|| {
+                Box::new(parking_lot::Mutex::new(
+                    crate::grpc::volume_topology::Observations::default(),
+                ))
+            })
+            .downcast_ref::<parking_lot::Mutex<crate::grpc::volume_topology::Observations>>()
+            .expect("volume_observations_slot concrete type")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ask_primary_refusal_maps_daily_cost_cap_to_quota_exceeded() {
+        let cap_field = "daily_cost_cap_usd";
+        assert!(matches!(
+            ask_primary_refusal(tonic::Status::permission_denied("no"), cap_field),
+            RedDBError::Query(_)
+        ));
+        assert!(matches!(
+            ask_primary_refusal(
+                tonic::Status::resource_exhausted("execution_queue_full"),
+                cap_field
+            ),
+            RedDBError::Query(_)
+        ));
+        assert!(matches!(
+            ask_primary_refusal(
+                tonic::Status::resource_exhausted("quota_exceeded:rate:daily_cost_cap_usd:x"),
+                cap_field
+            ),
+            RedDBError::QuotaExceeded(_)
+        ));
     }
 }
 

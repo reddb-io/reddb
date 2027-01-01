@@ -800,7 +800,7 @@ impl UnifiedStore {
         flatten_config_json(prefix, json, &mut pairs);
         self.try_set_key_value_pairs(collection, prefix, pairs, publication)
     }
-    pub(super) fn try_set_key_value_pairs(
+    pub(crate) fn try_set_key_value_pairs(
         &self,
         collection: &str,
         prefix: &str,

@@ -268,6 +268,8 @@ impl RedDBRuntime {
         pool_config: ConnectionPoolConfig,
         resource_limits: super::resource_limits::ResourceLimits,
     ) -> RedDBResult<Self> {
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+        crate::server_ports::install_server_ports();
         options
             .replication
             .validate_failover_profile()
@@ -503,8 +505,6 @@ impl RedDBRuntime {
         let has_answers = false;
         let has_persisted_result_cache =
             has_answers || result_blob_cache.namespace_exists("runtime.result_cache");
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        crate::server_ports::install_server_ports();
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::new(
                 options.background_work,
@@ -620,8 +620,6 @@ impl RedDBRuntime {
                 row_reservations: Default::default(),
                 planner_dirty_tables: parking_lot::RwLock::new(HashSet::new()),
                 ec_port: super::ports::create_ec_port(),
-                #[cfg(all(feature = "server", not(target_family = "wasm")))]
-                ec_pending_sizes: Default::default(),
                 config_registry: Arc::new(ConfigRegistry::new()),
                 auth_store: parking_lot::RwLock::new(None),
                 auth_store_present: std::sync::atomic::AtomicBool::new(false),
@@ -737,8 +735,7 @@ impl RedDBRuntime {
                 serverless_wal_archive: std::sync::OnceLock::new(),
                 #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 routing_primary_endpoints: parking_lot::RwLock::new(Default::default()),
-                #[cfg(all(feature = "server", not(target_family = "wasm")))]
-                volume_observations: Default::default(),
+                volume_observations_slot: std::sync::OnceLock::new(),
                 replica_apply_metrics: std::sync::LazyLock::new(Default::default),
                 replica_relay_materialization: parking_lot::ReentrantMutex::new(()),
                 replica_link_metrics: super::ports::create_replica_link_metrics(),

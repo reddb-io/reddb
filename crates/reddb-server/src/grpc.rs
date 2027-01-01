@@ -75,9 +75,11 @@ pub mod dist_txn_service;
 mod entity_ops;
 mod input_support;
 pub mod multi_raft_service;
+pub(crate) mod replica_snapshot;
 pub(crate) mod scan_json;
 pub mod supervisor_service;
 pub mod topology_service;
+pub(crate) mod volume_topology;
 
 pub use dist_txn_service::GrpcDistTxnService;
 pub use multi_raft_service::GrpcMultiRaftService;
@@ -194,6 +196,7 @@ impl RedDBGrpcServer {
         options: GrpcServerOptions,
         auth_store: Arc<AuthStore>,
     ) -> Self {
+        crate::server_ports::install_server_ports();
         runtime.set_auth_store(Arc::clone(&auth_store));
         Self {
             runtime,
