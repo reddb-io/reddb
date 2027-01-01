@@ -2,7 +2,17 @@ use std::ops::Bound;
 
 use reddb_wire::routing::{hash_shard_key_to_slot, HASH_SLOT_COUNT};
 
-use crate::cluster::partitioning::hash_slot_to_bucket;
+#[inline]
+fn hash_slot_to_bucket(slot: u16, bucket_count: u16) -> Result<u16, &'static str> {
+    if slot >= HASH_SLOT_COUNT {
+        return Err("hash slot out of range");
+    }
+    if bucket_count == 0 || bucket_count > HASH_SLOT_COUNT {
+        return Err("bucket_count out of range");
+    }
+    let num = (u32::from(slot) + 1) * u32::from(bucket_count) - 1;
+    u16::try_from(num / u32::from(HASH_SLOT_COUNT)).map_err(|_| "bucket out of range")
+}
 
 #[derive(Debug, Clone)]
 pub enum PrunePredicate {

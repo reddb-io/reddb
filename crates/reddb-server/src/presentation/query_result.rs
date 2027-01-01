@@ -1,7 +1,12 @@
+#[cfg(feature = "ai")]
 use crate::runtime::ai::ask_response_envelope::AskResult;
+#[cfg(feature = "ai")]
 use crate::runtime::ai::ask_response_envelope::Citation;
+#[cfg(feature = "ai")]
 use crate::runtime::ai::ask_response_envelope::Mode;
+#[cfg(feature = "ai")]
 use crate::runtime::ai::ask_response_envelope::SourceRow;
+#[cfg(feature = "ai")]
 use crate::runtime::ai::ask_response_envelope::{Validation, ValidationError, ValidationWarning};
 use reddb_types::encoding::hex;
 use std::fmt::Write;
@@ -18,6 +23,7 @@ use reddb_wire::redwire::{
     build_dispatch_reply_frame, build_error_frame_lossy, Frame, MessageKind,
 };
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) fn json(
     result: &RuntimeQueryResult,
     entity_types: &Option<Vec<String>>,
@@ -26,6 +32,7 @@ pub(crate) fn json(
     super::query_result_json::runtime_query_json(result, entity_types, capabilities)
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) fn envelope_frame(
     correlation_id: u64,
     outcome: Result<&RuntimeQueryResult, String>,
@@ -41,6 +48,7 @@ pub(crate) fn envelope_frame(
     }
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) fn summary_frame(
     correlation_id: u64,
     outcome: Result<&RuntimeQueryResult, String>,
@@ -310,6 +318,7 @@ fn write_value_json(buf: &mut String, value: &Value) {
 }
 
 pub(crate) fn tagged_summary(result: &RuntimeQueryResult) -> JsonValue {
+    #[cfg(feature = "ai")]
     if result.statement == "ask" {
         if let Some(ask) = ask_json(&result.result.records) {
             return ask;
@@ -455,10 +464,12 @@ fn format_uuid(bytes: &[u8; 16]) -> String {
     )
 }
 
+#[cfg(feature = "ai")]
 pub(crate) fn ask_result_from_unified_result(result: &UnifiedResult) -> Option<AskResult> {
     ask_result_from_records(&result.records)
 }
 
+#[cfg(feature = "ai")]
 fn ask_result_from_records(records: &[UnifiedRecord]) -> Option<AskResult> {
     let row = records.first()?;
     let answer = text_field(row, "answer")?;
@@ -512,6 +523,7 @@ const ASK_OUTCOME_FIELDS: [&str; 9] = [
     "suggestion",
 ];
 
+#[cfg(feature = "ai")]
 pub(super) fn ask_json(records: &[UnifiedRecord]) -> Option<JsonValue> {
     let ask = ask_result_from_records(records)?;
     let mut envelope = crate::runtime::ai::ask_response_envelope::build(&ask);
@@ -531,6 +543,7 @@ pub(super) fn ask_json(records: &[UnifiedRecord]) -> Option<JsonValue> {
     Some(envelope)
 }
 
+#[cfg(feature = "ai")]
 fn empty_ask_json() -> JsonValue {
     crate::runtime::ai::ask_response_envelope::build(&AskResult::default())
 }
@@ -595,6 +608,7 @@ fn json_field(record: &UnifiedRecord, name: &str) -> Option<JsonValue> {
     }
 }
 
+#[cfg(feature = "ai")]
 fn ask_sources(value: &JsonValue) -> Vec<SourceRow> {
     value
         .as_array()
@@ -613,6 +627,7 @@ fn ask_sources(value: &JsonValue) -> Vec<SourceRow> {
         .collect()
 }
 
+#[cfg(feature = "ai")]
 fn ask_citations(value: &JsonValue) -> Vec<Citation> {
     value
         .as_array()
@@ -627,6 +642,7 @@ fn ask_citations(value: &JsonValue) -> Vec<Citation> {
         .collect()
 }
 
+#[cfg(feature = "ai")]
 fn ask_validation(value: &JsonValue) -> Validation {
     Validation {
         ok: value.get("ok").and_then(JsonValue::as_bool).unwrap_or(true),
@@ -659,7 +675,7 @@ fn validation_items(value: &JsonValue, name: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
 mod tests {
     use super::{envelope_frame, json, proto_reply, summary_frame, tagged_summary};
     use crate::json::Value as JsonValue;

@@ -1011,23 +1011,30 @@ fn archive_retention() -> usize {
 const DEFAULT_AUDIT_MAX_ARCHIVES: usize = 16;
 
 fn stream_post(url: &str, line: &str) {
-    let url = url.to_string();
-    let line = line.to_string();
-    let _ = thread::Builder::new()
-        .name("reddb-audit-siem".to_string())
-        .spawn(move || {
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .timeout_connect(Some(Duration::from_secs(2)))
-                .timeout_send_request(Some(Duration::from_secs(3)))
-                .timeout_recv_response(Some(Duration::from_secs(3)))
-                .http_status_as_error(false)
-                .build()
-                .into();
-            let _ = agent
-                .post(&url)
-                .header("content-type", "application/x-ndjson")
-                .send(line.as_bytes());
-        });
+    #[cfg(feature = "http-client")]
+    {
+        let url = url.to_string();
+        let line = line.to_string();
+        let _ = thread::Builder::new()
+            .name("reddb-audit-siem".to_string())
+            .spawn(move || {
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .timeout_connect(Some(Duration::from_secs(2)))
+                    .timeout_send_request(Some(Duration::from_secs(3)))
+                    .timeout_recv_response(Some(Duration::from_secs(3)))
+                    .http_status_as_error(false)
+                    .build()
+                    .into();
+                let _ = agent
+                    .post(&url)
+                    .header("content-type", "application/x-ndjson")
+                    .send(line.as_bytes());
+            });
+    }
+    #[cfg(not(feature = "http-client"))]
+    {
+        let _ = (url, line);
+    }
 }
 
 fn format_iso8601(ms_since_epoch: u64) -> String {

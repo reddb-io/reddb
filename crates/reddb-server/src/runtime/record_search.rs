@@ -1,6 +1,7 @@
 use super::join_own_columns::{self, OwnColumn};
 use super::*;
 use crate::catalog::CollectionModel;
+#[cfg(feature = "ai")]
 use crate::runtime::ai::transport::{AiTransport, AiTransportConfig};
 use crate::runtime::query_budget::QueryCancellationHandle;
 use crate::storage::query::planner::CanonicalLogicalNode;
@@ -631,46 +632,56 @@ pub(super) fn resolve_runtime_vector_source(
 }
 
 fn embed_runtime_vector_text(runtime: &RedDBRuntime, text: &str) -> RedDBResult<Vec<f32>> {
-    let db_guard = runtime.inner.db.snapshot();
-    let db = db_guard.as_ref();
-    let kv_getter = |key: &str| -> RedDBResult<Option<String>> {
-        match db.get_kv("red.config", key) {
-            Some((Value::Text(value), _)) => Ok(Some(value.to_string())),
-            Some(_) => Ok(None),
-            None => Ok(None),
+    #[cfg(feature = "ai")]
+    {
+        let db_guard = runtime.inner.db.snapshot();
+        let db = db_guard.as_ref();
+        let kv_getter = |key: &str| -> RedDBResult<Option<String>> {
+            match db.get_kv("red.config", key) {
+                Some((Value::Text(value), _)) => Ok(Some(value.to_string())),
+                Some(_) => Ok(None),
+                None => Ok(None),
+            }
+        };
+        let provider = crate::ai::resolve_embeddings_provider(&kv_getter)?;
+        let model = crate::ai::resolve_embeddings_model(&provider, &kv_getter);
+        if matches!(provider, crate::ai::AiProvider::Local) {
+            let response = crate::runtime::ai::local_embedding::embed_local_with_db(
+                db,
+                &model,
+                vec![text.to_string()],
+            )?;
+            return response.embeddings.into_iter().next().ok_or_else(|| {
+                RedDBError::Query("local embedding backend returned no vectors".into())
+            });
         }
-    };
-    let provider = crate::ai::resolve_embeddings_provider(&kv_getter)?;
-    let model = crate::ai::resolve_embeddings_model(&provider, &kv_getter);
-    if matches!(provider, crate::ai::AiProvider::Local) {
-        let response = crate::runtime::ai::local_embedding::embed_local_with_db(
-            db,
-            &model,
-            vec![text.to_string()],
-        )?;
-        return response.embeddings.into_iter().next().ok_or_else(|| {
-            RedDBError::Query("local embedding backend returned no vectors".into())
-        });
+        let crate::ai::AiConnection { api_key, api_base } =
+            crate::ai::resolve_connection_from_runtime(&provider, None, runtime)?;
+        let transport = AiTransport::new(AiTransportConfig::default());
+        let request = crate::ai::OpenAiEmbeddingRequest {
+            api_key,
+            model,
+            inputs: vec![text.to_string()],
+            dimensions: None,
+            api_base,
+        };
+        let response = crate::runtime::ai::block_on_ai(async move {
+            crate::ai::openai_embeddings_async(&transport, request).await
+        })
+        .and_then(|result| result)?;
+        response
+            .embeddings
+            .into_iter()
+            .next()
+            .ok_or_else(|| RedDBError::Query("embedding API returned no vectors".into()))
     }
-    let crate::ai::AiConnection { api_key, api_base } =
-        crate::ai::resolve_connection_from_runtime(&provider, None, runtime)?;
-    let transport = AiTransport::new(AiTransportConfig::default());
-    let request = crate::ai::OpenAiEmbeddingRequest {
-        api_key,
-        model,
-        inputs: vec![text.to_string()],
-        dimensions: None,
-        api_base,
-    };
-    let response = crate::runtime::ai::block_on_ai(async move {
-        crate::ai::openai_embeddings_async(&transport, request).await
-    })
-    .and_then(|result| result)?;
-    response
-        .embeddings
-        .into_iter()
-        .next()
-        .ok_or_else(|| RedDBError::Query("embedding API returned no vectors".into()))
+    #[cfg(not(feature = "ai"))]
+    {
+        let _ = (runtime, text);
+        Err(RedDBError::Query(
+            "text vector embeddings require RedDB built with the `ai` feature".into(),
+        ))
+    }
 }
 
 fn resolve_runtime_vector_subquery(

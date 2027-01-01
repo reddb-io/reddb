@@ -709,12 +709,16 @@ impl<'a> QueryRequestExecutor<'a> {
             .copied();
         if let Some(pinned) = pinned {
             super::impl_replication_commit::reject_incomparable_commit_policies(pinned, policy)?;
-            let floor = crate::cluster::CommitPolicyResolution {
+            let floor = crate::replication::commit_resolution::CommitPolicyResolution {
                 effective: pinned,
-                source: crate::cluster::ResolutionSource::ClusterDefault,
-                guardrail: crate::cluster::GuardrailDisposition::NotApplicable,
+                source: crate::replication::commit_resolution::ResolutionSource::ClusterDefault,
+                guardrail:
+                    crate::replication::commit_resolution::GuardrailDisposition::NotApplicable,
             };
-            match crate::cluster::resolve_request_commit_policy(floor, Some(policy)) {
+            match crate::replication::commit_resolution::resolve_request_commit_policy(
+                floor,
+                Some(policy),
+            ) {
                 Ok(resolution) => policy = resolution.effective,
                 Err(_) if requested_policy.is_none() => policy = pinned,
                 Err(error) => {

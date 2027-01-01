@@ -547,6 +547,7 @@ impl RedDBRuntime {
             super::query_budget::check_result(self.resource_limits(), &value)?;
             Ok(value)
         });
+        #[cfg(feature = "ai")]
         self.finish_collection_description_transaction(&result);
         let kind = match result.as_ref().map(|r| r.statement_type) {
             Ok("select") => QueryKind::Select,
@@ -1115,7 +1116,19 @@ impl RedDBRuntime {
             Q::SearchCommand(ref cmd) => {
                 CommonDispatch::Done(self.execute_search_command(query, cmd))
             }
-            Q::Ask(ref ask) => CommonDispatch::Done(self.execute_ask(query, ask)),
+            Q::Ask(ref ask) => {
+                #[cfg(feature = "ai")]
+                {
+                    CommonDispatch::Done(self.execute_ask(query, ask))
+                }
+                #[cfg(not(feature = "ai"))]
+                {
+                    let _ = ask;
+                    CommonDispatch::Done(Err(RedDBError::query(
+                        "ASK queries require RedDB built with the `ai` feature",
+                    )))
+                }
+            }
             Q::Explain(ref explain) => {
                 let inner = strip_explain_prefix(query).unwrap_or(query);
                 CommonDispatch::Done(
@@ -1157,6 +1170,7 @@ impl RedDBRuntime {
         );
         try_early!(super::impl_login_protection::validate_config_key_shape(key));
         let json_val = try_early!(config_sql_value_to_json(value));
+        #[cfg(feature = "ai")]
         try_early!(crate::ai::validate_ai_config_key_on_write(key));
         let login_settings = crate::auth::login_config::setting(key).is_some();
         try_early!(crate::auth::login_config::validate(key, value).map_err(RedDBError::Query));

@@ -38,7 +38,7 @@ reddb-engine = { package = "reddb-io-engine", version = "1.0", path = "crates/re
 reddb-file = { package = "reddb-io-file", version = "1.0", path = "crates/reddb-file" }
 reddb-grpc-proto = { package = "reddb-io-grpc-proto", version = "1.0", path = "crates/reddb-grpc-proto" }
 reddb-rql = { package = "reddb-io-rql", version = "1.0", path = "crates/reddb-rql" }
-reddb-server = { package = "reddb-io-server", version = "1.0", path = "crates/reddb-server" }
+reddb-server = { package = "reddb-io-server", version = "1.0", path = "crates/reddb-server", default-features = false }
 reddb-topology = { package = "reddb-io-topology", version = "1.0", path = "crates/reddb-topology" }
 reddb-types = { package = "reddb-io-types", version = "1.0", path = "crates/reddb-types" }
 reddb-wire = { package = "reddb-io-wire", version = "1.0", path = "crates/reddb-wire" }
@@ -181,7 +181,7 @@ path = "tests/grouped/timeseries_retention.rs"
 reddb-engine = { workspace = true }
 reddb-wire = { workspace = true }
 reddb-client = { workspace = true, features = ["http", "redwire-tls"] }
-reddb-server = { workspace = true }
+reddb-server = { workspace = true, features = ["server"] }
 reddb-file = { workspace = true }
 reddb-types = { workspace = true }
 reddb-rql = { workspace = true }

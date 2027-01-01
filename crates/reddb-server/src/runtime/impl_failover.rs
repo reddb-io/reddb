@@ -226,10 +226,11 @@ impl RedDBRuntime {
             "hot promotion term {new_term} is older than current term {current_term}"
         );
         self.stop_replica_loop();
-        let cutover = self.inner.replication_state.swap_cutover_lock.write();
+        let _cutover = self.inner.replication_state.swap_cutover_lock.write();
         let db = self.db();
         let store = db.store();
         self.validate_replica_relay_history(actor_id)?;
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         let settings = crate::ec::config::EcRegistry::read_settings(&store)?;
         let adopted_term = self.adopt_replication_term(new_term)?;
         let history = self.record_verified_failover_timeline_promotion(actor_id, applied_lsn)?;
@@ -283,9 +284,11 @@ impl RedDBRuntime {
         self.inner
             .write_gate
             .assume_primary_replica_owner(&owner_subject, adopted_term)?;
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         self.inner.ec_registry.replace_settings(settings);
         self.inner.write_gate.set_role(ReplicationRole::Primary);
-        self.start_ec_worker_if_needed(&cutover);
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+        self.start_ec_worker_if_needed(&_cutover);
         *self.inner.routing_primary_endpoints.write() = Default::default();
         primary.bump_topology_epoch();
         self.publish_replica_watermark(None);
@@ -323,6 +326,7 @@ impl RedDBRuntime {
         self.inner.write_gate.begin_demotion();
         {
             let _cutover = self.inner.replication_state.swap_cutover_lock.write();
+            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             self.inner.ec_worker.stop();
             self.inner.write_gate.set_role(new_role);
         }
@@ -529,7 +533,10 @@ impl RedDBRuntime {
         };
         let open_replacement = || -> RedDBResult<_> {
             let fresh = open_fresh(&reopen_options)?;
+            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             let settings = crate::ec::config::EcRegistry::read_settings(&fresh.store())?;
+            #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+            let settings = ();
             Ok((fresh, settings))
         };
         let close_old_first = cfg!(windows)
@@ -645,7 +652,10 @@ impl RedDBRuntime {
                 swapped_fresh.expect("successful exclusive swap installed the replacement")
             }
         };
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         self.inner.ec_registry.replace_settings(settings);
+        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+        let _ = settings;
         let new_store = fresh_db.store();
         self.inner
             .result_blob_cache
@@ -689,13 +699,15 @@ impl RedDBRuntime {
             self.inner
                 .result_cache_revision
                 .fetch_add(1, Ordering::SeqCst);
-            let ask_empty = self.inner.ask_answer_cache_entries.read().0.is_empty();
-            if ask_empty
+            #[cfg(feature = "ai")]
+            let ask_empty = self.inner.ask_answer_cache_entries.read().0.is_empty()
                 && !self
                     .inner
                     .result_blob_cache
-                    .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
-            {
+                    .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE);
+            #[cfg(not(feature = "ai"))]
+            let ask_empty = true;
+            if ask_empty {
                 self.inner
                     .result_cache_populated
                     .store(false, Ordering::Release);
@@ -925,6 +937,7 @@ mod tests {
             started.elapsed()
         );
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn online_swapdb_rebootstrap_refuses_causal_serves_noncausal_and_preserves_term() {
         online_swap(|path| {
@@ -933,10 +946,12 @@ mod tests {
                 .expect("")
         });
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn online_swapdb_rebootstrap_works_with_single_file_storage() {
         online_swap(|path| RedDBOptions::persistent(path).with_bounded_disk_residency(false));
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn online_swapdb_rebootstrap_works_with_four_logs() {
         online_swap(|path| {
@@ -953,6 +968,7 @@ mod tests {
         crate::runtime::mvcc::clear_current_tenant();
         created.expect("");
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn online_swap(options: impl Fn(&std::path::Path) -> RedDBOptions) {
         use crate::ec::config::{EcFieldConfig, EcMode, EcReducer};
         let dir = tempfile::tempdir().expect("");

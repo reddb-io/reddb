@@ -4,6 +4,7 @@ mod sync;
 use std::io::{BufRead, BufReader, Stdin, Write};
 use std::panic::AssertUnwindSafe;
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::application::bulk_graph;

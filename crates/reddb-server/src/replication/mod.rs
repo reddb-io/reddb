@@ -2,8 +2,11 @@ pub mod bookmark;
 pub mod cascade;
 pub mod cdc;
 pub mod commit_policy;
+pub mod commit_resolution;
 pub mod commit_waiter;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod control_plane;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod dst;
 pub mod election;
 pub mod failover;
@@ -13,6 +16,7 @@ pub mod lease;
 pub mod logical;
 pub mod lsn_wait;
 pub(crate) mod metadata;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod mirror_shipper;
 pub mod primary;
 pub mod quorum;
@@ -20,13 +24,16 @@ pub mod reconnect;
 pub mod replica;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) mod request_auth;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod rollback;
 pub mod scheduler;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod signal_plane;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod supervisor;
 pub mod swap_db;
 pub mod topology_advertiser;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod witness;
 
 pub use bookmark::{BookmarkDecodeError, CausalBookmark};
@@ -36,6 +43,7 @@ pub use cascade::{
 };
 pub use commit_policy::CommitPolicy;
 pub use commit_waiter::{AwaitOutcome, CommitWaiter};
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use control_plane::{
     ControlPlaneConsensus, ControlPlaneEntry, ControlPlaneEntryKind, ControlPlaneLogIndex,
     ControlPlanePayload, ControlPlaneRole, DurableControlPlane, MemberId, ProposeRefusal,
@@ -58,10 +66,12 @@ pub use flow_control::{Admission, FlowController};
 pub use lease::{LeaseError, LeaseStore, WriterLease};
 pub use lsn_wait::{LsnWaitRegistry, LsnWatermark, WaitParkOutcome};
 pub use quorum::{QuorumConfig, QuorumCoordinator, QuorumError};
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use rollback::{
     DivergentTail, RollbackCoordinator, RollbackError, RollbackEvent, RollbackOutcome,
     RollbackPlan, RollbackRequest, RollbackTransport, TailRecord,
 };
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use signal_plane::{
     CatalogVersionHint, IntraClusterSignalBus, LivenessObservation, LivenessStatus, LoadBucket,
     LoadMetricSample, MemberHealthInput, ReceivedSignal, SharedSignalTransport, SignalFrame,
@@ -75,6 +85,7 @@ pub use topology_advertiser::{
     LagConfig, TopologyAdvertiser, TopologyAuthGate, DEFAULT_REPLICA_TIMEOUT_MS,
     TOPOLOGY_READ_CAPABILITY,
 };
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use witness::{RuntimeProfile, WitnessSupervisor};
 
 pub const DEFAULT_REPLICATION_TERM: u64 = reddb_wire::replication::DEFAULT_REPLICATION_TERM;

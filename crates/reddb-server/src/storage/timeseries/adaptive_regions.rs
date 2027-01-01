@@ -1189,7 +1189,7 @@ fn entity_is_visible(
     entity: &UnifiedEntity,
     snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
 ) -> bool {
-    if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
+    if reddb_engine::storage::visibility::entity_moderation_hidden(entity) {
         return false;
     }
     match snapshot {

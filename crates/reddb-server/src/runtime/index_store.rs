@@ -1,5 +1,6 @@
 use crate::api::{RedDBError, RedDBResult};
 use crate::catalog::CollectionModel;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::cluster::range_causal_wait::IndexedWatermarkProvider;
 use crate::storage::transaction::snapshot::Snapshot;
 use crate::storage::unified::hash_index::{HashCandidates, ShardedHashIndex};
@@ -2154,6 +2155,7 @@ impl IndexLifecycleState {
 
     /// Maps a cluster F1 [`reddb_topology::online_schema::SchemaElementState`] to its
     /// local runtime [`IndexLifecycleState`].
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[inline]
     pub const fn from_schema_element_state(
         state: reddb_topology::online_schema::SchemaElementState,
@@ -5889,6 +5891,7 @@ impl Default for IndexStore {
     }
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl IndexedWatermarkProvider for IndexStore {
     fn collection_indexed_lsn(&self, collection: &str) -> u64 {
         IndexStore::collection_indexed_lsn(self, collection)

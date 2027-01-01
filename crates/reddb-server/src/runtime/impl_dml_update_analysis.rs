@@ -1,5 +1,5 @@
-use super::ask_pipeline::partial_top_k;
 use super::record_search::runtime_any_record_from_entity_ref;
+use super::top_k::partial_top_k;
 use super::*;
 use crate::catalog::CollectionModel;
 use crate::runtime::impl_core::SnapshotContext;

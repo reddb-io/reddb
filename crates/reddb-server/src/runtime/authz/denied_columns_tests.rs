@@ -511,6 +511,7 @@ fn a_denial_counts_only_while_it_applies() {
     }
 }
 
+#[cfg(feature = "ai")]
 #[test]
 fn ask_does_not_confirm_a_value_the_caller_may_not_read() {
     use crate::runtime::ask_pipeline::{filter_values, CandidateCollections, TokenSet};

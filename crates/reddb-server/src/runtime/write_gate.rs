@@ -2,6 +2,7 @@ use crate::storage::unified::store::disk_room::RoomUse;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use crate::api::{RedDBError, RedDBOptions, RedDBResult};
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::cluster::{
     admit_durable_write, CollectionId, DurableWriteReject, HotMirrorCandidate,
     HotMirrorPromotionRefusal, LeasedOwner, NodeIdentity, OwnershipEpoch, OwnershipLease,
@@ -11,6 +12,7 @@ use crate::cluster::{
 use crate::replication::cdc::RangeAuthority;
 use crate::replication::flow_control::{Admission, FlowController};
 use crate::replication::ReplicationRole;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::telemetry::operator_event::OperatorEvent;
 
 pub const FLOW_CONTROL_SOFT_TARGET_ENV: &str = "RED_REPLICATION_FLOW_CONTROL_SOFT_TARGET_LSN";
@@ -117,6 +119,7 @@ pub struct WriteGate {
     last_archive_at_ms: AtomicU64,
     pause_threshold_secs: AtomicU64,
     flow: FlowController,
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     ownership: parking_lot::RwLock<Option<OwnershipAdmissionGate>>,
     stopping: AtomicBool,
 }
@@ -127,6 +130,7 @@ impl WriteGate {
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
             .unwrap_or(0);
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         let ownership = match options.replication.role {
             ReplicationRole::Primary | ReplicationRole::Replica { .. } => {
                 Some(OwnershipAdmissionGate::primary_replica(
@@ -146,6 +150,7 @@ impl WriteGate {
             last_archive_at_ms: AtomicU64::new(0),
             pause_threshold_secs: AtomicU64::new(0),
             flow: FlowController::new(soft_target, options.replication.quorum.clone()),
+            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             ownership: parking_lot::RwLock::new(ownership),
             stopping: AtomicBool::new(false),
         }
@@ -213,15 +218,19 @@ impl WriteGate {
         })
     }
     pub fn is_read_only(&self) -> bool {
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+        let ownership_fenced = self
+            .ownership
+            .read()
+            .as_ref()
+            .is_some_and(|gate| gate.is_fenced());
+        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+        let ownership_fenced = false;
         self.read_only.load(Ordering::Acquire)
             || self.auto_paused.load(Ordering::Acquire)
             || self.role_gate.load(Ordering::Acquire) != ROLE_OPEN
             || matches!(self.lease_state(), LeaseGateState::NotHeld)
-            || self
-                .ownership
-                .read()
-                .as_ref()
-                .is_some_and(|gate| gate.is_fenced())
+            || ownership_fenced
     }
     pub fn is_manual_read_only(&self) -> bool {
         self.read_only.load(Ordering::Acquire)
@@ -323,27 +332,36 @@ impl WriteGate {
         LeaseGateState::from_u8(self.lease.swap(state as u8, Ordering::AcqRel))
     }
     fn check_ownership(&self, kind: WriteKind) -> RedDBResult<()> {
-        let Some(gate) = self.ownership.read().as_ref().cloned() else {
-            return Ok(());
-        };
-        match gate.admit() {
-            Ok(()) => Ok(()),
-            Err(reject) => {
-                let detail = OwnershipFenceDetail::from_reject(&reject);
-                OperatorEvent::OwnershipFenced {
-                    reason: detail.reason.clone(),
-                    ownership_epoch: detail.current_epoch,
-                    range_identity: detail.range_identity.clone(),
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+        {
+            let Some(gate) = self.ownership.read().as_ref().cloned() else {
+                return Ok(());
+            };
+            match gate.admit() {
+                Ok(()) => Ok(()),
+                Err(reject) => {
+                    let detail = OwnershipFenceDetail::from_reject(&reject);
+                    OperatorEvent::OwnershipFenced {
+                        reason: detail.reason.clone(),
+                        ownership_epoch: detail.current_epoch,
+                        range_identity: detail.range_identity.clone(),
+                    }
+                    .emit_global();
+                    Err(crate::err!(ReadOnly, "ownership_fenced reason={} current_epoch={} range={} — {} rejected below routing",
+                        detail.reason,
+                        detail.current_epoch,
+                        detail.range_identity,
+                        kind.label()))
                 }
-                .emit_global();
-                Err(crate::err!(ReadOnly, "ownership_fenced reason={} current_epoch={} range={} — {} rejected below routing",
-                    detail.reason,
-                    detail.current_epoch,
-                    detail.range_identity,
-                    kind.label()))
             }
         }
+        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+        {
+            let _ = kind;
+            Ok(())
+        }
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub fn promote_primary_replica_owner(
         &self,
         new_owner_subject: &str,
@@ -356,6 +374,7 @@ impl WriteGate {
         };
         gate.promote_to(new_owner, new_term)
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub fn assume_primary_replica_owner(
         &self,
         self_owner_subject: &str,
@@ -374,12 +393,14 @@ impl WriteGate {
             }
         }
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub fn sync_primary_replica_term(&self, term: u64) {
         let mut guard = self.ownership.write();
         if let Some(gate) = guard.as_mut() {
             gate.sync_term(term);
         }
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub fn register_primary_replica_hot_mirror(&self, mirror_subject: &str) -> RedDBResult<()> {
         let mirror = node_identity(mirror_subject)?;
         let mut guard = self.ownership.write();
@@ -388,6 +409,7 @@ impl WriteGate {
         };
         gate.register_hot_mirror(mirror)
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub fn cooperative_handoff_primary_replica_owner(
         &self,
         new_owner_subject: &str,
@@ -422,14 +444,60 @@ impl WriteGate {
         .emit_global();
         Ok(outcome)
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub fn primary_replica_range_authority(&self) -> Option<RangeAuthority> {
         self.ownership
             .read()
             .as_ref()
             .map(OwnershipAdmissionGate::range_authority)
     }
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+    pub fn promote_primary_replica_owner(
+        &self,
+        _new_owner_subject: &str,
+        _new_term: u64,
+    ) -> RedDBResult<()> {
+        Ok(())
+    }
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+    pub fn assume_primary_replica_owner(
+        &self,
+        _self_owner_subject: &str,
+        _new_term: u64,
+    ) -> RedDBResult<()> {
+        Ok(())
+    }
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+    pub fn sync_primary_replica_term(&self, _term: u64) {}
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+    pub fn register_primary_replica_hot_mirror(&self, _mirror_subject: &str) -> RedDBResult<()> {
+        Ok(())
+    }
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+    pub fn cooperative_handoff_primary_replica_owner(
+        &self,
+        new_owner_subject: &str,
+        _new_term: u64,
+        target_lsn: u64,
+        commit_watermark: u64,
+    ) -> RedDBResult<CooperativeHandoffOutcome> {
+        Ok(CooperativeHandoffOutcome {
+            range_identity: RESERVED_GLOBAL_SYSTEM_COLLECTION.to_string(),
+            previous_owner: String::new(),
+            new_owner: new_owner_subject.to_string(),
+            previous_epoch: 0,
+            new_epoch: 0,
+            commit_watermark,
+            target_lsn,
+        })
+    }
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+    pub fn primary_replica_range_authority(&self) -> Option<RangeAuthority> {
+        None
+    }
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 #[derive(Debug, Clone)]
 struct OwnershipAdmissionGate {
     catalog: ShardOwnershipCatalog,
@@ -442,6 +510,7 @@ struct OwnershipAdmissionGate {
     now_ms: u64,
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl OwnershipAdmissionGate {
     fn primary_replica(owner_subject: &str, term: u64) -> Self {
         let owner = node_identity(owner_subject).expect("static primary-replica owner identity");
@@ -638,6 +707,7 @@ impl OwnershipAdmissionGate {
     }
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn hot_mirror_refusal_message(err: &HotMirrorPromotionRefusal) -> String {
     match err {
         HotMirrorPromotionRefusal::NotReplica { candidate, role } => {
@@ -654,12 +724,14 @@ fn hot_mirror_refusal_message(err: &HotMirrorPromotionRefusal) -> String {
     }
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct OwnershipFenceDetail {
     reason: String,
     current_epoch: u64,
     range_identity: String,
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl OwnershipFenceDetail {
     fn from_reject(reject: &DurableWriteReject) -> Self {
         match reject {
@@ -701,6 +773,7 @@ impl OwnershipFenceDetail {
     }
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn fence_reason_label(reason: &crate::cluster::FenceReason) -> &'static str {
     match reason {
         crate::cluster::FenceReason::Unleased => "unleased",
@@ -711,11 +784,12 @@ fn fence_reason_label(reason: &crate::cluster::FenceReason) -> &'static str {
     }
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn node_identity(subject: &str) -> RedDBResult<NodeIdentity> {
     NodeIdentity::from_certificate_subject(subject).map_err(RedDBError::invalid_config)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
 impl WriteGate {
     fn install_primary_replica_ownership_gate_for_test(&self, owner_subject: &str, term: u64) {
         *self.ownership.write() =
@@ -741,6 +815,7 @@ mod tests {
             last_archive_at_ms: AtomicU64::new(0),
             pause_threshold_secs: AtomicU64::new(0),
             flow: FlowController::disabled(),
+            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             ownership: parking_lot::RwLock::new(None),
             stopping: AtomicBool::new(false),
         }
@@ -779,6 +854,7 @@ mod tests {
         assert_eq!(rows(&reopened), 1);
         reopened.exec("INSERT INTO kept (id, n) VALUES (2, 1)");
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn hot_promotion_regrants_ownership_and_opens_write_gate_while_demotion_fences() {
         let g = gate(
@@ -1001,6 +1077,7 @@ mod tests {
             last_archive_at_ms: AtomicU64::new(0),
             pause_threshold_secs: AtomicU64::new(0),
             flow: FlowController::new(soft_target, quorum),
+            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             ownership: parking_lot::RwLock::new(None),
             stopping: AtomicBool::new(false),
         }
@@ -1073,6 +1150,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn replica_role_carries_apply_authority_but_stays_public_read_only() {
         let options = RedDBOptions::in_memory().with_replication(
@@ -1089,6 +1167,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn ownership_admission_fences_deposed_primary() {
         let g = gate(false, ReplicationRole::Primary);
@@ -1106,6 +1185,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn primary_replica_authority_reports_current_term_epoch_and_range() {
         let g = gate(false, ReplicationRole::Primary);

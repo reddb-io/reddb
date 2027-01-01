@@ -2880,4 +2880,51 @@ mod tests {
             close(reopened);
         }
     }
+    #[test]
+    fn embedded_slim_build_keeps_system_time_and_rejects_server_or_ai_only_clauses() {
+        let directory = tempfile::tempdir().expect("");
+        let path = directory.path().join("slim-contract.rdb");
+        let path_text = path.to_string_lossy().into_owned();
+        unsafe {
+            let handle = open(Some(&path_text));
+            let _ = exec_sql(
+                handle,
+                "CREATE TABLE slim_items (id INT PRIMARY KEY, body TEXT)",
+            );
+            assert_eq!(
+                exec_sql(handle, "INSERT INTO slim_items (id, body) VALUES (1, 'ok')"),
+                1
+            );
+            let as_of = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"SELECT id, body FROM slim_items AS OF SYSTEM TIME '-1ms'"}}"#,
+            );
+            assert!(!as_of.contains(r#""error""#), "unexpected error: {as_of}");
+            let ask_reply = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"ASK 'how many rows?'"}}"#,
+            );
+            assert!(
+                ask_reply.contains(r#""error""#),
+                "ASK should fail cleanly without ai feature: {ask_reply}"
+            );
+            let embed_reply = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"SELECT EMBED('hello')"}}"#,
+            );
+            assert!(
+                embed_reply.contains(r#""error""#),
+                "EMBED should fail cleanly without ai feature: {embed_reply}"
+            );
+            let placement_reply = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":4,"method":"query","params":{"sql":"CREATE TABLE placed (id INT PRIMARY KEY) WITH (PLACEMENT (SURVIVE = 'zone'))"}}"#,
+            );
+            assert!(
+                placement_reply.contains(r#""error""#),
+                "PLACEMENT should fail cleanly without server feature: {placement_reply}"
+            );
+            close(handle);
+        }
+    }
 }

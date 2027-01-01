@@ -144,7 +144,7 @@ impl RedDBRuntime {
         let (provider, model) = crate::ai::resolve_defaults_from_runtime(self)?;
         super::ai::provider_gate::enforce(self, &provider)?;
         let connection = crate::ai::resolve_connection_from_runtime(&provider, None, self)?;
-        let response = super::impl_search::call_ask_llm(
+        let response = super::impl_ask::call_ask_llm(
             &provider,
             super::ai::transport::AiTransport::from_runtime(self),
             connection.api_key,

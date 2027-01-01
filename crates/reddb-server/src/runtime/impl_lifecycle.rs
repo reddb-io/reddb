@@ -499,7 +499,10 @@ impl RedDBRuntime {
             );
         }
         let bg_maintenance_low_priority = auto_tuning_plan.bg_maintenance_low_priority;
+        #[cfg(feature = "ai")]
         let has_answers = result_blob_cache.namespace_exists(ASK_ANSWER_CACHE_NAMESPACE);
+        #[cfg(not(feature = "ai"))]
+        let has_answers = false;
         let has_persisted_result_cache =
             has_answers || result_blob_cache.namespace_exists("runtime.result_cache");
         let runtime = Self {
@@ -596,7 +599,9 @@ impl RedDBRuntime {
                     None,
                     db.store().result_cache_epoch().unwrap_or(0),
                 )),
+                #[cfg(feature = "ai")]
                 ask_threads: Default::default(),
+                #[cfg(feature = "ai")]
                 ask_answer_cache_entries: parking_lot::RwLock::new((
                     HashSet::new(),
                     VecDeque::new(),
@@ -608,14 +613,18 @@ impl RedDBRuntime {
                 result_cache_populated: std::sync::atomic::AtomicBool::new(
                     has_persisted_result_cache,
                 ),
+                #[cfg(feature = "ai")]
                 ask_daily_spend: parking_lot::RwLock::new(HashMap::new()),
                 queue_message_locks: parking_lot::RwLock::new(HashMap::new()),
                 rmw_locks: RmwLockTable::new(),
                 row_reservations: Default::default(),
                 planner_dirty_tables: parking_lot::RwLock::new(HashSet::new()),
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 ec_registry: Arc::new(crate::ec::config::EcRegistry::new()),
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 ec_pending_sizes: Default::default(),
                 config_registry: Arc::new(ConfigRegistry::new()),
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 ec_worker: crate::ec::worker::EcWorker::new(),
                 auth_store: parking_lot::RwLock::new(None),
                 auth_store_present: std::sync::atomic::AtomicBool::new(false),
@@ -739,6 +748,7 @@ impl RedDBRuntime {
                 replication_state,
                 quota_bucket: crate::runtime::quota_bucket::QuotaBucket::from_env(),
                 schema_vocabulary: parking_lot::RwLock::new(SchemaVocabulary::new()),
+                #[cfg(feature = "ai")]
                 description_enrichment: parking_lot::Mutex::new(Default::default()),
                 slow_query_logger: {
                     let server_logs = options
@@ -796,6 +806,7 @@ impl RedDBRuntime {
                 node_load_telemetry: Arc::new(NodeLoadTelemetry::default()),
                 queue_presence: Arc::new(ConsumerPresenceRegistry::new()),
                 topology_init: Default::default(),
+                #[cfg(feature = "ai")]
                 ai_transport: Default::default(),
                 vector_introspection: std::sync::LazyLock::new(Default::default),
                 kv_tag_index: crate::runtime::KvTagIndex::default(),
@@ -976,10 +987,14 @@ impl RedDBRuntime {
                             );
                         }
                         if !config_already_seeded {
+                    #[cfg(feature = "ai")]
+                    let default_ai_model = crate::ai::DEFAULT_OPENAI_PROMPT_MODEL;
+                    #[cfg(not(feature = "ai"))]
+                    let default_ai_model = "gpt-4o-mini";
                     store.set_config_tree("ai", &crate::json!({
                         "default": crate::json!({
                             "provider": "openai",
-                            "model": crate::ai::DEFAULT_OPENAI_PROMPT_MODEL
+                            "model": default_ai_model
                         }),
                         "max_embedding_inputs": 256,
                         "max_prompt_batch": 256,
@@ -1258,6 +1273,7 @@ impl RedDBRuntime {
         {
             let _ = crate::application::topology_collections::ensure(&runtime);
         }
+        #[cfg(feature = "ai")]
         if startup
             .overrides
             .ai
@@ -1266,6 +1282,8 @@ impl RedDBRuntime {
         {
             ai::transport::AiTransport::from_runtime(&runtime);
         }
+        #[cfg(not(feature = "ai"))]
+        let _ = has_answers;
         let vector = startup.overrides.vector.unwrap_or(startup.policy);
         if options.has_capability(crate::api::Capability::Vector)
             && vector.prepare(|| {
@@ -1457,6 +1475,7 @@ impl RedDBRuntime {
         }
         runtime.warn_about_event_filters();
         runtime.apply_backup_schedule();
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         {
             let cutover = runtime.inner.replication_state.swap_cutover_lock.write();
             if overlay_written == 0 {
@@ -1472,6 +1491,8 @@ impl RedDBRuntime {
             }
             runtime.start_ec_worker_if_needed(&cutover);
         }
+        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+        let _ = (overlay_written, &boot_config);
         #[cfg(all(feature = "server", not(target_family = "wasm")))]
         {
             let weak_for_shutdown = Arc::downgrade(&runtime.inner);
@@ -1767,7 +1788,10 @@ impl RedDBRuntime {
         event: crate::runtime::schema_vocabulary::DdlEvent,
     ) {
         self.inner.schema_vocabulary.write().on_ddl(event.clone());
+        #[cfg(feature = "ai")]
         self.schedule_collection_description_enrichment(&event);
+        #[cfg(not(feature = "ai"))]
+        let _ = event;
     }
     pub(crate) fn schema_vocabulary_sync_descriptions(&self, collection: &str) {
         let Some(contract) = self.inner.db.snapshot().collection_contract(collection) else {
@@ -1909,6 +1933,7 @@ mod startup_tests {
         let store = runtime.db().store();
         assert!(store.get_collection(topology::CLUSTER).is_none());
         assert!(runtime.db().vector_sq8_cache.get().is_none());
+        #[cfg(feature = "ai")]
         assert!(runtime.inner.ai_transport.lock().is_none());
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -1922,8 +1947,11 @@ mod startup_tests {
         assert!(store.get_collection(topology::META).is_some());
         runtime.db().vector_sq8_cache();
         assert!(runtime.db().vector_sq8_cache.get().is_some());
-        ai::transport::AiTransport::from_runtime(&runtime);
-        assert!(runtime.inner.ai_transport.lock().is_some());
+        #[cfg(feature = "ai")]
+        {
+            ai::transport::AiTransport::from_runtime(&runtime);
+            assert!(runtime.inner.ai_transport.lock().is_some());
+        }
     }
 
     #[test]
@@ -1939,6 +1967,7 @@ mod startup_tests {
             .get_collection(topology::CLUSTER)
             .is_none());
         assert!(runtime.db().vector_sq8_cache.get().is_some());
+        #[cfg(feature = "ai")]
         assert!(runtime.inner.ai_transport.lock().is_some());
         topology::refresh_from_runtime(&runtime).expect("first topology request");
         assert!(runtime
