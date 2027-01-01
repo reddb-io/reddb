@@ -581,8 +581,9 @@ DELETE FROM orders WHERE id IN (2, 3);
   creates it on one server only.
 - **In a cluster, some statements need a copy of the table on every server.** When a table has
   fewer copies than the cluster has servers, for example two copies on three servers, a
-  `JOIN`, `UNION`, `WITH`, view or subquery that reads it is refused, and the message names the
-  table. Read each table with its own `SELECT`, and combine the rows in your application. The
+  `UNION`, `WITH`, view or subquery that reads it is refused, and the message names the
+  table. Cross-shard `JOIN` queries run through the distributed join engine; for the remaining
+  statements, read each table with its own `SELECT`, and combine the rows in your application. The
   number of copies
   ([`replication_factor`](https://docs.reddb.io/guide/cluster/#collection-replication)) is set
   before a table is created and can't be changed later.

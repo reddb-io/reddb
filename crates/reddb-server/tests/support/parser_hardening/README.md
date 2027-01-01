@@ -13,11 +13,11 @@ SQL parser is the first consumer; subsequent slices (#88, #89,
   valid SQL strings for SELECT/INSERT/UPDATE/DELETE.
 - `migration_grammar.rs` — proptest strategies for the migration
   DSL (CREATE/APPLY/ROLLBACK/EXPLAIN MIGRATION). Consumed by
-  `tests/migration_parser.rs` (#88).
+  `tests/grouped/parsers/migration_parser.rs` (#88).
 - `vector_search_grammar.rs` — proptest strategies for the
   vector-search surface (SEARCH SIMILAR / VECTOR SEARCH /
   SEARCH HYBRID / HYBRID FROM / INSERT WITH AUTO EMBED).
-  Consumed by `tests/vector_search_parser.rs` and
+  Consumed by `tests/grouped/parsers/vector_search_parser.rs` and
   `tests/vector_search_snapshots.rs` (#100).
 - `corpus.rs` — adversarial-input fixtures (deeply nested parens,
   long identifiers, oversized inputs) used by both property tests
@@ -46,7 +46,7 @@ let _guard = secret_redactor::install_redactions();
 insta::assert_snapshot!(name, formatted);
 ```
 
-The lint `tests/snapshot_redaction_lint.rs` re-greps every
+The lint `tests/grouped/parsers/snapshot_redaction_lint.rs` re-greps every
 committed `*.snap` file with the same patterns and fails CI on a
 single unmasked match.
 
@@ -75,11 +75,12 @@ single unmasked match.
 
 ## Running
 
-- Property + snapshot suite (SQL): `cargo test -p reddb-server --test parser_hardening`
-- Property suite (migration DSL): `cargo test -p reddb-server --test migration_parser`
-- Snapshot suite (migration DSL): `cargo test -p reddb-server --test migration_parser_snapshots`
-- Property suite (vector-search): `cargo test -p reddb-server --test vector_search_parser`
-- Snapshot suite (vector-search): `cargo test -p reddb-server --test vector_search_snapshots`
+- Property suite (SQL): `cargo test -p reddb-io-server --test server_parsers parser_hardening::`
+- Snapshot suite (SQL): `cargo test -p reddb-io-server --test parser_snapshots`
+- Property suite (migration DSL): `cargo test -p reddb-io-server --test server_parsers migration_parser::`
+- Snapshot suite (migration DSL): `cargo test -p reddb-io-server --test migration_parser_snapshots`
+- Property suite (vector-search): `cargo test -p reddb-io-server --test server_parsers vector_search_parser::`
+- Snapshot suite (vector-search): `cargo test -p reddb-io-server --test vector_search_snapshots`
 - Snapshot review: `cargo insta review` (writes accepted output
   back to `*.snap` files)
 - Fuzz smoke: `cargo fuzz run sql_parser -- -max_total_time=10`
