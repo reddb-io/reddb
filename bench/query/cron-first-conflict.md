@@ -71,7 +71,7 @@ logical CPUs. Each run uses the median of seven warm batch averages per
 lookup path and the median of seven builds from parsed UTC rules. The table
 reports the median across runs. These are in-memory algorithm timings.
 The earlier SQL benchmark covers end-to-end daily agenda and conflict reads.
-[SQL benchmark](../../crates/reddb-server/tests/cron_agenda_bench.rs)
+[SQL benchmark](../../crates/reddb-server/tests/grouped/timeseries_vector_graph/cron_agenda_bench.rs)
 
 ```sh
 cargo test -j 1 --profile release-fast -p reddb-io-types --test cron_conflict_index -- --include-ignored --nocapture --test-threads=1
