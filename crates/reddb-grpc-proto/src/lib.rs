@@ -11,6 +11,10 @@ pub mod dist_txn {
     tonic::include_proto!("reddb.dist_txn.v1");
 }
 
+pub mod multi_raft {
+    tonic::include_proto!("reddb.multi_raft.v1");
+}
+
 pub mod topology {
     tonic::include_proto!("reddb.topology.v1");
 }

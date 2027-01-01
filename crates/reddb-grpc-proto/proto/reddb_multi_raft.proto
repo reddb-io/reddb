@@ -1,0 +1,61 @@
+syntax = "proto3";
+
+package reddb.multi_raft.v1;
+
+service RedDbMultiRaft {
+  rpc SendRangeRaftBatch(RangeRaftBatchRequest) returns (RangeRaftBatchReply);
+
+  rpc TransferRangeLeadership(TransferRangeLeadershipRequest)
+      returns (TransferRangeLeadershipReply);
+
+  rpc QueryRangeGroupStatus(QueryRangeGroupStatusRequest)
+      returns (QueryRangeGroupStatusReply);
+}
+
+message RangeRaftBatchRequest {
+  string from_node_id = 1;
+  repeated bytes messages_json = 2;
+}
+
+message RangeRaftBatchReply {
+  bool ok = 1;
+  string error = 2;
+  uint64 processed = 3;
+}
+
+message TransferRangeLeadershipRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  string target_node_id = 3;
+}
+
+message TransferRangeLeadershipReply {
+  bool ok = 1;
+  string error = 2;
+  uint64 term = 3;
+}
+
+message QueryRangeGroupStatusRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+}
+
+message RangeGroupStatusProto {
+  string collection = 1;
+  uint64 range_id = 2;
+  string role = 3;
+  uint64 term = 4;
+  uint64 commit_index = 5;
+  uint64 last_applied = 6;
+  uint64 last_log_index = 7;
+  string leader_id = 8;
+  uint64 epoch = 9;
+  repeated string voters = 10;
+  bool is_joint = 11;
+}
+
+message QueryRangeGroupStatusReply {
+  bool ok = 1;
+  string error = 2;
+  repeated RangeGroupStatusProto groups = 3;
+}

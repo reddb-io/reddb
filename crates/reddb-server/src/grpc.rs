@@ -74,11 +74,13 @@ pub(crate) mod control_support;
 pub mod dist_txn_service;
 mod entity_ops;
 mod input_support;
+pub mod multi_raft_service;
 pub(crate) mod scan_json;
 pub mod supervisor_service;
 pub mod topology_service;
 
 pub use dist_txn_service::GrpcDistTxnService;
+pub use multi_raft_service::GrpcMultiRaftService;
 pub use supervisor_service::{GrpcSupervisorService, WitnessGrpcServer};
 pub use topology_service::GrpcTopologyService;
 
