@@ -157,7 +157,7 @@ cargo check -p reddb-io-server
 cargo test -p reddb-io-server --lib runtime::impl_kv::tests
 cargo test -p reddb-io-server --lib keyed_write::tests
 cargo test -p reddb-io-server --lib cold_keyed_models
-cargo test -p reddb-io-server --test no_metadata_sidecars
+cargo test -p reddb-io-server --test server_storage_wal no_metadata_sidecars::
 ```
 
 ### Multi-message delivery and ACK comparison

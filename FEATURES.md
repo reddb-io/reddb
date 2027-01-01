@@ -350,7 +350,7 @@ Scope: compare the `red-ui` pages (`query`, `collections`, `cluster`,
 - `crates/reddb-server/src/server/handlers_ops.rs`
 - `crates/reddb-server/src/server/handlers_auth.rs`
 - `crates/reddb-server/src/presentation/query_result_json.rs`
-- `crates/reddb-server/src/runtime/red_schema.rs`
+- `crates/reddb-server/src/runtime/red_schema/mod.rs`
 - `../red-ui/FEATURES.md`
 - `../red-ui/CLAUDE.md`
 - `../red-ui/packages/protocol/src/client.ts`

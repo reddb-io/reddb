@@ -206,3 +206,45 @@ fn follower_read_guide_as_of_system_time_queries_execute() {
         assert_eq!(res.result.columns, vec!["id", "region", "amount"]);
     }
 }
+
+#[test]
+fn geo_placement_guide_ddl_executes() {
+    let rt = RedDBRuntime::in_memory().unwrap();
+    let queries = guide_sql_block("docs/pages/deploy-cluster.html", "placement-options");
+    assert_eq!(queries.len(), 2);
+    for stmt in &queries {
+        rt.execute_query(stmt)
+            .unwrap_or_else(|err| panic!("{stmt}: {err:?}"));
+    }
+}
+
+#[test]
+fn distributed_join_guide_query_executes() {
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.execute_query("CREATE TABLE customers (id INT PRIMARY KEY, name TEXT)")
+        .unwrap();
+    rt.execute_query("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, amount INT)")
+        .unwrap();
+    rt.execute_query("INSERT INTO customers (id, name) VALUES (1, 'Alice'), (2, 'Bob')")
+        .unwrap();
+    rt.execute_query(
+        "INSERT INTO orders (id, customer_id, amount) VALUES (10, 1, 150), (11, 1, 200), (12, 2, 90)",
+    )
+    .unwrap();
+    let queries = guide_sql_block("docs/pages/deploy-cluster.html", "distributed-joins");
+    assert_eq!(queries.len(), 1);
+    let rows = rt
+        .execute_query(&queries[0])
+        .unwrap_or_else(|err| panic!("{}: {err:?}", queries[0]))
+        .result
+        .records;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].get("c.name").or_else(|| rows[0].get("name")),
+        Some(&reddb_types::Value::Text("Alice".into()))
+    );
+    assert_eq!(
+        rows[0].get("total"),
+        Some(&reddb_types::Value::Integer(350))
+    );
+}

@@ -229,7 +229,7 @@ Grafana query fixtures:
 The automated contract smoke is:
 
 ```bash
-cargo test --test e2e_metrics_grafana_compat_smoke -- --nocapture
+cargo test --test grouped_analytics_metrics e2e_metrics_grafana_compat_smoke:: -- --nocapture
 ```
 
 It maps panel failures to the responsible implementation slice:

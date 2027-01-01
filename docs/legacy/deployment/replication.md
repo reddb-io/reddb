@@ -218,7 +218,7 @@ acknowledgment, restart reconciliation, and catch-up after offline update,
 delete, and insert mutations. It also verifies that a replica refuses to
 publish a durable cursor beyond the connected primary's current WAL head.
 
-[native-cycle-test]: ../../crates/reddb-server/tests/grouped/replication/binary_wal_replication_cycles.rs
+[native-cycle-test]: ../../../crates/reddb-server/tests/grouped/replication/binary_wal_replication_cycles.rs
 
 ## How It Works
 

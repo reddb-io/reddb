@@ -4,7 +4,7 @@ This smoke validates RedDB as a Grafana Prometheus datasource target for the v0
 metrics backend. It complements the automated Rust smoke:
 
 ```bash
-cargo test --test e2e_metrics_grafana_compat_smoke -- --nocapture
+cargo test --test grouped_analytics_metrics e2e_metrics_grafana_compat_smoke:: -- --nocapture
 ```
 
 ## 1. Start RedDB
