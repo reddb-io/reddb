@@ -196,6 +196,65 @@ impl<P: PageStore> SecondaryIndexRead<P> {
             }
         }
     }
+    pub fn collect_signed_i64_range_candidates(
+        &self,
+        first: i64,
+        last: i64,
+        max_ids: usize,
+        out: &mut Vec<EntityId>,
+    ) -> Result<bool, StoreError> {
+        if first > last {
+            return Ok(true);
+        }
+        let start_prefix = ((first as u64) ^ (1u64 << 63)).to_be_bytes();
+        let end_prefix = ((last as u64) ^ (1u64 << 63)).to_be_bytes();
+        let initial_len = out.len();
+        let mut overflowed = false;
+        let visited = self
+            .tree
+            .try_visit_keys_from_borrowed(&start_prefix, |posting| {
+                if posting.len() < 8 {
+                    return Err(StoreError::StorageIntegrity(StorageIntegrityError::new(
+                        "secondary-index",
+                        "posting",
+                        None,
+                        "posting has no physical identity",
+                    )));
+                }
+                if &posting[..8] > &end_prefix[..] {
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                if posting.len() != 40 || out.len().saturating_sub(initial_len) >= max_ids {
+                    overflowed = true;
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                let id = EntityId::new(u64::from_be_bytes(
+                    posting[32..40]
+                        .try_into()
+                        .expect("invariant: eight-byte identity"),
+                ));
+                out.try_reserve(1).map_err(|err| {
+                    StoreError::Internal(format!("secondary index candidate allocation: {err}"))
+                })?;
+                out.push(id);
+                Ok(std::ops::ControlFlow::Continue(()))
+            });
+        match visited {
+            Ok(Ok(true)) if !overflowed => Ok(true),
+            Ok(Ok(_)) => {
+                out.truncate(initial_len);
+                Ok(false)
+            }
+            Ok(Err(err)) => {
+                out.truncate(initial_len);
+                Err(err)
+            }
+            Err(err) => {
+                out.truncate(initial_len);
+                Err(read_error(err))
+            }
+        }
+    }
     pub fn any_digest_present_sorted(
         &self,
         sorted_digests: &[[u8; 32]],

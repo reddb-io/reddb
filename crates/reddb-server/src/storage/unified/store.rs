@@ -406,16 +406,16 @@ pub(crate) use impl_pages::{
     take_republished_collections,
 };
 
-pub(crate) type ConfigStamp = (usize, Option<u32>, Option<usize>, usize, Vec<(u64, u64)>);
+pub(crate) type ConfigStamp = (usize, u64, u64, usize);
 
 impl UnifiedStore {
+    #[inline]
     pub(crate) fn collection_stamp(manager: &Arc<SegmentManager>) -> ConfigStamp {
         (
             Arc::as_ptr(manager) as usize,
-            manager.backing_root_page(),
-            manager.backing_read_bytes_max(),
-            manager.count(),
-            manager.checkpoint_revisions(),
+            manager.mutation_epoch(),
+            manager.backing_revision(),
+            manager.backing_read_bytes_max_atomic(),
         )
     }
     fn dense_checkpoint_rows(&self, name: &str) -> Option<DenseCheckpointRows> {
@@ -428,13 +428,7 @@ impl UnifiedStore {
         settings: &Arc<SegmentManager>,
         load: impl FnOnce() -> Result<Vec<String>, E>,
     ) -> Result<Arc<Vec<String>>, E> {
-        let stamp = (
-            Arc::as_ptr(settings) as usize,
-            settings.backing_root_page(),
-            settings.backing_read_bytes_max(),
-            settings.count(),
-            settings.checkpoint_revisions(),
-        );
+        let stamp = Self::collection_stamp(settings);
         if let Some((cached, collections)) = self.versioned_reads.read().as_ref() {
             if *cached == stamp {
                 return Ok(Arc::clone(collections));

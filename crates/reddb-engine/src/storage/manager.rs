@@ -647,6 +647,7 @@ pub struct SegmentManager {
     backing: ShardedRwLock<Option<backing::BackingRead>>,
     backing_revision: AtomicU64,
     backing_read_bytes_max: AtomicUsize,
+    mutation_epoch: AtomicU64,
     max_observed_xid: AtomicU64,
     unconfirmed_removals: parking_lot::Mutex<Vec<EntityId>>,
     skip_key_lookup: AtomicBool,
@@ -669,6 +670,7 @@ impl SegmentManager {
             backing: ShardedRwLock::new(None),
             backing_revision: AtomicU64::new(0),
             backing_read_bytes_max: AtomicUsize::new(usize::MAX),
+            mutation_epoch: AtomicU64::new(0),
             max_observed_xid: AtomicU64::new(0),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
             skip_key_lookup: AtomicBool::new(false),
@@ -731,6 +733,19 @@ impl SegmentManager {
     #[doc(hidden)]
     pub fn note_truncation(&self) {
         self.truncations.fetch_add(1, Ordering::AcqRel);
+        self.note_mutation();
+    }
+    #[inline]
+    pub(super) fn note_mutation(&self) {
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
+    }
+    #[inline]
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub fn backing_read_bytes_max_atomic(&self) -> usize {
+        self.backing_read_bytes_max.load(Ordering::Acquire)
     }
     #[doc(hidden)]
     pub fn truncations(&self) -> u64 {
@@ -1259,7 +1274,6 @@ impl SegmentManager {
         }
         self.next_entity_id
             .fetch_max(entity.id.raw().saturating_add(1), Ordering::SeqCst);
-        self.maybe_seal_growing()?;
         self.snapshot_rows_aligned.store(false, Ordering::Release);
         let entity_id = entity.id;
         self.note_observed_xid(entity.xmin.max(entity.xmax));
@@ -1269,6 +1283,13 @@ impl SegmentManager {
             let segment_arc = self.get_or_create_growing();
             let mut segment = segment_arc.write();
             if !segment.state().is_writable() {
+                continue;
+            }
+            if segment.should_seal(&self.config.segment_config)
+                || segment.idle_secs() >= self.config.idle_seal_secs
+            {
+                drop(segment);
+                self.maybe_seal_growing()?;
                 continue;
             }
             segment.insert(entity)?;
@@ -1281,6 +1302,7 @@ impl SegmentManager {
             self.remember_live_row_version(logical_id, entity_id);
         }
         self.total_entities_atomic.fetch_add(1, Ordering::Relaxed);
+        self.note_mutation();
         self.emit(LifecycleEvent::EntityInserted(entity_id, segment_id));
         Ok((entity_id, mapped))
     }
@@ -1541,6 +1563,7 @@ impl SegmentManager {
         }
         self.snapshot_rows_aligned
             .store(all_aligned, Ordering::Release);
+        self.note_mutation();
         Ok(())
     }
     fn restore_checked_snapshot_entity(
@@ -1565,6 +1588,7 @@ impl SegmentManager {
             let segment_id = segment.id();
             segment.adopt_entity(entity, None);
             self.total_entities_atomic.fetch_add(1, Ordering::Relaxed);
+            self.note_mutation();
             self.emit(LifecycleEvent::EntityInserted(entity_id, segment_id));
             Ok(entity_id)
         })
@@ -1726,6 +1750,7 @@ impl SegmentManager {
         };
         self.total_entities_atomic
             .fetch_add(ids.len() as u64, Ordering::Relaxed);
+        self.note_mutation();
         Ok(ids)
     }
     pub fn get(&self, id: EntityId) -> Option<UnifiedEntity> {
@@ -1993,6 +2018,7 @@ impl SegmentManager {
                 }
                 if touched {
                     growing.finish_xmax_batch();
+                    self.note_mutation();
                 }
             }
         }
@@ -2026,6 +2052,7 @@ impl SegmentManager {
                         growing.mark_checkpoint_mutations_overflow();
                     }
                     growing.finish_xmax_batch();
+                    self.note_mutation();
                 }
                 return missed;
             }
@@ -2079,6 +2106,7 @@ impl SegmentManager {
                 growing.set_metadata(id, meta.clone())?;
                 self.metadata_expiry.write().replace(id, deadline_ms);
             }
+            self.note_mutation();
             Ok(())
         }) {
             Ok(res) => res,
@@ -2087,6 +2115,7 @@ impl SegmentManager {
                 if metadata.is_some() {
                     self.metadata_expiry.write().replace(id, deadline_ms);
                 }
+                self.note_mutation();
                 Ok(())
             }
         }
@@ -2143,6 +2172,7 @@ impl SegmentManager {
                                 );
                             }
                         }
+                        self.note_mutation();
                         return Ok(());
                     }
                     Err(SegmentError::NotFound(_)) => {}
@@ -2184,6 +2214,7 @@ impl SegmentManager {
         }
         self.total_entities_atomic
             .fetch_sub(ids.len() as u64, Ordering::Relaxed);
+        self.note_mutation();
         for &id in ids {
             self.emit(LifecycleEvent::EntityDeleted(id, seg_id));
         }
@@ -2333,6 +2364,7 @@ impl SegmentManager {
         let entity = self.get(id).ok_or(SegmentError::NotFound(id))?;
         self.set_metadata_resident(id, metadata.clone())?;
         self.restore_metadata_expiry(&entity, Some(&metadata));
+        self.note_mutation();
         Ok(())
     }
     fn set_metadata_resident(&self, id: EntityId, metadata: Metadata) -> Result<(), SegmentError> {

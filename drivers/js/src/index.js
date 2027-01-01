@@ -343,6 +343,20 @@ export class PreparedStatement {
     this.info = info
     this.rawMode = false
     this.closed = false
+    this._packedVer = 0
+    this._packedCols = null
+    this._packedOne = null
+    this._packedMany = null
+    const nonSession = Boolean(nativeStmt && info && !info.isSessionScoped)
+    this._fastPacked = Boolean(
+      nonSession &&
+        db.client?.packed &&
+        typeof nativeStmt.getSyncPacked1 === 'function' &&
+        typeof nativeStmt.allSyncPacked1 === 'function' &&
+        typeof nativeStmt.packedColumns === 'function',
+    )
+    this._fastRun2 = Boolean(nonSession && typeof nativeStmt.runSync2Count === 'function')
+    this._fastRun4 = Boolean(nonSession && typeof nativeStmt.runSync4Count === 'function')
   }
   execute(...params) {
     if (this.closed) {
@@ -400,11 +414,44 @@ export class PreparedStatement {
       .executePrepared(this.stmtId, rawParams, { inTransaction: this.db.inTransaction })
       .then((res) => formatStatementRows(res, raw))
   }
-  allSync(...params) {
+  allSync(p0) {
     if (this.closed) {
       throw new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed')
     }
-    const rawParams = extractRawQueryParams(params)
+    if (this._fastPacked && arguments.length === 1 && !Array.isArray(p0)) {
+      const client = this.db.client
+      if (!client.closed && !client.closing && client.writeTail === null) {
+        let text
+        try {
+          text = this.nativeStmt.allSyncPacked1(p0)
+        } catch (err) {
+          throw wrapNativeError(err)
+        }
+        if (text !== null) {
+          const packed = client.packed
+          if (!this.rawMode) {
+            const ver = packed.meta[2]
+            if (ver !== this._packedVer) this._refreshPackedSchema(ver)
+            if (this._packedMany !== null) {
+              const count = packed.meta[0]
+              return count === 0
+                ? []
+                : this._packedMany(packed.tags, packed.nums, packed.strOffs, text, count)
+            }
+          }
+          return unpackPackedRows(packed, text, this._packedCols, this.rawMode)
+        }
+      }
+    }
+    return this._allSyncFallback(arguments)
+  }
+  _allSyncFallback(args) {
+    const rawParams =
+      args.length === 0
+        ? undefined
+        : args.length === 1 && Array.isArray(args[0])
+          ? args[0]
+          : Array.from(args)
     if (this.nativeStmt) {
       return this.db.client.executeNativeStatementSync(
         this.nativeStmt,
@@ -417,6 +464,17 @@ export class PreparedStatement {
       this.db.client.executePreparedSync(this.stmtId, rawParams),
       this.rawMode,
     )
+  }
+  _refreshPackedSchema(ver) {
+    try {
+      this._packedCols = this.nativeStmt.packedColumns()
+    } catch (err) {
+      throw wrapNativeError(err)
+    }
+    const compiled = getPackedUnpackers(this._packedCols)
+    this._packedOne = compiled ? compiled.one : null
+    this._packedMany = compiled ? compiled.many : null
+    this._packedVer = ver
   }
   get(...params) {
     if (this.closed) {
@@ -439,11 +497,42 @@ export class PreparedStatement {
       .executePrepared(this.stmtId, rawParams, { inTransaction: this.db.inTransaction })
       .then((res) => formatStatementRows(res, raw)[0])
   }
-  getSync(...params) {
+  getSync(p0) {
     if (this.closed) {
       throw new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed')
     }
-    const rawParams = extractRawQueryParams(params)
+    if (this._fastPacked && arguments.length === 1 && !Array.isArray(p0)) {
+      const client = this.db.client
+      if (!client.closed && !client.closing && client.writeTail === null) {
+        let text
+        try {
+          text = this.nativeStmt.getSyncPacked1(p0)
+        } catch (err) {
+          throw wrapNativeError(err)
+        }
+        if (text === undefined) return undefined
+        if (text !== null) {
+          const packed = client.packed
+          if (!this.rawMode) {
+            const ver = packed.meta[2]
+            if (ver !== this._packedVer) this._refreshPackedSchema(ver)
+            if (this._packedOne !== null) {
+              return this._packedOne(packed.tags, packed.nums, packed.strOffs, text)
+            }
+          }
+          return unpackPackedRow(packed, text, this._packedCols, this.rawMode)
+        }
+      }
+    }
+    return this._getSyncFallback(arguments)
+  }
+  _getSyncFallback(args) {
+    const rawParams =
+      args.length === 0
+        ? undefined
+        : args.length === 1 && Array.isArray(args[0])
+          ? args[0]
+          : Array.from(args)
     if (this.nativeStmt) {
       return this.db.client.executeNativeStatementSync(
         this.nativeStmt,
@@ -477,11 +566,40 @@ export class PreparedStatement {
       .executePrepared(this.stmtId, rawParams, { inTransaction: this.db.inTransaction })
       .then(formatRunSummary)
   }
-  runSync(...params) {
+  runSync(p0, p1, p2, p3) {
     if (this.closed) {
       throw new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed')
     }
-    const rawParams = extractRawQueryParams(params)
+    const argc = arguments.length
+    if (argc === 4 && this._fastRun4) {
+      const client = this.db.client
+      if (!client.closed && !client.closing && client.writeTail === null) {
+        let count
+        try {
+          count = this.nativeStmt.runSync4Count(p0, p1, p2, p3)
+        } catch (err) {
+          throw wrapNativeError(err)
+        }
+        return { changes: count, affected: count }
+      }
+    } else if (argc === 2 && this._fastRun2) {
+      const client = this.db.client
+      if (!client.closed && !client.closing && client.writeTail === null) {
+        let count
+        try {
+          count = this.nativeStmt.runSync2Count(p0, p1)
+        } catch (err) {
+          throw wrapNativeError(err)
+        }
+        return { changes: count, affected: count }
+      }
+    }
+    const rawParams =
+      argc === 0
+        ? undefined
+        : argc === 1 && Array.isArray(p0)
+          ? p0
+          : Array.from(arguments)
     if (this.nativeStmt) {
       return this.db.client.executeNativeStatementSync(
         this.nativeStmt,
@@ -538,6 +656,270 @@ function formatStatementRows(res, raw) {
 function formatRunSummary(res) {
   const count = typeof res?.affected === 'number' ? res.affected : 0
   return { changes: count, affected: count }
+}
+function wrapNativeError(err) {
+  if (err instanceof RedDBError) return err
+  const message = typeof err?.message === 'string' ? err.message : String(err)
+  if (message.startsWith('REDDB_ERR:')) {
+    const sep = message.indexOf(':', 10)
+    if (sep !== -1) {
+      return new RedDBError(message.slice(10, sep), message.slice(sep + 1))
+    }
+  }
+  return new RedDBError('QUERY_ERROR', message)
+}
+const PACKED_UNPACKER_CACHE = new Map()
+const PACKED_UNPACKER_CACHE_MAX = 512
+let packedCodegenDisabled = false
+
+function getPackedUnpackers(cols) {
+  if (packedCodegenDisabled || !Array.isArray(cols) || cols.length === 0 || cols.length > 64) {
+    return null
+  }
+  const key = JSON.stringify(cols)
+  const cached = PACKED_UNPACKER_CACHE.get(key)
+  if (cached !== undefined) return cached
+  const seen = new Set()
+  for (let i = 0; i < cols.length; i++) {
+    const c = cols[i]
+    if (typeof c !== 'string' || c === '__proto__' || seen.has(c)) {
+      return null
+    }
+    seen.add(c)
+  }
+  const w = cols.length
+  const oneFields = new Array(w)
+  const manyFields = new Array(w)
+  for (let i = 0; i < w; i++) {
+    const k = JSON.stringify(cols[i])
+    const o0 = i * 2
+    const o1 = o0 + 1
+    oneFields[i] =
+      `${k}:((t=tags[${i}])===3?nums[${i}]:t===4?text.slice(offs[${o0}],offs[${o1}]):t===0?null:t===2)`
+    const qi = i === 0 ? 'q' : `q+${i}`
+    const mo0 = i === 0 ? 'o' : `o+${o0}`
+    const mo1 = `o+${o1}`
+    manyFields[i] =
+      `${k}:((t=tags[${qi}])===3?nums[${qi}]:t===4?text.slice(offs[${mo0}],offs[${mo1}]):t===0?null:t===2)`
+  }
+  try {
+    const one = new Function(
+      'tags',
+      'nums',
+      'offs',
+      'text',
+      `let t;return {${oneFields.join(',')}};`,
+    )
+    const many = new Function(
+      'tags',
+      'nums',
+      'offs',
+      'text',
+      'count',
+      `const out=new Array(count);let t;for(let r=0,q=0,o=0;r<count;r++,q+=${w},o+=${w * 2}){out[r]={${manyFields.join(',')}};}return out;`,
+    )
+    const entry = { one, many }
+    if (PACKED_UNPACKER_CACHE.size >= PACKED_UNPACKER_CACHE_MAX) {
+      PACKED_UNPACKER_CACHE.clear()
+    }
+    PACKED_UNPACKER_CACHE.set(key, entry)
+    return entry
+  } catch {
+    packedCodegenDisabled = true
+    return null
+  }
+}
+
+function setRowProp(obj, col, value) {
+  if (col === '__proto__') {
+    Object.defineProperty(obj, '__proto__', {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    })
+  } else {
+    obj[col] = value
+  }
+}
+
+function decodePackedCell(tags, nums, offs, text, idx) {
+  const t = tags[idx]
+  if (t === 3) return nums[idx]
+  if (t === 4) {
+    const o = idx << 1
+    return text.slice(offs[o], offs[o + 1])
+  }
+  if (t === 0) return null
+  return t === 2
+}
+function unpackPackedRow(packed, text, cols, raw) {
+  const w = packed.meta[1]
+  const tags = packed.tags
+  const nums = packed.nums
+  const offs = packed.strOffs
+  let t
+  if (raw) {
+    if (w === 1) {
+      return [(t = tags[0]) === 3 ? nums[0] : t === 4 ? text.slice(offs[0], offs[1]) : t === 0 ? null : t === 2]
+    }
+    if (w === 2) {
+      return [
+        (t = tags[0]) === 3 ? nums[0] : t === 4 ? text.slice(offs[0], offs[1]) : t === 0 ? null : t === 2,
+        (t = tags[1]) === 3 ? nums[1] : t === 4 ? text.slice(offs[2], offs[3]) : t === 0 ? null : t === 2,
+      ]
+    }
+    if (w === 3) {
+      return [
+        (t = tags[0]) === 3 ? nums[0] : t === 4 ? text.slice(offs[0], offs[1]) : t === 0 ? null : t === 2,
+        (t = tags[1]) === 3 ? nums[1] : t === 4 ? text.slice(offs[2], offs[3]) : t === 0 ? null : t === 2,
+        (t = tags[2]) === 3 ? nums[2] : t === 4 ? text.slice(offs[4], offs[5]) : t === 0 ? null : t === 2,
+      ]
+    }
+    if (w === 4) {
+      return [
+        (t = tags[0]) === 3 ? nums[0] : t === 4 ? text.slice(offs[0], offs[1]) : t === 0 ? null : t === 2,
+        (t = tags[1]) === 3 ? nums[1] : t === 4 ? text.slice(offs[2], offs[3]) : t === 0 ? null : t === 2,
+        (t = tags[2]) === 3 ? nums[2] : t === 4 ? text.slice(offs[4], offs[5]) : t === 0 ? null : t === 2,
+        (t = tags[3]) === 3 ? nums[3] : t === 4 ? text.slice(offs[6], offs[7]) : t === 0 ? null : t === 2,
+      ]
+    }
+    const row = new Array(w)
+    for (let c = 0; c < w; c++) row[c] = decodePackedCell(tags, nums, offs, text, c)
+    return row
+  }
+  if (w === 1) {
+    return { [cols[0]]: decodePackedCell(tags, nums, offs, text, 0) }
+  }
+  if (w === 2) {
+    return {
+      [cols[0]]: decodePackedCell(tags, nums, offs, text, 0),
+      [cols[1]]: decodePackedCell(tags, nums, offs, text, 1),
+    }
+  }
+  if (w === 3) {
+    return {
+      [cols[0]]: decodePackedCell(tags, nums, offs, text, 0),
+      [cols[1]]: decodePackedCell(tags, nums, offs, text, 1),
+      [cols[2]]: decodePackedCell(tags, nums, offs, text, 2),
+    }
+  }
+  if (w === 4) {
+    return {
+      [cols[0]]: decodePackedCell(tags, nums, offs, text, 0),
+      [cols[1]]: decodePackedCell(tags, nums, offs, text, 1),
+      [cols[2]]: decodePackedCell(tags, nums, offs, text, 2),
+      [cols[3]]: decodePackedCell(tags, nums, offs, text, 3),
+    }
+  }
+  const obj = {}
+  for (let c = 0; c < w; c++) setRowProp(obj, cols[c], decodePackedCell(tags, nums, offs, text, c))
+  return obj
+}
+function unpackPackedRows(packed, text, cols, raw) {
+  const count = packed.meta[0]
+  if (count === 0) return []
+  const w = packed.meta[1]
+  const tags = packed.tags
+  const nums = packed.nums
+  const offs = packed.strOffs
+  const out = new Array(count)
+  if (raw) {
+    if (w === 1) {
+      for (let r = 0; r < count; r++) out[r] = [decodePackedCell(tags, nums, offs, text, r)]
+      return out
+    }
+    if (w === 2) {
+      for (let r = 0, p = 0; r < count; r++, p += 2) {
+        out[r] = [
+          decodePackedCell(tags, nums, offs, text, p),
+          decodePackedCell(tags, nums, offs, text, p + 1),
+        ]
+      }
+      return out
+    }
+    if (w === 3) {
+      for (let r = 0, p = 0; r < count; r++, p += 3) {
+        out[r] = [
+          decodePackedCell(tags, nums, offs, text, p),
+          decodePackedCell(tags, nums, offs, text, p + 1),
+          decodePackedCell(tags, nums, offs, text, p + 2),
+        ]
+      }
+      return out
+    }
+    if (w === 4) {
+      for (let r = 0, p = 0; r < count; r++, p += 4) {
+        out[r] = [
+          decodePackedCell(tags, nums, offs, text, p),
+          decodePackedCell(tags, nums, offs, text, p + 1),
+          decodePackedCell(tags, nums, offs, text, p + 2),
+          decodePackedCell(tags, nums, offs, text, p + 3),
+        ]
+      }
+      return out
+    }
+    for (let r = 0, base = 0; r < count; r++, base += w) {
+      const row = new Array(w)
+      for (let c = 0; c < w; c++) row[c] = decodePackedCell(tags, nums, offs, text, base + c)
+      out[r] = row
+    }
+    return out
+  }
+  if (w === 1) {
+    const c0 = cols[0]
+    for (let r = 0; r < count; r++) {
+      out[r] = { [c0]: decodePackedCell(tags, nums, offs, text, r) }
+    }
+    return out
+  }
+  if (w === 2) {
+    const c0 = cols[0]
+    const c1 = cols[1]
+    for (let r = 0, p = 0; r < count; r++, p += 2) {
+      out[r] = {
+        [c0]: decodePackedCell(tags, nums, offs, text, p),
+        [c1]: decodePackedCell(tags, nums, offs, text, p + 1),
+      }
+    }
+    return out
+  }
+  if (w === 3) {
+    const c0 = cols[0]
+    const c1 = cols[1]
+    const c2 = cols[2]
+    for (let r = 0, p = 0; r < count; r++, p += 3) {
+      out[r] = {
+        [c0]: decodePackedCell(tags, nums, offs, text, p),
+        [c1]: decodePackedCell(tags, nums, offs, text, p + 1),
+        [c2]: decodePackedCell(tags, nums, offs, text, p + 2),
+      }
+    }
+    return out
+  }
+  if (w === 4) {
+    const c0 = cols[0]
+    const c1 = cols[1]
+    const c2 = cols[2]
+    const c3 = cols[3]
+    for (let r = 0, p = 0; r < count; r++, p += 4) {
+      out[r] = {
+        [c0]: decodePackedCell(tags, nums, offs, text, p),
+        [c1]: decodePackedCell(tags, nums, offs, text, p + 1),
+        [c2]: decodePackedCell(tags, nums, offs, text, p + 2),
+        [c3]: decodePackedCell(tags, nums, offs, text, p + 3),
+      }
+    }
+    return out
+  }
+  for (let r = 0, base = 0; r < count; r++, base += w) {
+    const obj = {}
+    for (let c = 0; c < w; c++) {
+      setRowProp(obj, cols[c], decodePackedCell(tags, nums, offs, text, base + c))
+    }
+    out[r] = obj
+  }
+  return out
 }
 export class TxClient {
   constructor(db) {

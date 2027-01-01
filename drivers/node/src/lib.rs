@@ -1,11 +1,12 @@
 mod direct;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use napi::bindgen_prelude::*;
 use napi::ScopedTask;
 use napi_derive::napi;
+use parking_lot::{Mutex, RwLock};
 use reddb_server::api::RedDBOptions;
 use reddb_server::operational_bootstrap::{
     resolve_operational_bootstrap, OperationalBootstrapInput,
@@ -48,6 +49,7 @@ struct OpenEngine {
     prepared: Arc<PreparedRegistry>,
     plan_cache: PlanCache,
     prepared_table: PreparedTable,
+    packed: OnceLock<Arc<direct::PackedScratch>>,
     sql_tx_conn_id: u64,
     sql_tx_active: AtomicBool,
     rpc_tx_active: AtomicBool,
@@ -65,11 +67,19 @@ impl OpenEngine {
             prepared: Arc::new(PreparedRegistry::new()),
             plan_cache: PlanCache::new(),
             prepared_table: PreparedTable::new(),
+            packed: OnceLock::new(),
             sql_tx_conn_id,
             sql_tx_active: AtomicBool::new(false),
             rpc_tx_active: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }
+    }
+    #[inline]
+    fn packed_scratch(&self) -> Option<&direct::PackedScratch> {
+        self.packed.get().map(Arc::as_ref)
+    }
+    fn init_packed_scratch(&self) -> &Arc<direct::PackedScratch> {
+        self.packed.get_or_init(direct::PackedScratch::new)
     }
     #[inline]
     fn is_closed(&self) -> bool {
@@ -84,7 +94,7 @@ impl OpenEngine {
         self.sql_tx_active() || self.rpc_tx_active.load(Ordering::Acquire)
     }
     fn call_rpc(&self, request: &str) -> Result<(String, bool)> {
-        let mut guard = self.session.lock().map_err(|_| closed_error())?;
+        let mut guard = self.session.lock();
         let session = guard.as_mut().ok_or_else(closed_error)?;
         let (response, closed) = session.handle(request);
         let active = self.runtime.connection_in_transaction(self.sql_tx_conn_id);
@@ -99,7 +109,7 @@ impl OpenEngine {
         Ok((response, closed))
     }
     fn with_sql_tx_connection<R>(&self, operation: impl FnOnce() -> Result<R>) -> Result<R> {
-        let guard = self.session.lock().map_err(|_| closed_error())?;
+        let guard = self.session.lock();
         if guard.is_none() || self.is_closed() {
             return Err(closed_error());
         }
@@ -108,6 +118,15 @@ impl OpenEngine {
         let active = self.runtime.connection_in_transaction(self.sql_tx_conn_id);
         self.sql_tx_active.store(active, Ordering::Release);
         result
+    }
+    #[inline]
+    fn with_sql_tx_non_session_op<R>(&self, operation: impl FnOnce() -> Result<R>) -> Result<R> {
+        let guard = self.session.lock();
+        if guard.is_none() || self.is_closed() {
+            return Err(closed_error());
+        }
+        let _conn_guard = ConnIdGuard::install(self.sql_tx_conn_id);
+        operation()
     }
     fn query_direct(&self, sql: &str, params: &[Value]) -> Result<DirectQueryOutcome> {
         let entry = self.plan_cache.get_or_resolve(&self.runtime, sql);
@@ -202,6 +221,41 @@ impl OpenEngine {
             .get_fresh(&self.runtime, &self.prepared, stmt_id)?;
         self.execute_handle(&handle, params, ResultShape::Envelope)
     }
+    fn execute_handle_owned(
+        &self,
+        handle: &PreparedHandle,
+        params: Vec<Value>,
+        shape: ResultShape,
+    ) -> Result<DirectQueryOutcome> {
+        let execute = |tx| {
+            direct::execute_prepared_handle_owned(&self.runtime, &self.prepared, handle, params, tx)
+        };
+        if !handle.flags.session_scoped && !self.tx_active() {
+            return execute(PreparedTransaction::Autocommit(shape));
+        }
+        if !handle.flags.session_scoped {
+            return self.with_sql_tx_non_session_op(|| {
+                let tx = if self.rpc_tx_active.load(Ordering::Acquire) {
+                    PreparedTransaction::Rpc
+                } else if self.sql_tx_active() {
+                    PreparedTransaction::Sql(shape)
+                } else {
+                    PreparedTransaction::Autocommit(shape)
+                };
+                execute(tx)
+            });
+        }
+        self.with_sql_tx_connection(|| {
+            let tx = if self.rpc_tx_active.load(Ordering::Acquire) {
+                PreparedTransaction::Rpc
+            } else if self.sql_tx_active() {
+                PreparedTransaction::Sql(shape)
+            } else {
+                PreparedTransaction::Autocommit(shape)
+            };
+            execute(tx)
+        })
+    }
     fn execute_handle(
         &self,
         handle: &PreparedHandle,
@@ -235,9 +289,7 @@ impl OpenEngine {
         self.prepared_table.clear(&self.prepared);
         self.sql_tx_active.store(false, Ordering::Release);
         self.rpc_tx_active.store(false, Ordering::Release);
-        if let Ok(mut guard) = self.session.lock() {
-            let _ = guard.take();
-        }
+        let _ = self.session.lock().take();
         self.runtime.checkpoint().map_err(direct::map_runtime_error)
     }
 }
@@ -252,8 +304,17 @@ impl EngineSlot {
             open: RwLock::new(Some(Arc::new(engine))),
         }
     }
+    #[inline]
+    fn with_open<R>(&self, run: impl FnOnce(&OpenEngine) -> Result<R>) -> Result<R> {
+        let guard = self.open.read();
+        let engine = guard.as_deref().ok_or_else(closed_error)?;
+        if engine.is_closed() {
+            return Err(closed_error());
+        }
+        run(engine)
+    }
     fn get_open(&self) -> Result<Arc<OpenEngine>> {
-        let guard = self.open.read().map_err(|_| closed_error())?;
+        let guard = self.open.read();
         let engine = guard.as_ref().ok_or_else(closed_error)?;
         if engine.is_closed() {
             return Err(closed_error());
@@ -289,18 +350,18 @@ impl EngineSlot {
     fn prepared_registry(&self) -> Option<Arc<PreparedRegistry>> {
         self.open
             .read()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|engine| Arc::clone(&engine.prepared)))
+            .as_ref()
+            .map(|engine| Arc::clone(&engine.prepared))
     }
     fn in_transaction(&self) -> bool {
         self.open
             .read()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|engine| engine.tx_active()))
+            .as_ref()
+            .map(|engine| engine.tx_active())
             .unwrap_or(false)
     }
     fn shutdown(&self) -> Result<()> {
-        let taken = self.open.write().map_err(|_| closed_error())?.take();
+        let taken = self.open.write().take();
         if let Some(engine) = taken {
             engine.shutdown()?;
         }
@@ -420,6 +481,11 @@ impl Engine {
             slot: Arc::clone(&self.slot),
             state,
         })
+    }
+    #[napi(ts_return_type = "unknown")]
+    pub fn init_packed_buffer<'env>(&self, env: &'env Env) -> Result<Unknown<'env>> {
+        self.slot
+            .with_open(|engine| engine.init_packed_scratch().create_js_views(env.raw()))
     }
     #[napi(ts_return_type = "Promise<unknown>")]
     pub fn execute_prepared(
@@ -612,7 +678,149 @@ impl NativeStatement {
         env: &'env Env,
         params: Option<Unknown<'_>>,
     ) -> Result<Unknown<'env>> {
-        self.run_sync_with_shape(env.raw(), params, ResultShape::RunSummary)
+        let raw_env = env.raw();
+        let values = decode_js_params(raw_env, params)?;
+        let outcome = self.slot.with_open(|engine| {
+            self.state
+                .with_fresh(&engine.runtime, &engine.prepared, |handle| {
+                    engine.execute_handle_owned(handle, values, ResultShape::RunSummary)
+                })
+        })?;
+        outcome_to_napi_with_shape(raw_env, outcome, ResultShape::RunSummary)
+    }
+    #[napi(ts_return_type = "number")]
+    pub fn run_sync_2_count<'env>(
+        &self,
+        env: &'env Env,
+        a: Unknown<'_>,
+        b: Unknown<'_>,
+    ) -> Result<Unknown<'env>> {
+        let raw_env = env.raw();
+        let values = direct::decode_two_js_values(raw_env, a, b)?;
+        let outcome = self.slot.with_open(|engine| {
+            self.state
+                .with_fresh(&engine.runtime, &engine.prepared, |handle| {
+                    engine.execute_handle_owned(handle, values, ResultShape::RunSummary)
+                })
+        })?;
+        let count = match outcome {
+            DirectQueryOutcome::FastDml { affected_rows, .. } => affected_rows,
+            DirectQueryOutcome::Direct(qr) => qr.affected_rows,
+            DirectQueryOutcome::FastSelect { .. } => 0,
+        };
+        direct::count_to_js_unknown(raw_env, count)
+    }
+    #[napi(ts_return_type = "number")]
+    pub fn run_sync_4_count<'env>(
+        &self,
+        env: &'env Env,
+        a: Unknown<'_>,
+        b: Unknown<'_>,
+        c: Unknown<'_>,
+        d: Unknown<'_>,
+    ) -> Result<Unknown<'env>> {
+        let raw_env = env.raw();
+        let values = direct::decode_four_js_values(raw_env, a, b, c, d)?;
+        let outcome = self.slot.with_open(|engine| {
+            self.state
+                .with_fresh(&engine.runtime, &engine.prepared, |handle| {
+                    engine.execute_handle_owned(handle, values, ResultShape::RunSummary)
+                })
+        })?;
+        let count = match outcome {
+            DirectQueryOutcome::FastDml { affected_rows, .. } => affected_rows,
+            DirectQueryOutcome::Direct(qr) => qr.affected_rows,
+            DirectQueryOutcome::FastSelect { .. } => 0,
+        };
+        direct::count_to_js_unknown(raw_env, count)
+    }
+    #[napi(ts_return_type = "unknown")]
+    pub fn get_sync_packed_1<'env>(
+        &self,
+        env: &'env Env,
+        param: Unknown<'_>,
+    ) -> Result<Unknown<'env>> {
+        let raw_env = env.raw();
+        let value = direct::decode_single_js_value(raw_env, param)?;
+        self.slot.with_open(|engine| {
+            let Some(scratch) = engine.packed_scratch() else {
+                return direct::create_null_unknown(raw_env);
+            };
+            self.state
+                .with_fresh(&engine.runtime, &engine.prepared, |handle| {
+                    if handle.flags.session_scoped {
+                        return direct::create_null_unknown(raw_env);
+                    }
+                    if !engine.tx_active() {
+                        if let Some(res) = direct::try_sync_point_get_packed(
+                            raw_env,
+                            &engine.runtime,
+                            handle,
+                            scratch,
+                            &value,
+                            false,
+                        )? {
+                            return Ok(res);
+                        }
+                    } else if !engine.rpc_tx_active.load(Ordering::Acquire)
+                        && engine.sql_tx_active()
+                    {
+                        let fast = engine.with_sql_tx_non_session_op(|| {
+                            if engine.rpc_tx_active.load(Ordering::Acquire)
+                                || !engine.sql_tx_active()
+                            {
+                                return Ok(None);
+                            }
+                            direct::try_sync_point_get_packed(
+                                raw_env,
+                                &engine.runtime,
+                                handle,
+                                scratch,
+                                &value,
+                                true,
+                            )
+                        })?;
+                        if let Some(res) = fast {
+                            return Ok(res);
+                        }
+                    }
+                    direct::create_null_unknown(raw_env)
+                })
+        })
+    }
+    #[napi(ts_return_type = "unknown")]
+    pub fn all_sync_packed_1<'env>(
+        &self,
+        env: &'env Env,
+        param: Unknown<'_>,
+    ) -> Result<Unknown<'env>> {
+        let raw_env = env.raw();
+        let value = direct::decode_single_js_value(raw_env, param)?;
+        self.slot.with_open(|engine| {
+            let Some(scratch) = engine.packed_scratch() else {
+                return direct::create_null_unknown(raw_env);
+            };
+            self.state
+                .with_fresh(&engine.runtime, &engine.prepared, |handle| {
+                    if handle.flags.session_scoped || engine.tx_active() {
+                        return direct::create_null_unknown(raw_env);
+                    }
+                    if let Some(res) = direct::try_sync_ordered_page_packed(
+                        raw_env,
+                        &engine.runtime,
+                        handle,
+                        scratch,
+                        &value,
+                    )? {
+                        return Ok(res);
+                    }
+                    direct::create_null_unknown(raw_env)
+                })
+        })
+    }
+    #[napi(ts_return_type = "string[]")]
+    pub fn packed_columns<'env>(&self, env: &'env Env) -> Result<Unknown<'env>> {
+        self.state.packed_columns_js(env.raw())
     }
     #[napi(ts_return_type = "unknown")]
     pub fn run_many_sync<'env>(&self, env: &'env Env, rows: Unknown<'_>) -> Result<Unknown<'env>> {
@@ -671,51 +879,60 @@ impl NativeStatement {
         shape: ResultShape,
     ) -> Result<Unknown<'env>> {
         with_sync_params(env, params, |values| {
-            let engine = self.slot.get_open()?;
-            let handle = self.state.get_fresh(&engine.runtime, &engine.prepared)?;
-            if !handle.flags.session_scoped {
-                if !engine.tx_active() {
-                    if matches!(shape, ResultShape::GetRaw | ResultShape::GetObject) {
-                        if let Some(row) = direct::try_sync_point_get(
-                            env,
-                            &engine.runtime,
-                            &handle,
-                            values,
-                            shape == ResultShape::GetRaw,
-                            false,
-                        )? {
-                            return Ok(row);
+            self.slot.with_open(|engine| {
+                self.state
+                    .with_fresh(&engine.runtime, &engine.prepared, |handle| {
+                        if !handle.flags.session_scoped {
+                            if !engine.tx_active() {
+                                if matches!(shape, ResultShape::GetRaw | ResultShape::GetObject) {
+                                    if let Some(row) = direct::try_sync_point_get(
+                                        env,
+                                        &engine.runtime,
+                                        handle,
+                                        values,
+                                        shape == ResultShape::GetRaw,
+                                        false,
+                                    )? {
+                                        return Ok(row);
+                                    }
+                                }
+                                if let Some(page) = direct::try_sync_ordered_page(
+                                    env,
+                                    &engine.runtime,
+                                    handle,
+                                    values,
+                                    shape,
+                                )? {
+                                    return Ok(page);
+                                }
+                            } else if matches!(shape, ResultShape::GetRaw | ResultShape::GetObject)
+                                && !engine.rpc_tx_active.load(Ordering::Acquire)
+                                && engine.sql_tx_active()
+                            {
+                                let fast = engine.with_sql_tx_non_session_op(|| {
+                                    if engine.rpc_tx_active.load(Ordering::Acquire)
+                                        || !engine.sql_tx_active()
+                                    {
+                                        return Ok(None);
+                                    }
+                                    direct::try_sync_point_get(
+                                        env,
+                                        &engine.runtime,
+                                        handle,
+                                        values,
+                                        shape == ResultShape::GetRaw,
+                                        true,
+                                    )
+                                })?;
+                                if let Some(row) = fast {
+                                    return Ok(row);
+                                }
+                            }
                         }
-                    }
-                    if let Some(page) =
-                        direct::try_sync_ordered_page(env, &engine.runtime, &handle, values, shape)?
-                    {
-                        return Ok(page);
-                    }
-                } else if matches!(shape, ResultShape::GetRaw | ResultShape::GetObject)
-                    && !engine.rpc_tx_active.load(Ordering::Acquire)
-                    && engine.sql_tx_active()
-                {
-                    let fast = engine.with_sql_tx_connection(|| {
-                        if engine.rpc_tx_active.load(Ordering::Acquire) || !engine.sql_tx_active() {
-                            return Ok(None);
-                        }
-                        direct::try_sync_point_get(
-                            env,
-                            &engine.runtime,
-                            &handle,
-                            values,
-                            shape == ResultShape::GetRaw,
-                            true,
-                        )
-                    })?;
-                    if let Some(row) = fast {
-                        return Ok(row);
-                    }
-                }
-            }
-            let outcome = engine.execute_handle(&handle, values, shape)?;
-            outcome_to_napi_with_shape(env, outcome, shape)
+                        let outcome = engine.execute_handle(handle, values, shape)?;
+                        outcome_to_napi_with_shape(env, outcome, shape)
+                    })
+            })
         })
     }
 }

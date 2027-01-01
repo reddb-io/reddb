@@ -444,9 +444,15 @@ impl RedDBRuntime {
         table: &str,
         id: EntityId,
     ) -> Option<StatementRows<'_>> {
+        self.try_reserve_table_row_arc(&Arc::<str>::from(table), id)
+    }
+    pub(super) fn try_reserve_table_row_arc(
+        &self,
+        table: &Arc<str>,
+        id: EntityId,
+    ) -> Option<StatementRows<'_>> {
         let owner = self.row_owner();
-        let table = Arc::<str>::from(table);
-        let key = (table, id);
+        let key = (Arc::clone(table), id);
         let locks = &self.inner.row_reservations;
         let mut state = locks.state.lock();
         if state.row_is_busy(owner, &key, false) {

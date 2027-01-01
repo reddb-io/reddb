@@ -54,12 +54,18 @@ pub(super) type FastRangeLimitCacheEntry = FastPlanCacheEntry<FastRangeLimitPlan
 pub(super) type FastParamInsertCacheEntry = FastPlanCacheEntry<FastParamInsertPlan>;
 pub(crate) type FastParamUpdateCacheEntry = FastPlanCacheEntry<FastParamUpdatePlan>;
 
+enum FastOwnXids {
+    None,
+    One(crate::storage::transaction::snapshot::Xid),
+    Many(std::collections::HashSet<crate::storage::transaction::snapshot::Xid>),
+}
+
 enum FastReadTxnState {
     Autocommit,
     InTransaction {
         snapshot: crate::storage::transaction::snapshot::Snapshot,
         _retention: Option<crate::storage::transaction::snapshot::SnapshotRetentionGuard>,
-        own_xids: Option<std::collections::HashSet<crate::storage::transaction::snapshot::Xid>>,
+        own_xids: FastOwnXids,
     },
 }
 
@@ -103,7 +109,7 @@ impl FastReadTxnState {
             Self::Autocommit => !snap_mgr.has_active_real_writers_of(table),
             Self::InTransaction {
                 snapshot,
-                own_xids: None,
+                own_xids: FastOwnXids::None,
                 ..
             } => {
                 !snap_mgr.snapshot_hides_real_writers_of(snapshot, table)
@@ -111,7 +117,12 @@ impl FastReadTxnState {
             }
             Self::InTransaction {
                 snapshot,
-                own_xids: Some(own),
+                own_xids: FastOwnXids::One(xid),
+                ..
+            } => !snap_mgr.others_changed_one(snapshot, *xid, table),
+            Self::InTransaction {
+                snapshot,
+                own_xids: FastOwnXids::Many(own),
                 ..
             } => !snap_mgr.others_changed(snapshot, own, table),
         }
@@ -164,6 +175,7 @@ struct FastUpdateAssignment {
 pub(crate) struct FastParamUpdatePlan {
     runtime_id: u64,
     table: String,
+    table_arc: Arc<str>,
     ddl_epoch: u64,
     lookup_is_unique: bool,
     pk_col_idx: usize,
@@ -232,6 +244,11 @@ pub(crate) struct FastParamInsertPlan {
     identity_row: bool,
     pub(crate) suppress_events: bool,
     pub(crate) single_pk_stripe: Option<SinglePkStripePlan>,
+    pub(crate) manager: Option<Arc<SegmentManager>>,
+    pub(crate) pk_hash_index: Option<Arc<ShardedHashIndex>>,
+    pub(crate) pk_hash_index_gen: u64,
+    pub(crate) single_pk_index_only: bool,
+    pub(crate) schema_bloom: u64,
     pub(crate) table_lock: TableLockReason,
     pub(crate) indexed_schema: Vec<String>,
     pub(crate) indexed_slots: Vec<usize>,
@@ -2302,43 +2319,71 @@ impl RedDBRuntime {
         snap_mgr: &Arc<crate::storage::transaction::snapshot::SnapshotManager>,
     ) -> Option<FastReadTxnState> {
         let conn_id = current_connection_id();
-        if !self.inner.transaction_state.in_transaction(conn_id) {
+        if !self.inner.transaction_state.has_active_transactions() {
             return Some(FastReadTxnState::Autocommit);
         }
+        self.prepare_fast_indexed_read_for_conn(conn_id, table, snap_mgr)
+    }
+    fn prepare_fast_indexed_read_for_conn(
+        &self,
+        conn_id: u64,
+        table: &str,
+        snap_mgr: &Arc<crate::storage::transaction::snapshot::SnapshotManager>,
+    ) -> Option<FastReadTxnState> {
+        let tx_info = self.inner.transaction_state.with_context(conn_id, |ctx| {
+            if !matches!(
+                ctx.isolation,
+                crate::storage::transaction::IsolationLevel::ReadCommitted
+                    | crate::storage::transaction::IsolationLevel::SnapshotIsolation
+            ) {
+                return None;
+            }
+            let own_xids = if ctx.read_only {
+                FastOwnXids::None
+            } else if ctx.savepoints.is_empty() && ctx.released_sub_xids.is_empty() {
+                if snap_mgr.counts_as_writer_of(ctx.xid, table) {
+                    return None;
+                }
+                FastOwnXids::One(ctx.xid)
+            } else {
+                let mut xids = std::collections::HashSet::with_capacity(
+                    1 + ctx.savepoints.len() + ctx.released_sub_xids.len(),
+                );
+                xids.insert(ctx.xid);
+                xids.extend(ctx.savepoints.iter().map(|(_, xid)| *xid));
+                xids.extend(ctx.released_sub_xids.iter().copied());
+                if xids
+                    .iter()
+                    .any(|&xid| snap_mgr.counts_as_writer_of(xid, table))
+                {
+                    return None;
+                }
+                FastOwnXids::Many(xids)
+            };
+            let snapshot =
+                if ctx.isolation == crate::storage::transaction::IsolationLevel::ReadCommitted {
+                    None
+                } else {
+                    Some(ctx.snapshot.clone())
+                };
+            Some((ctx.isolation, snapshot, own_xids))
+        });
+        let Some(inner) = tx_info else {
+            return Some(FastReadTxnState::Autocommit);
+        };
+        let (isolation, saved_snapshot, own_xids) = inner?;
         if snap_mgr.replays_changes() {
             return None;
         }
-        let ctx = self.inner.transaction_state.context(conn_id)?;
-        if !matches!(
-            ctx.isolation,
-            crate::storage::transaction::IsolationLevel::ReadCommitted
-                | crate::storage::transaction::IsolationLevel::SnapshotIsolation
-        ) {
-            return None;
-        }
-        let own_xids = if ctx.read_only {
-            None
-        } else {
-            let mut xids = std::collections::HashSet::with_capacity(
-                1 + ctx.savepoints.len() + ctx.released_sub_xids.len(),
-            );
-            xids.insert(ctx.xid);
-            xids.extend(ctx.savepoints.iter().map(|(_, xid)| *xid));
-            xids.extend(ctx.released_sub_xids.iter().copied());
-            if xids
-                .iter()
-                .any(|&xid| snap_mgr.counts_as_writer_of(xid, table))
-            {
-                return None;
-            }
-            Some(xids)
-        };
         let (snapshot, retention) =
-            if ctx.isolation == crate::storage::transaction::IsolationLevel::ReadCommitted {
+            if isolation == crate::storage::transaction::IsolationLevel::ReadCommitted {
                 let (snap, guard) = snap_mgr.fresh_retained_snapshot();
                 (snap, Some(guard))
             } else {
-                (ctx.snapshot, None)
+                (
+                    saved_snapshot.expect("invariant: snapshot isolation has snapshot"),
+                    None,
+                )
             };
         Some(FastReadTxnState::InTransaction {
             snapshot,
@@ -2515,32 +2560,42 @@ impl RedDBRuntime {
         {
             return None;
         }
-        let conn_in_tx = self
-            .inner
-            .transaction_state
-            .in_transaction(current_connection_id());
-        if in_sql_tx {
-            if !plan.plain_columns_only || !conn_in_tx || self.current_xid().is_none() {
-                return None;
-            }
-        } else if conn_in_tx {
-            return None;
-        }
+        let conn_id = current_connection_id();
         if !matches!(self.ensure_integrity_tombstones_loaded(), Ok(false)) {
             return None;
         }
+        if !self.fast_path_base_context_eligible(conn_id) {
+            return None;
+        }
+        #[cfg(test)]
+        if self.index_store_ref().mutation_hook.lock().is_some() {
+            return None;
+        }
+        let snap_mgr = self.inner.transaction_state.snapshot_manager_ref();
         if in_sql_tx {
+            if !plan.plain_columns_only || !self.inner.transaction_state.has_active_transactions() {
+                return None;
+            }
             let started = std::time::Instant::now();
             self.inner.node_load_telemetry.query_start();
-            let outcome = match self.fast_indexed_read_preflight() {
-                None => None,
-                Some(Err(err)) => Some(Ok(Err(err))),
-                Some(Ok(())) => {
-                    match self.execute_fast_unique_table_get_borrowed(plan, param, &mut on_row) {
-                        None => None,
-                        Some(Err(err)) => Some(Err(err)),
-                        Some(Ok(found)) => Some(Ok(Ok(found))),
+            let outcome = if let Some(Err(err)) = fast_cancelled_err::<()>() {
+                Some(Ok(Err(err)))
+            } else {
+                match self.prepare_fast_indexed_read_for_conn(conn_id, &plan.table, snap_mgr) {
+                    Some(tx_state @ FastReadTxnState::InTransaction { .. }) => {
+                        match self.execute_fast_unique_table_get_borrowed(
+                            plan,
+                            param,
+                            snap_mgr,
+                            tx_state,
+                            &mut on_row,
+                        ) {
+                            None => None,
+                            Some(Err(err)) => Some(Err(err)),
+                            Some(Ok(found)) => Some(Ok(Ok(found))),
+                        }
                     }
+                    _ => None,
                 }
             };
             let Some(result) = outcome else {
@@ -2556,10 +2611,19 @@ impl RedDBRuntime {
             self.finish_query_telemetry(sql, started, kind, failed);
             return Some(result);
         }
-        if let Err(err) = self.fast_indexed_read_preflight()? {
+        if self.inner.transaction_state.in_transaction(conn_id) {
+            return None;
+        }
+        if let Some(Err(err)) = fast_cancelled_err::<()>() {
             return Some(Ok(Err(err)));
         }
-        match self.execute_fast_unique_table_get_borrowed(plan, param, &mut on_row)? {
+        match self.execute_fast_unique_table_get_borrowed(
+            plan,
+            param,
+            snap_mgr,
+            FastReadTxnState::Autocommit,
+            &mut on_row,
+        )? {
             Ok(found) => Some(Ok(Ok(found))),
             Err(err) => Some(Err(err)),
         }
@@ -3321,6 +3385,8 @@ impl RedDBRuntime {
         &self,
         plan: &FastPointLookupPlan,
         raw_param: &Value,
+        snap_mgr: &Arc<crate::storage::transaction::snapshot::SnapshotManager>,
+        tx_state: FastReadTxnState,
         on_row: &mut impl FnMut(&[Arc<str>], &[&Value]) -> Result<(), E>,
     ) -> Option<Result<bool, E>> {
         let FastPointLookupSource::Table {
@@ -3355,11 +3421,9 @@ impl RedDBRuntime {
         {
             return None;
         }
-        let snap_mgr = self.snapshot_manager();
-        let tx_state = self.prepare_fast_indexed_read(&plan.table, &snap_mgr)?;
         let width = out_col_indices.len();
         let mut visit_entity = |entity: &UnifiedEntity| -> Result<Option<bool>, E> {
-            let Some(visible) = tx_state.entity_visible(&snap_mgr, entity) else {
+            let Some(visible) = tx_state.entity_visible(snap_mgr, entity) else {
                 return Ok(None);
             };
             if !visible {
@@ -3394,27 +3458,6 @@ impl RedDBRuntime {
             on_row(&plan.out_col_names, &refs[..width])?;
             Ok(Some(true))
         };
-        let mut projected_stack = [""; 16];
-        let projected_refs: &[&str] =
-            if !projected_columns.is_empty() && projected_columns.len() <= projected_stack.len() {
-                for (dst, src) in projected_stack.iter_mut().zip(projected_columns.iter()) {
-                    *dst = src.as_str();
-                }
-                &projected_stack[..projected_columns.len()]
-            } else {
-                &[]
-            };
-        let projected_owned: Vec<&str> = if projected_columns.len() > projected_stack.len() {
-            projected_columns.iter().map(String::as_str).collect()
-        } else {
-            Vec::new()
-        };
-        let projected_slice = if !projected_owned.is_empty() {
-            projected_owned.as_slice()
-        } else {
-            projected_refs
-        };
-        let projected_opt = (!projected_slice.is_empty()).then_some(projected_slice);
         #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
         let sim_hook_active = self.inner.fast_lookup_sim_hook.lock().is_some();
         #[cfg(not(all(test, feature = "server", not(target_family = "wasm"))))]
@@ -3427,7 +3470,7 @@ impl RedDBRuntime {
         };
         let mut matched = false;
         for attempt in 0..4usize {
-            let gen_before = if attempt > 0 { cur_gen() } else { 0 };
+            let gen_before = cur_gen();
             let mut stack_ids = [EntityId::new(0); 4];
             let mut stack_len = 0usize;
             let mut spill_ids: Option<Vec<EntityId>> = None;
@@ -3468,6 +3511,19 @@ impl RedDBRuntime {
                 }
             } else {
                 if use_cached_hash && !sim_hook_active {
+                    let mut projected_stack = [""; 16];
+                    let projected_owned: Vec<&str>;
+                    let projected_opt = if projected_columns.is_empty() {
+                        None
+                    } else if projected_columns.len() <= projected_stack.len() {
+                        for (dst, src) in projected_stack.iter_mut().zip(projected_columns.iter()) {
+                            *dst = src.as_str();
+                        }
+                        Some(&projected_stack[..projected_columns.len()])
+                    } else {
+                        projected_owned = projected_columns.iter().map(String::as_str).collect();
+                        Some(projected_owned.as_slice())
+                    };
                     let direct = plan
                         .hash_index
                         .try_lookup_paged_entities_direct(
@@ -3529,9 +3585,94 @@ impl RedDBRuntime {
                     &stack_ids[..stack_len]
                 };
                 if !sim_hook_active
-                    && !candidates.is_empty()
-                    && (candidates.len() >= 2 || !projected_slice.is_empty())
+                    && candidates.len() == 1
+                    && manager.backing_read_bytes_max_atomic() == usize::MAX
                 {
+                    let id = candidates[0];
+                    let resident_outcome = manager.get_with(id, |entity| {
+                        let needs_schema = matches!(
+                            &entity.data,
+                            EntityData::Row(row) if row.named.is_none() && row.schema.is_none()
+                        );
+                        if needs_schema {
+                            return Ok(None);
+                        }
+                        visit_entity(entity)
+                    });
+                    if let Some(outcome) = resident_outcome {
+                        match outcome {
+                            Ok(Some(true)) => matched = true,
+                            Ok(Some(false)) => {}
+                            Ok(None) => fallback = true,
+                            Err(err) => callback_err = Some(err),
+                        }
+                    } else {
+                        let mut projected_stack = [""; 16];
+                        let projected_owned: Vec<&str>;
+                        let projected_slice: &[&str] = if projected_columns.is_empty() {
+                            &[]
+                        } else if projected_columns.len() <= projected_stack.len() {
+                            for (dst, src) in
+                                projected_stack.iter_mut().zip(projected_columns.iter())
+                            {
+                                *dst = src.as_str();
+                            }
+                            &projected_stack[..projected_columns.len()]
+                        } else {
+                            projected_owned =
+                                projected_columns.iter().map(String::as_str).collect();
+                            projected_owned.as_slice()
+                        };
+                        let mut visit_fallback = false;
+                        if manager
+                            .try_visit_ids_projected(
+                                candidates,
+                                usize::MAX,
+                                projected_slice,
+                                |_pos, entity_opt| {
+                                    if matched {
+                                        return Ok(false);
+                                    }
+                                    let Some(entity) = entity_opt else {
+                                        return Ok(true);
+                                    };
+                                    match visit_entity(&entity) {
+                                        Ok(Some(true)) => {
+                                            matched = true;
+                                            Ok(false)
+                                        }
+                                        Ok(Some(false)) => Ok(true),
+                                        Ok(None) => {
+                                            visit_fallback = true;
+                                            Ok(false)
+                                        }
+                                        Err(err) => {
+                                            callback_err = Some(err);
+                                            Ok(false)
+                                        }
+                                    }
+                                },
+                            )
+                            .is_err()
+                            || visit_fallback
+                        {
+                            fallback = true;
+                        }
+                    }
+                } else if !sim_hook_active && candidates.len() >= 2 {
+                    let mut projected_stack = [""; 16];
+                    let projected_owned: Vec<&str>;
+                    let projected_slice: &[&str] = if projected_columns.is_empty() {
+                        &[]
+                    } else if projected_columns.len() <= projected_stack.len() {
+                        for (dst, src) in projected_stack.iter_mut().zip(projected_columns.iter()) {
+                            *dst = src.as_str();
+                        }
+                        &projected_stack[..projected_columns.len()]
+                    } else {
+                        projected_owned = projected_columns.iter().map(String::as_str).collect();
+                        projected_owned.as_slice()
+                    };
                     let mut visit_fallback = false;
                     if manager
                         .try_visit_ids_projected(
@@ -3567,7 +3708,7 @@ impl RedDBRuntime {
                     {
                         fallback = true;
                     }
-                } else {
+                } else if !candidates.is_empty() {
                     for &id in candidates {
                         let outcome = if let Some(res) =
                             manager.get_with(id, |entity| visit_entity(entity))
@@ -3608,7 +3749,7 @@ impl RedDBRuntime {
                 break;
             }
             let gen_after = cur_gen();
-            let snapshot_clean = tx_state.is_clean_after_read(&snap_mgr, &plan.table);
+            let snapshot_clean = tx_state.is_clean_after_read(snap_mgr, &plan.table);
             let clean_read = snapshot_clean
                 && !plan.collection_mutation.has_pending_inserts()
                 && !plan.collection_mutation.is_active()
@@ -4731,9 +4872,11 @@ impl RedDBRuntime {
                 rhs,
             });
         }
+        let table_arc: Arc<str> = Arc::from(uq.table.as_str());
         Some(Ok(Arc::new(FastParamUpdatePlan {
             runtime_id,
             table: uq.table,
+            table_arc,
             ddl_epoch,
             lookup_is_unique,
             pk_col_idx,
@@ -4950,12 +5093,17 @@ impl RedDBRuntime {
         }
         let logical_id = target_logical?;
         let _row_reservation = if plan.lookup_is_unique {
-            match self.reserve_table_rows(&plan.table, vec![logical_id], false, false) {
-                Ok(rows) => rows,
-                Err(error) => return Some(Err(error)),
+            match self.try_reserve_table_row_arc(&plan.table_arc, logical_id) {
+                Some(rows) => rows,
+                None => {
+                    match self.reserve_table_rows(&plan.table, vec![logical_id], false, false) {
+                        Ok(rows) => rows,
+                        Err(error) => return Some(Err(error)),
+                    }
+                }
             }
         } else {
-            self.try_reserve_table_row(&plan.table, logical_id)?
+            self.try_reserve_table_row_arc(&plan.table_arc, logical_id)?
         };
         let rmw_lock = self.inner.rmw_locks.lock_row(&plan.table, logical_id);
         let _rmw_guard = rmw_lock.lock();
@@ -4977,137 +5125,6 @@ impl RedDBRuntime {
         if live_cands.as_slice().is_empty() {
             return None;
         }
-        let mut live_id = None;
-        for &id in live_cands.as_slice() {
-            if plan.lookup_is_unique {
-                let is_live = |e: &UnifiedEntity| {
-                    e.logical_id() == logical_id
-                        && e.xmax == 0
-                        && e.branch_version().is_none()
-                        && (e.xmin == 0 || !snap_mgr.is_active(e.xmin))
-                        && snap_mgr.try_autocommit_point_visible(e.xmin, 0) == Some(true)
-                };
-                let matched = match plan.manager.get_with(id, is_live) {
-                    Some(ok) => {
-                        if ok {
-                            cached_cold = None;
-                        }
-                        ok
-                    }
-                    None => {
-                        let hit = match cached_cold {
-                            Some((cid, ref ent, _, crev))
-                                if cid == id && plan.manager.is_cold_unchanged(id, crev) =>
-                            {
-                                Some(is_live(ent))
-                            }
-                            _ => {
-                                cached_cold = None;
-                                None
-                            }
-                        };
-                        hit.unwrap_or_else(|| {
-                            match plan
-                                .manager
-                                .try_get_cold_with_metadata(id, usize::MAX)
-                                .ok()
-                                .flatten()
-                            {
-                                Some((entity, meta, rev)) => {
-                                    let ok = is_live(&entity);
-                                    if ok {
-                                        cached_cold = Some((id, entity, meta, rev));
-                                    }
-                                    ok
-                                }
-                                None => false,
-                            }
-                        })
-                    }
-                };
-                if matched {
-                    live_id = Some(id);
-                    break;
-                }
-            } else {
-                enum LiveCheck {
-                    TargetLive,
-                    Ignore,
-                    Fallback,
-                }
-                let classify = |e: &UnifiedEntity| {
-                    if e.branch_version().is_some()
-                        || (e.xmin != 0 && snap_mgr.is_active(e.xmin))
-                        || (e.xmax != 0 && snap_mgr.is_active(e.xmax))
-                    {
-                        return LiveCheck::Fallback;
-                    }
-                    if e.logical_id() == logical_id {
-                        if e.xmax == 0 {
-                            match snap_mgr.try_autocommit_point_visible(e.xmin, 0) {
-                                Some(true) => LiveCheck::TargetLive,
-                                Some(false) => LiveCheck::Ignore,
-                                None => LiveCheck::Fallback,
-                            }
-                        } else if snap_mgr.try_autocommit_point_visible(e.xmin, e.xmax)
-                            == Some(false)
-                        {
-                            LiveCheck::Ignore
-                        } else {
-                            LiveCheck::Fallback
-                        }
-                    } else if snap_mgr.try_autocommit_point_visible(e.xmin, e.xmax) == Some(false) {
-                        LiveCheck::Ignore
-                    } else {
-                        LiveCheck::Fallback
-                    }
-                };
-                let verdict = match plan.manager.get_with(id, classify) {
-                    Some(verdict) => {
-                        if matches!(verdict, LiveCheck::TargetLive) {
-                            cached_cold = None;
-                        }
-                        verdict
-                    }
-                    None => {
-                        let cached = match cached_cold {
-                            Some((cid, ref ent, _, crev))
-                                if cid == id && plan.manager.is_cold_unchanged(id, crev) =>
-                            {
-                                Some(classify(ent))
-                            }
-                            _ => None,
-                        };
-                        match cached {
-                            Some(verdict) => verdict,
-                            None => match plan.manager.try_get_cold_with_metadata(id, usize::MAX) {
-                                Ok(Some((entity, meta, rev))) => {
-                                    let verdict = classify(&entity);
-                                    if matches!(verdict, LiveCheck::TargetLive) {
-                                        cached_cold = Some((id, entity, meta, rev));
-                                    }
-                                    verdict
-                                }
-                                Ok(None) => LiveCheck::Ignore,
-                                Err(_) => return None,
-                            },
-                        }
-                    }
-                };
-                match verdict {
-                    LiveCheck::TargetLive => {
-                        if live_id.is_some_and(|prev| prev != id) {
-                            return None;
-                        }
-                        live_id = Some(id);
-                    }
-                    LiveCheck::Ignore => {}
-                    LiveCheck::Fallback => return None,
-                }
-            }
-        }
-        let old_id = live_id?;
-        let store = self.inner.db.snapshot().store();
         let build_next = |entity: &UnifiedEntity| -> Option<UnifiedEntity> {
             if entity.xmax != 0
                 || entity.branch_version().is_some()
@@ -5193,8 +5210,156 @@ impl RedDBRuntime {
             }
             Some(next)
         };
-        let (mut old_version, mut new_version, cold_old_hint) =
-            match plan.manager.get_with(old_id, |entity| {
+        let mut built_pair: Option<(EntityId, UnifiedEntity, UnifiedEntity)> = None;
+        let mut live_id = None;
+        for &id in live_cands.as_slice() {
+            if plan.lookup_is_unique {
+                enum UniqueLive {
+                    Matched(UnifiedEntity, UnifiedEntity),
+                    BuildFailed,
+                    NotLive,
+                }
+                let is_live = |e: &UnifiedEntity| {
+                    e.logical_id() == logical_id
+                        && e.xmax == 0
+                        && e.branch_version().is_none()
+                        && (e.xmin == 0 || !snap_mgr.is_active(e.xmin))
+                        && snap_mgr.try_autocommit_point_visible(e.xmin, 0) == Some(true)
+                };
+                match plan.manager.get_with(id, |e| {
+                    if !is_live(e) {
+                        return UniqueLive::NotLive;
+                    }
+                    match build_next(e) {
+                        Some(next) => UniqueLive::Matched(e.clone(), next),
+                        None => UniqueLive::BuildFailed,
+                    }
+                }) {
+                    Some(UniqueLive::Matched(old, next)) => {
+                        cached_cold = None;
+                        built_pair = Some((id, old, next));
+                        live_id = Some(id);
+                        break;
+                    }
+                    Some(UniqueLive::BuildFailed) => return None,
+                    Some(UniqueLive::NotLive) => {}
+                    None => {
+                        let hit = match cached_cold {
+                            Some((cid, ref ent, _, crev))
+                                if cid == id && plan.manager.is_cold_unchanged(id, crev) =>
+                            {
+                                Some(is_live(ent))
+                            }
+                            _ => {
+                                cached_cold = None;
+                                None
+                            }
+                        };
+                        let ok = hit.unwrap_or_else(|| {
+                            match plan
+                                .manager
+                                .try_get_cold_with_metadata(id, usize::MAX)
+                                .ok()
+                                .flatten()
+                            {
+                                Some((entity, meta, rev)) => {
+                                    let ok = is_live(&entity);
+                                    if ok {
+                                        cached_cold = Some((id, entity, meta, rev));
+                                    }
+                                    ok
+                                }
+                                None => false,
+                            }
+                        });
+                        if ok {
+                            live_id = Some(id);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                enum LiveCheck {
+                    TargetLive,
+                    Ignore,
+                    Fallback,
+                }
+                let classify = |e: &UnifiedEntity| {
+                    if e.branch_version().is_some()
+                        || (e.xmin != 0 && snap_mgr.is_active(e.xmin))
+                        || (e.xmax != 0 && snap_mgr.is_active(e.xmax))
+                    {
+                        return LiveCheck::Fallback;
+                    }
+                    if e.logical_id() == logical_id {
+                        if e.xmax == 0 {
+                            match snap_mgr.try_autocommit_point_visible(e.xmin, 0) {
+                                Some(true) => LiveCheck::TargetLive,
+                                Some(false) => LiveCheck::Ignore,
+                                None => LiveCheck::Fallback,
+                            }
+                        } else if snap_mgr.try_autocommit_point_visible(e.xmin, e.xmax)
+                            == Some(false)
+                        {
+                            LiveCheck::Ignore
+                        } else {
+                            LiveCheck::Fallback
+                        }
+                    } else if snap_mgr.try_autocommit_point_visible(e.xmin, e.xmax) == Some(false) {
+                        LiveCheck::Ignore
+                    } else {
+                        LiveCheck::Fallback
+                    }
+                };
+                let verdict = match plan.manager.get_with(id, classify) {
+                    Some(verdict) => {
+                        if matches!(verdict, LiveCheck::TargetLive) {
+                            cached_cold = None;
+                        }
+                        verdict
+                    }
+                    None => {
+                        let cached = match cached_cold {
+                            Some((cid, ref ent, _, crev))
+                                if cid == id && plan.manager.is_cold_unchanged(id, crev) =>
+                            {
+                                Some(classify(ent))
+                            }
+                            _ => None,
+                        };
+                        match cached {
+                            Some(verdict) => verdict,
+                            None => match plan.manager.try_get_cold_with_metadata(id, usize::MAX) {
+                                Ok(Some((entity, meta, rev))) => {
+                                    let verdict = classify(&entity);
+                                    if matches!(verdict, LiveCheck::TargetLive) {
+                                        cached_cold = Some((id, entity, meta, rev));
+                                    }
+                                    verdict
+                                }
+                                Ok(None) => LiveCheck::Ignore,
+                                Err(_) => return None,
+                            },
+                        }
+                    }
+                };
+                match verdict {
+                    LiveCheck::TargetLive => {
+                        if live_id.is_some_and(|prev| prev != id) {
+                            return None;
+                        }
+                        live_id = Some(id);
+                    }
+                    LiveCheck::Ignore => {}
+                    LiveCheck::Fallback => return None,
+                }
+            }
+        }
+        let old_id = live_id?;
+        let store = self.inner.db.snapshot().store();
+        let (mut old_version, mut new_version, cold_old_hint) = match built_pair {
+            Some((id, old, next)) if id == old_id => (old, next, None),
+            _ => match plan.manager.get_with(old_id, |entity| {
                 build_next(entity).map(|next| (entity.clone(), next))
             }) {
                 Some(pair) => {
@@ -5217,7 +5382,8 @@ impl RedDBRuntime {
                     let next = build_next(&cold_entity)?;
                     (cold_entity, next, Some((cold_meta, cold_rev)))
                 }
-            };
+            },
+        };
         if let Err(error) = store.ensure_entity_replicable(&new_version) {
             return Some(Err(error.into()));
         }
@@ -6031,6 +6197,24 @@ impl RedDBRuntime {
         } else {
             (Vec::new(), Vec::new(), false)
         };
+        let pk_hash_index_gen = idx_store.hash.topology_generation();
+        let manager = db.store().get_collection(table);
+        let pk_hash_index = single_pk_stripe
+            .as_ref()
+            .and_then(|pk| idx_store.hash.index_handle(table, &pk.pk_hash_pocket));
+        let all_indices = idx_store.list_indices(table);
+        let single_pk_index_only = !needs_auto_id
+            && single_pk_stripe.as_ref().is_some_and(|pk| {
+                matches!(
+                    resolve_declared_col_type(&contract, &pk.rule.columns[0]),
+                    Some(DataType::Integer | DataType::BigInt)
+                )
+            })
+            && pk_hash_index.is_some()
+            && !idx_store.is_document_collection(table)
+            && all_indices.len() == 1
+            && all_indices[0].is_hash();
+        let schema_bloom = UnifiedEntity::schema_field_bloom(&column_names);
         crate::bail_if!(self.ddl_epoch() != ddl_epoch, None);
         let table_arc: Arc<str> = Arc::from(table);
         Ok(FastParamInsertPlan {
@@ -6046,6 +6230,11 @@ impl RedDBRuntime {
             identity_row: false,
             suppress_events,
             single_pk_stripe,
+            manager,
+            pk_hash_index,
+            pk_hash_index_gen,
+            single_pk_index_only,
+            schema_bloom,
             table_lock,
             indexed_schema,
             indexed_slots,

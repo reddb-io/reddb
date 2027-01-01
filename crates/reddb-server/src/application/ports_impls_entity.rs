@@ -3379,11 +3379,22 @@ impl RedDBRuntime {
         let stripe = pk_val.map_or(0, pk_value_stripe);
         let idx_store = self.index_store_ref();
         let no_bind = pk_val.is_some_and(|k| idx_store.bind_column_value(tbl, pk_col, k).is_none());
-        let Some(manager) = db.store().get_collection(tbl).filter(|_| no_bind) else {
+        if !no_bind {
             return Ok(None);
+        }
+        let owned_manager;
+        let manager: &Arc<crate::storage::unified::SegmentManager> = match plan.manager.as_ref() {
+            Some(mgr) => mgr,
+            None => {
+                let Some(mgr) = db.store().get_collection(tbl) else {
+                    return Ok(None);
+                };
+                owned_manager = mgr;
+                &owned_manager
+            }
         };
         let (count, output, pending) = {
-            let lock = row_constraint_lock_for_manager(&manager);
+            let lock = row_constraint_lock_for_manager(manager);
             let _stripe_guard = lock.lock_pk_stripe(stripe);
             let auto_id = db.store().config().auto_index_id;
             if self.ddl_epoch() != plan.ddl_epoch
@@ -3393,53 +3404,101 @@ impl RedDBRuntime {
                 return Ok(None);
             }
             let pk_ref = row.get(pk.col_slot).unwrap_or(&Value::Null);
-            let conflict = self.try_unique_conflict_for_single_pk_pocket(
-                tbl,
-                &pk.pk_hash_pocket,
-                pk_col,
-                pk_ref,
-            );
-            match conflict {
-                Some(Ok(Some(_))) => {
-                    return Err(reddb_engine::catalog::enforcement::row_uniqueness_error(
-                        &pk.rule, tbl,
-                    )
-                    .into());
+            let mut pk_key_stack = [0u8; 16];
+            let mut encoded_pk_key: Option<[u8; 8]> = None;
+            let cached_hash_ok = plan.single_pk_index_only
+                && !returning
+                && idx_store.hash.topology_generation() == plan.pk_hash_index_gen
+                && plan.pk_hash_index.is_some();
+            let direct_clean = if cached_hash_ok && !matches!(pk_ref, Value::Null) {
+                let key = crate::runtime::value_to_bytes_cow(pk_ref, &mut pk_key_stack);
+                if let Ok(key8) = <[u8; 8]>::try_from(key.as_ref()) {
+                    let present = plan
+                        .pk_hash_index
+                        .as_ref()
+                        .expect("invariant: checked is_some")
+                        .try_contains_key(&key8);
+                    encoded_pk_key = Some(key8);
+                    present == Some(false)
+                } else {
+                    false
                 }
-                Some(Err(err)) => return Err(err),
-                None => return Ok(None),
-                Some(Ok(None)) => {}
+            } else {
+                false
+            };
+            if !direct_clean {
+                let conflict = self.try_unique_conflict_for_single_pk_pocket(
+                    tbl,
+                    &pk.pk_hash_pocket,
+                    pk_col,
+                    pk_ref,
+                );
+                match conflict {
+                    Some(Ok(Some(_))) => {
+                        return Err(reddb_engine::catalog::enforcement::row_uniqueness_error(
+                            &pk.rule, tbl,
+                        )
+                        .into());
+                    }
+                    Some(Err(err)) => return Err(err),
+                    None => return Ok(None),
+                    Some(Ok(None)) => {}
+                }
             }
             #[cfg(test)]
             if let Some(pause) = crate::runtime::KEY_IS_FREE.take() {
                 pause();
             }
-            let hints = ColumnarApplyHints {
-                skip_contract_unique: true,
-                skip_standalone_unique: true,
-                constraint_lock_held: true,
-                defer_wal_wait: true,
-                table_arc: Some(Arc::clone(&plan.table_arc)),
-                indexed_columns: plan.has_cached_indexed_slots.then_some((
-                    plan.indexed_schema.as_slice(),
-                    plan.indexed_slots.as_slice(),
-                )),
-                left_out: &[],
+            let eng = self.mutation_engine_for(plan.suppress_events);
+            let fast_applied = if cached_hash_ok {
+                if let (Some(pk_hash_index), Some(pk_key)) =
+                    (plan.pk_hash_index.as_ref(), encoded_pk_key.as_ref())
+                {
+                    eng.apply_single_pk_columnar_row_fast(
+                        plan,
+                        manager,
+                        pk_hash_index,
+                        pk_col,
+                        pk_key,
+                        row,
+                    )?
+                } else {
+                    None
+                }
+            } else {
+                None
             };
-            let (eng, cols) = (
-                self.mutation_engine_for(plan.suppress_events),
-                Arc::clone(&plan.column_names),
-            );
-            let (res, pending) =
-                eng.apply_columnar_with_hints(tbl.clone(), cols, vec![std::mem::take(row)], hints)?;
-            let out = returning
-                .then(|| res.ids.first().copied())
-                .flatten()
-                .map(|id| CreateEntityOutput {
-                    id,
-                    entity: manager.get(id),
-                });
-            (res.ids.len(), out, pending)
+            if let Some((_id, pending)) = fast_applied {
+                (1usize, None, pending)
+            } else {
+                let hints = ColumnarApplyHints {
+                    skip_contract_unique: true,
+                    skip_standalone_unique: true,
+                    constraint_lock_held: true,
+                    defer_wal_wait: true,
+                    table_arc: Some(Arc::clone(&plan.table_arc)),
+                    indexed_columns: plan.has_cached_indexed_slots.then_some((
+                        plan.indexed_schema.as_slice(),
+                        plan.indexed_slots.as_slice(),
+                    )),
+                    left_out: &[],
+                };
+                let cols = Arc::clone(&plan.column_names);
+                let (res, pending) = eng.apply_columnar_with_hints(
+                    tbl.clone(),
+                    cols,
+                    vec![std::mem::take(row)],
+                    hints,
+                )?;
+                let out = returning
+                    .then(|| res.ids.first().copied())
+                    .flatten()
+                    .map(|id| CreateEntityOutput {
+                        id,
+                        entity: manager.get(id),
+                    });
+                (res.ids.len(), out, pending)
+            }
         };
         if let Some(p) = pending {
             self.complete_pending_single_row_commit(p)?;
