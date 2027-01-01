@@ -617,6 +617,7 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ),
     ("runtime/mutation.rs", "append_one"),
     ("runtime/mutation.rs", "apply_columnar_with_topology"),
+    ("runtime/mutation.rs", "apply_single_pk_columnar_row_fast"),
     ("runtime/mutation.rs", "store_batch"),
     ("runtime/impl_kv/transactions.rs", "store_vault_write"),
     ("runtime/impl_queue.rs", "exec_queue_push"),
