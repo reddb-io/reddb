@@ -1226,6 +1226,10 @@ impl UnifiedStore {
             && self.format_version() >= reddb_file::native_store::STORE_VERSION_V14
             && SUPPRESS_WRITE_HLC_STAMPING.with(|depth| depth.get() == 0)
     }
+    #[inline]
+    pub(crate) fn current_write_hlc(&self) -> reddb_engine::hlc::HlcTimestamp {
+        self.write_hlc.current()
+    }
     pub(crate) fn next_write_hlc(&self) -> reddb_engine::hlc::HlcTimestamp {
         match self.write_hlc.now() {
             Ok(ts) => ts,
