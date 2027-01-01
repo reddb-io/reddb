@@ -148,7 +148,7 @@ asyncio.run(main())
 
 <!-- tabs:end -->
 
-The Python example uses [`reddb-asyncio`](../clients/drivers/python-asyncio.md).
+The Python example uses [`reddb-asyncio`](../../../drivers/python-asyncio/README.md).
 
 These types go to the server in binary:
 

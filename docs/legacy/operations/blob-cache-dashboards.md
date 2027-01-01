@@ -358,7 +358,6 @@ explosion.
 ## See also
 
 - [Blob Cache](../engine/cache.md#blob-cache)
-- [Serialization boundary audit](../security/serialization-boundary-audit-2026-05-06.md)
 - Cache comparison guide: [`docs/guides/cache-comparison.md`](../guides/cache-comparison.md)
 - Blob Cache backup/restore (Lane #187): [`docs/operations/blob-cache-backup-restore.md`](./blob-cache-backup-restore.md)
 - Metric source: [`crates/reddb-server/src/storage/cache/blob/cache.rs`](../../../crates/reddb-server/src/storage/cache/blob/cache.rs)

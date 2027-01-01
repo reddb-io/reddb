@@ -21,15 +21,15 @@ transaction pinning, consistency options, and the scope of driver support.
 |----------|----------------------|:--------:|:--------------------------:|:------------:|:----:|--------|------|
 | JavaScript / TypeScript (Node) | npm: [`@reddb-io/sdk`](https://www.npmjs.com/package/@reddb-io/sdk) | ✅ (native addon) | — | — | — | Stable | [Guide](../guides/javascript-typescript-driver.md) |
 | JavaScript / TypeScript (thin remote-only) | npm: [`@reddb-io/client`](https://www.npmjs.com/package/@reddb-io/client) | ❌ | ✅ | ✅ | ✅ | Stable | [Guide](../guides/javascript-typescript-driver.md#reddb-ioclient) |
-| Bun (native TCP fast-path) | npm: [`@reddb-io/client-bun`](https://www.npmjs.com/package/@reddb-io/client-bun) | ❌ | ✅ | — | — | Preview | [bun](./drivers/bun.md) |
-| Rust | crates.io: [`reddb-io-client`](https://crates.io/crates/reddb-io-client) | ✅ (feature `embedded`) | ✅ | ✅ | ✅ | Stable | [rust](./drivers/rust.md) |
-| Python (embedded, PyO3) | source: `drivers/python/` | ✅ | — | — | ✅ | Preview | [python](./drivers/python.md) |
-| Python (pure asyncio, remote) | source: `drivers/python-asyncio/` | ❌ | ✅ | ✅ | — | Preview | [python-asyncio](./drivers/python-asyncio.md) |
-| Go | source: `drivers/go/` | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [go](./drivers/go.md) |
-| PHP | source: `drivers/php/` | ✅ (FFI + shared ABI) | ✅ | ✅ | — | Preview | [php](./drivers/php.md) |
-| Dart / Flutter | source: `drivers/dart/` | ✅ (native VM + shared ABI) | ✅ (VM only) | ✅ | — | Preview | [dart](./drivers/dart.md) |
-| C++ (17+) | source: `drivers/cpp/` (CMake) | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [cpp](./drivers/cpp.md) |
-| Zig (0.14.1+) | source: `drivers/zig/` | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [zig](./drivers/zig.md) |
+| Bun (native TCP fast-path) | npm: [`@reddb-io/client-bun`](https://www.npmjs.com/package/@reddb-io/client-bun) | ❌ | ✅ | — | — | Preview | [bun](../../../drivers/bun/README.md) |
+| Rust | crates.io: [`reddb-io-client`](https://crates.io/crates/reddb-io-client) | ✅ (feature `embedded`) | ✅ | ✅ | ✅ | Stable | [rust](../../../crates/reddb-client/README.md) |
+| Python (embedded, PyO3) | source: `drivers/python/` | ✅ | — | — | ✅ | Preview | [python](../../../drivers/python/README.md) |
+| Python (pure asyncio, remote) | source: `drivers/python-asyncio/` | ❌ | ✅ | ✅ | — | Preview | [python-asyncio](../../../drivers/python-asyncio/README.md) |
+| Go | source: `drivers/go/` | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [go](../../../drivers/go/README.md) |
+| PHP | source: `drivers/php/` | ✅ (FFI + shared ABI) | ✅ | ✅ | — | Preview | [php](../../../drivers/php/README.md) |
+| Dart / Flutter | source: `drivers/dart/` | ✅ (native VM + shared ABI) | ✅ (VM only) | ✅ | — | Preview | [dart](../../../drivers/dart/README.md) |
+| C++ (17+) | source: `drivers/cpp/` (CMake) | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [cpp](../../../drivers/cpp/README.md) |
+| Zig (0.14.1+) | source: `drivers/zig/` | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [zig](../../../drivers/zig/README.md) |
 | .NET (C# / F#) | source: `drivers/dotnet/` | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [dotnet](../../../drivers/dotnet/README.md) |
 | Java | source: `drivers/java/` | ✅ (JNA + shared ABI) | ✅ | ✅ | — | Preview | [java](../../../drivers/java/README.md) |
 | Kotlin | source: `drivers/kotlin/` | ✅ (JNA + shared ABI) | ✅ | ✅ | — | Preview | [kotlin](../../../drivers/kotlin/README.md) |

@@ -337,8 +337,7 @@ const db = await connect('reds://reddb.example.com:5443', {
 ```
 
 > [!NOTE]
-> Client-side SHA-256 fingerprint pinning for HTTP and gRPC is on the roadmap
-> but not in v1.0. Track in [v1.0 gate](../release/v1.0-gate.md) and the
+> Client-side SHA-256 fingerprint pinning for HTTP and gRPC is tracked in the
 > [Reference Features matrix](../reference/features.md).
 
 ### Trust flow
@@ -591,8 +590,8 @@ instead.
 
 ### What about HTTP/3 (QUIC)?
 
-Not supported in v1.0. HTTP/2 over TLS 1.3 covers the same use cases
-for now. HTTP/3 is on the [v1.1 roadmap](../release/v1.0-gate.md).
+Not supported yet. HTTP/2 over TLS 1.3 covers the same use cases
+for now.
 
 ### What about TLS for the PostgreSQL wire?
 
@@ -646,4 +645,3 @@ full recovery flow.
 - [Secret Inventory](../operations/secrets.md) — every secret in the stack, rotation matrix
 - [Operator Runbook](../operations/runbook.md) — day-2 operations
 - [PostgreSQL Wire](../api/postgres-wire.md) — `SSLRequest` upgrade and SCRAM
-- [v1.0 Gate](../release/v1.0-gate.md) — what's wired, what's roadmap
