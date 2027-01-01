@@ -75,10 +75,13 @@ fn legacy_count_seed_over_budget_falls_back_without_partial_publication() {
         ..UnifiedStoreConfig::default()
     };
     let store = UnifiedStore::open_with_config(&path, tiny).expect("");
+    assert!(!store.has_pending_deferred_count_builds());
     store.register_count_index_deferred("rows").expect("");
+    assert!(store.has_pending_deferred_count_builds());
     assert_eq!(store.try_count_from_index("rows", None).unwrap(), None);
     let mut build = store.start_count_build("rows").unwrap().expect("");
     while !build.step(&store).unwrap() {}
+    assert!(!store.has_pending_deferred_count_builds());
     assert_eq!(store.try_count_from_index("rows", None).unwrap(), Some(100));
 }
 

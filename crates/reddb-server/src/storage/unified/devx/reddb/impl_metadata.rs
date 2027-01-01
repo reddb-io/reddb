@@ -458,11 +458,15 @@ impl RedDB {
         }
         Ok(())
     }
-    pub(crate) fn with_initialized_metadata(self) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(crate) fn with_initialized_metadata_mode(
+        self,
+        defer_fresh_bootstrap: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut boot_metadata = None;
+        let mut had_internal = false;
         if self.options.mode == StorageMode::Persistent {
             let internal_metadata = self.load_internal_physical_metadata()?;
-            let had_internal = internal_metadata.is_some();
+            had_internal = internal_metadata.is_some();
             match self.load_or_bootstrap_physical_metadata_with_internal(false, internal_metadata) {
                 Ok((metadata, original_internal)) => {
                     crate::reserved_fields::validate_physical_metadata_contracts(&metadata)
@@ -470,7 +474,8 @@ impl RedDB {
                     if had_internal {
                         let stale_source = original_internal.as_ref().unwrap_or(&metadata);
                         self.recover_stale_native_summaries(stale_source)?;
-                    } else if !self.options.read_only {
+                    } else if !self.options.read_only && !(defer_fresh_bootstrap && self.paged_mode)
+                    {
                         self.persist_physical_metadata_record(&metadata)?;
                     }
                     boot_metadata = Some(metadata);
@@ -501,7 +506,9 @@ impl RedDB {
         }
         self.load_registrations();
         if let Some(metadata) = &boot_metadata {
-            self.finish_metadata_publication(metadata);
+            if had_internal || !(defer_fresh_bootstrap && self.paged_mode) {
+                self.finish_metadata_publication(metadata);
+            }
         }
         Ok(self)
     }
@@ -551,6 +558,67 @@ impl RedDB {
     pub(crate) fn persist_metadata(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.persist_metadata_with(CatalogPublication::Immediate)
     }
+    pub(crate) fn persist_metadata_with_contracts(
+        &self,
+        extra_contracts: &[crate::physical::CollectionContract],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.options.mode != StorageMode::Persistent || self.options.read_only {
+            return Ok(());
+        }
+        if self.is_one_file_without_pages() {
+            if !extra_contracts.is_empty() {
+                self.save_collection_contracts_batch(extra_contracts.to_vec())?;
+            }
+            return Ok(());
+        }
+        let Some(_) = self.path() else {
+            return Ok(());
+        };
+        if !extra_contracts.is_empty() {
+            let mut required_capabilities = 0u64;
+            for contract in extra_contracts {
+                required_capabilities |=
+                    reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(
+                        contract,
+                    );
+            }
+            self.fence_contract_capabilities(required_capabilities)?;
+        }
+        let _publication = self.store.vault_publication_lock.lock();
+        if !extra_contracts.is_empty() {
+            if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
+                for contract in extra_contracts {
+                    if let Some(ttl_ms) = contract.default_ttl_ms {
+                        defaults.insert(contract.name.clone(), ttl_ms);
+                    } else {
+                        defaults.remove(&contract.name);
+                    }
+                }
+            }
+            for contract in extra_contracts {
+                self.store().context_index().configure_collection(
+                    &contract.name,
+                    contract.context_index_enabled,
+                    &contract.context_index_fields,
+                );
+                if let Some(manager) = self.store().get_collection(&contract.name) {
+                    let columns = contract
+                        .declared_columns
+                        .iter()
+                        .map(|column| column.name.clone())
+                        .collect();
+                    manager.set_column_schema_if_empty(columns);
+                }
+                let _ = self.store().sync_fts_secondary_index(&contract.name);
+            }
+            self.invalidate_collection_contract_cache();
+        }
+        self.persist_metadata_locked(CatalogPublication::Immediate, extra_contracts)?;
+        if !extra_contracts.is_empty() {
+            self.invalidate_collection_contract_cache();
+        }
+        Ok(())
+    }
     pub(super) fn persist_metadata_with(
         &self,
         publication: CatalogPublication,
@@ -569,6 +637,15 @@ impl RedDB {
         let _publication = self.store.vault_publication_lock.lock();
         #[cfg(test)]
         metadata_qualification_phase(&qualification_started, "publication-lock");
+        self.persist_metadata_locked(publication, &[])
+    }
+    fn persist_metadata_locked(
+        &self,
+        publication: CatalogPublication,
+        extra_contracts: &[crate::physical::CollectionContract],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(test)]
+        let qualification_started = std::time::Instant::now();
         let previous = self.load_or_bootstrap_physical_metadata(false).ok();
         #[cfg(test)]
         metadata_qualification_phase(&qualification_started, "previous-metadata");
@@ -588,6 +665,7 @@ impl RedDB {
                         .collection_contracts
                         .iter()
                         .any(|contract| contract.name == name)
+                    && !extra_contracts.iter().any(|contract| contract.name == name)
             };
             let mut removed: BTreeSet<&str> = previous
                 .superblock
@@ -613,6 +691,9 @@ impl RedDB {
             });
             self.list_document_indexes(&previous.collection_contracts, &mut indexes);
         }
+        if !extra_contracts.is_empty() {
+            self.list_document_indexes(extra_contracts, &mut indexes);
+        }
         #[cfg(test)]
         metadata_qualification_phase(&qualification_started, "index-state");
         let mut metadata = PhysicalMetadataFile::from_state(
@@ -622,6 +703,22 @@ impl RedDB {
             indexes,
             previous.as_ref(),
         );
+        if !extra_contracts.is_empty() {
+            for contract in extra_contracts {
+                if let Some(existing) = metadata
+                    .collection_contracts
+                    .iter_mut()
+                    .find(|existing| existing.name == contract.name)
+                {
+                    *existing = contract.clone();
+                } else {
+                    metadata.collection_contracts.push(contract.clone());
+                }
+            }
+            metadata
+                .collection_contracts
+                .sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        }
         metadata.collection_ttl_defaults_ms = self.collection_ttl_defaults_snapshot();
         metadata.hypertables = self.hypertable_registry_snapshot();
         #[cfg(test)]

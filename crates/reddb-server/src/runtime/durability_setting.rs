@@ -46,6 +46,22 @@ impl RedDBRuntime {
             .set_live_durability(mode, window_ms)
             .map_err(RedDBError::from)
     }
+    pub(super) fn seed_initial_durability_in_batch(&self) {
+        let db = self.inner.db.snapshot();
+        let options = db.options();
+        if !options.mode.is_persistent()
+            || options.read_only
+            || matches!(options.replication.role, ReplicationRole::Replica { .. })
+        {
+            return;
+        }
+        let store = db.store();
+        if store.try_get_config(SETTING).ok().flatten().is_some() {
+            return;
+        }
+        let start = start_mode(&store);
+        let _ = store.try_set_config_tree(SETTING, &JsonValue::String(start));
+    }
     pub(super) fn use_saved_durability(&self) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         let options = db.options();

@@ -1867,25 +1867,26 @@ impl UnifiedStore {
         let started = Instant::now();
         let pager = Pager::open(path, pager_config.clone()).map_err(io_err)?;
         pager.enable_deferred_reclamation().map_err(io_err)?;
-        if !existed_before && !pager_config.read_only && pager_config.double_write {
-            pager
-                .fence_required_capabilities(
-                    FILE_CAPABILITY_TREE_PROOFS | FILE_CAPABILITY_DWB_PUBLICATION,
-                )
-                .map_err(io_err)?;
-        }
-        trace_startup_phase(path, "paged_pager_open", started);
-        let header = pager.header().map_err(io_err)?;
+        let mut header = pager.header().map_err(io_err)?;
         if let Some(limit) = config.automatic_resident_bytes.take() {
             if !existed_before || header.requires_disk_residency() {
                 config.resident_memory_bytes_max = Some(limit);
             }
         }
-        if !existed_before && config.resident_memory_bytes_max.is_some() {
-            pager
-                .fence_required_capabilities(FILE_CAPABILITY_DISK_RESIDENCY)
-                .map_err(io_err)?;
+        if !existed_before && !pager_config.read_only {
+            let mut caps = 0u64;
+            if pager_config.double_write {
+                caps |= FILE_CAPABILITY_TREE_PROOFS | FILE_CAPABILITY_DWB_PUBLICATION;
+            }
+            if config.resident_memory_bytes_max.is_some() {
+                caps |= FILE_CAPABILITY_DISK_RESIDENCY;
+            }
+            if caps != 0 {
+                pager.fence_required_capabilities(caps).map_err(io_err)?;
+                header = pager.header().map_err(io_err)?;
+            }
         }
+        trace_startup_phase(path, "paged_pager_open", started);
         crate::bail_if!(
             config.resident_memory_bytes_max.is_none() && header.requires_disk_residency(),
             StoreError::Io(std::io::Error::new(

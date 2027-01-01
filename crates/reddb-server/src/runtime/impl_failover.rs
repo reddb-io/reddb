@@ -741,6 +741,7 @@ impl RedDBRuntime {
         }
         self.rehydrate_primary_key_indexes();
         self.rehydrate_materialized_view_descriptors()?;
+        self.prepare_paged_counts()?;
         fresh_db.store().reserve_user_id_floor();
         self.inner.ddl_epoch.fetch_add(1, Ordering::AcqRel);
         self.publish_replica_watermark(None);

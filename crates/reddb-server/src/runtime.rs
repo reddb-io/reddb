@@ -1594,6 +1594,11 @@ struct RuntimeInner {
     fast_lookup_sim_hook: parking_lot::Mutex<
         Option<crate::cluster::live_coordinator::deterministic_sim::ActorHandle>,
     >,
+    #[cfg(not(test))]
+    background_tasks_ref:
+        std::sync::OnceLock<std::sync::Weak<background_tasks::RuntimeBackgroundTasks>>,
+    #[cfg(not(test))]
+    count_projection_worker_started: std::sync::atomic::AtomicBool,
     _scratch_dir: Option<reddb_file::host::ScratchDir>,
 }
 
