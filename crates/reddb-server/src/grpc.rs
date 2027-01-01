@@ -316,6 +316,14 @@ impl RedDBGrpcServer {
             router = router
                 .add_service(GrpcSupervisorService::new(Arc::clone(supervisor)).into_server())
                 .add_service(GrpcDistTxnService::new(Arc::clone(supervisor)).into_server());
+            if let Some(engine) = supervisor
+                .cluster_coordinator()
+                .and_then(|coord| coord.multi_raft_engine())
+            {
+                router = router.add_service(
+                    GrpcMultiRaftService::new(Arc::clone(supervisor), engine).into_server(),
+                );
+            }
         }
         let effective_broadcaster = self.topology_broadcaster.clone().or_else(|| {
             self.supervisor

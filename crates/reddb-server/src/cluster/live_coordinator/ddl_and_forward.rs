@@ -1119,6 +1119,21 @@ impl LiveClusterCoordinator {
         {
             return reply;
         }
+        if let Some(reply) =
+            changefeed_host::handle_inbound_changefeed_admin_rpc(self, &req.sql, peer_authenticated)
+        {
+            return reply;
+        }
+        if let Some(reply) =
+            changefeed_host::handle_inbound_changefeed_scan_rpc(self, &req.sql, peer_authenticated)
+        {
+            return reply;
+        }
+        if let Some(reply) =
+            multi_raft_host::handle_inbound_block3_admin_rpc(self, &req.sql, peer_authenticated)
+        {
+            return reply;
+        }
         if req
             .sql
             .starts_with(crate::cluster::distributed_join::INTERNAL_DIST_JOIN_PREFIX)

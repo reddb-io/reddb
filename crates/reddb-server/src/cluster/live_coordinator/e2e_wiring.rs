@@ -2261,4 +2261,526 @@ mod tests {
             let _ = srv.await;
         }
     }
+
+    struct ThreeNodeBlock3Cluster {
+        node_ids: Vec<String>,
+        runtimes: Vec<crate::runtime::RedDBRuntime>,
+        sups: Vec<std::sync::Arc<SupervisorNode>>,
+        coords: Vec<std::sync::Arc<LiveClusterCoordinator>>,
+        servers: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    impl ThreeNodeBlock3Cluster {
+        async fn shutdown(self) {
+            for sup in &self.sups {
+                sup.stop();
+            }
+            for srv in self.servers {
+                srv.abort();
+                let _ = srv.await;
+            }
+        }
+
+        async fn sync_all_nodes(&self, table: &str, expected_ranges: usize) {
+            self.sups[0].broadcast_heartbeat_once().await;
+            let coll_id = CollectionId::new(table).expect("valid collection id");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let mut all_ready = true;
+                    for coord in &self.coords {
+                        coord.sync_from_supervisor_log();
+                        if coord.catalog_snapshot().ranges_for(&coll_id).count() != expected_ranges
+                        {
+                            all_ready = false;
+                        }
+                    }
+                    if all_ready {
+                        break;
+                    }
+                    self.sups[0].broadcast_heartbeat_once().await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("all 3 cluster nodes must sync table ranges");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_block3_data_node(
+        node_id: &str,
+        url: &str,
+        addr: String,
+        listener: std::net::TcpListener,
+        all_nodes: &[String],
+        urls: &[String],
+        secret: &str,
+        domain_spec: &str,
+        ranges_per_collection: usize,
+        multi_raft_cfg: crate::cluster::multi_raft_runtime::MultiRaftRuntimeConfig,
+    ) -> (
+        crate::runtime::RedDBRuntime,
+        std::sync::Arc<SupervisorNode>,
+        std::sync::Arc<LiveClusterCoordinator>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::cluster::failure_domain::FailureDomainMap;
+        use crate::cluster::{ClusterConfig, ClusterPeerInfo};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorPeer};
+        use crate::replication::{CommitPolicy, FailoverProfile};
+        use crate::runtime::RedDBRuntime;
+
+        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let sup_peers: Vec<SupervisorPeer> = all_nodes
+            .iter()
+            .zip(urls.iter())
+            .map(|(id, peer_url)| SupervisorPeer::data(id, peer_url))
+            .collect();
+        let mut sup_cfg = SupervisorConfig::from_failover_profile(
+            node_id,
+            url,
+            sup_peers,
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster)
+        .with_shared_secret(secret);
+        sup_cfg.lease_window_ms = 30_000;
+        sup_cfg.lease_safety_margin_ms = 30_000;
+        sup_cfg.heartbeat_interval_ms = 3_600_000;
+        sup_cfg.election_timeout_base_ms = 3_600_000;
+        let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let domains =
+            FailureDomainMap::parse_cluster_env(domain_spec).expect("parse failure domains");
+        let peers: Vec<ClusterPeerInfo> = all_nodes
+            .iter()
+            .zip(urls.iter())
+            .map(|(id, peer_url)| ClusterPeerInfo::data(id, peer_url, "", ""))
+            .collect();
+        let cfg = ClusterConfig::new("block3-e2e-cluster", node_id, url, "", "", peers)
+            .with_failure_domains(domains)
+            .with_replication_factor(3)
+            .with_ranges_per_collection(ranges_per_collection)
+            .with_default_commit_policy(CommitPolicy::Quorum)
+            .with_failover_unreachable_ms(30_000)
+            .with_multi_raft_config(multi_raft_cfg);
+        let coord = LiveClusterCoordinator::new(cfg, std::sync::Arc::clone(&sup));
+        coord
+            .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+            .expect("attach test runtime");
+        let server = RedDBGrpcServer::with_options(
+            rt.clone(),
+            GrpcServerOptions {
+                bind_addr: addr,
+                tls: None,
+            },
+            std::sync::Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+                require_auth: false,
+                ..crate::auth::AuthConfig::default()
+            })),
+        )
+        .with_supervisor(std::sync::Arc::clone(&sup));
+        let handle = tokio::spawn(async move {
+            let _ = server.serve_on(listener).await;
+        });
+        (rt, sup, coord, handle)
+    }
+
+    async fn boot_three_node_block3_cluster(
+        label: &str,
+        ranges_per_collection: usize,
+        multi_raft_cfg: crate::cluster::multi_raft_runtime::MultiRaftRuntimeConfig,
+    ) -> ThreeNodeBlock3Cluster {
+        let secret = "block3-e2e-secret";
+        let node_ids = vec![
+            format!("{label}-a-us"),
+            format!("{label}-b-eu"),
+            format!("{label}-c-ap"),
+        ];
+        let listeners: Vec<std::net::TcpListener> = (0..3)
+            .map(|_| {
+                std::net::TcpListener::bind("127.0.0.1:0")
+                    .expect("bind ephemeral loopback listener")
+            })
+            .collect();
+        let addrs: Vec<String> = listeners
+            .iter()
+            .map(|l| l.local_addr().expect("listener local_addr").to_string())
+            .collect();
+        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+        let domain_spec = format!(
+            "{}=region=us-east:host=h1;{}=region=eu-west:host=h2;{}=region=ap-south:host=h3",
+            node_ids[0], node_ids[1], node_ids[2]
+        );
+
+        let mut runtimes = Vec::with_capacity(3);
+        let mut sups = Vec::with_capacity(3);
+        let mut coords = Vec::with_capacity(3);
+        let mut servers = Vec::with_capacity(3);
+        for (idx, listener) in listeners.into_iter().enumerate() {
+            let (rt, sup, coord, handle) = spawn_block3_data_node(
+                &node_ids[idx],
+                &urls[idx],
+                addrs[idx].clone(),
+                listener,
+                &node_ids,
+                &urls,
+                secret,
+                &domain_spec,
+                ranges_per_collection,
+                multi_raft_cfg.clone(),
+            );
+            runtimes.push(rt);
+            sups.push(sup);
+            coords.push(coord);
+            servers.push(handle);
+        }
+
+        tokio::task::yield_now().await;
+        let _ = sups[0].run_election_round().await;
+        assert!(sups[0].is_control_leader());
+        for _ in 0..3 {
+            sups[0].broadcast_heartbeat_once().await;
+        }
+
+        ThreeNodeBlock3Cluster {
+            node_ids,
+            runtimes,
+            sups,
+            coords,
+            servers,
+        }
+    }
+
+    async fn wait_for_changefeed_mutations_and_resolved(
+        cluster: &ThreeNodeBlock3Cluster,
+        job_id: &str,
+    ) -> crate::cluster::changefeed::ChangefeedHlc {
+        use crate::cluster::changefeed::ChangefeedHlc;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let _ = cluster.coords[0]
+                    .changefeeds()
+                    .step_once(cluster.coords[0].as_ref());
+                let polled = cluster.coords[1]
+                    .poll_changefeed_events_json(job_id, 0, 256)
+                    .expect("poll changefeed via follower");
+                let events = polled["events"].as_array().expect("events array");
+                let has_insert = events.iter().any(|e| e["kind"] == "insert");
+                let has_update = events.iter().any(|e| {
+                    e["kind"] == "update"
+                        && e["before"]["amount"] == serde_json::json!(10)
+                        && e["after"]["amount"] == serde_json::json!(999)
+                });
+                let has_delete = events.iter().any(|e| {
+                    e["kind"] == "delete" && e["before"]["amount"] == serde_json::json!(20)
+                });
+                let resolved_hlc = events.iter().find_map(|e| {
+                    (e["kind"] == "resolved")
+                        .then(|| serde_json::from_value::<ChangefeedHlc>(e["hlc"].clone()).ok())
+                        .flatten()
+                });
+                if has_insert && has_update && has_delete {
+                    if let Some(hlc) = resolved_hlc.filter(|h| !h.is_zero()) {
+                        return hlc;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("changefeed must emit Insert, Update, Delete, and Resolved events")
+    }
+
+    async fn wait_for_changefeed_resolved_after(
+        cluster: &ThreeNodeBlock3Cluster,
+        job_id: &str,
+        previous: crate::cluster::changefeed::ChangefeedHlc,
+    ) -> crate::cluster::changefeed::ChangefeedHlc {
+        use crate::cluster::changefeed::ChangefeedHlc;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let _ = cluster.coords[0]
+                    .changefeeds()
+                    .step_once(cluster.coords[0].as_ref());
+                let polled = cluster.coords[0]
+                    .poll_changefeed_events_json(job_id, 0, 256)
+                    .expect("poll changefeed on leader");
+                let events = polled["events"].as_array().expect("events array");
+                let max_res = events
+                    .iter()
+                    .filter(|e| e["kind"] == "resolved")
+                    .filter_map(|e| serde_json::from_value::<ChangefeedHlc>(e["hlc"].clone()).ok())
+                    .max();
+                if let Some(hlc) = max_res.filter(|&h| h > previous) {
+                    return hlc;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("resolved timestamp must advance monotonically")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn block3_e2e_changefeed_captures_insert_update_delete_and_advances_resolved_hlc() {
+        use crate::cluster::changefeed::{
+            ChangefeedHlc, ChangefeedSinkKind, ChangefeedSpec, DEFAULT_CHANGEFEED_MAX_BATCH_ROWS,
+        };
+        use crate::cluster::multi_raft_runtime::MultiRaftRuntimeConfig;
+
+        let cluster =
+            boot_three_node_block3_cluster("cf3", 3, MultiRaftRuntimeConfig::default()).await;
+        let create = exec_coord_sql(
+            &cluster.coords[0],
+            "CREATE TABLE cf_orders (id INT PRIMARY KEY, item TEXT, amount INT)",
+        );
+        assert_eq!(create.statement_type, "create");
+        cluster.sync_all_nodes("cf_orders", 3).await;
+
+        let spec = ChangefeedSpec {
+            collections: vec!["cf_orders".to_owned()],
+            sink: ChangefeedSinkKind::PollBuffer,
+            start_hlc: ChangefeedHlc::ZERO,
+            resolved_interval_ms: 100,
+            include_before: true,
+            max_batch_rows: DEFAULT_CHANGEFEED_MAX_BATCH_ROWS,
+        };
+        let created = cluster.coords[0]
+            .create_changefeed(spec)
+            .expect("create changefeed job on leader");
+        let job_id = created["job_id"]
+            .as_str()
+            .expect("changefeed response has job_id")
+            .to_owned();
+
+        for id in 1..=6 {
+            let _ = exec_coord_sql(
+                &cluster.coords[0],
+                &format!(
+                    "INSERT INTO cf_orders (id, item, amount) VALUES ({id}, 'item-{id}', {})",
+                    id * 10
+                ),
+            );
+        }
+        let _ = exec_coord_sql(
+            &cluster.coords[0],
+            "UPDATE cf_orders SET amount = 999 WHERE id = 1",
+        );
+        let _ = exec_coord_sql(&cluster.coords[0], "DELETE FROM cf_orders WHERE id = 2");
+
+        let first_resolved = wait_for_changefeed_mutations_and_resolved(&cluster, &job_id).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = exec_coord_sql(
+            &cluster.coords[0],
+            "INSERT INTO cf_orders (id, item, amount) VALUES (7, 'item-7', 70)",
+        );
+        let second_resolved =
+            wait_for_changefeed_resolved_after(&cluster, &job_id, first_resolved).await;
+        assert!(second_resolved > first_resolved);
+
+        let paused = cluster.coords[1]
+            .pause_changefeed(&job_id)
+            .expect("pause via follower");
+        assert_eq!(paused["job"]["status"], "paused");
+        let resumed = cluster.coords[2]
+            .resume_changefeed(&job_id)
+            .expect("resume via follower");
+        assert_eq!(resumed["job"]["status"], "running");
+        let cancelled = cluster.coords[1]
+            .cancel_changefeed(&job_id)
+            .expect("cancel via follower");
+        assert_eq!(cancelled["job"]["status"], "cancelled");
+
+        let server = crate::server::RedDBServer::new(cluster.runtimes[0].clone());
+        let metrics_body =
+            String::from_utf8(server.handle_metrics().body.to_vec()).expect("valid UTF-8 metrics");
+        for name in [
+            "reddb_cluster_changefeed_jobs_created_total",
+            "reddb_cluster_changefeed_events_emitted_total",
+            "reddb_cluster_changefeed_resolved_timestamps_emitted_total",
+        ] {
+            assert!(metrics_body.contains(name), "missing metric {name}");
+        }
+
+        cluster.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn block3_e2e_protocol_version_and_online_range_merge() {
+        use crate::cluster::multi_raft_runtime::MultiRaftRuntimeConfig;
+
+        let cluster =
+            boot_three_node_block3_cluster("merge3", 1, MultiRaftRuntimeConfig::default()).await;
+
+        let topo_str = crate::json::to_string(&cluster.coords[0].topology_json(""))
+            .expect("serialize topology json");
+        let topo: serde_json::Value = serde_json::from_str(&topo_str).expect("valid topology json");
+        assert_eq!(topo["cluster_protocol_version"], serde_json::json!(4));
+        let caps = topo["active_capabilities"]
+            .as_array()
+            .expect("active_capabilities array");
+        assert!(caps.iter().any(|c| c == "range_merge"));
+        assert!(caps.iter().any(|c| c == "cluster_changefeed"));
+        assert!(caps.iter().any(|c| c == "multi_raft_data_plane"));
+
+        let proto = cluster.coords[0].protocol_status_json();
+        assert_eq!(proto["ok"], true);
+        assert_eq!(proto["cluster_protocol_version"], serde_json::json!(4));
+
+        let create = exec_coord_sql(
+            &cluster.coords[0],
+            "CREATE TABLE b3_merge_orders (id INT PRIMARY KEY, label TEXT)",
+        );
+        assert_eq!(create.statement_type, "create");
+        cluster.sync_all_nodes("b3_merge_orders", 1).await;
+
+        for id in 1..=12 {
+            let _ = exec_coord_sql(
+                &cluster.coords[0],
+                &format!("INSERT INTO b3_merge_orders (id, label) VALUES ({id}, 'row-{id}')"),
+            );
+        }
+
+        let (retained, moved) = cluster.coords[0]
+            .split_range_online("b3_merge_orders", 1, None)
+            .await
+            .expect("split range 1 into 2 ranges");
+        assert_eq!(retained.range_id, 1);
+        assert_eq!(moved.range_id, 2);
+        cluster.sync_all_nodes("b3_merge_orders", 2).await;
+
+        // Rebalance range 2 onto node 1 so merge exercises cross-owner alignment before merging.
+        let _ = cluster.coords[0]
+            .rebalance_range_online("b3_merge_orders", 2, &cluster.node_ids[1])
+            .await
+            .expect("rebalance range 2 to node 1");
+        cluster.sync_all_nodes("b3_merge_orders", 2).await;
+
+        for id in 13..=16 {
+            let _ = exec_coord_sql(
+                &cluster.coords[0],
+                &format!("INSERT INTO b3_merge_orders (id, label) VALUES ({id}, 'row-{id}')"),
+            );
+        }
+
+        let merged = cluster.coords[0]
+            .merge_ranges_online("b3_merge_orders", 1, 2)
+            .await
+            .expect("online range merge succeeds");
+        assert_eq!(merged["ok"], true);
+        assert_eq!(merged["surviving_range_id"], serde_json::json!(1));
+        assert_eq!(merged["absorbed_range_id"], serde_json::json!(2));
+        assert!(cluster.coords[0].auto_merges_total() >= 1);
+        cluster.sync_all_nodes("b3_merge_orders", 1).await;
+
+        let rows = exec_coord_sql(
+            &cluster.coords[0],
+            "SELECT id, label FROM b3_merge_orders ORDER BY id",
+        );
+        assert_eq!(
+            rows.result.records.len(),
+            16,
+            "all 16 rows must survive split + rebalance + online merge intact"
+        );
+
+        let server = crate::server::RedDBServer::new(cluster.runtimes[0].clone());
+        let metrics_body =
+            String::from_utf8(server.handle_metrics().body.to_vec()).expect("valid UTF-8 metrics");
+        assert!(metrics_body.contains("reddb_cluster_auto_merges_total 1\n"));
+        assert!(metrics_body.contains("reddb_cluster_protocol_effective_version 4\n"));
+
+        cluster.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn block3_e2e_multi_raft_engine_elects_and_commits_over_live_grpc() {
+        use crate::cluster::multi_raft_runtime::{MultiRaftRuntimeConfig, MAX_RAFT_BATCH_MESSAGES};
+        use reddb_topology::multi_raft::{RaftRole, RangeGroupId};
+
+        let mr_cfg = MultiRaftRuntimeConfig {
+            enabled: true,
+            tick_interval_ms: 25,
+            election_timeout_ms: 150,
+            heartbeat_interval_ms: 40,
+            proposal_timeout_ms: 3_000,
+            max_batch_messages: MAX_RAFT_BATCH_MESSAGES,
+        };
+        let cluster = boot_three_node_block3_cluster("mr3", 1, mr_cfg).await;
+
+        let create = exec_coord_sql(
+            &cluster.coords[0],
+            "CREATE TABLE b3_mr_orders (id INT PRIMARY KEY, note TEXT)",
+        );
+        assert_eq!(create.statement_type, "create");
+        cluster.sync_all_nodes("b3_mr_orders", 1).await;
+
+        let gid = RangeGroupId::new("b3_mr_orders", 1);
+        let leader_idx = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for (idx, coord) in cluster.coords.iter().enumerate() {
+                    if coord
+                        .multi_raft_engine()
+                        .and_then(|eng| eng.group_status(&gid))
+                        .is_some_and(|st| st.role == RaftRole::Leader)
+                    {
+                        return idx;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("3-node Multi-Raft group must elect a leader over live gRPC");
+
+        let status = cluster.coords[leader_idx].multi_raft_status_json();
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["enabled"], true);
+
+        let follower_idx = (leader_idx + 1) % 3;
+        let probe_leader = cluster.coords[leader_idx]
+            .multi_raft_propose_probe("b3_mr_orders", 1, "probe-k1", "payload-1")
+            .expect("probe commit on leader succeeds");
+        assert_eq!(probe_leader["ok"], true);
+        assert!(probe_leader["log_index"].as_u64().unwrap_or(0) >= 1);
+        assert!(probe_leader["term"].as_u64().unwrap_or(0) >= 1);
+
+        let probe_follower = cluster.coords[follower_idx]
+            .multi_raft_propose_probe("b3_mr_orders", 1, "probe-k2", "payload-2")
+            .expect("probe forwarded from follower to leader succeeds");
+        assert_eq!(probe_follower["ok"], true);
+        assert!(
+            probe_follower["log_index"].as_u64().unwrap_or(0)
+                > probe_leader["log_index"].as_u64().unwrap_or(0)
+        );
+
+        let metrics = cluster.coords[leader_idx].multi_raft_metrics_snapshot();
+        assert!(metrics.commits_total >= 2);
+        assert!(metrics.groups_total >= 1);
+
+        let transfer = cluster.coords[leader_idx]
+            .multi_raft_transfer_leader("b3_mr_orders", 1, &cluster.node_ids[follower_idx])
+            .expect("leader transfer succeeds");
+        assert_eq!(transfer["ok"], true);
+
+        let server = crate::server::RedDBServer::new(cluster.runtimes[leader_idx].clone());
+        let metrics_body =
+            String::from_utf8(server.handle_metrics().body.to_vec()).expect("valid UTF-8 metrics");
+        for name in [
+            "reddb_cluster_multi_raft_groups_total",
+            "reddb_cluster_multi_raft_leaders_total",
+            "reddb_cluster_multi_raft_proposals_total",
+            "reddb_cluster_multi_raft_commits_total",
+            "reddb_cluster_multi_raft_elections_total",
+            "reddb_cluster_multi_raft_batches_sent_total",
+            "reddb_cluster_multi_raft_leader_transfers_total",
+            "reddb_cluster_multi_raft_splits_committed_total",
+        ] {
+            assert!(metrics_body.contains(name), "missing metric {name}");
+        }
+
+        cluster.shutdown().await;
+    }
 }

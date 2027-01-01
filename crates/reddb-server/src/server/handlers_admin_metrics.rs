@@ -1944,7 +1944,9 @@ fn render_cluster_prometheus_metrics(
     let usize_to_u64 = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
     let dj = metrics.distributed_join;
     let osc = metrics.online_schema_change;
-    let scalars: [(&str, &str, &str, u64); 46] = [
+    let mr = metrics.multi_raft;
+    let cf = metrics.changefeed;
+    let scalars: &[(&str, &str, &str, u64)] = &[
         (
             "reddb_cluster_supervisor_term",
             "gauge",
@@ -2221,8 +2223,110 @@ fn render_cluster_prometheus_metrics(
             "Total Google F1 rollback phase transitions executed for cancelled or failed schema changes.",
             osc.rollback_transitions_total,
         ),
+        (
+            "reddb_cluster_multi_raft_groups_total",
+            "gauge",
+            "Current number of per-range Multi-Raft groups hosted by this node.",
+            mr.groups_total,
+        ),
+        (
+            "reddb_cluster_multi_raft_leaders_total",
+            "gauge",
+            "Current number of per-range Multi-Raft groups led by this node.",
+            mr.leaders_total,
+        ),
+        (
+            "reddb_cluster_multi_raft_proposals_total",
+            "counter",
+            "Total per-range Multi-Raft proposals initiated on this node.",
+            mr.proposals_total,
+        ),
+        (
+            "reddb_cluster_multi_raft_commits_total",
+            "counter",
+            "Total per-range Multi-Raft log entries committed on this node.",
+            mr.commits_total,
+        ),
+        (
+            "reddb_cluster_multi_raft_elections_total",
+            "counter",
+            "Total per-range Multi-Raft elections initiated on this node.",
+            mr.elections_total,
+        ),
+        (
+            "reddb_cluster_multi_raft_batches_sent_total",
+            "counter",
+            "Total coalesced Multi-Raft RPC batches sent to peer nodes.",
+            mr.batches_sent_total,
+        ),
+        (
+            "reddb_cluster_multi_raft_leader_transfers_total",
+            "counter",
+            "Total per-range Multi-Raft leadership transfers initiated on this node.",
+            mr.leader_transfers_total,
+        ),
+        (
+            "reddb_cluster_multi_raft_splits_committed_total",
+            "counter",
+            "Total per-range Multi-Raft range splits committed on this node.",
+            mr.splits_committed_total,
+        ),
+        (
+            "reddb_cluster_changefeed_active_jobs",
+            "gauge",
+            "Current number of non-terminal cluster-wide HLC changefeed jobs.",
+            cf.active_jobs,
+        ),
+        (
+            "reddb_cluster_changefeed_jobs_created_total",
+            "counter",
+            "Total cluster-wide HLC changefeed jobs created since process start.",
+            cf.jobs_created_total,
+        ),
+        (
+            "reddb_cluster_changefeed_events_emitted_total",
+            "counter",
+            "Total HLC-ordered data mutation events emitted by cluster changefeeds.",
+            cf.events_emitted_total,
+        ),
+        (
+            "reddb_cluster_changefeed_resolved_timestamps_emitted_total",
+            "counter",
+            "Total global monotonic resolved-timestamp watermarks emitted by cluster changefeeds.",
+            cf.resolved_timestamps_emitted_total,
+        ),
+        (
+            "reddb_cluster_changefeed_sink_errors_total",
+            "counter",
+            "Total sink delivery errors encountered by cluster changefeeds.",
+            cf.sink_errors_total,
+        ),
+        (
+            "reddb_cluster_changefeed_scan_errors_total",
+            "counter",
+            "Total per-range scan errors encountered by cluster changefeeds.",
+            cf.scan_errors_total,
+        ),
+        (
+            "reddb_cluster_changefeed_max_resolved_lag_ms",
+            "gauge",
+            "Maximum lag in milliseconds between cluster HLC and active changefeed resolved timestamps.",
+            cf.max_resolved_lag_ms,
+        ),
+        (
+            "reddb_cluster_auto_merges_total",
+            "counter",
+            "Total online range merges completed by this cluster coordinator since process start.",
+            metrics.auto_merges_total,
+        ),
+        (
+            "reddb_cluster_protocol_effective_version",
+            "gauge",
+            "Negotiated effective cluster protocol version active across all admitted peers.",
+            u64::from(metrics.protocol_effective_version),
+        ),
     ];
-    for (name, kind, help, value) in scalars {
+    for &(name, kind, help, value) in scalars {
         let _ = writeln!(body, "# HELP {name} {help}");
         let _ = writeln!(body, "# TYPE {name} {kind}");
         let _ = writeln!(body, "{name} {value}");
@@ -2269,8 +2373,10 @@ fn render_cluster_prometheus_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::changefeed::ChangefeedMetricsSnapshot;
     use crate::cluster::distributed_join::DistributedJoinMetricsSnapshot;
     use crate::cluster::live_coordinator::{ClusterPrometheusMetrics, SnapshotThrottleMetrics};
+    use crate::cluster::multi_raft_runtime::MultiRaftMetricsSnapshot;
     use crate::cluster::online_schema_change::OnlineSchemaChangeMetricsSnapshot;
 
     #[test]
@@ -2338,6 +2444,30 @@ mod tests {
                 active_jobs: 1,
                 rollback_transitions_total: 5,
             },
+            multi_raft: MultiRaftMetricsSnapshot {
+                groups_total: 12,
+                leaders_total: 4,
+                proposals_total: 100,
+                commits_total: 98,
+                elections_total: 3,
+                batches_sent_total: 45,
+                messages_sent_total: 120,
+                messages_received_total: 118,
+                leader_transfers_total: 2,
+                splits_committed_total: 1,
+                transport_errors_total: 0,
+            },
+            changefeed: ChangefeedMetricsSnapshot {
+                jobs_created_total: 3,
+                active_jobs: 2,
+                events_emitted_total: 450,
+                resolved_timestamps_emitted_total: 19,
+                sink_errors_total: 1,
+                scan_errors_total: 2,
+                max_resolved_lag_ms: 85,
+            },
+            auto_merges_total: 3,
+            protocol_effective_version: 4,
         };
         let mut body = String::new();
         render_cluster_prometheus_metrics(&mut body, &snapshot);
@@ -2389,6 +2519,23 @@ mod tests {
             "# TYPE reddb_cluster_online_schema_backfill_rows_total counter\nreddb_cluster_online_schema_backfill_rows_total 4200\n",
             "# TYPE reddb_cluster_online_schema_active_jobs gauge\nreddb_cluster_online_schema_active_jobs 1\n",
             "# TYPE reddb_cluster_online_schema_rollback_transitions_total counter\nreddb_cluster_online_schema_rollback_transitions_total 5\n",
+            "# TYPE reddb_cluster_multi_raft_groups_total gauge\nreddb_cluster_multi_raft_groups_total 12\n",
+            "# TYPE reddb_cluster_multi_raft_leaders_total gauge\nreddb_cluster_multi_raft_leaders_total 4\n",
+            "# TYPE reddb_cluster_multi_raft_proposals_total counter\nreddb_cluster_multi_raft_proposals_total 100\n",
+            "# TYPE reddb_cluster_multi_raft_commits_total counter\nreddb_cluster_multi_raft_commits_total 98\n",
+            "# TYPE reddb_cluster_multi_raft_elections_total counter\nreddb_cluster_multi_raft_elections_total 3\n",
+            "# TYPE reddb_cluster_multi_raft_batches_sent_total counter\nreddb_cluster_multi_raft_batches_sent_total 45\n",
+            "# TYPE reddb_cluster_multi_raft_leader_transfers_total counter\nreddb_cluster_multi_raft_leader_transfers_total 2\n",
+            "# TYPE reddb_cluster_multi_raft_splits_committed_total counter\nreddb_cluster_multi_raft_splits_committed_total 1\n",
+            "# TYPE reddb_cluster_changefeed_active_jobs gauge\nreddb_cluster_changefeed_active_jobs 2\n",
+            "# TYPE reddb_cluster_changefeed_jobs_created_total counter\nreddb_cluster_changefeed_jobs_created_total 3\n",
+            "# TYPE reddb_cluster_changefeed_events_emitted_total counter\nreddb_cluster_changefeed_events_emitted_total 450\n",
+            "# TYPE reddb_cluster_changefeed_resolved_timestamps_emitted_total counter\nreddb_cluster_changefeed_resolved_timestamps_emitted_total 19\n",
+            "# TYPE reddb_cluster_changefeed_sink_errors_total counter\nreddb_cluster_changefeed_sink_errors_total 1\n",
+            "# TYPE reddb_cluster_changefeed_scan_errors_total counter\nreddb_cluster_changefeed_scan_errors_total 2\n",
+            "# TYPE reddb_cluster_changefeed_max_resolved_lag_ms gauge\nreddb_cluster_changefeed_max_resolved_lag_ms 85\n",
+            "# TYPE reddb_cluster_auto_merges_total counter\nreddb_cluster_auto_merges_total 3\n",
+            "# TYPE reddb_cluster_protocol_effective_version gauge\nreddb_cluster_protocol_effective_version 4\n",
             "reddb_cluster_snapshot_throttle_limit_bytes_per_sec{direction=\"send\"} 134217728\n",
             "reddb_cluster_snapshot_throttle_limit_bytes_per_sec{direction=\"recv\"} 134217728\n",
             "reddb_cluster_snapshot_bytes_total{direction=\"send\"} 8388608\n",
@@ -2444,5 +2591,22 @@ mod tests {
         assert!(!body.contains("reddb_cluster_online_schema_backfill_rows_total"));
         assert!(!body.contains("reddb_cluster_online_schema_active_jobs"));
         assert!(!body.contains("reddb_cluster_online_schema_rollback_transitions_total"));
+        assert!(!body.contains("reddb_cluster_multi_raft_groups_total"));
+        assert!(!body.contains("reddb_cluster_multi_raft_leaders_total"));
+        assert!(!body.contains("reddb_cluster_multi_raft_proposals_total"));
+        assert!(!body.contains("reddb_cluster_multi_raft_commits_total"));
+        assert!(!body.contains("reddb_cluster_multi_raft_elections_total"));
+        assert!(!body.contains("reddb_cluster_multi_raft_batches_sent_total"));
+        assert!(!body.contains("reddb_cluster_multi_raft_leader_transfers_total"));
+        assert!(!body.contains("reddb_cluster_multi_raft_splits_committed_total"));
+        assert!(!body.contains("reddb_cluster_changefeed_active_jobs"));
+        assert!(!body.contains("reddb_cluster_changefeed_jobs_created_total"));
+        assert!(!body.contains("reddb_cluster_changefeed_events_emitted_total"));
+        assert!(!body.contains("reddb_cluster_changefeed_resolved_timestamps_emitted_total"));
+        assert!(!body.contains("reddb_cluster_changefeed_sink_errors_total"));
+        assert!(!body.contains("reddb_cluster_changefeed_scan_errors_total"));
+        assert!(!body.contains("reddb_cluster_changefeed_max_resolved_lag_ms"));
+        assert!(!body.contains("reddb_cluster_auto_merges_total"));
+        assert!(!body.contains("reddb_cluster_protocol_effective_version"));
     }
 }

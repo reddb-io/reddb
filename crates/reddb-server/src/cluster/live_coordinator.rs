@@ -124,11 +124,18 @@ mod distributed_join_host;
 mod drain_member;
 pub use drain_member::LiveDrainReport;
 pub(crate) use drain_member::{drain_status_json, force_remove_audit_json};
+mod changefeed_host;
+pub(crate) use changefeed_host::classify_changefeed_create_error_status;
 mod e2e_wiring;
 mod failure_domains;
 mod identity_binding;
 mod managed;
 mod mirror_rebalance;
+mod multi_raft_host;
+pub(crate) use multi_raft_host::{
+    classify_block3_error_status, decode_block3_admin_reply, encode_block3_admin_rpc,
+    Block3AdminRpc, Block3AdminRpcReply, BLOCK3_ADMIN_REPLY_COLUMN,
+};
 mod online_schema_host;
 pub(crate) use online_schema_host::{
     classify_start_error_status, decode_schema_change_admin_reply, encode_schema_change_admin_rpc,
@@ -1573,6 +1580,7 @@ pub struct ClusterConfig {
     pub regional_failover: crate::cluster::regional_failover::RegionalFailoverConfig,
     pub snapshot_throttle: SnapshotThrottleConfig,
     pub enable_distributed_txn: bool,
+    pub multi_raft_config: crate::cluster::multi_raft_runtime::MultiRaftRuntimeConfig,
 }
 
 impl ClusterConfig {
@@ -1606,6 +1614,8 @@ impl ClusterConfig {
             regional_failover: crate::cluster::regional_failover::RegionalFailoverConfig::default(),
             snapshot_throttle: SnapshotThrottleConfig::default(),
             enable_distributed_txn: false,
+            multi_raft_config: crate::cluster::multi_raft_runtime::MultiRaftRuntimeConfig::default(
+            ),
         }
     }
     pub fn with_replication_factor(mut self, rf: usize) -> Self {
@@ -1664,6 +1674,13 @@ impl ClusterConfig {
     }
     pub fn with_distributed_txn(mut self, enabled: bool) -> Self {
         self.enable_distributed_txn = enabled;
+        self
+    }
+    pub fn with_multi_raft_config(
+        mut self,
+        multi_raft_config: crate::cluster::multi_raft_runtime::MultiRaftRuntimeConfig,
+    ) -> Self {
+        self.multi_raft_config = multi_raft_config.sanitized();
         self
     }
     pub fn validate_layout(&self, voters: Option<&BTreeSet<String>>) -> Result<(), String> {
@@ -1879,6 +1896,8 @@ impl ClusterConfig {
             }
         }
         cfg.snapshot_throttle = SnapshotThrottleConfig::from_env();
+        cfg.multi_raft_config =
+            crate::cluster::multi_raft_runtime::MultiRaftRuntimeConfig::from_env();
         Ok(cfg)
     }
     pub fn data_peers_sorted(&self) -> Vec<ClusterPeerInfo> {
@@ -2347,6 +2366,16 @@ pub enum ClusterCatalogEvent {
     OnlineSchemaChange {
         event: crate::cluster::online_schema_change::SchemaChangeCatalogEvent,
     },
+    Changefeed {
+        event: crate::cluster::changefeed::ChangefeedCatalogEvent,
+    },
+    MergeRanges {
+        surviving: WireRangeOwnership,
+        absorbed_range_id: u64,
+    },
+    AdvertiseProtocolVersion {
+        advertisement: crate::cluster::protocol_version::NodeProtocolAdvertisement,
+    },
 }
 
 type Evictions = BTreeMap<(String, u64), (WireRangeOwnership, bool)>;
@@ -2676,6 +2705,10 @@ pub struct ClusterPrometheusMetrics {
     pub distributed_join: crate::cluster::distributed_join::DistributedJoinMetricsSnapshot,
     pub online_schema_change:
         crate::cluster::online_schema_change::OnlineSchemaChangeMetricsSnapshot,
+    pub multi_raft: crate::cluster::multi_raft_runtime::MultiRaftMetricsSnapshot,
+    pub changefeed: crate::cluster::changefeed::ChangefeedMetricsSnapshot,
+    pub auto_merges_total: u64,
+    pub protocol_effective_version: u32,
 }
 
 pub struct LiveClusterCoordinator {
@@ -2773,6 +2806,7 @@ pub struct LiveClusterCoordinator {
     auto_seal_seq: AtomicU64,
     auto_sealed_archives_total: AtomicU64,
     auto_splits_total: AtomicU64,
+    auto_merges_total: AtomicU64,
     read_coalescer: read_coalescer::SingleFlightReadCoalescer,
     placement_telemetry: Arc<placement_advice_live::LivePlacementTelemetryHub>,
     last_synced_peer_rtt: Mutex<HashMap<String, (Instant, u64)>>,
@@ -2783,6 +2817,9 @@ pub struct LiveClusterCoordinator {
     gossip_client: Arc<crate::cluster::gossip_loop::GossipRpcClient>,
     distributed_join_metrics: Arc<crate::cluster::distributed_join::DistributedJoinMetrics>,
     online_schema_changes: Arc<crate::cluster::online_schema_change::OnlineSchemaChangeManager>,
+    multi_raft: RwLock<Option<Arc<crate::cluster::multi_raft_runtime::MultiRaftEngine>>>,
+    changefeeds: Arc<crate::cluster::changefeed::ClusterChangefeedManager>,
+    protocol_state: RwLock<crate::cluster::protocol_version::ClusterProtocolState>,
     dist_txn_participant: Arc<dist_txn_participant::DistTxnParticipantEngine>,
     dist_txn_client: Arc<dist_txn_client::DistTxnRpcClient>,
     dist_txn_coordinator: Arc<dist_txn_coordinator::DistTxnCoordinator>,
@@ -2872,6 +2909,28 @@ impl LiveClusterCoordinator {
             Arc::new(crate::cluster::distributed_join::DistributedJoinMetrics::new());
         let online_schema_changes =
             Arc::new(crate::cluster::online_schema_change::OnlineSchemaChangeManager::new());
+        let changefeeds = Arc::new(crate::cluster::changefeed::ClusterChangefeedManager::new());
+        let mut protocol_state = crate::cluster::protocol_version::ClusterProtocolState::new();
+        let boot_ms = now_epoch_ms();
+        let binary_version = env!("CARGO_PKG_VERSION");
+        let _ = protocol_state.upsert_peer(
+            crate::cluster::protocol_version::NodeProtocolAdvertisement::for_current_binary(
+                config.node_id.clone(),
+                binary_version,
+                boot_ms,
+            ),
+        );
+        for peer_id in peer_map.keys() {
+            if peer_id != &config.node_id {
+                let _ = protocol_state.upsert_peer(
+                    crate::cluster::protocol_version::NodeProtocolAdvertisement::for_current_binary(
+                        peer_id.clone(),
+                        binary_version,
+                        boot_ms,
+                    ),
+                );
+            }
+        }
         let dist_txn_participant = Arc::new(dist_txn_participant::DistTxnParticipantEngine::new());
         let dist_txn_client = Arc::new(dist_txn_client::DistTxnRpcClient::from_supervisor(
             &supervisor,
@@ -2980,6 +3039,7 @@ impl LiveClusterCoordinator {
             auto_seal_seq: AtomicU64::new(0),
             auto_sealed_archives_total: AtomicU64::new(0),
             auto_splits_total: AtomicU64::new(0),
+            auto_merges_total: AtomicU64::new(0),
             read_coalescer: read_coalescer::SingleFlightReadCoalescer::new(),
             placement_telemetry: Arc::new(placement_advice_live::LivePlacementTelemetryHub::new(
                 now_epoch_ms(),
@@ -2992,6 +3052,9 @@ impl LiveClusterCoordinator {
             gossip_client,
             distributed_join_metrics,
             online_schema_changes,
+            multi_raft: RwLock::new(None),
+            changefeeds,
+            protocol_state: RwLock::new(protocol_state),
             dist_txn_participant,
             dist_txn_client,
             dist_txn_coordinator,
@@ -3133,7 +3196,87 @@ impl LiveClusterCoordinator {
             restores_total: self.cluster_restores_total(),
             distributed_join: self.distributed_join_metrics_snapshot(),
             online_schema_change: self.online_schema_change_metrics_snapshot(),
+            multi_raft: self.multi_raft_metrics_snapshot(),
+            changefeed: self.changefeed_metrics_snapshot(),
+            auto_merges_total: self.auto_merges_total(),
+            protocol_effective_version: self.effective_protocol_version_u32(),
         }
+    }
+    pub fn multi_raft_engine(
+        &self,
+    ) -> Option<Arc<crate::cluster::multi_raft_runtime::MultiRaftEngine>> {
+        self.multi_raft.read().clone()
+    }
+    pub fn multi_raft_metrics_snapshot(
+        &self,
+    ) -> crate::cluster::multi_raft_runtime::MultiRaftMetricsSnapshot {
+        self.multi_raft
+            .read()
+            .as_ref()
+            .map_or_else(Default::default, |engine| engine.metrics_snapshot())
+    }
+    pub fn changefeeds(&self) -> &Arc<crate::cluster::changefeed::ClusterChangefeedManager> {
+        &self.changefeeds
+    }
+    pub fn changefeed_metrics_snapshot(
+        &self,
+    ) -> crate::cluster::changefeed::ChangefeedMetricsSnapshot {
+        self.changefeeds.metrics_snapshot()
+    }
+    pub fn protocol_state(
+        &self,
+    ) -> &RwLock<crate::cluster::protocol_version::ClusterProtocolState> {
+        &self.protocol_state
+    }
+    pub fn effective_protocol_version_u32(&self) -> u32 {
+        self.protocol_state
+            .read()
+            .effective_version()
+            .map_or(0, |v| v.as_u32())
+    }
+    pub fn protocol_status_json(&self) -> serde_json::Value {
+        self.sync_from_supervisor_log();
+        let summary = self.protocol_state.read().summary();
+        let effective = summary.effective_version.map_or(0, |v| v.as_u32());
+        let active_capabilities: Vec<&'static str> = summary
+            .active_capabilities
+            .iter()
+            .map(|cap| cap.as_str())
+            .collect();
+        serde_json::json!({
+            "ok": true,
+            "node_id": self.config.node_id,
+            "current_binary_version": crate::cluster::protocol_version::CURRENT_CLUSTER_PROTOCOL_VERSION.as_u32(),
+            "cluster_protocol_version": effective,
+            "active_capabilities": active_capabilities,
+            "protocol": summary,
+        })
+    }
+    pub fn advertise_local_protocol_version(&self) -> Result<(), String> {
+        let advertisement =
+            crate::cluster::protocol_version::NodeProtocolAdvertisement::for_current_binary(
+                self.config.node_id.clone(),
+                env!("CARGO_PKG_VERSION"),
+                now_epoch_ms(),
+            );
+        let event = ClusterCatalogEvent::AdvertiseProtocolVersion { advertisement };
+        let payload = serde_json::to_vec(&event)
+            .map_err(|err| format!("serialize AdvertiseProtocolVersion: {err}"))?;
+        let reply = self
+            .block_on_cluster(
+                self.supervisor
+                    .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload),
+            )
+            .map_err(|err| err.to_string())?
+            .map_err(|err| format!("propose AdvertiseProtocolVersion: {err}"))?;
+        if !reply.committed {
+            return Err(format!(
+                "AdvertiseProtocolVersion not committed by supervisor quorum: {}",
+                reply.error
+            ));
+        }
+        self.sync_from_supervisor_log();
+        Ok(())
     }
     pub fn distributed_join_metrics(
         &self,
@@ -3259,6 +3402,8 @@ impl LiveClusterCoordinator {
             &recovery_handle,
             Arc::downgrade(self),
         );
+        self.init_multi_raft_runtime(&runtime, &recovery_handle);
+        let _ = changefeed_host::spawn_changefeed_loop_on(&recovery_handle, Arc::downgrade(self));
         Ok(())
     }
     pub fn config(&self) -> &ClusterConfig {
@@ -5365,6 +5510,7 @@ impl LiveClusterCoordinator {
                 }
                 drop(catalog);
                 self.invalidate_bloom_collection(&collection);
+                self.sync_catalog_ranges_to_multi_raft();
             }
             ClusterCatalogEvent::EstablishPartitionedCollection {
                 collection,
@@ -5437,6 +5583,7 @@ impl LiveClusterCoordinator {
                     }
                 }
                 self.invalidate_bloom_collection(&collection);
+                self.sync_catalog_ranges_to_multi_raft();
             }
             ClusterCatalogEvent::UpdateRange { range } => {
                 let target = (
@@ -5481,9 +5628,20 @@ impl LiveClusterCoordinator {
                 }
                 let mut map = self.peers.write();
                 let mut domains = self.failure_domains.write();
+                let mut proto = self.protocol_state.write();
+                let adv_ms = now_epoch_ms();
                 for peer in peers {
                     self.supervisor.add_dynamic_peer(peer.to_supervisor_peer());
                     domains.upsert_labels(&peer.node_id, &peer.failure_domains);
+                    if !proto.peers().contains_key(&peer.node_id) {
+                        let _ = proto.upsert_peer(
+                            crate::cluster::protocol_version::NodeProtocolAdvertisement::for_current_binary(
+                                peer.node_id.clone(),
+                                env!("CARGO_PKG_VERSION"),
+                                adv_ms,
+                            ),
+                        );
+                    }
                     map.insert(peer.node_id.clone(), peer);
                 }
             }
@@ -5497,20 +5655,45 @@ impl LiveClusterCoordinator {
                 self.failure_domains
                     .write()
                     .upsert_labels(&node_id, &peer.failure_domains);
+                {
+                    let mut proto = self.protocol_state.write();
+                    if !proto.peers().contains_key(&node_id) {
+                        let _ = proto.upsert_peer(
+                            crate::cluster::protocol_version::NodeProtocolAdvertisement::for_current_binary(
+                                node_id.clone(),
+                                env!("CARGO_PKG_VERSION"),
+                                now_epoch_ms(),
+                            ),
+                        );
+                    }
+                }
                 let was_present = self.peers.write().insert(node_id.clone(), peer).is_some();
                 if !was_present {
                     self.draining_peers.write().remove(&node_id);
                 }
             }
             ClusterCatalogEvent::SplitRange { retained, moved } => {
-                let mut catalog = self.catalog.write();
-                self.snapshot_installs.split(&retained, &moved);
-                if let Ok(ret_entry) = retained.to_range_ownership() {
-                    let _ = catalog.apply_update(ret_entry);
+                let collection = retained.collection.clone();
+                let parent_range_id = retained.range_id;
+                let right_range_id = moved.range_id;
+                let new_epoch = retained.ownership_epoch.max(moved.ownership_epoch);
+                {
+                    let mut catalog = self.catalog.write();
+                    self.snapshot_installs.split(&retained, &moved);
+                    if let Ok(ret_entry) = retained.to_range_ownership() {
+                        let _ = catalog.apply_update(ret_entry);
+                    }
+                    if let Ok(moved_entry) = moved.to_range_ownership() {
+                        let _ = catalog.apply_update(moved_entry);
+                    }
                 }
-                if let Ok(moved_entry) = moved.to_range_ownership() {
-                    let _ = catalog.apply_update(moved_entry);
-                }
+                self.changefeeds.observe_range_split_local(
+                    &collection,
+                    parent_range_id,
+                    right_range_id,
+                    new_epoch,
+                );
+                self.sync_catalog_ranges_to_multi_raft();
             }
             ClusterCatalogEvent::RegisterArchive { manifest } => {
                 self.range_archives
@@ -5558,6 +5741,7 @@ impl LiveClusterCoordinator {
                     if let Some(peer) = removed {
                         self.mirror_shippers.write().remove(&peer.grpc_addr);
                     }
+                    self.protocol_state.write().remove_peer(&node_id);
                     self.remove_failure_domain(&node_id);
                     self.supervisor.remove_dynamic_peer(&node_id);
                 }
@@ -5594,12 +5778,74 @@ impl LiveClusterCoordinator {
                     if let Some(peer) = removed {
                         self.mirror_shippers.write().remove(&peer.grpc_addr);
                     }
+                    self.protocol_state.write().remove_peer(&node_id);
                     self.remove_failure_domain(&node_id);
                     self.supervisor.remove_dynamic_peer(&node_id);
                 }
             }
             ClusterCatalogEvent::OnlineSchemaChange { event } => {
                 self.online_schema_changes.apply_catalog_event(&event);
+            }
+            ClusterCatalogEvent::Changefeed { event } => {
+                self.changefeeds.apply_catalog_event(&event);
+            }
+            ClusterCatalogEvent::MergeRanges {
+                surviving,
+                absorbed_range_id,
+            } => {
+                let collection = surviving.collection.clone();
+                let surviving_id = surviving.range_id;
+                let new_epoch = surviving.ownership_epoch;
+                {
+                    let mut catalog = self.catalog.write();
+                    let surviving_entry = if let Ok(coll_id) = CollectionId::new(&collection) {
+                        let existing_surv =
+                            catalog.range(&coll_id, RangeId::new(surviving_id)).cloned();
+                        let existing_abs = catalog
+                            .range(&coll_id, RangeId::new(absorbed_range_id))
+                            .cloned();
+                        let explicit_bounds = existing_surv
+                            .as_ref()
+                            .zip(existing_abs.as_ref())
+                            .filter(|(s, _)| s.shard_key_mode() == ShardKeyMode::Ordered)
+                            .and_then(|(s, a)| s.bounds().merge_adjacent(a.bounds()).ok());
+                        let range_bounds = existing_surv
+                            .as_ref()
+                            .and_then(|s| s.range_bounds())
+                            .zip(existing_abs.as_ref().and_then(|a| a.range_bounds()))
+                            .and_then(|(lb, rb)| lb.merge_adjacent(rb).ok());
+                        let logical_partition_id = existing_surv
+                            .as_ref()
+                            .and_then(|s| s.logical_partition_id().map(ToOwned::to_owned));
+                        surviving.to_range_ownership_with_metadata(
+                            explicit_bounds,
+                            range_bounds,
+                            logical_partition_id,
+                        )
+                    } else {
+                        surviving.to_range_ownership()
+                    };
+                    if let Ok(entry) = surviving_entry {
+                        let _ = catalog.apply_merge(entry, RangeId::new(absorbed_range_id));
+                    }
+                }
+                self.invalidate_bloom_collection(&collection);
+                self.changefeeds.observe_range_merge_local(
+                    &collection,
+                    surviving_id,
+                    absorbed_range_id,
+                    new_epoch,
+                );
+                self.sync_catalog_ranges_to_multi_raft();
+            }
+            ClusterCatalogEvent::AdvertiseProtocolVersion { advertisement } => {
+                if let Err(err) = self.protocol_state.write().upsert_peer(advertisement) {
+                    tracing::warn!(
+                        target: "reddb::cluster",
+                        error = %err,
+                        "rejected incompatible protocol version advertisement"
+                    );
+                }
             }
         }
     }
@@ -6457,6 +6703,32 @@ impl LiveClusterCoordinator {
             "auto_splits_total".into(),
             crate::json::Value::Integer(self.auto_splits_total() as i64),
         );
+        root.insert(
+            "auto_merges_total".into(),
+            crate::json::Value::Integer(self.auto_merges_total() as i64),
+        );
+        let proto_summary = self.protocol_state.read().summary();
+        let proto_effective = proto_summary.effective_version.map_or(0, |v| v.as_u32());
+        root.insert(
+            "cluster_protocol_version".into(),
+            crate::json::Value::Integer(i64::from(proto_effective)),
+        );
+        root.insert(
+            "active_capabilities".into(),
+            crate::json::Value::Array(
+                proto_summary
+                    .active_capabilities
+                    .iter()
+                    .map(|cap| crate::json::Value::String(cap.as_str().to_owned()))
+                    .collect(),
+            ),
+        );
+        if let Some(proto_json) = serde_json::to_string(&proto_summary)
+            .ok()
+            .and_then(|s| crate::json::from_str(&s).ok())
+        {
+            root.insert("protocol".into(), proto_json);
+        }
         let archives_json: Vec<crate::json::Value> = self
             .range_archives
             .read()
@@ -6497,6 +6769,9 @@ impl LiveClusterCoordinator {
     }
     pub fn auto_splits_total(&self) -> u64 {
         self.auto_splits_total.load(Ordering::Relaxed)
+    }
+    pub fn auto_merges_total(&self) -> u64 {
+        self.auto_merges_total.load(Ordering::Relaxed)
     }
     pub async fn join_member(
         self: &Arc<Self>,
@@ -6612,6 +6887,22 @@ impl LiveClusterCoordinator {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         self.apply_catalog_event(event);
+        if self.supervisor.is_control_leader() && self.supervisor.has_valid_cluster_lease() {
+            let adv_event = ClusterCatalogEvent::AdvertiseProtocolVersion {
+                advertisement:
+                    crate::cluster::protocol_version::NodeProtocolAdvertisement::for_current_binary(
+                        self.config.node_id.clone(),
+                        env!("CARGO_PKG_VERSION"),
+                        now_epoch_ms(),
+                    ),
+            };
+            if let Ok(adv_payload) = serde_json::to_vec(&adv_event) {
+                let _ = self
+                    .supervisor
+                    .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, adv_payload)
+                    .await;
+            }
+        }
         Ok(Some(normalized))
     }
     async fn prepare_joined_member(

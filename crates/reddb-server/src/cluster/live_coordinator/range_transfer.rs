@@ -86,6 +86,123 @@ impl LiveClusterCoordinator {
         }
         Ok((retained_wire, moved_wire))
     }
+    fn lookup_merge_pair(
+        &self,
+        coll_id: &CollectionId,
+        collection: &str,
+        left_range_id: u64,
+        right_range_id: u64,
+    ) -> RedDBResult<(RangeOwnership, RangeOwnership)> {
+        let catalog = self.catalog.read();
+        let left = catalog
+            .range(coll_id, RangeId::new(left_range_id))
+            .cloned()
+            .ok_or_else(|| {
+                RedDBError::InvalidOperation(format!(
+                    "range {collection}/{left_range_id} not found in cluster catalog"
+                ))
+            })?;
+        let right = catalog
+            .range(coll_id, RangeId::new(right_range_id))
+            .cloned()
+            .ok_or_else(|| {
+                RedDBError::InvalidOperation(format!(
+                    "range {collection}/{right_range_id} not found in cluster catalog"
+                ))
+            })?;
+        Ok((left, right))
+    }
+    pub async fn merge_ranges_online(
+        self: &Arc<Self>,
+        collection: &str,
+        left_range_id: u64,
+        right_range_id: u64,
+    ) -> RedDBResult<serde_json::Value> {
+        self.sync_from_supervisor_log();
+        self.protocol_state
+            .read()
+            .require_capability(crate::cluster::protocol_version::ClusterCapability::RangeMerge)
+            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        let coll_id = CollectionId::new(collection)
+            .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+        if left_range_id == 0 || right_range_id == 0 {
+            return Err(RedDBError::InvalidOperation(
+                "merge_ranges_online requires left_range_id > 0 and right_range_id > 0".into(),
+            ));
+        }
+        if left_range_id == right_range_id {
+            return Err(RedDBError::InvalidOperation(format!(
+                "cannot merge range {collection}/{left_range_id} with itself"
+            )));
+        }
+        let (initial_left, initial_right) =
+            self.lookup_merge_pair(&coll_id, collection, left_range_id, right_range_id)?;
+        if initial_left.owner() != initial_right.owner() {
+            let target_owner = node_id_from_identity(initial_left.owner());
+            let _ = self
+                .rebalance_range_online(collection, right_range_id, &target_owner)
+                .await?;
+            self.sync_from_supervisor_log();
+        }
+        let (left, right) =
+            self.lookup_merge_pair(&coll_id, collection, left_range_id, right_range_id)?;
+        let merged = crate::cluster::move_range::merge_ranges(&left, &right)
+            .map_err(|err| RedDBError::InvalidOperation(format!("merge_ranges failed: {err}")))?;
+        let surviving_wire = WireRangeOwnership::from_range(merged.surviving());
+        let absorbed_id = merged.absorbed_range_id();
+        let event = ClusterCatalogEvent::MergeRanges {
+            surviving: surviving_wire.clone(),
+            absorbed_range_id: absorbed_id.value(),
+        };
+        let payload = serde_json::to_vec(&event)
+            .map_err(|err| RedDBError::Internal(format!("serialize MergeRanges: {err}")))?;
+        let reply = self
+            .supervisor
+            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+            .await
+            .map_err(|err| RedDBError::Internal(format!("propose MergeRanges: {err}")))?;
+        if !reply.committed {
+            return Err(RedDBError::Internal(format!(
+                "MergeRanges not committed by supervisor quorum: {}",
+                reply.error
+            )));
+        }
+        let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
+        while Instant::now() < deadline {
+            self.sync_from_supervisor_log();
+            if self.catalog.read().range(&coll_id, absorbed_id).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        if self.catalog.read().range(&coll_id, absorbed_id).is_some() {
+            self.apply_catalog_event(event);
+        }
+        self.auto_merges_total.fetch_add(1, Ordering::Relaxed);
+        self.publish_topology_snapshot();
+        if self.supervisor.is_control_leader() {
+            let _ = self.supervisor.broadcast_heartbeat_once().await;
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "collection": collection,
+            "surviving_range_id": surviving_wire.range_id,
+            "absorbed_range_id": absorbed_id.value(),
+            "owner_id": surviving_wire.owner_id,
+            "slot_start": surviving_wire.slot_start,
+            "slot_end": surviving_wire.slot_end,
+            "epoch": surviving_wire.ownership_epoch,
+            "catalog_version": surviving_wire.catalog_version,
+        }))
+    }
+    pub fn merge_ranges_online_blocking(
+        self: &Arc<Self>,
+        collection: &str,
+        left_range_id: u64,
+        right_range_id: u64,
+    ) -> RedDBResult<serde_json::Value> {
+        self.block_on_cluster(self.merge_ranges_online(collection, left_range_id, right_range_id))?
+    }
     pub async fn rebalance_range_online(
         self: &Arc<Self>,
         collection: &str,
