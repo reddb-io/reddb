@@ -118,7 +118,13 @@ fn match_arm_literals(table: &'static str, indent: &str) -> Vec<&'static str> {
     let mut names = Vec::new();
     let mut lines = table.lines();
     while let Some(line) = lines.next() {
-        if !cfg!(target_os = "wasi") && line.trim() == r#"#[cfg(target_os = "wasi")]"# {
+        if !cfg!(target_os = "wasi")
+            && matches!(
+                line.trim(),
+                r#"#[cfg(target_os = "wasi")]"#
+                    | r#"#[cfg(all(target_os = "wasi", feature = "http-types"))]"#
+            )
+        {
             lines.next();
             continue;
         }
