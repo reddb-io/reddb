@@ -27,6 +27,7 @@ pub mod failure_domain;
 pub mod identity;
 pub mod membership;
 pub mod multi_raft;
+pub mod online_schema;
 pub mod ownership;
 pub mod ownership_transition;
 pub mod partitioning;
@@ -57,6 +58,12 @@ pub use multi_raft::{
     JointVoterSet, MultiRaftError, MultiRaftRouter, RaftRole, RangeGroupId, RangeGroupSplitPlan,
     RangeLogEntry, RangeRaftCommand, RangeRaftMessage, RangeRaftOutbox, RangeRaftPersistentState,
     RangeRaftReplica,
+};
+pub use online_schema::{
+    compute_lease_barrier_deadline_ms, lease_barrier_satisfied, next_add_state, next_drop_state,
+    next_rollback_state, verify_f1_two_version_invariant, F1InvariantViolation,
+    RangeBackfillCheckpoint, SchemaChangeDirection, SchemaChangeJob, SchemaChangeJobStatus,
+    SchemaChangeKind, SchemaElementState,
 };
 pub use ownership::{
     CatalogError, CatalogVersion, CollectionGroupAuthority, CollectionGroupId,
