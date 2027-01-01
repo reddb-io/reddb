@@ -448,7 +448,7 @@ fn verify_uploader_catchup_and_reclaim(
     .expect("");
     let catchup1 = uploader.sync_until_caught_up(16).expect("");
     assert!(catchup1.caught_up);
-    assert_eq!(catchup1.uploaded_records_total, 21);
+    assert_eq!(catchup1.uploaded_records_total, 24);
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 24);
     assert_eq!(uploader.journal().stats().active_segments, 0);
     assert_eq!(

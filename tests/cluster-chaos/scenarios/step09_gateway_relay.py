@@ -198,6 +198,13 @@ def step09_gateway_relay_workload(binary: Path, root: Path, stack: ExitStack) ->
     require(len(gw_cloud_rows) == 4, gw_cloud_rows)
     require(_fetch_rows(replica.direct_client(), gw_stream) == gw_cloud_rows, gw_cloud_rows)
     journal.check(gw_cloud_rows)
+    cloud.stop(require_alive=True)
+    replica.stop(require_alive=True)
+    for node in (replica, cloud):
+        node.start()
+        node.wait_ready()
+        require(_fetch_rows(node.direct_client(), gw_stream) == gw_cloud_rows, node.name)
+    journal.event("both_cloud_copies_survived_restart")
 
     # 6. Mesh peer relay: non-evicting 202, offline buffer when cloud link is cut, online drain.
     relay_stream = make_stream("default", "mesh-device-09", "telemetry", generation=1)

@@ -23,9 +23,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stream = StreamIdentity::new("default", device.as_str(), "telemetry", generation.parse()?)?;
     let file = StdVfs.open(Path::new(journal), OpenMode::create_keep())?;
     let mut leaf = Leaf::open(file, 64 * 1024, stream, destination, pin)?;
-    for index in 0..count.parse::<u32>()? {
-        leaf.append(i64::from(index), format!("temp-{index}").as_bytes())?;
-    }
+    let count = count.parse::<u32>()?;
+    let mut index = 0;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(5)))
@@ -35,6 +34,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut reply = [0; MAX_REPLY_BYTES];
     let clock = Instant::now();
     loop {
+        while index < count {
+            match leaf.append(i64::from(index), format!("temp-{index}").as_bytes()) {
+                Ok(_) => index += 1,
+                Err(reddb_mcu::file::edge_journal::EdgeJournalError::BufferFull { .. }) => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
         let progress = leaf.tick(
             clock.elapsed().as_millis() as u64,
             true,
@@ -72,7 +78,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Progress::Idle => break,
             Progress::Retry { after_ms, .. } => std::thread::sleep(Duration::from_millis(after_ms)),
             Progress::Waiting | Progress::Offline => std::thread::sleep(Duration::from_millis(10)),
-            Progress::Confirmed(_) => {}
+            Progress::RepairRequired { missing_from } => {
+                return Err(format!("restore missing prefix from {missing_from}").into())
+            }
+            Progress::Confirmed(_) | Progress::Replaying { .. } => {}
         }
     }
     Ok(())

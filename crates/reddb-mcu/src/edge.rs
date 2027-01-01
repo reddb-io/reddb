@@ -45,6 +45,8 @@ pub enum Progress {
     Offline,
     Idle,
     Waiting,
+    RepairRequired { missing_from: u64 },
+    Replaying { after_seq: u64 },
     Retry { reason: RetryReason, after_ms: u64 },
     Confirmed(ReclaimOutcome),
 }
@@ -56,6 +58,7 @@ pub struct Leaf<F: VfsFile> {
     key: VerifyingKey,
     path: String,
     next_attempt_ms: u64,
+    replay_after: Option<u64>,
     retry_ms: u64,
 }
 
@@ -88,13 +91,29 @@ impl<F: VfsFile> Leaf<F> {
             segment_size_bytes: 4096,
             ..EdgeJournalConfig::new(capacity_bytes)
         };
-        let journal = EdgeJournal::create_or_open(file, config, stream.generation)?;
+        let mut journal = EdgeJournal::create_or_open_for_stream(
+            file,
+            config,
+            stream.generation,
+            &stream.tenant,
+            &stream.device,
+            &stream.stream,
+        )?;
         let generation = journal.stats().generation;
         if generation != stream.generation {
             return Err(EdgeJournalError::StaleGeneration {
                 expected: generation,
                 received: stream.generation,
             });
+        }
+        let stats = journal.stats();
+        if stats.durable_receipt_seq > 0 && stats.active_segments > 0 {
+            journal.apply_custody_receipt_with_tier(
+                stats.receipt_generation,
+                stats.durable_receipt_seq,
+                stats.receipt_custody_is_gateway,
+                true,
+            )?;
         }
         let path = format!(
             "/v1/edge/streams/{}/{}/batches?receipt=required",
@@ -107,6 +126,7 @@ impl<F: VfsFile> Leaf<F> {
             key,
             path,
             next_attempt_ms: 0,
+            replay_after: None,
             retry_ms: 500,
         })
     }
@@ -149,24 +169,18 @@ impl<F: VfsFile> Leaf<F> {
         }
         let stats = self.stats();
         if stats.unacked_sample_count == 0 {
-            if stats.active_segments > 0 {
-                return self
-                    .journal
-                    .apply_custody_receipt_with_tier(
-                        stats.receipt_generation,
-                        stats.durable_receipt_seq,
-                        stats.receipt_custody_is_gateway,
-                        true,
-                    )
-                    .map(Progress::Confirmed);
-            }
             return Ok(Progress::Idle);
         }
-        let records = self.journal.read_batch(
-            stats.durable_receipt_seq,
-            MAX_BATCH_RECORDS,
-            MAX_BATCH_BYTES,
-        )?;
+        let after = self.replay_after.unwrap_or(stats.durable_receipt_seq);
+        let records = self
+            .journal
+            .read_batch(after, MAX_BATCH_RECORDS, MAX_BATCH_BYTES)?;
+        if records.first().is_some_and(|r| r.sequence > after + 1) {
+            self.replay_after = None;
+            return Ok(Progress::RepairRequired {
+                missing_from: after + 1,
+            });
+        }
         let last = records
             .last()
             .ok_or(EdgeJournalError::InvalidConfig {
@@ -213,12 +227,20 @@ impl<F: VfsFile> Leaf<F> {
         {
             return Ok(self.retry(now_ms, RetryReason::InsufficientCustody));
         }
-        if payload.contiguous_seq <= stats.durable_receipt_seq {
+        let confirmed = payload.contiguous_seq.min(last);
+        if confirmed == after {
             return Ok(self.retry(now_ms, RetryReason::Gap));
+        }
+        self.replay_after = None;
+        if confirmed <= stats.durable_receipt_seq {
+            self.replay_after = Some(confirmed);
+            return Ok(Progress::Replaying {
+                after_seq: confirmed,
+            });
         }
         let reclaimed = self.journal.apply_custody_receipt_with_tier(
             self.stream.generation,
-            payload.contiguous_seq.min(last),
+            confirmed,
             payload.custody_tier == CustodyTier::RedundantGateway,
             true,
         )?;

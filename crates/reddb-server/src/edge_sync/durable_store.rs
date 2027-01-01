@@ -72,6 +72,7 @@ const _: () = {
 #[derive(Clone)]
 pub struct RedDbEdgeStore {
     runtime: Arc<RedDBRuntime>,
+    gateway: bool,
 }
 
 impl std::fmt::Debug for RedDbEdgeStore {
@@ -82,7 +83,24 @@ impl std::fmt::Debug for RedDbEdgeStore {
 
 impl RedDbEdgeStore {
     pub fn new(runtime: Arc<RedDBRuntime>) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            gateway: false,
+        }
+    }
+    pub(crate) fn gateway(runtime: Arc<RedDBRuntime>) -> Self {
+        Self {
+            runtime,
+            gateway: true,
+        }
+    }
+    fn check_payload_history(&self, stream: &StreamIdentity) -> Result<(), EdgeReceiverError> {
+        if !self.gateway && load_cloud_acked_seq(&self.runtime, stream)? > 0 {
+            return Err(EdgeReceiverError::StoreUnavailable {
+                reason: "cannot issue cloud custody for a reclaimed gateway stream".into(),
+            });
+        }
+        Ok(())
     }
     pub fn runtime(&self) -> &Arc<RedDBRuntime> {
         &self.runtime
@@ -123,6 +141,7 @@ impl RedDbEdgeStore {
     ) -> Result<(), EdgeReceiverError> {
         validate_commit_inputs(stream, records)?;
         let _scope = InternalEdgeScope::enter();
+        self.check_payload_history(stream)?;
         let persisted_meta = load_stream_meta(&self.runtime, stream)?.unwrap_or_default();
         let _ = plan_durable_commit(&self.runtime, stream, &persisted_meta, records, now_ms)?;
         Ok(())
@@ -252,6 +271,7 @@ impl EdgeStreamStore for RedDbEdgeStore {
         let meta_key = canonical_stream_key(stream);
         let _stream_guard = lock_stream_commit(&meta_key);
         let _scope = InternalEdgeScope::enter();
+        self.check_payload_history(stream)?;
         ensure_edge_kv_collection(
             &self.runtime,
             EDGE_STREAM_META_COLLECTION,

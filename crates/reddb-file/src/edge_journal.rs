@@ -39,7 +39,8 @@ pub const EDGE_JOURNAL_RECORD_OVERHEAD_BYTES: usize =
 const SUPERBLOCK_MAGIC: [u8; 8] = *b"RDEJRNL1";
 const SUPERBLOCK_VERSION: u32 = 1;
 const SUPERBLOCK_CRC_OFFSET: usize = EDGE_JOURNAL_SUPERBLOCK_BYTES_USIZE - 4;
-const SUPERBLOCK_FIELDS_END: usize = 136;
+const SCOPED_SUPERBLOCK_VERSION: u32 = 2;
+const SUPERBLOCK_FIELDS_END: usize = 168;
 
 const SEGMENT_HEADER_MAGIC: [u8; 8] = *b"RDEJSEG1";
 const SEGMENT_HEADER_VERSION: u32 = 1;
@@ -374,6 +375,7 @@ impl From<io::Error> for EdgeJournalError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Superblock {
+    stream_scope: Option<[u8; 32]>,
     control_epoch: u64,
     generation: u64,
     next_seq: u64,
@@ -448,7 +450,13 @@ impl Superblock {
             .expect("invariant: superblock validated before encoding to disk");
         let mut buf = [0u8; EDGE_JOURNAL_SUPERBLOCK_BYTES_USIZE];
         buf[0..8].copy_from_slice(&SUPERBLOCK_MAGIC);
-        buf[8..12].copy_from_slice(&SUPERBLOCK_VERSION.to_le_bytes());
+        let version = if let Some(scope) = self.stream_scope {
+            buf[136..SUPERBLOCK_FIELDS_END].copy_from_slice(&scope);
+            SCOPED_SUPERBLOCK_VERSION
+        } else {
+            SUPERBLOCK_VERSION
+        };
+        buf[8..12].copy_from_slice(&version.to_le_bytes());
         buf[12..20].copy_from_slice(&self.control_epoch.to_le_bytes());
         buf[20..28].copy_from_slice(&self.generation.to_le_bytes());
         buf[28..36].copy_from_slice(&self.next_seq.to_le_bytes());
@@ -478,9 +486,11 @@ impl Superblock {
             return None;
         }
         let version = read_u32_le(buf, 8);
-        if version != SUPERBLOCK_VERSION {
-            return None;
-        }
+        let stream_scope = match version {
+            SUPERBLOCK_VERSION => None,
+            SCOPED_SUPERBLOCK_VERSION => Some(buf[136..SUPERBLOCK_FIELDS_END].try_into().ok()?),
+            _ => return None,
+        };
         let stored_crc = read_u32_le(buf, SUPERBLOCK_CRC_OFFSET);
         let computed_crc = crc32fast::hash(&buf[..SUPERBLOCK_CRC_OFFSET]);
         if stored_crc != computed_crc {
@@ -492,6 +502,7 @@ impl Superblock {
             _ => return None,
         };
         let sb = Self {
+            stream_scope,
             control_epoch: read_u64_le(buf, 12),
             generation: read_u64_le(buf, 20),
             next_seq: read_u64_le(buf, 28),
@@ -601,6 +612,7 @@ struct SegmentMeta {
 }
 
 pub struct EdgeJournal<F: VfsFile> {
+    stream_scope: Option<[u8; 32]>,
     file: Mutex<F>,
     layout: EdgeJournalLayout,
     max_payload_bytes: usize,
@@ -621,9 +633,37 @@ pub struct EdgeJournal<F: VfsFile> {
 
 impl<F: VfsFile> EdgeJournal<F> {
     pub fn create_or_open(
+        file: F,
+        config: EdgeJournalConfig,
+        initial_generation: u64,
+    ) -> Result<Self, EdgeJournalError> {
+        Self::open_with_scope(file, config, initial_generation, None)
+    }
+    pub fn create_or_open_for_stream(
+        file: F,
+        config: EdgeJournalConfig,
+        initial_generation: u64,
+        tenant: &str,
+        device: &str,
+        stream: &str,
+    ) -> Result<Self, EdgeJournalError> {
+        let mut hash = blake3::Hasher::new();
+        for part in [tenant, device, stream] {
+            hash.update(&(part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+        Self::open_with_scope(
+            file,
+            config,
+            initial_generation,
+            Some(*hash.finalize().as_bytes()),
+        )
+    }
+    fn open_with_scope(
         mut file: F,
         config: EdgeJournalConfig,
         initial_generation: u64,
+        stream_scope: Option<[u8; 32]>,
     ) -> Result<Self, EdgeJournalError> {
         if initial_generation == 0 {
             return Err(EdgeJournalError::InvalidGeneration {
@@ -634,13 +674,30 @@ impl<F: VfsFile> EdgeJournal<F> {
         let max_payload_bytes = config.max_record_payload_bytes()?;
         let file_len = file.file_len()?;
         if file_len == 0 {
-            return Self::initialize_fresh(file, layout, max_payload_bytes, initial_generation);
+            return Self::initialize_fresh(
+                file,
+                layout,
+                max_payload_bytes,
+                initial_generation,
+                stream_scope,
+            );
         }
         let (slot_a, slot_b) = read_superblock_pair(&mut file, file_len)?;
         if is_all_zero(&slot_a) && is_all_zero(&slot_b) {
-            return Self::initialize_fresh(file, layout, max_payload_bytes, initial_generation);
+            return Self::initialize_fresh(
+                file,
+                layout,
+                max_payload_bytes,
+                initial_generation,
+                stream_scope,
+            );
         }
         let (active_superblock_slot, sb) = select_valid_superblock(&slot_a, &slot_b)?;
+        if sb.stream_scope != stream_scope {
+            return Err(EdgeJournalError::InvalidConfig {
+                reason: "journal belongs to a different stream",
+            });
+        }
         verify_superblock_matches_layout(&sb, &layout)?;
         if file_len < sb.total_capacity_bytes {
             return Err(EdgeJournalError::TruncatedFile {
@@ -667,6 +724,7 @@ impl<F: VfsFile> EdgeJournal<F> {
             layout,
             max_payload_bytes,
             active_superblock_slot,
+            stream_scope,
             control_epoch: sb.control_epoch,
             generation: sb.generation,
             next_seq,
@@ -688,6 +746,7 @@ impl<F: VfsFile> EdgeJournal<F> {
         layout: EdgeJournalLayout,
         max_payload_bytes: usize,
         initial_generation: u64,
+        stream_scope: Option<[u8; 32]>,
     ) -> Result<Self, EdgeJournalError> {
         match file.reserve(0, layout.total_capacity_bytes) {
             Ok(()) => {}
@@ -696,6 +755,7 @@ impl<F: VfsFile> EdgeJournal<F> {
         }
         file.set_len(layout.total_capacity_bytes)?;
         let sb = Superblock {
+            stream_scope,
             control_epoch: 1,
             generation: initial_generation,
             next_seq: 1,
@@ -731,6 +791,7 @@ impl<F: VfsFile> EdgeJournal<F> {
             layout,
             max_payload_bytes,
             active_superblock_slot: 0,
+            stream_scope,
             control_epoch: 1,
             generation: initial_generation,
             next_seq: 1,
@@ -1212,6 +1273,7 @@ impl<F: VfsFile> EdgeJournal<F> {
         let active_segment_count =
             u32::try_from(self.segments.len()).expect("invariant: segments.len() <= segment_count");
         Superblock {
+            stream_scope: self.stream_scope,
             control_epoch,
             generation: self.generation,
             next_seq: self.next_seq,

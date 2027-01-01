@@ -666,6 +666,10 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
     );
     gw1_restarted.kill();
     gw2.kill();
+    let promoted = ManagedHttpNode::start(&gw2_db, EdgeSyncServerConfig::default(), true);
+    let old = SyncBatch::new(stream.clone(), vec![make_record(1, b"gw-sample-1")]).unwrap();
+    assert_eq!(post_batch(&client, &promoted.base_url(), &old).0, 503);
+    promoted.kill();
     cloud.kill();
     assert_cloud_samples_exact(&client, &replica.base_url(), &stream, "gw-sample-", 6);
     replica.kill();
@@ -926,9 +930,18 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
     assert_eq!(online_json["authorizes_eviction"].as_bool(), Some(false));
     assert!(online_json.get("receipt").is_none());
     assert_cloud_samples_exact(&client, &cloud_restarted.base_url(), &stream, "relay-", 5);
+    let outer = ManagedHttpNode::start(
+        &dir.path().join("outer.rdb"),
+        EdgeSyncServerConfig {
+            role: EdgeNodeRole::PeerRelay,
+            upstream_url: Some(relay.base_url()),
+            ..Default::default()
+        },
+        false,
+    );
     let url = format!(
         "{}/v1/edge/streams/{}/{}/batches?receipt=required",
-        relay.base_url(),
+        outer.base_url(),
         stream.device,
         stream.stream
     );

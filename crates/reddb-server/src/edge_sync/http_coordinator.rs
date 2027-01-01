@@ -972,15 +972,24 @@ impl LivePeerRelay {
         &self,
         caller_tenant: &str,
         batch: SyncBatch,
+        hop_count: u8,
         caller_auth_header: Option<&str>,
     ) -> Result<CustodyReceipt, EdgeCoordinatorError> {
         ensure_tenant_matches(caller_tenant, &batch.stream)?;
+        let max_hops = crate::edge_sync::uploader::EDGE_RELAY_MAX_HOPS;
+        if hop_count >= max_hops {
+            return Err(EdgeCoordinatorError::RelayHopLimitExceeded {
+                hop_count,
+                max_hops,
+            });
+        }
         let upstream = self
             .upstream_url
             .as_deref()
             .ok_or(EdgeCoordinatorError::UpstreamUnconfigured)?;
-        let envelope = RelayEnvelope::new(self.relay.relay_peer_id(), 1, batch)?;
-        let reply = self.send_envelope(upstream, caller_tenant, &envelope, caller_auth_header)?;
+        let envelope = RelayEnvelope::new(self.relay.relay_peer_id(), hop_count + 1, batch)?;
+        let reply =
+            self.send_envelope(upstream, caller_tenant, &envelope, caller_auth_header, true)?;
         let receipt = parse_upstream_receipt(&reply)?;
         if receipt.payload.stream != envelope.batch.stream {
             return Err(EdgeCoordinatorError::UpstreamReceiptInvalid {
@@ -1091,8 +1100,13 @@ impl LivePeerRelay {
         envelope: &RelayEnvelope,
         caller_auth_header: Option<&str>,
     ) -> Result<(), EdgeCoordinatorError> {
-        let reply =
-            self.send_envelope(upstream_url, caller_tenant, envelope, caller_auth_header)?;
+        let reply = self.send_envelope(
+            upstream_url,
+            caller_tenant,
+            envelope,
+            caller_auth_header,
+            false,
+        )?;
         match reply.status {
             200 => Ok(()),
             202 if is_forwarded_only_json(&reply.body) => Ok(()),
@@ -1108,10 +1122,16 @@ impl LivePeerRelay {
         caller_tenant: &str,
         envelope: &RelayEnvelope,
         caller_auth_header: Option<&str>,
+        require_receipt: bool,
     ) -> Result<EdgeHttpReply, EdgeCoordinatorError> {
         let auth_header = self.upstream_auth_header.as_deref().or(caller_auth_header);
+        let suffix = if require_receipt {
+            "?receipt=required"
+        } else {
+            ""
+        };
         let url = format!(
-            "{upstream_url}{}",
+            "{upstream_url}{}{suffix}",
             stream_relay_path(&envelope.batch.stream)
         );
         let body = ::serde_json::to_vec(&envelope.to_json_value()?).map_err(|err| {
@@ -1160,7 +1180,7 @@ impl EdgeSyncService {
                     .unwrap_or(DEFAULT_GATEWAY_AUTHORITY_ID);
                 let authority =
                     RedDbEdgeStore::load_or_init_gateway_authority(runtime, authority_id)?;
-                let store = RedDbEdgeStore::new(Arc::new(runtime.clone()));
+                let store = RedDbEdgeStore::gateway(Arc::new(runtime.clone()));
                 let coordinator = Arc::new(LiveGatewayCoordinator::new(store, authority, config)?);
                 Ok(Self::Gateway(coordinator))
             }

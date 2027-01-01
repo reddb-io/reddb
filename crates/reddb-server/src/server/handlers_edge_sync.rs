@@ -188,6 +188,7 @@ impl RedDBServer {
                 match relay.forward_for_receipt(
                     &caller_tenant,
                     batch,
+                    0,
                     extract_auth_header(req.headers),
                 ) {
                     Ok(receipt) => compact_receipt(&receipt),
@@ -249,6 +250,22 @@ impl RedDBServer {
             }
             EdgeSyncService::PeerRelay(relay) => {
                 let caller_auth = extract_auth_header(req.headers);
+                if req.query.get("receipt").is_some_and(|v| v == "required") {
+                    return match relay.forward_for_receipt(
+                        &caller_tenant,
+                        envelope.batch,
+                        envelope.hop_count,
+                        caller_auth,
+                    ) {
+                        Ok(receipt) => match receipt.to_json_value() {
+                            Ok(value) => {
+                                serde_json_response(200, ::serde_json::json!({"receipt": value}))
+                            }
+                            Err(err) => map_edge_wire_error(&err),
+                        },
+                        Err(err) => map_edge_coordinator_error(&err),
+                    };
+                }
                 match relay.accept_and_maybe_forward(&caller_tenant, &envelope, caller_auth) {
                     Ok(outcome) => encode_relay_accept_response(&outcome),
                     Err(err) => map_edge_coordinator_error(&err),

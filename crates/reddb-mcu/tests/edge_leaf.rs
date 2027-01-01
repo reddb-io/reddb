@@ -13,6 +13,74 @@ fn stream() -> StreamIdentity {
     StreamIdentity::new("default", "pump-1", "telemetry", 1).unwrap()
 }
 
+#[test]
+fn refuses_to_relabel_an_existing_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut leaf = open(&dir, Destination::Standalone);
+    leaf.append(1, b"pending").unwrap();
+    drop(leaf);
+    for id in [
+        StreamIdentity::new("other", "pump-1", "telemetry", 1).unwrap(),
+        StreamIdentity::new("default", "pump-2", "telemetry", 1).unwrap(),
+        StreamIdentity::new("default", "pump-1", "other", 1).unwrap(),
+        StreamIdentity::new("default", "pump-1", "telemetry", 2).unwrap(),
+    ] {
+        let file = StdVfs
+            .open(&dir.path().join("samples"), OpenMode::create_keep())
+            .unwrap();
+        assert!(Leaf::open(
+            file,
+            16384,
+            id,
+            Destination::Standalone,
+            SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes()
+        )
+        .is_err());
+    }
+    assert_eq!(
+        open(&dir, Destination::Standalone)
+            .stats()
+            .unacked_sample_count,
+        1
+    );
+}
+
+#[test]
+fn replays_retained_gaps_but_reports_a_missing_reclaimed_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut leaf = open(&dir, Destination::Standalone);
+    for i in 1..=5 {
+        leaf.append(i, b"pending").unwrap();
+    }
+    let mut scratch = [0; MAX_REPLY_BYTES];
+    for (seq, first) in [(2, 1), (0, 3), (4, 1), (5, 5)] {
+        let ack = receipt(stream(), seq, CustodyTier::Cloud, 1, 7);
+        let p = leaf
+            .tick(0, true, &mut scratch, |_, body, target| {
+                assert_eq!(
+                    decode_sync_batch_json(body).unwrap().records[0].sequence,
+                    first
+                );
+                answer(&ack, target)
+            })
+            .unwrap();
+        if seq == 0 {
+            assert_eq!(p, Progress::Replaying { after_seq: 0 });
+            assert_eq!(leaf.stats().durable_receipt_seq, 2);
+        }
+    }
+    leaf.append(6, b"new").unwrap();
+    let ack = receipt(stream(), 0, CustodyTier::Cloud, 1, 7);
+    leaf.tick(1, true, &mut scratch, |_, _, target| answer(&ack, target))
+        .unwrap();
+    assert_eq!(
+        leaf.tick(2, true, &mut scratch, |_, _, _| panic!())
+            .unwrap(),
+        Progress::RepairRequired { missing_from: 1 }
+    );
+    assert_eq!(leaf.stats().unacked_sample_count, 1);
+}
+
 fn open(dir: &tempfile::TempDir, mode: Destination) -> Leaf<impl VfsFile> {
     let file = StdVfs
         .open(&dir.path().join("samples"), OpenMode::create_keep())
