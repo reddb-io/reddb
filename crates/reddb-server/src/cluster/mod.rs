@@ -7,6 +7,8 @@ pub mod control_plane;
 pub use reddb_topology::cross_range;
 pub use reddb_topology::demand_telemetry;
 pub mod dist_txn;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub mod distributed_join;
 pub mod drain;
 pub mod erasure;
 pub use reddb_topology::failure_domain;
@@ -78,6 +80,21 @@ pub use control_plane::{
     ControlPlaneConsensus, ControlPlaneEntry, ControlPlaneError, ControlPlaneIndex,
     ControlPlaneTerm, DurableVoteState, MembershipChange, OwnershipTransition,
     SingleNodeControlPlane,
+};
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub use distributed_join::{
+    decode_join_fragment_reply, decode_join_fragment_rpc, encode_join_fragment_reply,
+    encode_join_fragment_rpc, execute_distributed_join, execute_distributed_join_plan,
+    handle_local_join_fragment, plan_distributed_join, shuffle_partition_for_keys, BoxJoinFuture,
+    ColocatedRangePair, DistributedJoinConfig, DistributedJoinFragmentReply,
+    DistributedJoinFragmentRequest, DistributedJoinHost, DistributedJoinMetrics,
+    DistributedJoinMetricsSnapshot, DistributedJoinPlan, JoinAggFunc, JoinAggItem,
+    JoinAggOutputCol, JoinAggPlan, JoinArithOp, JoinFieldRef, JoinKeyPair, JoinOrderItem,
+    JoinPredicate, JoinProjectionCol, JoinRangeTarget, JoinSide, JoinSliceSpec, JoinStrategy,
+    JoinTableSpec, JoinTopNPlan, JoinValueExpr, LocalRangeScanner, PartialAggBatch,
+    PartialAggGroup, PartialAggState, WireJoinValue, WireRow, WireRowBatch,
+    DEFAULT_SHUFFLE_PARTITIONS, INTERNAL_DIST_JOIN_PREFIX, MAX_BROADCAST_BYTES, MAX_BROADCAST_ROWS,
+    MAX_DIST_JOIN_RPC_BYTES, MAX_JOIN_MATERIALIZED_ROWS, MAX_SHUFFLE_PARTITIONS,
 };
 pub use drain::{
     drain_status, plan_drain, plan_force_remove, run_drain, run_force_remove, DrainBlock,
