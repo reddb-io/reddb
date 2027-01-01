@@ -7,11 +7,14 @@
 //! Narrow storage-plane boundary (`RangeStoragePort`) between the cluster coordinator
 //! and the local RedDB storage runtime.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
+use parking_lot::RwLock;
 use reddb_types::Value;
 
-use crate::api::RedDBResult;
+use crate::api::{RedDBError, RedDBResult};
 use crate::runtime::{OpenXid, RedDBRuntime, RuntimeQueryResult};
 use crate::storage::unified::store::RangeCursor;
 
@@ -134,10 +137,206 @@ impl RangeStoragePort for RuntimeStoragePort {
     }
 }
 
+/// Callback signature used by [`SimRangeStoragePort`] to handle local SQL deterministically.
+pub type SimSqlHandler =
+    Arc<dyn Fn(&str, &[Value]) -> RedDBResult<RuntimeQueryResult> + Send + Sync>;
+
+#[derive(Default)]
+struct SimRangeStorageState {
+    collections: BTreeSet<String>,
+    cursors: BTreeMap<(String, u64), RangeCursorPosition>,
+    entity_id_prefix: Option<u16>,
+    active_xid: Option<u64>,
+    applied_lsns: BTreeMap<(String, u64), u64>,
+    canned_results: BTreeMap<String, RuntimeQueryResult>,
+    canned_errors: BTreeMap<String, String>,
+    sql_handler: Option<SimSqlHandler>,
+    executed_sqls: Vec<(String, Vec<Value>)>,
+}
+
+/// Deterministic, thread-safe in-memory [`RangeStoragePort`] for simulation and unit tests.
+#[derive(Clone, Default)]
+pub struct SimRangeStoragePort {
+    state: Arc<RwLock<SimRangeStorageState>>,
+}
+
+impl fmt::Debug for SimRangeStoragePort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let guard = self.state.read();
+        f.debug_struct("SimRangeStoragePort")
+            .field("collections", &guard.collections)
+            .field("cursors_len", &guard.cursors.len())
+            .field("entity_id_prefix", &guard.entity_id_prefix)
+            .field("active_xid", &guard.active_xid)
+            .field("applied_lsns_len", &guard.applied_lsns.len())
+            .field("executed_sqls_len", &guard.executed_sqls.len())
+            .field("has_sql_handler", &guard.sql_handler.is_some())
+            .finish()
+    }
+}
+
+impl SimRangeStoragePort {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_collections(self, collections: impl IntoIterator<Item = String>) -> Self {
+        self.state.write().collections.extend(collections);
+        self
+    }
+
+    pub fn with_sql_handler<F>(self, handler: F) -> Self
+    where
+        F: Fn(&str, &[Value]) -> RedDBResult<RuntimeQueryResult> + Send + Sync + 'static,
+    {
+        self.state.write().sql_handler = Some(Arc::new(handler));
+        self
+    }
+
+    pub fn add_collection(&self, collection: impl Into<String>) {
+        self.state.write().collections.insert(collection.into());
+    }
+
+    pub fn remove_collection(&self, collection: &str) -> bool {
+        self.state.write().collections.remove(collection)
+    }
+
+    pub fn collections(&self) -> Vec<String> {
+        self.state.read().collections.iter().cloned().collect()
+    }
+
+    pub fn set_range_cursor(
+        &self,
+        collection: impl Into<String>,
+        range_id: u64,
+        cursor: Option<RangeCursorPosition>,
+    ) {
+        let key = (collection.into(), range_id);
+        let mut guard = self.state.write();
+        match cursor {
+            Some(pos) => {
+                guard.cursors.insert(key, pos);
+            }
+            None => {
+                guard.cursors.remove(&key);
+            }
+        }
+    }
+
+    pub fn entity_id_prefix(&self) -> Option<u16> {
+        self.state.read().entity_id_prefix
+    }
+
+    pub fn set_current_xid(&self, xid: Option<u64>) {
+        self.state.write().active_xid = xid;
+    }
+
+    pub fn set_applied_lsn(&self, collection: impl Into<String>, range_id: u64, lsn: u64) {
+        self.state
+            .write()
+            .applied_lsns
+            .insert((collection.into(), range_id), lsn);
+    }
+
+    pub fn set_canned_sql_result(&self, sql: impl Into<String>, result: RuntimeQueryResult) {
+        let sql = sql.into();
+        let mut guard = self.state.write();
+        guard.canned_errors.remove(&sql);
+        guard.canned_results.insert(sql, result);
+    }
+
+    pub fn set_canned_sql_error(&self, sql: impl Into<String>, message: impl Into<String>) {
+        let sql = sql.into();
+        let mut guard = self.state.write();
+        guard.canned_results.remove(&sql);
+        guard.canned_errors.insert(sql, message.into());
+    }
+
+    pub fn set_sql_handler<F>(&self, handler: F)
+    where
+        F: Fn(&str, &[Value]) -> RedDBResult<RuntimeQueryResult> + Send + Sync + 'static,
+    {
+        self.state.write().sql_handler = Some(Arc::new(handler));
+    }
+
+    pub fn clear_sql_handler(&self) {
+        self.state.write().sql_handler = None;
+    }
+
+    pub fn executed_sqls(&self) -> Vec<(String, Vec<Value>)> {
+        self.state.read().executed_sqls.clone()
+    }
+
+    pub fn clear_executed_sqls(&self) {
+        self.state.write().executed_sqls.clear();
+    }
+}
+
+impl RangeStoragePort for SimRangeStoragePort {
+    fn collection_exists(&self, collection: &str) -> bool {
+        self.state.read().collections.contains(collection)
+    }
+
+    fn range_cursor(
+        &self,
+        collection: &str,
+        range_id: u64,
+    ) -> RedDBResult<Option<RangeCursorPosition>> {
+        Ok(self
+            .state
+            .read()
+            .cursors
+            .get(&(collection.to_owned(), range_id))
+            .copied())
+    }
+
+    fn set_cluster_entity_id_prefix(&self, node_tag: u16) {
+        self.state.write().entity_id_prefix = Some(node_tag);
+    }
+
+    fn current_xid(&self) -> Option<u64> {
+        self.state.read().active_xid
+    }
+
+    fn local_applied_lsn(&self, collection: &str, range_id: u64) -> RedDBResult<u64> {
+        let guard = self.state.read();
+        let key = (collection.to_owned(), range_id);
+        if let Some(&lsn) = guard.applied_lsns.get(&key) {
+            return Ok(lsn);
+        }
+        Ok(guard.cursors.get(&key).map_or(0, |cursor| cursor.lsn))
+    }
+
+    fn execute_local_sql(&self, sql: &str, params: &[Value]) -> RedDBResult<RuntimeQueryResult> {
+        let (handler, canned_error, canned_result) = {
+            let mut guard = self.state.write();
+            guard.executed_sqls.push((sql.to_owned(), params.to_vec()));
+            (
+                guard.sql_handler.clone(),
+                guard.canned_errors.get(sql).cloned(),
+                guard.canned_results.get(sql).cloned(),
+            )
+        };
+        if let Some(callback) = handler {
+            return callback(sql, params);
+        }
+        if let Some(err_msg) = canned_error {
+            return Err(RedDBError::Engine(err_msg));
+        }
+        if let Some(result) = canned_result {
+            return Ok(result);
+        }
+        Ok(RuntimeQueryResult::dml_result(
+            sql.to_owned(),
+            0,
+            "sim",
+            "sim-storage-port",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
 
     #[test]
@@ -260,5 +459,94 @@ mod tests {
             .store()
             .get_collection("local_port_check")
             .is_some());
+    }
+
+    #[test]
+    fn sim_range_storage_port_supports_collections_cursors_lsns_and_sql_hooks() {
+        let sim = SimRangeStoragePort::new().with_collections(["orders".to_owned()]);
+        let port: Arc<dyn RangeStoragePort> = Arc::new(sim.clone());
+
+        assert!(port.collection_exists("orders"));
+        assert!(!port.collection_exists("events"));
+        sim.add_collection("events");
+        assert!(port.collection_exists("events"));
+        assert!(sim.remove_collection("events"));
+        assert!(!port.collection_exists("events"));
+
+        assert_eq!(sim.entity_id_prefix(), None);
+        port.set_cluster_entity_id_prefix(42);
+        assert_eq!(sim.entity_id_prefix(), Some(42));
+
+        assert_eq!(port.current_xid(), None);
+        sim.set_current_xid(Some(99));
+        assert_eq!(port.current_xid(), Some(99));
+        sim.set_current_xid(None);
+        assert_eq!(port.current_xid(), None);
+
+        let pos = RangeCursorPosition {
+            epoch: 2,
+            term: 4,
+            lsn: 120,
+            tail: Some([0x55u8; 32]),
+        };
+        sim.set_range_cursor("orders", 7, Some(pos));
+        assert_eq!(
+            port.range_cursor("orders", 7).expect("read cursor"),
+            Some(pos)
+        );
+        assert_eq!(
+            port.local_applied_lsn("orders", 7).expect("fallback lsn"),
+            120
+        );
+
+        sim.set_applied_lsn("orders", 7, 135);
+        assert_eq!(
+            port.local_applied_lsn("orders", 7).expect("explicit lsn"),
+            135
+        );
+
+        let canned = RuntimeQueryResult::ok_records(
+            "SELECT id FROM orders WHERE id = $1".to_owned(),
+            vec!["id".to_owned()],
+            vec![vec![("id".to_owned(), Value::Integer(7))]],
+            "select",
+        );
+        sim.set_canned_sql_result("SELECT id FROM orders WHERE id = $1", canned);
+        let res = port
+            .execute_local_sql("SELECT id FROM orders WHERE id = $1", &[Value::Integer(7)])
+            .expect("canned SQL succeeds");
+        assert_eq!(res.result.records.len(), 1);
+
+        sim.set_canned_sql_error("SELECT fail", "injected storage error");
+        assert!(port.execute_local_sql("SELECT fail", &[]).is_err());
+
+        let default_res = port
+            .execute_local_sql("INSERT INTO orders VALUES (1)", &[])
+            .expect("default fallback succeeds");
+        assert_eq!(default_res.engine, "sim-storage-port");
+
+        sim.set_sql_handler(|sql: &str, params: &[Value]| {
+            let count = u64::try_from(params.len()).expect("param count fits u64");
+            Ok(RuntimeQueryResult::dml_result(
+                sql.to_owned(),
+                count,
+                "custom",
+                "sim-callback",
+            ))
+        });
+        let cb_res = port
+            .execute_local_sql("UPDATE orders SET x = $1", &[Value::Integer(10)])
+            .expect("callback SQL succeeds");
+        assert_eq!(cb_res.affected_rows, 1);
+        assert_eq!(cb_res.engine, "sim-callback");
+        sim.clear_sql_handler();
+
+        let log = sim.executed_sqls();
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[0].0, "SELECT id FROM orders WHERE id = $1");
+        assert_eq!(log[0].1, vec![Value::Integer(7)]);
+        assert_eq!(log[3].0, "UPDATE orders SET x = $1");
+        sim.clear_executed_sqls();
+        assert!(sim.executed_sqls().is_empty());
     }
 }

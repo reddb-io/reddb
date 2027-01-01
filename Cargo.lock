@@ -2851,6 +2851,7 @@ dependencies = [
  "reddb-io-engine",
  "reddb-io-rql",
  "reddb-io-server",
+ "reddb-io-topology",
  "reddb-io-wire",
 ]
 
