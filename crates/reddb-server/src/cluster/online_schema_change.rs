@@ -391,9 +391,7 @@ impl OnlineSchemaChangeManager {
                 updated_at_ms,
                 error,
             } => {
-                state.next_schema_version = state
-                    .next_schema_version
-                    .max(schema_version.saturating_add(1));
+                let mut applied = true;
                 if let Some(job) = state.jobs.get_mut(job_id) {
                     let downgrades_cancelling = job.status == SchemaChangeJobStatus::Cancelling
                         && *status == SchemaChangeJobStatus::Running;
@@ -411,7 +409,14 @@ impl OnlineSchemaChangeManager {
                         if error.is_some() {
                             job.error = error.clone();
                         }
+                    } else {
+                        applied = false;
                     }
+                }
+                if applied {
+                    state.next_schema_version = state
+                        .next_schema_version
+                        .max(schema_version.saturating_add(1));
                 }
             }
             SchemaChangeCatalogEvent::RecordBackfill {
@@ -1960,6 +1965,8 @@ mod tests {
         });
         let after2 = manager.get_job(&job2.job_id).expect("job2 still present");
         assert_eq!(after2.status, SchemaChangeJobStatus::Cancelling);
+        assert_eq!(after2.state, SchemaElementState::DeleteOnly);
+        assert_eq!(after2.schema_version, cancelling.schema_version);
     }
 
     #[test]
