@@ -470,6 +470,25 @@ cluster:
   # Built-in Kubernetes topologySpreadConstraints preset ("none" | "zone" | "hostname").
   # Renders maxSkew: 1, whenUnsatisfiable: DoNotSchedule for the chosen topology key.
   topologySpreadPreset: "none"
+  # Enable 2PC / 1-RTT parallel-commit distributed transactions (REDDB_CLUSTER_DISTRIBUTED_TXN).
+  distributedTxn: true
+  # Bounded advisory-only gossip self-healing loop (REDDB_CLUSTER_GOSSIP_*).
+  gossip:
+    enabled: true
+    intervalMs: 2000
+    fanout: 2
+    maxPayloadMessages: 16
+    rpcTimeoutMs: 1000
+    maxTrackedMembers: 256
+  # Opt-in autonomous placement reconciler (REDDB_CLUSTER_AUTONOMOUS_PLACEMENT*).
+  autonomousPlacement:
+    enabled: false
+    intervalMs: 30000
+    maxMoves: 1
+    maxSplits: 0
+    maxAborts: 3
+    cooldownMs: 300000
+    policyOnly: false
 
   resources:
     requests:
@@ -609,6 +628,12 @@ router:
     annotations: {}
     wirePort: 5050
     httpPort: 5000
+    pgPort: 5432
+
+  pgWire:
+    # Expose PostgreSQL wire protocol (--pg-bind 0.0.0.0:<port>) on Stateless Router.
+    enabled: false
+    port: 5432
 
   autoscaling:
     enabled: false
@@ -752,6 +777,10 @@ monitoring:
       walArchiveLagFor: "10m"
       volumeLowAvailableRatioWarning: 0.15
       volumeLowAvailableFor: "10m"
+      autonomousPlacementCircuitOpenFor: "2m"
+      onlineSchemaChangeFailuresFor: "1m"
+      distributedJoinErrorsFor: "5m"
+      routerTlsReloadFailuresFor: "1m"
     # Optional extra Prometheus alert/recording rules appended to the RedDB alert group.
     additionalRules: []
 

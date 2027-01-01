@@ -5,7 +5,7 @@ use crate::replication::cdc::{
 use super::identity::NodeIdentity;
 use super::ownership::{
     CatalogError, CatalogVersion, CollectionId, OwnershipEpoch, RangeBoundsError, RangeId,
-    RangeOwnership, ShardOwnershipCatalog,
+    RangeOwnership, ShardKeyMode, ShardOwnershipCatalog,
 };
 use super::ownership_transition::{
     run_transition, CatchUpEvidence, CommitWatermark, TransitionError, TransitionKind,
@@ -95,6 +95,101 @@ impl std::fmt::Display for SplitError {
 }
 
 impl std::error::Error for SplitError {}
+
+pub type MoveRangeError = MoveError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeMerge {
+    pub surviving: RangeOwnership,
+    pub absorbed_range_id: RangeId,
+}
+
+impl RangeMerge {
+    pub fn surviving(&self) -> &RangeOwnership {
+        &self.surviving
+    }
+
+    pub fn absorbed_range_id(&self) -> RangeId {
+        self.absorbed_range_id
+    }
+
+    pub fn apply(&self, catalog: &mut ShardOwnershipCatalog) -> Result<(), CatalogError> {
+        catalog.apply_merge(self.surviving.clone(), self.absorbed_range_id)
+    }
+}
+
+pub fn merge_ranges(
+    left: &RangeOwnership,
+    right: &RangeOwnership,
+) -> Result<RangeMerge, MoveRangeError> {
+    if left.collection() != right.collection() {
+        return Err(MoveError::MergeCollectionMismatch {
+            left_collection: left.collection().clone(),
+            right_collection: right.collection().clone(),
+        });
+    }
+    if left.range_id() == right.range_id() {
+        return Err(MoveError::MergeSameRange {
+            collection: left.collection().clone(),
+            range_id: left.range_id(),
+        });
+    }
+    if left.shard_key_mode() != right.shard_key_mode() {
+        return Err(MoveError::MergeShardKeyModeMismatch {
+            collection: left.collection().clone(),
+            left_mode: left.shard_key_mode(),
+            right_mode: right.shard_key_mode(),
+        });
+    }
+    if left.owner() != right.owner() {
+        return Err(MoveError::MergeOwnerMismatch {
+            collection: left.collection().clone(),
+            left_range_id: left.range_id(),
+            left_owner: left.owner().clone(),
+            right_range_id: right.range_id(),
+            right_owner: right.owner().clone(),
+        });
+    }
+    let merged_bounds = left
+        .bounds()
+        .merge_adjacent(right.bounds())
+        .map_err(|err| MoveError::MergeNonContiguousBounds {
+            collection: left.collection().clone(),
+            left_range_id: left.range_id(),
+            right_range_id: right.range_id(),
+            source: err,
+        })?;
+    let merged_explicit = match (left.range_bounds(), right.range_bounds()) {
+        (Some(lb), Some(rb)) => {
+            Some(
+                lb.merge_adjacent(rb)
+                    .map_err(|err| MoveError::MergeNonContiguousBounds {
+                        collection: left.collection().clone(),
+                        left_range_id: left.range_id(),
+                        right_range_id: right.range_id(),
+                        source: err,
+                    })?,
+            )
+        }
+        (None, None) => None,
+        _ => {
+            return Err(MoveError::MergeNonContiguousBounds {
+                collection: left.collection().clone(),
+                left_range_id: left.range_id(),
+                right_range_id: right.range_id(),
+                source: RangeBoundsError,
+            });
+        }
+    };
+    let mut surviving = left.with_merged_bounds(merged_bounds, right.epoch(), right.version());
+    if let Some(explicit) = merged_explicit {
+        surviving = surviving.with_range_bounds(explicit);
+    }
+    Ok(RangeMerge {
+        surviving,
+        absorbed_range_id: right.range_id(),
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MovePhase {
@@ -448,6 +543,32 @@ pub enum MoveError {
         expected: NodeIdentity,
         actual: NodeIdentity,
     },
+    MergeCollectionMismatch {
+        left_collection: CollectionId,
+        right_collection: CollectionId,
+    },
+    MergeSameRange {
+        collection: CollectionId,
+        range_id: RangeId,
+    },
+    MergeShardKeyModeMismatch {
+        collection: CollectionId,
+        left_mode: ShardKeyMode,
+        right_mode: ShardKeyMode,
+    },
+    MergeOwnerMismatch {
+        collection: CollectionId,
+        left_range_id: RangeId,
+        left_owner: NodeIdentity,
+        right_range_id: RangeId,
+        right_owner: NodeIdentity,
+    },
+    MergeNonContiguousBounds {
+        collection: CollectionId,
+        left_range_id: RangeId,
+        right_range_id: RangeId,
+        source: RangeBoundsError,
+    },
     Catalog(CatalogError),
     Transition(TransitionError),
 }
@@ -507,6 +628,47 @@ impl std::fmt::Display for MoveError {
                 f,
                 "placement authority {actual} cannot transition collection group {collection_group}; expected {expected}"
             ),
+            Self::MergeCollectionMismatch {
+                left_collection,
+                right_collection,
+            } => write!(
+                f,
+                "cannot merge ranges from different collections ({left_collection} vs {right_collection})"
+            ),
+            Self::MergeSameRange {
+                collection,
+                range_id,
+            } => write!(
+                f,
+                "cannot merge range {collection}/{range_id} with itself"
+            ),
+            Self::MergeShardKeyModeMismatch {
+                collection,
+                left_mode,
+                right_mode,
+            } => write!(
+                f,
+                "cannot merge ranges of {collection} with mismatched shard key modes ({left_mode:?} vs {right_mode:?})"
+            ),
+            Self::MergeOwnerMismatch {
+                collection,
+                left_range_id,
+                left_owner,
+                right_range_id,
+                right_owner,
+            } => write!(
+                f,
+                "cannot merge {collection}/{left_range_id} (owner {left_owner}) with {collection}/{right_range_id} (owner {right_owner}): owners must match"
+            ),
+            Self::MergeNonContiguousBounds {
+                collection,
+                left_range_id,
+                right_range_id,
+                source,
+            } => write!(
+                f,
+                "cannot merge {collection}/{left_range_id} and {collection}/{right_range_id}: {source}"
+            ),
             Self::Catalog(err) => write!(f, "{err}"),
             Self::Transition(err) => write!(f, "{err}"),
         }
@@ -519,7 +681,7 @@ impl std::error::Error for MoveError {}
 mod tests {
     use super::*;
     use crate::cluster::ownership::{
-        PlacementMetadata, RangeBound, RangeBounds, RangeRole, RangeWriteReject, ShardKeyMode,
+        PlacementMetadata, RangeBound, RangeBounds, RangeRole, RangeWriteReject,
     };
     use crate::cluster::placement::RangeLoad;
     use crate::replication::cdc::ChangeOperation;
@@ -943,5 +1105,90 @@ mod tests {
                 .role_of(&ident("CN=node-b")),
             RangeRole::Replica
         );
+    }
+    #[test]
+    fn split_then_merge_roundtrip_restores_single_full_keyspace_range() {
+        let (mut catalog, orders) = catalog_with("CN=node-a", &[]);
+        let original = catalog
+            .range(&orders, RangeId::new(1))
+            .expect("initial range")
+            .clone();
+        let split = split_range(
+            &original,
+            b"m",
+            SplitSide::Upper,
+            RangeId::new(2),
+            ident("CN=node-b"),
+        )
+        .expect("split succeeds");
+        split.apply(&mut catalog).expect("apply split");
+        assert_eq!(catalog.range_count(), 2);
+
+        let left = catalog
+            .range(&orders, RangeId::new(1))
+            .expect("left range")
+            .clone();
+        let right = catalog
+            .range(&orders, RangeId::new(2))
+            .expect("right range")
+            .clone();
+        let merge = merge_ranges(&left, &right).expect("merge succeeds");
+        assert_eq!(merge.absorbed_range_id(), RangeId::new(2));
+        assert_eq!(merge.surviving().range_id(), RangeId::new(1));
+        assert_eq!(merge.surviving().bounds(), &RangeBounds::full());
+        assert!(merge.surviving().epoch() > left.epoch().max(right.epoch()));
+        assert!(merge.surviving().version() > left.version().max(right.version()));
+
+        merge.apply(&mut catalog).expect("apply merge");
+        assert_eq!(catalog.range_count(), 1);
+        assert!(catalog.range(&orders, RangeId::new(2)).is_none());
+        assert_eq!(
+            catalog.route(&orders, b"a").expect("route a").range_id(),
+            RangeId::new(1)
+        );
+        assert_eq!(
+            catalog.route(&orders, b"z").expect("route z").range_id(),
+            RangeId::new(1)
+        );
+    }
+    #[test]
+    fn merge_ranges_rejects_different_owners_and_non_contiguous_bounds() {
+        let orders = collection("orders");
+        let left = RangeOwnership::establish(
+            orders.clone(),
+            RangeId::new(1),
+            ShardKeyMode::Ordered,
+            RangeBounds::new(RangeBound::Min, RangeBound::key(b"m".to_vec())).expect("bounds"),
+            ident("CN=node-a"),
+            [],
+            PlacementMetadata::with_replication_factor(1),
+        );
+        let right_other_owner = RangeOwnership::establish(
+            orders.clone(),
+            RangeId::new(2),
+            ShardKeyMode::Ordered,
+            RangeBounds::new(RangeBound::key(b"m".to_vec()), RangeBound::Max).expect("bounds"),
+            ident("CN=node-b"),
+            [],
+            PlacementMetadata::with_replication_factor(1),
+        );
+        assert!(matches!(
+            merge_ranges(&left, &right_other_owner),
+            Err(MoveError::MergeOwnerMismatch { .. })
+        ));
+
+        let right_with_gap = RangeOwnership::establish(
+            orders,
+            RangeId::new(3),
+            ShardKeyMode::Ordered,
+            RangeBounds::new(RangeBound::key(b"p".to_vec()), RangeBound::Max).expect("bounds"),
+            ident("CN=node-a"),
+            [],
+            PlacementMetadata::with_replication_factor(1),
+        );
+        assert!(matches!(
+            merge_ranges(&left, &right_with_gap),
+            Err(MoveError::MergeNonContiguousBounds { .. })
+        ));
     }
 }

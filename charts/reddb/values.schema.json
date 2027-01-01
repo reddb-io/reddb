@@ -364,6 +364,30 @@
           "type": "string",
           "enum": ["none", "zone", "hostname"]
         },
+        "distributedTxn": { "type": "boolean" },
+        "gossip": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "intervalMs": { "type": "integer", "minimum": 200, "maximum": 60000 },
+            "fanout": { "type": "integer", "minimum": 1, "maximum": 8 },
+            "maxPayloadMessages": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "rpcTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 10000 },
+            "maxTrackedMembers": { "type": "integer", "minimum": 1, "maximum": 4096 }
+          }
+        },
+        "autonomousPlacement": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "intervalMs": { "type": "integer", "minimum": 5000, "maximum": 3600000 },
+            "maxMoves": { "type": "integer", "minimum": 0, "maximum": 4 },
+            "maxSplits": { "type": "integer", "minimum": 0, "maximum": 2 },
+            "maxAborts": { "type": "integer", "minimum": 1, "maximum": 16 },
+            "cooldownMs": { "type": "integer", "minimum": 10000, "maximum": 86400000 },
+            "policyOnly": { "type": "boolean" }
+          }
+        },
         "resources": { "type": "object" },
         "persistence": { "type": "object" },
         "service": {
@@ -460,7 +484,15 @@
             "sessionAffinity": { "type": "string", "enum": ["None", "ClientIP"] },
             "annotations": { "type": "object" },
             "wirePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
-            "httpPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            "httpPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "pgPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          }
+        },
+        "pgWire": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
           }
         },
         "autoscaling": {
@@ -543,7 +575,11 @@
                 "walArchiveLagRecordsWarning": { "type": "integer", "minimum": 0 },
                 "walArchiveLagFor": { "type": "string" },
                 "volumeLowAvailableRatioWarning": { "type": "number", "minimum": 0, "maximum": 1 },
-                "volumeLowAvailableFor": { "type": "string" }
+                "volumeLowAvailableFor": { "type": "string" },
+                "autonomousPlacementCircuitOpenFor": { "type": "string" },
+                "onlineSchemaChangeFailuresFor": { "type": "string" },
+                "distributedJoinErrorsFor": { "type": "string" },
+                "routerTlsReloadFailuresFor": { "type": "string" }
               }
             },
             "additionalRules": { "type": "array" }

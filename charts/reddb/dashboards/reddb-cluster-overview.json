@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "RedDB HA Cluster & Stateless Router Overview — leadership, leases, range health, control plane log, request forwarding, snapshot throttling, and inventory integrity.",
+  "description": "RedDB HA Cluster & Stateless Router Overview — leadership, leases, range health, control plane log, request forwarding, snapshot throttling, parallel commits, follower reads, gossip, PGWire, distributed SQL joins, online schema changes, and autonomous placement.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -102,7 +102,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "max(reddb_cluster_term{namespace=~\"$namespace\"})",
+          "expr": "max(reddb_cluster_supervisor_term{namespace=~\"$namespace\"})",
           "legendFormat": "Term",
           "refId": "A"
         }
@@ -322,7 +322,7 @@
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "reddb_cluster_term{namespace=~\"$namespace\"}",
+          "expr": "reddb_cluster_supervisor_term{namespace=~\"$namespace\"}",
           "legendFormat": "term {{pod}}",
           "refId": "C"
         }
@@ -406,19 +406,19 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "reddb_cluster_control_commit_index{namespace=~\"$namespace\"}",
+          "expr": "reddb_cluster_control_plane_commit_index{namespace=~\"$namespace\"}",
           "legendFormat": "commit_index {{pod}}",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "reddb_cluster_control_apply_index{namespace=~\"$namespace\"}",
-          "legendFormat": "apply_index {{pod}}",
+          "expr": "reddb_cluster_control_plane_applied_index{namespace=~\"$namespace\"}",
+          "legendFormat": "applied_index {{pod}}",
           "refId": "B"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "reddb_cluster_control_commit_index{namespace=~\"$namespace\"} - reddb_cluster_control_apply_index{namespace=~\"$namespace\"}",
+          "expr": "reddb_cluster_control_plane_commit_index{namespace=~\"$namespace\"} - reddb_cluster_control_plane_applied_index{namespace=~\"$namespace\"}",
           "legendFormat": "apply_lag {{pod}}",
           "refId": "C"
         }
@@ -466,14 +466,14 @@
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "sum(rate(reddb_router_mirror_local_region_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "expr": "sum(rate(reddb_router_local_region_mirror_reads_total{namespace=~\"$namespace\"}[$__rate_interval]))",
           "legendFormat": "Router Mirror Local-Region/s",
           "refId": "C"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "sum(rate(reddb_router_requests_total{namespace=~\"$namespace\"}[$__rate_interval]))",
-          "legendFormat": "Router Total Requests/s",
+          "expr": "sum(rate(reddb_router_forward_requests_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Router Forwarded Requests/s",
           "refId": "D"
         }
       ]
@@ -520,8 +520,8 @@
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "reddb_cluster_snapshot_apply_concurrency_limit{namespace=~\"$namespace\"}",
-          "legendFormat": "apply_concurrency_limit {{pod}}",
+          "expr": "reddb_cluster_snapshot_apply_limit{namespace=~\"$namespace\"}",
+          "legendFormat": "apply_limit {{pod}}",
           "refId": "C"
         }
       ]
@@ -570,6 +570,330 @@
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "reddb_wal_archive_lag_records{namespace=~\"$namespace\"}",
           "legendFormat": "wal_archive_lag_records {{pod}}",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "id": 13,
+      "options": {
+        "legend": { "calcs": ["mean", "lastNotNull", "max"], "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "title": "Parallel Commits (1-RTT) & Mirror Shipper Backpressure",
+      "type": "timeseries",
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_parallel_commits_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Parallel Commits/s",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "reddb_cluster_mirror_inflight_bytes{namespace=~\"$namespace\"}",
+          "legendFormat": "mirror_inflight_bytes {{pod}}",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "rate(reddb_cluster_mirror_backpressure_waits_total{namespace=~\"$namespace\"}[$__rate_interval])",
+          "legendFormat": "mirror_backpressure_waits/s {{pod}}",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "id": 14,
+      "options": {
+        "legend": { "calcs": ["mean", "lastNotNull", "max"], "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "title": "Follower Reads (AS OF SYSTEM TIME) & Advisory Gossip",
+      "type": "timeseries",
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_follower_reads_local_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Follower Reads Local/s",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_follower_reads_fallback_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Follower Reads Fallback/s",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_gossip_rounds_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Gossip Rounds/s",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_gossip_catalog_sync_triggers_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Gossip Catalog Sync Triggers/s",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 36 },
+      "id": 15,
+      "options": {
+        "legend": { "calcs": ["mean", "lastNotNull", "max"], "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "title": "Router PGWire & WatchTopology",
+      "type": "timeseries",
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(reddb_router_pgwire_active_connections{namespace=~\"$namespace\"})",
+          "legendFormat": "PGWire Active Connections",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_router_pgwire_queries_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "PGWire Queries/s",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_router_topology_watch_deltas_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "WatchTopology Deltas/s",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_router_moved_retries_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "421 MOVED Retries/s",
+          "refId": "D"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(increase(reddb_router_tls_reload_failures_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "TLS Reload Failures",
+          "refId": "E"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 36 },
+      "id": 16,
+      "options": {
+        "legend": { "calcs": ["mean", "lastNotNull", "max"], "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "title": "Distributed SQL Joins",
+      "type": "timeseries",
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_dist_join_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Total Joins/s",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_dist_join_colocated_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Co-located/s",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_dist_join_broadcast_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Broadcast/s",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_dist_join_hash_shuffle_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Hash Shuffle/s",
+          "refId": "D"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_dist_join_errors_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Join Errors/s",
+          "refId": "E"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 44 },
+      "id": 17,
+      "options": {
+        "legend": { "calcs": ["mean", "lastNotNull", "max"], "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "title": "Online Schema Changes (Google F1)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(reddb_cluster_online_schema_active_jobs{namespace=~\"$namespace\"})",
+          "legendFormat": "Active Jobs",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_online_schema_jobs_completed_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Jobs Completed/s",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_online_schema_jobs_failed_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Jobs Failed/s",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_online_schema_backfill_rows_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Backfill Rows/s",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 44 },
+      "id": 18,
+      "options": {
+        "legend": { "calcs": ["mean", "lastNotNull", "max"], "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "title": "Autonomous Placement Reconciler",
+      "type": "timeseries",
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_autonomous_placement_cycles_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Reconciler Cycles/s",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(reddb_cluster_autonomous_placement_actions_applied_total{namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "Actions Applied/s",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max(reddb_cluster_autonomous_placement_circuit_open{namespace=~\"$namespace\"})",
+          "legendFormat": "Circuit Open",
           "refId": "C"
         }
       ]
@@ -627,5 +951,5 @@
   "timezone": "utc",
   "title": "RedDB Cluster Overview",
   "uid": "reddb-cluster-overview",
-  "version": 1
+  "version": 2
 }

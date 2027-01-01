@@ -347,6 +347,14 @@ Validate the deployment mode and fail-closed security contracts.
 {{- if eq (int .Values.router.service.wirePort) (int .Values.router.service.httpPort) -}}
 {{- fail "router HTTP and RedWire ports must be distinct" -}}
 {{- end -}}
+{{- if and .Values.router.pgWire .Values.router.pgWire.enabled -}}
+{{- if or (eq (int .Values.router.service.pgPort) (int .Values.router.service.wirePort)) (eq (int .Values.router.service.pgPort) (int .Values.router.service.httpPort)) -}}
+{{- fail "router PGWire service port must be distinct from HTTP and RedWire ports" -}}
+{{- end -}}
+{{- if or (eq (int .Values.router.pgWire.port) (int .Values.router.service.wirePort)) (eq (int .Values.router.pgWire.port) (int .Values.router.service.httpPort)) -}}
+{{- fail "router PGWire container port must be distinct from HTTP and RedWire ports" -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.router.autoscaling.enabled -}}
 {{- if gt (int .Values.router.autoscaling.minReplicas) (int .Values.router.autoscaling.maxReplicas) -}}
 {{- fail "router.autoscaling.minReplicas must not exceed maxReplicas" -}}
@@ -881,6 +889,66 @@ require every witness peer to be a control voter.
 {{- if $clusterVoters }}
 - name: REDDB_CLUSTER_VOTERS
   value: {{ $clusterVoters | quote }}
+{{- end }}
+{{- if hasKey .Values.cluster "distributedTxn" }}
+- name: REDDB_CLUSTER_DISTRIBUTED_TXN
+  value: {{ .Values.cluster.distributedTxn | quote }}
+{{- end }}
+{{- with .Values.cluster.gossip }}
+{{- if hasKey . "enabled" }}
+- name: REDDB_CLUSTER_GOSSIP_ENABLED
+  value: {{ .enabled | quote }}
+{{- end }}
+{{- if and (hasKey . "intervalMs") (ne (toString .intervalMs) "") }}
+- name: REDDB_CLUSTER_GOSSIP_INTERVAL_MS
+  value: {{ int64 .intervalMs | quote }}
+{{- end }}
+{{- if and (hasKey . "fanout") (ne (toString .fanout) "") }}
+- name: REDDB_CLUSTER_GOSSIP_FANOUT
+  value: {{ int64 .fanout | quote }}
+{{- end }}
+{{- if and (hasKey . "maxPayloadMessages") (ne (toString .maxPayloadMessages) "") }}
+- name: REDDB_CLUSTER_GOSSIP_MAX_PAYLOAD_MESSAGES
+  value: {{ int64 .maxPayloadMessages | quote }}
+{{- end }}
+{{- if and (hasKey . "rpcTimeoutMs") (ne (toString .rpcTimeoutMs) "") }}
+- name: REDDB_CLUSTER_GOSSIP_RPC_TIMEOUT_MS
+  value: {{ int64 .rpcTimeoutMs | quote }}
+{{- end }}
+{{- if and (hasKey . "maxTrackedMembers") (ne (toString .maxTrackedMembers) "") }}
+- name: REDDB_CLUSTER_GOSSIP_MAX_TRACKED_MEMBERS
+  value: {{ int64 .maxTrackedMembers | quote }}
+{{- end }}
+{{- end }}
+{{- with .Values.cluster.autonomousPlacement }}
+{{- if hasKey . "enabled" }}
+- name: REDDB_CLUSTER_AUTONOMOUS_PLACEMENT
+  value: {{ .enabled | quote }}
+{{- end }}
+{{- if and (hasKey . "intervalMs") (ne (toString .intervalMs) "") }}
+- name: REDDB_CLUSTER_AUTONOMOUS_PLACEMENT_INTERVAL_MS
+  value: {{ int64 .intervalMs | quote }}
+{{- end }}
+{{- if and (hasKey . "maxMoves") (ne (toString .maxMoves) "") }}
+- name: REDDB_CLUSTER_AUTONOMOUS_PLACEMENT_MAX_MOVES
+  value: {{ int64 .maxMoves | quote }}
+{{- end }}
+{{- if and (hasKey . "maxSplits") (ne (toString .maxSplits) "") }}
+- name: REDDB_CLUSTER_AUTONOMOUS_PLACEMENT_MAX_SPLITS
+  value: {{ int64 .maxSplits | quote }}
+{{- end }}
+{{- if and (hasKey . "maxAborts") (ne (toString .maxAborts) "") }}
+- name: REDDB_CLUSTER_AUTONOMOUS_PLACEMENT_MAX_ABORTS
+  value: {{ int64 .maxAborts | quote }}
+{{- end }}
+{{- if and (hasKey . "cooldownMs") (ne (toString .cooldownMs) "") }}
+- name: REDDB_CLUSTER_AUTONOMOUS_PLACEMENT_COOLDOWN_MS
+  value: {{ int64 .cooldownMs | quote }}
+{{- end }}
+{{- if hasKey . "policyOnly" }}
+- name: REDDB_CLUSTER_AUTONOMOUS_PLACEMENT_POLICY_ONLY
+  value: {{ .policyOnly | quote }}
+{{- end }}
 {{- end }}
 - name: REDDB_GRPC_ADVERTISE_ADDR
   value: {{ printf "%s://$(POD_NAME).%s.%s.svc.cluster.local:%v" $grpcScheme $headless $namespace $grpcPort | quote }}
