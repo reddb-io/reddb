@@ -50,6 +50,18 @@ class BlankRejoinTest(unittest.TestCase):
         self.assertIn("no primary key", error)
         self.assertEqual(cluster.sql.call_count, 2)
 
+    def test_range_move_retries_the_same_key(self):
+        cluster = Mock(table="bulk_3b")
+        cluster.sql.side_effect = [
+            ServerError("n", 400, {"error": "expected range 9 not found in collection"}),
+            {"affected_rows": 1},
+        ]
+        returned = Event()
+        returned.set()
+        last, error = live_writes(cluster, ("n",), Event(), returned, Event())
+        self.assertEqual((last, error), (SEED_ROWS + 1, None))
+        self.assertEqual(cluster.sql.call_args_list[0], cluster.sql.call_args_list[1])
+
     def test_zero_affected_rows_cannot_ack_a_fresh_id(self):
         cluster = Mock(table="bulk_3b")
         cluster.journal.operations = {}

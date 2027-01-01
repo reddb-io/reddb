@@ -103,7 +103,8 @@ def live_writes(cluster, pair, attempted, returned, abort):
             reply = cluster.sql(node, sql, timeout=8)
         except (OSError, http.client.HTTPException, ServerError) as exc:
             cluster.journal.record(key, payload(key), "uncertain", node=node, error=str(exc)[:300])
-            if isinstance(exc, ServerError) and exc.status == 400:
+            if (isinstance(exc, ServerError) and exc.status == 400
+                    and "expected range " not in str(exc)):
                 return key - 1, str(exc)[:300]
             abort.wait(0.05)
             continue
