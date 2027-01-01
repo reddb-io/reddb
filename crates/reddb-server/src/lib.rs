@@ -22,7 +22,7 @@ pub mod application;
 pub mod auth;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod backup_bootstrap;
-#[cfg(target_os = "wasi")]
+#[cfg(all(target_os = "wasi", feature = "http-types"))]
 #[path = "server/browser.rs"]
 mod browser_rest;
 pub mod catalog;

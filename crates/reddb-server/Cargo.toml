@@ -155,12 +155,13 @@ tokio = { version = "1.53.3", default-features = false, features = ["sync", "tim
 
 [features]
 default = ["server"]
+http-types = ["dep:http"]
 http-client = ["dep:ureq"]
-ai = ["http-client", "dep:http"]
+ai = ["http-client", "http-types"]
 server = [
     "ai",
     "http-client",
-    "dep:http",
+    "http-types",
     "dep:reddb-topology",
     "dep:reddb-grpc-proto",
     "dep:tonic",

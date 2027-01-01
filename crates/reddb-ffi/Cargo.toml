@@ -17,6 +17,9 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 reddb-server = { workspace = true }
 reddb-types = { workspace = true }
 
+[target.'cfg(target_os = "wasi")'.dependencies]
+reddb-server = { workspace = true, features = ["http-types"] }
+
 [dev-dependencies]
 tempfile = "3"
 
