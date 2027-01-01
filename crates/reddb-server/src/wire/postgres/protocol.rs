@@ -639,22 +639,28 @@ fn encode_backend(msg: &BackendMessage) -> (u8, Vec<u8>) {
 }
 
 fn read_cstring(buf: &[u8], pos: &mut usize) -> Result<String, PgWireError> {
+    read_cstring_str(buf, pos).map(str::to_owned)
+}
+
+pub(super) fn read_cstring_str<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a str, PgWireError> {
     let start = *pos;
-    while *pos < buf.len() && buf[*pos] != 0 {
-        *pos += 1;
-    }
-    crate::bail_if!(
-        *pos >= buf.len(),
-        PgWireError::Protocol("cstring missing terminator".into())
-    );
-    let s = std::str::from_utf8(&buf[start..*pos])
-        .map_err(|e| PgWireError::Protocol(format!("invalid utf8: {e}")))?
-        .to_string();
-    *pos += 1;
+    let rel = buf[start..]
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| PgWireError::Protocol("cstring missing terminator".into()))?;
+    let end = start + rel;
+    let s = std::str::from_utf8(&buf[start..end])
+        .map_err(|e| PgWireError::Protocol(format!("invalid utf8: {e}")))?;
+    *pos = end + 1;
     Ok(s)
 }
 
-fn parse_parse_message(payload: &[u8]) -> Result<ParseMessage, PgWireError> {
+pub(super) fn parse_query_str(payload: &[u8]) -> Result<&str, PgWireError> {
+    let mut pos = 0;
+    read_cstring_str(payload, &mut pos)
+}
+
+pub(super) fn parse_parse_message(payload: &[u8]) -> Result<ParseMessage, PgWireError> {
     let mut pos = 0;
     let statement = read_cstring(payload, &mut pos)?;
     let query = read_cstring(payload, &mut pos)?;
@@ -673,6 +679,91 @@ fn parse_parse_message(payload: &[u8]) -> Result<ParseMessage, PgWireError> {
         query,
         param_type_oids,
     })
+}
+
+pub(super) struct BorrowedBind<'a> {
+    pub portal: &'a str,
+    pub statement: &'a str,
+}
+
+pub(super) fn parse_bind_borrowed<'a>(
+    payload: &'a [u8],
+    param_formats_out: &mut Vec<i16>,
+    param_ranges_out: &mut Vec<Option<std::ops::Range<usize>>>,
+    result_formats_out: &mut Vec<i16>,
+) -> Result<BorrowedBind<'a>, PgWireError> {
+    param_formats_out.clear();
+    param_ranges_out.clear();
+    result_formats_out.clear();
+    let mut pos = 0;
+    let portal = read_cstring_str(payload, &mut pos)?;
+    let statement = read_cstring_str(payload, &mut pos)?;
+    let nformats = read_i16(payload, &mut pos, "Bind format count")?;
+    crate::bail_if!(
+        nformats < 0,
+        PgWireError::Protocol("negative Bind format count".into())
+    );
+    param_formats_out.reserve(nformats as usize);
+    for _ in 0..nformats {
+        param_formats_out.push(read_i16(payload, &mut pos, "Bind format code")?);
+    }
+    let nparams = read_i16(payload, &mut pos, "Bind parameter count")?;
+    crate::bail_if!(
+        nparams < 0,
+        PgWireError::Protocol("negative Bind parameter count".into(),)
+    );
+    param_ranges_out.reserve(nparams as usize);
+    for _ in 0..nparams {
+        let len = read_i32(payload, &mut pos, "Bind parameter length")?;
+        if len == -1 {
+            param_ranges_out.push(None);
+        } else if len < -1 {
+            return Err(PgWireError::Protocol(
+                "invalid Bind parameter length".into(),
+            ));
+        } else {
+            let start = pos;
+            let _ = read_bytes(payload, &mut pos, len as usize, "Bind parameter")?;
+            param_ranges_out.push(Some(start..pos));
+        }
+    }
+    let nresult_formats = read_i16(payload, &mut pos, "Bind result format count")?;
+    crate::bail_if!(
+        nresult_formats < 0,
+        PgWireError::Protocol("negative Bind result format count".into())
+    );
+    result_formats_out.reserve(nresult_formats as usize);
+    for _ in 0..nresult_formats {
+        result_formats_out.push(read_i16(payload, &mut pos, "Bind result format code")?);
+    }
+    ensure_consumed(payload, pos, "Bind")?;
+    Ok(BorrowedBind { portal, statement })
+}
+
+pub(super) fn parse_describe_borrowed(
+    payload: &[u8],
+) -> Result<(DescribeTarget, &str), PgWireError> {
+    let mut pos = 0;
+    let target = read_describe_target(payload, &mut pos, "Describe")?;
+    let name = read_cstring_str(payload, &mut pos)?;
+    ensure_consumed(payload, pos, "Describe")?;
+    Ok((target, name))
+}
+
+pub(super) fn parse_execute_borrowed(payload: &[u8]) -> Result<(&str, u32), PgWireError> {
+    let mut pos = 0;
+    let portal = read_cstring_str(payload, &mut pos)?;
+    let max_rows = read_u32(payload, &mut pos, "Execute max rows")?;
+    ensure_consumed(payload, pos, "Execute")?;
+    Ok((portal, max_rows))
+}
+
+pub(super) fn parse_close_borrowed(payload: &[u8]) -> Result<(DescribeTarget, &str), PgWireError> {
+    let mut pos = 0;
+    let target = read_describe_target(payload, &mut pos, "Close")?;
+    let name = read_cstring_str(payload, &mut pos)?;
+    ensure_consumed(payload, pos, "Close")?;
+    Ok((target, name))
 }
 
 fn parse_bind_message(payload: &[u8]) -> Result<BindMessage, PgWireError> {

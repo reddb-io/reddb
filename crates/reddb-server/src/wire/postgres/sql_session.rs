@@ -261,7 +261,14 @@ pub(super) struct SqlCursor {
 }
 
 pub(super) fn clear_cursors() {
-    SESSION.with(|session| session.cursors.lock().expect("PG SQL cursors").clear());
+    use std::sync::atomic::Ordering;
+    SESSION.with(|session| {
+        if !session.has_cursors.load(Ordering::Acquire) {
+            return;
+        }
+        session.cursors.lock().expect("PG SQL cursors").clear();
+        session.has_cursors.store(false, Ordering::Release);
+    });
 }
 
 fn word(token: &Token, expected: &str) -> bool {
@@ -361,6 +368,9 @@ pub(super) async fn cursors<S: AsyncWrite + Unpin>(
                             position: 0,
                         },
                     );
+                    session
+                        .has_cursors
+                        .store(true, std::sync::atomic::Ordering::Release);
                 });
                 Ok(CursorReply::CursorDeclared)
             }

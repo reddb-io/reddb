@@ -1535,6 +1535,7 @@ struct RuntimeInner {
         parking_lot::Mutex<HashMap<u64, transactional_replication::PendingLogicalChanges>>,
     pending_changes: parking_lot::Mutex<HashMap<u64, transaction_changes::PendingChanges>>,
     pending_commit_policies: parking_lot::Mutex<HashMap<u64, crate::replication::CommitPolicy>>,
+    pending_commit_policies_count: std::sync::atomic::AtomicUsize,
     logical_publication: parking_lot::ReentrantMutex<()>,
     logical_sending: parking_lot::ReentrantMutex<()>,
     logical_allocated_lsn: std::sync::atomic::AtomicU64,

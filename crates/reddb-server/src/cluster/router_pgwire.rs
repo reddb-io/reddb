@@ -156,6 +156,23 @@ pub(crate) enum TxnSqlKind {
 }
 
 pub(crate) fn classify_txn_sql(sql: &str) -> TxnSqlKind {
+    let body = pg_query_body(sql).unwrap_or(sql);
+    let first = body
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    if !(first.eq_ignore_ascii_case("BEGIN")
+        || first.eq_ignore_ascii_case("START")
+        || first.eq_ignore_ascii_case("COMMIT")
+        || first.eq_ignore_ascii_case("END")
+        || first.eq_ignore_ascii_case("ROLLBACK")
+        || first.eq_ignore_ascii_case("ABORT")
+        || first.eq_ignore_ascii_case("SAVEPOINT")
+        || first.eq_ignore_ascii_case("RELEASE"))
+    {
+        return TxnSqlKind::Regular;
+    }
     if let Ok(QueryExpr::TransactionControl(ctrl)) = reddb_rql::modes::parse_multi(sql) {
         return match ctrl {
             TxnControl::Begin(_) => TxnSqlKind::Begin {
@@ -2980,5 +2997,34 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    #[test]
+    fn classify_txn_sql_handles_inline_comments_and_fast_regular_queries() {
+        assert_eq!(
+            classify_txn_sql("BEGIN/*c*/"),
+            TxnSqlKind::Begin {
+                read_only: false,
+                read_write: false,
+            }
+        );
+        assert_eq!(
+            classify_txn_sql("/* lead */ BEGIN READ ONLY"),
+            TxnSqlKind::Begin {
+                read_only: true,
+                read_write: false,
+            }
+        );
+        assert_eq!(classify_txn_sql("COMMIT--done"), TxnSqlKind::Commit);
+        assert_eq!(classify_txn_sql("ROLLBACK/*c*/"), TxnSqlKind::Rollback);
+        assert_eq!(classify_txn_sql("SAVEPOINT/*c*/s1"), TxnSqlKind::Savepoint);
+        assert_eq!(
+            classify_txn_sql("SELECT id FROM orders WHERE id = 1"),
+            TxnSqlKind::Regular
+        );
+        assert_eq!(
+            classify_txn_sql("INSERT INTO orders (id) VALUES (1)"),
+            TxnSqlKind::Regular
+        );
     }
 }
