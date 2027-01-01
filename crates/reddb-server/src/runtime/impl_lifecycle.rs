@@ -666,6 +666,7 @@ impl RedDBRuntime {
                 pending_logical_records: parking_lot::Mutex::new(HashMap::new()),
                 pending_changes: parking_lot::Mutex::new(HashMap::new()),
                 pending_commit_policies: parking_lot::Mutex::new(HashMap::new()),
+                pending_commit_policies_count: std::sync::atomic::AtomicUsize::new(0),
                 logical_publication: parking_lot::ReentrantMutex::new(()),
                 logical_sending: parking_lot::ReentrantMutex::new(()),
                 logical_allocated_lsn: std::sync::atomic::AtomicU64::new(0),

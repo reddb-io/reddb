@@ -36,6 +36,14 @@ impl RequestCancellation {
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
+    #[inline]
+    pub(crate) fn reset(&self) {
+        self.cancelled.store(false, Ordering::Release);
+    }
+    #[cfg(test)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
     pub(crate) fn install(&self) -> RequestCancellationScope {
         let previous =
             REQUEST_CANCEL.with(|slot| slot.borrow_mut().replace(Arc::clone(&self.cancelled)));

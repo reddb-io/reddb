@@ -31,13 +31,21 @@ pub(in crate::wire::postgres) enum MetadataQuery {
 
 impl MetadataQuery {
     pub(in crate::wire::postgres) fn parse(sql: &str) -> Option<Self> {
-        if !sql.contains('(') {
+        let bytes = sql.as_bytes();
+        if !bytes.contains(&b'(') {
             return None;
         }
         if !sql
             .trim_start()
             .get(..6)
             .is_some_and(|s| s.eq_ignore_ascii_case("select"))
+        {
+            return None;
+        }
+        if !contains_ascii_ignore_case(bytes, b"information_schema")
+            && !contains_ascii_ignore_case(bytes, b"pg_")
+            && !contains_ascii_ignore_case(bytes, b"current_database")
+            && !contains_ascii_ignore_case(bytes, b"to_regclass")
         {
             return None;
         }

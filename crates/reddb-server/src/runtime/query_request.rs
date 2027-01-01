@@ -700,13 +700,7 @@ impl<'a> QueryRequestExecutor<'a> {
         let mut policy = self
             .runtime
             .validated_request_commit_policy(requested_policy)?;
-        let pinned = self
-            .runtime
-            .inner
-            .pending_commit_policies
-            .lock()
-            .get(&connection)
-            .copied();
+        let pinned = self.runtime.pending_commit_policy_get(connection);
         if let Some(pinned) = pinned {
             super::impl_replication_commit::reject_incomparable_commit_policies(pinned, policy)?;
             let floor = crate::cluster::CommitPolicyResolution {
@@ -726,10 +720,7 @@ impl<'a> QueryRequestExecutor<'a> {
         }
         if in_transaction && is_write {
             self.runtime
-                .inner
-                .pending_commit_policies
-                .lock()
-                .insert(connection, policy);
+                .pending_commit_policy_insert(connection, policy);
         }
         Ok(Some(policy))
     }
@@ -746,11 +737,7 @@ impl<'a> QueryRequestExecutor<'a> {
         let is_commit = in_transaction && is_commit;
         let still_in_transaction = self.runtime.current_xid().is_some();
         if !still_in_transaction && (in_transaction || is_write || is_commit) {
-            self.runtime
-                .inner
-                .pending_commit_policies
-                .lock()
-                .remove(&connection);
+            self.runtime.pending_commit_policy_remove(connection);
         }
         let result = result?;
         let catalog_commit = result.statement_type == "create" && result.bookmark.is_some();
@@ -998,12 +985,96 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         QueryRequestExecutor::new(self, registry).execute_prepared_direct(id, params)
     }
+    #[inline]
+    pub(crate) fn pending_commit_policy_get(
+        &self,
+        connection: u64,
+    ) -> Option<crate::replication::CommitPolicy> {
+        if self
+            .inner
+            .pending_commit_policies_count
+            .load(Ordering::Acquire)
+            == 0
+        {
+            return None;
+        }
+        self.inner
+            .pending_commit_policies
+            .lock()
+            .get(&connection)
+            .copied()
+    }
+    pub(crate) fn pending_commit_policy_insert(
+        &self,
+        connection: u64,
+        policy: crate::replication::CommitPolicy,
+    ) {
+        let mut guard = self.inner.pending_commit_policies.lock();
+        if guard.insert(connection, policy).is_none() {
+            self.inner
+                .pending_commit_policies_count
+                .fetch_add(1, Ordering::Release);
+        }
+    }
+    #[inline]
+    pub(crate) fn pending_commit_policy_remove(&self, connection: u64) {
+        if self
+            .inner
+            .pending_commit_policies_count
+            .load(Ordering::Acquire)
+            == 0
+        {
+            return;
+        }
+        let mut guard = self.inner.pending_commit_policies.lock();
+        if guard.remove(&connection).is_some() {
+            self.inner
+                .pending_commit_policies_count
+                .fetch_sub(1, Ordering::Release);
+        }
+    }
     pub(crate) fn execute_query_under_commit_policy(
         &self,
         sql: &str,
     ) -> RedDBResult<RuntimeQueryResult> {
-        if self.policy_to_wait_for().is_none() {
+        let Some(policy) = self.policy_to_wait_for() else {
             return self.execute_query(sql);
+        };
+        if self.current_xid().is_none()
+            && self
+                .inner
+                .pending_commit_policies_count
+                .load(Ordering::Acquire)
+                == 0
+        {
+            check_session_read_only_sql_with_params(sql, None, 0)?;
+            let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
+            let result = self.execute_query(sql)?;
+            let lsn = receipt.lsn();
+            drop(receipt);
+            if self.current_xid().is_none() {
+                let catalog_commit = result.statement_type == "create" && result.bookmark.is_some();
+                if catalog_commit
+                    || matches!(
+                        result.statement_type,
+                        "insert" | "update" | "delete" | "commit"
+                    )
+                {
+                    let wait_lsn = lsn.unwrap_or_else(|| {
+                        result
+                            .bookmark
+                            .as_deref()
+                            .map(|bookmark| {
+                                crate::replication::CausalBookmark::decode(bookmark)
+                                    .expect("runtime produced a valid commit bookmark")
+                                    .commit_lsn()
+                            })
+                            .unwrap_or(0)
+                    });
+                    self.enforce_commit_policy_for_policy(wait_lsn, policy)?;
+                }
+            }
+            return Ok(result);
         }
         let prepared = PreparedRegistry::new();
         let executor = QueryRequestExecutor::new(self, &prepared);
@@ -2564,6 +2635,55 @@ mod fast_classify_tests {
             let prepared = registry.prepare(&runtime, sql).expect(sql);
             assert!(!registry.is_table_dml(prepared.id), "{sql}");
         }
+    }
+
+    #[test]
+    fn pending_commit_policy_counter_stays_exact_across_insert_and_remove() {
+        let runtime = RedDBRuntime::mem();
+        let policy = crate::replication::CommitPolicy::AckN(1);
+        assert_eq!(
+            runtime
+                .inner
+                .pending_commit_policies_count
+                .load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(runtime.pending_commit_policy_get(42), None);
+        runtime.pending_commit_policy_insert(42, policy);
+        assert_eq!(
+            runtime
+                .inner
+                .pending_commit_policies_count
+                .load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(runtime.pending_commit_policy_get(42), Some(policy));
+        // Updating an existing entry must not double-increment the counter.
+        runtime.pending_commit_policy_insert(42, crate::replication::CommitPolicy::Local);
+        assert_eq!(
+            runtime
+                .inner
+                .pending_commit_policies_count
+                .load(Ordering::Acquire),
+            1
+        );
+        runtime.pending_commit_policy_remove(99);
+        assert_eq!(
+            runtime
+                .inner
+                .pending_commit_policies_count
+                .load(Ordering::Acquire),
+            1
+        );
+        runtime.pending_commit_policy_remove(42);
+        assert_eq!(
+            runtime
+                .inner
+                .pending_commit_policies_count
+                .load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(runtime.pending_commit_policy_get(42), None);
     }
 }
 
