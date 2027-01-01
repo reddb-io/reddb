@@ -696,15 +696,24 @@ impl RedDBRuntime {
             self.install_blockchain_kind(&query.name)?;
         }
         if !query.allowed_signers.is_empty() {
-            let actor = crate::runtime::impl_core::current_user_projected()
-                .unwrap_or_else(|| "@system/create-collection".to_string());
-            crate::runtime::signed_writes_kind::try_install(
-                &self.db().store(),
-                &query.name,
-                &query.allowed_signers,
-                &actor,
-            )?;
-            self.definition_changed(&query.name);
+            #[cfg(feature = "signed-writes")]
+            {
+                let actor = crate::runtime::impl_core::current_user_projected()
+                    .unwrap_or_else(|| "@system/create-collection".to_string());
+                crate::runtime::signed_writes_kind::try_install(
+                    &self.db().store(),
+                    &query.name,
+                    &query.allowed_signers,
+                    &actor,
+                )?;
+                self.definition_changed(&query.name);
+            }
+            #[cfg(not(feature = "signed-writes"))]
+            {
+                return Err(crate::RedDBError::FeatureNotEnabled(
+                    "signed writes require the `signed-writes` feature".to_string(),
+                ));
+            }
         }
         Ok(result)
     }
@@ -1367,35 +1376,45 @@ impl RedDBRuntime {
                     format!("subscription '{s}' dropped on '{name}'")
                 }
                 Op::AddSigner { pubkey } | Op::RevokeSigner { pubkey } => {
-                    use crate::runtime::signed_writes_kind as swk;
-                    let is_add = matches!(op, Op::AddSigner { .. });
-                    if !swk::try_is_signed(&store, name)? {
-                        if is_add {
+                    #[cfg(not(feature = "signed-writes"))]
+                    {
+                        let _ = pubkey;
+                        return Err(crate::RedDBError::FeatureNotEnabled(
+                            "signed writes require the `signed-writes` feature".to_string(),
+                        ));
+                    }
+                    #[cfg(feature = "signed-writes")]
+                    {
+                        use crate::runtime::signed_writes_kind as swk;
+                        let is_add = matches!(op, Op::AddSigner { .. });
+                        if !swk::try_is_signed(&store, name)? {
+                            if is_add {
+                                crate::bail!(
+                                    Query,
+                                    "ALTER COLLECTION ADD SIGNER: '{name}' has no signer registry; \
+                                     recreate it with CREATE COLLECTION ... SIGNED_BY (...)"
+                                );
+                            }
                             crate::bail!(
                                 Query,
-                                "ALTER COLLECTION ADD SIGNER: '{name}' has no signer registry; \
-                                 recreate it with CREATE COLLECTION ... SIGNED_BY (...)"
+                                "ALTER COLLECTION REVOKE SIGNER: '{name}' has no signer registry"
                             );
                         }
-                        crate::bail!(
-                            Query,
-                            "ALTER COLLECTION REVOKE SIGNER: '{name}' has no signer registry"
-                        );
-                    }
-                    let actor = crate::runtime::impl_core::current_user_projected()
-                        .unwrap_or_else(|| "@system/alter".to_string());
-                    let label = if is_add {
-                        if swk::try_add_signer(&store, name, *pubkey, &actor)? {
-                            "added"
+                        let actor = crate::runtime::impl_core::current_user_projected()
+                            .unwrap_or_else(|| "@system/alter".to_string());
+                        let label = if is_add {
+                            if swk::try_add_signer(&store, name, *pubkey, &actor)? {
+                                "added"
+                            } else {
+                                "already present"
+                            }
+                        } else if swk::try_revoke_signer(&store, name, pubkey, &actor)? {
+                            "revoked"
                         } else {
-                            "already present"
-                        }
-                    } else if swk::try_revoke_signer(&store, name, pubkey, &actor)? {
-                        "revoked"
-                    } else {
-                        "already revoked"
-                    };
-                    format!("signer {label} on '{name}'")
+                            "already revoked"
+                        };
+                        format!("signer {label} on '{name}'")
+                    }
                 }
                 Op::SetRetention {
                     duration_ms,
@@ -1956,6 +1975,12 @@ impl RedDBRuntime {
             IndexMethod::Spatial => IndexMethodKind::default_spatial(),
             IndexMethod::H3 { resolution } => IndexMethodKind::H3 { resolution },
         };
+        #[cfg(not(feature = "geo-h3"))]
+        if matches!(method_kind, IndexMethodKind::H3 { .. }) {
+            return Err(crate::RedDBError::FeatureNotEnabled(
+                "H3 spatial indexes require the `geo-h3` feature".to_string(),
+            ));
+        }
         let cur_db = self.db();
         let uuid_columns = index_store::declared_uuid_columns(&cur_db, &query.table);
         let is_document = cur_db

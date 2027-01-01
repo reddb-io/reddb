@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::replication::bookmark::CausalBookmark;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::replication::election::{Member, MemberKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -11,6 +12,7 @@ pub enum ReplicaClass {
 }
 
 impl ReplicaClass {
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub fn from_member(member: &Member) -> Self {
         match (member.kind, member.is_voter()) {
             (MemberKind::Data, false) => ReplicaClass::AsyncReadReplica,

@@ -316,26 +316,37 @@ fn apply_signed_mode_insert(
     table: &str,
     fields: Vec<(String, Value)>,
 ) -> RedDBResult<Vec<(String, Value)>> {
-    use crate::storage::signed_writes::{RESERVED_SIGNATURE_COL, RESERVED_SIGNER_PUBKEY_COL};
-    let (pk, sig, mut residual) = signed_writes_kind::split_signature_fields(fields);
-    let payload = blockchain_kind::canonical_payload(&residual);
-    let reg = signed_writes_kind::try_registry(store, table)?;
-    signed_writes_kind::verify_row(
-        &reg,
-        pk.as_ref().map(|c| c.bytes.as_slice()),
-        sig.as_ref().map(|c| c.bytes.as_slice()),
-        &payload,
-    )
-    .map_err(signed_writes_kind::map_error)?;
-    for (name, col) in [
-        (RESERVED_SIGNER_PUBKEY_COL, pk),
-        (RESERVED_SIGNATURE_COL, sig),
-    ] {
-        if let Some(col) = col {
-            residual.push((name.to_string(), col.raw_value));
-        }
+    #[cfg(not(feature = "signed-writes"))]
+    {
+        let _ = (store, table, fields);
+        return Err(crate::RedDBError::FeatureNotEnabled(
+            "inserting into a SIGNED_BY collection requires the `signed-writes` feature"
+                .to_string(),
+        ));
     }
-    Ok(residual)
+    #[cfg(feature = "signed-writes")]
+    {
+        use crate::storage::signed_writes::{RESERVED_SIGNATURE_COL, RESERVED_SIGNER_PUBKEY_COL};
+        let (pk, sig, mut residual) = signed_writes_kind::split_signature_fields(fields);
+        let payload = blockchain_kind::canonical_payload(&residual);
+        let reg = signed_writes_kind::try_registry(store, table)?;
+        signed_writes_kind::verify_row(
+            &reg,
+            pk.as_ref().map(|c| c.bytes.as_slice()),
+            sig.as_ref().map(|c| c.bytes.as_slice()),
+            &payload,
+        )
+        .map_err(signed_writes_kind::map_error)?;
+        for (name, col) in [
+            (RESERVED_SIGNER_PUBKEY_COL, pk),
+            (RESERVED_SIGNATURE_COL, sig),
+        ] {
+            if let Some(col) = col {
+                residual.push((name.to_string(), col.raw_value));
+            }
+        }
+        Ok(residual)
+    }
 }
 
 fn document_on_conflict_fields(

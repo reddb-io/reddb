@@ -26,7 +26,7 @@ bytes = "1"
 # for one place to grab the shared schema rather than hand-rolling
 # their own. The transport carries the version-tagged byte string;
 # the type itself lives in reddb-wire::topology.
-reddb-wire = { workspace = true }
+reddb-wire = { workspace = true, features = ["async-io", "url-parse"] }
 
 [build-dependencies]
 tonic-build = "0.14"

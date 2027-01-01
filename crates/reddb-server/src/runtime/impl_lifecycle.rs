@@ -739,11 +739,13 @@ impl RedDBRuntime {
                 )),
                 lease_lifecycle: std::sync::OnceLock::new(),
                 serverless_wal_archive: std::sync::OnceLock::new(),
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 routing_primary_endpoints: parking_lot::RwLock::new(Default::default()),
                 #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 volume_observations: Default::default(),
                 replica_apply_metrics: std::sync::LazyLock::new(Default::default),
                 replica_relay_materialization: parking_lot::ReentrantMutex::new(()),
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
                 replica_link_metrics: std::sync::LazyLock::new(Default::default),
                 replica_watermark_signal: std::sync::LazyLock::new(Default::default),
                 replication_state,

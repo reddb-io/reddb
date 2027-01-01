@@ -57,6 +57,7 @@ pub(crate) mod operational_manifest;
 
 pub mod blockchain;
 
+#[cfg(feature = "signed-writes")]
 pub mod signed_writes;
 
 pub mod columnar_projection;

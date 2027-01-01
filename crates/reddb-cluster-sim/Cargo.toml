@@ -18,7 +18,7 @@ reddb-engine = { workspace = true }
 reddb-rql = { workspace = true }
 reddb-server = { workspace = true, features = ["server"] }
 reddb-topology = { workspace = true }
-reddb-wire = { workspace = true }
+reddb-wire = { workspace = true, features = ["async-io", "url-parse"] }
 
 [lints]
 workspace = true

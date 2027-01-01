@@ -58,25 +58,29 @@ impl WalStreamOpen {
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
-        Self::decode_json_with_endpoints(bytes).map(|(open, _)| open)
+        let obj = object_from_slice(bytes)?;
+        Self::decode_from_object(&obj)
     }
+    #[cfg(feature = "url-parse")]
     pub fn decode_json_with_endpoints(
         bytes: &[u8],
     ) -> Result<(Self, Option<crate::routing::RoutingEndpoints>)> {
         let obj = object_from_slice(bytes)?;
         let endpoints = obj.get("endpoints").map(crate::routing::routing_endpoints);
-        let max_count = get_opt_u64(&obj, "max_count").unwrap_or(1000);
-        let open = Self {
-            since_lsn: get_opt_u64(&obj, "since_lsn").unwrap_or(0),
+        Ok((Self::decode_from_object(&obj)?, endpoints))
+    }
+    fn decode_from_object(obj: &serde_json::Map<String, JsonValue>) -> Result<Self> {
+        let max_count = get_opt_u64(obj, "max_count").unwrap_or(1000);
+        Ok(Self {
+            since_lsn: get_opt_u64(obj, "since_lsn").unwrap_or(0),
             max_count: usize::try_from(max_count)
                 .map_err(|_| ReplicationPayloadError::InvalidField("max_count"))?,
-            replica_id: get_opt_string(&obj, "replica_id"),
-            installed_snapshot_token: get_opt_string(&obj, "installed_snapshot_token"),
-            term: get_opt_u64(&obj, "term").unwrap_or(DEFAULT_REPLICATION_TERM),
-            await_data: get_bool_default(&obj, "await_data", false),
-            await_timeout_ms: get_opt_u64(&obj, "await_timeout_ms").unwrap_or(30_000),
-        };
-        Ok((open, endpoints))
+            replica_id: get_opt_string(obj, "replica_id"),
+            installed_snapshot_token: get_opt_string(obj, "installed_snapshot_token"),
+            term: get_opt_u64(obj, "term").unwrap_or(DEFAULT_REPLICATION_TERM),
+            await_data: get_bool_default(obj, "await_data", false),
+            await_timeout_ms: get_opt_u64(obj, "await_timeout_ms").unwrap_or(30_000),
+        })
     }
 }
 
@@ -177,8 +181,10 @@ impl WalStreamChunk {
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
-        Self::decode_json_with_endpoints(bytes).map(|(chunk, _)| chunk)
+        let obj = object_from_slice(bytes)?;
+        Self::decode_from_object(&obj)
     }
+    #[cfg(feature = "url-parse")]
     pub fn decode_json_with_endpoints(
         bytes: &[u8],
     ) -> Result<(Self, Option<crate::routing::RoutingEndpoints>)> {
@@ -186,6 +192,9 @@ impl WalStreamChunk {
         let endpoints = obj
             .get("primary_endpoints")
             .map(crate::routing::routing_endpoints);
+        Ok((Self::decode_from_object(&obj)?, endpoints))
+    }
+    fn decode_from_object(obj: &serde_json::Map<String, JsonValue>) -> Result<Self> {
         let records = match obj.get("records") {
             Some(JsonValue::Array(values)) => values
                 .iter()
@@ -194,17 +203,16 @@ impl WalStreamChunk {
             Some(_) => return Err(ReplicationPayloadError::InvalidField("records")),
             None => Vec::new(),
         };
-        let chunk = Self {
+        Ok(Self {
             records,
-            current_lsn: get_u64(&obj, "current_lsn")?,
-            oldest_available_lsn: get_opt_u64(&obj, "oldest_available_lsn"),
-            partial_resync: get_bool_default(&obj, "partial_resync", false),
-            partial_resync_count: get_opt_u64(&obj, "partial_resync_count").unwrap_or(0),
-            needs_rebootstrap: get_bool_default(&obj, "needs_rebootstrap", false),
-            invalidation_reason: get_opt_string(&obj, "invalidation_reason"),
-            catchup: CatchupModeReply::from_wal_rebootstrap_object(&obj)?,
-        };
-        Ok((chunk, endpoints))
+            current_lsn: get_u64(obj, "current_lsn")?,
+            oldest_available_lsn: get_opt_u64(obj, "oldest_available_lsn"),
+            partial_resync: get_bool_default(obj, "partial_resync", false),
+            partial_resync_count: get_opt_u64(obj, "partial_resync_count").unwrap_or(0),
+            needs_rebootstrap: get_bool_default(obj, "needs_rebootstrap", false),
+            invalidation_reason: get_opt_string(obj, "invalidation_reason"),
+            catchup: CatchupModeReply::from_wal_rebootstrap_object(obj)?,
+        })
     }
 }
 

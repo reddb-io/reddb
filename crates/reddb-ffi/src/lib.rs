@@ -2924,7 +2924,105 @@ mod tests {
                 placement_reply.contains(r#""error""#),
                 "PLACEMENT should fail cleanly without server feature: {placement_reply}"
             );
+            let _ = exec_sql(
+                handle,
+                "CREATE TABLE geo_pts (id INT PRIMARY KEY, loc JSON)",
+            );
+            assert_eq!(
+                exec_sql(
+                    handle,
+                    r#"INSERT INTO geo_pts (id, loc) VALUES (1, {"lat": 0.0, "lon": 0.0})"#,
+                ),
+                1
+            );
+            let geo_dist = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":7,"method":"query","params":{"sql":"SELECT GEO_DISTANCE(loc, 0.0, 1.0) AS km FROM geo_pts WHERE id = 1"}}"#,
+            );
+            assert!(
+                !geo_dist.contains(r#""error""#) && geo_dist.contains("111."),
+                "pure GEO_DISTANCE should always work: {geo_dist}"
+            );
+            let h3_fn_reply = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":5,"method":"query","params":{"sql":"SELECT H3_INDEX(-23.55, -46.63, 7)"}}"#,
+            );
+            let h3_idx_reply = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":6,"method":"query","params":{"sql":"CREATE INDEX idx_h3 ON geo_pts (loc) USING H3"}}"#,
+            );
+            if !reddb_server::HAS_GEO_H3 {
+                assert!(
+                    h3_fn_reply.contains(r#""error""#) && h3_fn_reply.contains("geo-h3"),
+                    "H3_INDEX should fail cleanly without geo-h3 feature: {h3_fn_reply}"
+                );
+                assert!(
+                    h3_idx_reply.contains(r#""error""#) && h3_idx_reply.contains("geo-h3"),
+                    "USING H3 index should fail cleanly without geo-h3 feature: {h3_idx_reply}"
+                );
+            } else {
+                assert!(
+                    !h3_fn_reply.contains(r#""error""#),
+                    "H3_INDEX should succeed when geo-h3 is enabled: {h3_fn_reply}"
+                );
+                assert!(
+                    !h3_idx_reply.contains(r#""error""#),
+                    "USING H3 index should succeed when geo-h3 is enabled: {h3_idx_reply}"
+                );
+            }
+            let signed_ddl_reply = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":8,"method":"query","params":{"sql":"CREATE COLLECTION signed_tbl KIND blockchain SIGNED_BY ('abababababababababababababababababababababababababababababababab')"}}"#,
+            );
+            if !reddb_server::HAS_SIGNED_WRITES {
+                assert!(
+                    signed_ddl_reply.contains(r#""error""#)
+                        && signed_ddl_reply.contains("signed-writes"),
+                    "SIGNED_BY DDL should fail cleanly without signed-writes feature: {signed_ddl_reply}"
+                );
+            } else {
+                assert!(
+                    !signed_ddl_reply.contains(r#""error""#),
+                    "SIGNED_BY DDL should succeed when signed-writes is enabled: {signed_ddl_reply}"
+                );
+            }
+            let _ = exec_sql(
+                handle,
+                "CREATE TABLE pre_signed (id INT PRIMARY KEY, body TEXT)",
+            );
             close(handle);
+            {
+                let engine = OpenEngine::open(Some(&path_text)).expect("reopen to seed metadata");
+                engine
+                    .runtime
+                    .db()
+                    .store()
+                    .try_set_config_tree(
+                        "collection.pre_signed.signed_writes.enabled",
+                        &reddb_server::serde_json::Value::Bool(true),
+                    )
+                    .expect("seed pre-existing signed_writes marker");
+                engine.mark_dirty();
+                engine.shutdown().expect("checkpoint seeded metadata");
+            }
+            let reopened = open(Some(&path_text));
+            let signed_insert_reply = call(
+                reopened,
+                r#"{"jsonrpc":"2.0","id":9,"method":"query","params":{"sql":"INSERT INTO pre_signed (id, body) VALUES (1, 'unsigned')"}}"#,
+            );
+            if !reddb_server::HAS_SIGNED_WRITES {
+                assert!(
+                    signed_insert_reply.contains(r#""error""#)
+                        && signed_insert_reply.contains("signed-writes"),
+                    "INSERT into a pre-existing SIGNED_BY collection must fail closed without signed-writes: {signed_insert_reply}"
+                );
+            } else {
+                assert!(
+                    signed_insert_reply.contains(r#""error""#),
+                    "unsigned INSERT into a pre-existing SIGNED_BY collection must fail closed: {signed_insert_reply}"
+                );
+            }
+            close(reopened);
         }
     }
 }

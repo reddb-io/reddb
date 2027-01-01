@@ -41,7 +41,7 @@ reddb-rql = { package = "reddb-io-rql", version = "1.0", path = "crates/reddb-rq
 reddb-server = { package = "reddb-io-server", version = "1.0", path = "crates/reddb-server", default-features = false }
 reddb-topology = { package = "reddb-io-topology", version = "1.0", path = "crates/reddb-topology" }
 reddb-types = { package = "reddb-io-types", version = "1.0", path = "crates/reddb-types" }
-reddb-wire = { package = "reddb-io-wire", version = "1.0", path = "crates/reddb-wire" }
+reddb-wire = { package = "reddb-io-wire", version = "1.0", path = "crates/reddb-wire", default-features = false }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
@@ -179,7 +179,7 @@ path = "tests/grouped/timeseries_retention.rs"
 
 [dependencies]
 reddb-engine = { workspace = true }
-reddb-wire = { workspace = true }
+reddb-wire = { workspace = true, features = ["async-io", "url-parse"] }
 reddb-client = { workspace = true, features = ["http", "redwire-tls"] }
 reddb-server = { workspace = true, features = ["server"] }
 reddb-file = { workspace = true }

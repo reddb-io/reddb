@@ -276,8 +276,16 @@ fn filter_has_composite_prefix_range(
 }
 
 fn explain_h3_cover_is_enumerable(lat: f64, lon: f64, radius_km: f64, resolution: u8) -> bool {
-    crate::geo::h3::lat_lng_to_cell(lat, lon, resolution) != 0
-        && crate::geo::h3::radius_cover_ring(radius_km, resolution).is_some()
+    #[cfg(feature = "geo-h3")]
+    {
+        crate::geo::h3::lat_lng_to_cell(lat, lon, resolution) != 0
+            && crate::geo::h3::radius_cover_ring(radius_km, resolution).is_some()
+    }
+    #[cfg(not(feature = "geo-h3"))]
+    {
+        let _ = (lat, lon, radius_km, resolution);
+        false
+    }
 }
 
 fn scope_collection_set(scope: &Option<Vec<String>>) -> Option<BTreeSet<String>> {
@@ -769,19 +777,28 @@ impl RedDBRuntime {
         }
     }
     fn geo_within_has_h3_route(&self, table: &str, lhs: &Expr, op: CompareOp, rhs: &Expr) -> bool {
-        let Some(predicate) = reddb_rql::ast::geo_predicate::geo_within_truth_test(lhs, op, rhs)
-        else {
-            return false;
-        };
-        let Some(resolution) = self.h3_route_resolution(table, predicate.column) else {
-            return false;
-        };
-        crate::geo::h3::polygon_to_cover_cells(
-            &predicate.vertices,
-            resolution,
-            crate::geo::h3::MAX_POLYGON_COVER_CELLS,
-        )
-        .is_some_and(|cells| !cells.is_empty())
+        #[cfg(feature = "geo-h3")]
+        {
+            let Some(predicate) =
+                reddb_rql::ast::geo_predicate::geo_within_truth_test(lhs, op, rhs)
+            else {
+                return false;
+            };
+            let Some(resolution) = self.h3_route_resolution(table, predicate.column) else {
+                return false;
+            };
+            crate::geo::h3::polygon_to_cover_cells(
+                &predicate.vertices,
+                resolution,
+                crate::geo::h3::MAX_POLYGON_COVER_CELLS,
+            )
+            .is_some_and(|cells| !cells.is_empty())
+        }
+        #[cfg(not(feature = "geo-h3"))]
+        {
+            let _ = (table, lhs, op, rhs);
+            false
+        }
     }
     fn geo_h3_route_column<'a>(&self, lhs: &'a Expr, op: CompareOp, rhs: &Expr) -> Option<&'a str> {
         if !matches!(op, CompareOp::Lt | CompareOp::Le) {
@@ -1943,7 +1960,7 @@ fn search_result_accepted(
     runtime_filter_dsl_result(&mut single, entity_types.clone(), capabilities.clone());
     !single.matches.is_empty()
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "geo-h3"))]
 mod h3_cover_agreement_tests {
     use super::explain_h3_cover_is_enumerable;
     use crate::geo::h3::radius_cover_cells;

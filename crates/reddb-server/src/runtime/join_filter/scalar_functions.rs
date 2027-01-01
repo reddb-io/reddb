@@ -323,6 +323,7 @@ fn evaluate_native_scalar_function(
 ) -> Option<Value> {
     let func_name = name.split(':').next().unwrap_or(name);
     match func_name {
+        #[cfg(feature = "geo-h3")]
         "H3_INDEX" => {
             let lat = value_as_number(&resolve_scalar_arg(args, 0, source)?)?.as_f64();
             let lon = value_as_number(&resolve_scalar_arg(args, 1, source)?)?.as_f64();
@@ -331,6 +332,7 @@ fn evaluate_native_scalar_function(
                 lat, lon, res,
             )))
         }
+        #[cfg(feature = "geo-h3")]
         "H3_CELL" => {
             let Some((lat, lon)) = resolve_geo_arg(args.first()?, source) else {
                 return Some(Value::Null);
@@ -346,6 +348,7 @@ fn evaluate_native_scalar_function(
                 Some(Value::UnsignedInteger(cell))
             }
         }
+        #[cfg(feature = "geo-h3")]
         "H3_PARENT" => {
             let cell = value_as_u64(&resolve_scalar_arg(args, 0, source)?)?;
             let res_value = value_as_i64(&resolve_scalar_arg(args, 1, source)?)?;
@@ -359,11 +362,13 @@ fn evaluate_native_scalar_function(
                 Some(Value::UnsignedInteger(parent))
             }
         }
+        #[cfg(feature = "geo-h3")]
         "H3_TO_LATLNG" => {
             let cell = value_as_u64(&resolve_scalar_arg(args, 0, source)?)?;
             let (lat, lon) = crate::geo::h3::cell_to_lat_lng(cell);
             Some(Value::Array(vec![Value::Float(lat), Value::Float(lon)]))
         }
+        #[cfg(feature = "geo-h3")]
         "H3_RING" => {
             let cell = value_as_u64(&resolve_scalar_arg(args, 0, source)?)?;
             let k = value_as_i64(&resolve_scalar_arg(args, 1, source)?)?.max(0) as u32;

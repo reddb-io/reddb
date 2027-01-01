@@ -2,7 +2,7 @@ use crate::auth::middleware::AuthResult;
 use crate::replication::primary::ReplicaState;
 use reddb_wire::topology::{Endpoint, ReplicaInfo, Topology};
 
-pub const DEFAULT_REPLICA_TIMEOUT_MS: u128 = 5_000;
+pub use crate::replication::DEFAULT_REPLICA_TIMEOUT_MS;
 
 pub const TOPOLOGY_READ_CAPABILITY: &str = "cluster:topology:read";
 

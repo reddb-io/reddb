@@ -3239,6 +3239,7 @@ impl RedDBRuntime {
         catchup_mode: Option<reddb_file::ReplicaCatchupMode>,
     ) {
         let catchup_mode = catchup_mode.map_or("", reddb_file::ReplicaCatchupMode::as_str);
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         self.inner.replica_link_metrics.observe_state(state);
         if self.config_string("replication.state", "") == state
             && self.config_string("replication.last_error", "") == last_error

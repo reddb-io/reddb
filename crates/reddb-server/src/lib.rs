@@ -32,6 +32,7 @@ pub mod cli;
 pub mod cluster;
 pub mod crypto;
 pub mod document_body;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod document_migration;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod ec;
@@ -48,9 +49,12 @@ pub mod json_field;
 pub mod log;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod mcp;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod modules;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod notifications;
 pub mod operational_bootstrap;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod pager_zone_migration;
 pub mod physical;
 pub(crate) mod presentation;
@@ -73,6 +77,7 @@ mod service_router;
 pub mod sqlstate;
 pub mod startup;
 pub mod storage;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod streams;
 pub mod telemetry;
 pub mod transport;
@@ -82,6 +87,9 @@ pub mod wire;
 
 #[doc = "Protocol authority re-export for connection strings, audit-safe sanitizers, RedWire frames/codecs, payloads, topology, and replication wire messages."]
 pub use reddb_wire as wire_proto;
+
+pub const HAS_GEO_H3: bool = cfg!(feature = "geo-h3");
+pub const HAS_SIGNED_WRITES: bool = cfg!(feature = "signed-writes");
 
 pub use reddb_types::json;
 

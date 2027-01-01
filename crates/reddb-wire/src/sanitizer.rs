@@ -1,5 +1,6 @@
 use std::fmt;
 
+#[cfg(feature = "url-parse")]
 use crate::conn_string::{
     parse as parse_conn_string, ConnectionTarget, ParseError as ConnParseError,
 };
@@ -176,8 +177,10 @@ impl fmt::Display for AuditSafeLogField<'_> {
     }
 }
 
+#[cfg(feature = "url-parse")]
 pub struct ConnStringSanitizer;
 
+#[cfg(feature = "url-parse")]
 impl ConnStringSanitizer {
     pub fn parse(uri: &str) -> Result<ParsedConnString, ConnParseError> {
         let target = parse_conn_string(uri)?;
@@ -185,11 +188,13 @@ impl ConnStringSanitizer {
     }
 }
 
+#[cfg(feature = "url-parse")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedConnString {
     target: ConnectionTarget,
 }
 
+#[cfg(feature = "url-parse")]
 impl ParsedConnString {
     pub fn target(&self) -> TaintedTarget<'_> {
         match &self.target {
@@ -231,9 +236,11 @@ impl ParsedConnString {
     }
 }
 
+#[cfg(feature = "url-parse")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaintedRef<'a>(&'a String);
 
+#[cfg(feature = "url-parse")]
 impl<'a> TaintedRef<'a> {
     pub fn expose_secret(&self) -> &'a str {
         self.0.as_str()
@@ -246,6 +253,7 @@ impl<'a> TaintedRef<'a> {
     }
 }
 
+#[cfg(feature = "url-parse")]
 #[derive(Debug)]
 pub enum TaintedTarget<'a> {
     Memory,
@@ -357,6 +365,7 @@ mod tests {
         let dbg = format!("{:?}", t);
         assert!(dbg.contains("\\n"));
     }
+    #[cfg(feature = "url-parse")]
     #[test]
     fn parser_round_trip_grpc() {
         let parsed = ConnStringSanitizer::parse("grpc://node-1:55055").unwrap();
@@ -369,6 +378,7 @@ mod tests {
             other => panic!("{:?}", other),
         }
     }
+    #[cfg(feature = "url-parse")]
     #[test]
     fn parser_round_trip_redwire() {
         let parsed = ConnStringSanitizer::parse("reds://example.com:9999").unwrap();
@@ -381,6 +391,7 @@ mod tests {
             other => panic!("{:?}", other),
         }
     }
+    #[cfg(feature = "url-parse")]
     #[test]
     fn parser_into_connection_target_compat() {
         let parsed = ConnStringSanitizer::parse("memory://").unwrap();

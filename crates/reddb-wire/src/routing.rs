@@ -42,11 +42,13 @@ pub const HASH_SLOT_GOLDEN_VECTORS: &[(&[u8], u16)] = &[
     ),
 ];
 
+#[cfg(feature = "url-parse")]
 pub struct RoutingUri {
     pub protocol: String,
     pub path: String,
     pub parameters: Vec<(String, String)>,
 }
+#[cfg(feature = "url-parse")]
 impl RoutingUri {
     pub fn query_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
         self.parameters
@@ -57,6 +59,7 @@ impl RoutingUri {
         &self.path
     }
 }
+#[cfg(feature = "url-parse")]
 pub fn routing_uri(
     uri: &str,
     target: &crate::ConnectionTarget,
@@ -90,6 +93,7 @@ pub fn routing_uri(
         parameters,
     })
 }
+#[cfg(feature = "url-parse")]
 pub fn websocket_routing_url(address: &str) -> Option<String> {
     let mut parsed = url::Url::parse(address).ok()?;
     if !matches!(parsed.scheme(), "ws" | "wss") {
@@ -103,6 +107,7 @@ pub fn websocket_routing_url(address: &str) -> Option<String> {
 
 pub type RoutingEndpoints = BTreeMap<String, String>;
 
+#[cfg(feature = "url-parse")]
 pub fn routing_endpoints(value: &Value) -> RoutingEndpoints {
     ROUTING_PROTOCOLS
         .iter()
@@ -114,6 +119,7 @@ pub fn routing_endpoints(value: &Value) -> RoutingEndpoints {
         .collect()
 }
 
+#[cfg(feature = "url-parse")]
 pub fn routing_endpoint(protocol: &str, address: &str) -> Option<String> {
     if !ROUTING_PROTOCOLS.contains(&protocol) || address.len() > 4096 || address.is_empty() {
         return None;
@@ -199,6 +205,7 @@ pub fn topology_from_json(value: &Value) -> Option<Topology> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "url-parse")]
     #[test]
     fn tls_true_is_the_tls_scheme() {
         for (plain, secure) in [
@@ -268,6 +275,7 @@ mod tests {
             crate::ConnectionTarget::GrpcCluster { primary, .. } if primary.starts_with("https://")
         ));
     }
+    #[cfg(feature = "url-parse")]
     #[test]
     fn discovery_keeps_protocol_and_tls_boundaries() {
         let endpoints = routing_endpoints(&json!({
@@ -295,6 +303,7 @@ mod tests {
             Err(crate::TopologyError::Truncated)
         );
     }
+    #[cfg(feature = "url-parse")]
     #[test]
     fn cluster_auth_preserves_distinct_ports_without_embedding_credentials_in_routes() {
         let spec = crate::parse_with_auth(

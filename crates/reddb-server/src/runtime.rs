@@ -1563,9 +1563,11 @@ struct RuntimeInner {
     replica_apply_metrics:
         std::sync::LazyLock<Arc<crate::replication::logical::ReplicaApplyMetrics>>,
     replica_relay_materialization: parking_lot::ReentrantMutex<()>,
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     routing_primary_endpoints: parking_lot::RwLock<reddb_wire::routing::RoutingEndpoints>,
     #[cfg(all(feature = "server", not(target_family = "wasm")))]
     volume_observations: parking_lot::Mutex<impl_volume_topology::Observations>,
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     replica_link_metrics:
         std::sync::LazyLock<Arc<crate::replication::reconnect::ReplicaLinkMetrics>>,
     replica_watermark_signal:
@@ -2083,6 +2085,7 @@ pub mod impl_queue;
 mod impl_ranking;
 mod impl_replica_loop;
 mod impl_replication_commit;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 mod impl_routing_topology;
 mod impl_runtime_index_registry;
 mod impl_sql_joined_dml;
@@ -2330,6 +2333,7 @@ pub mod schema_vocabulary;
 pub(crate) mod score_sketch;
 mod search_graph;
 pub(crate) mod sessionize;
+#[cfg(feature = "signed-writes")]
 pub mod signed_chain;
 pub mod signed_writes_kind;
 pub(crate) mod slo_descriptor_catalog;

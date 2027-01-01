@@ -123,6 +123,19 @@ pub(super) fn try_evaluate_projection_function(
     if is_embed(name) {
         return super::join_filter::try_evaluate_embed(arguments, source);
     }
+    #[cfg(not(feature = "geo-h3"))]
+    {
+        let base = name.split(':').next().unwrap_or(name);
+        if matches!(
+            base.to_ascii_uppercase().as_str(),
+            "H3_INDEX" | "H3_CELL" | "H3_PARENT" | "H3_TO_LATLNG" | "H3_RING"
+        ) {
+            return Err(crate::RedDBError::FeatureNotEnabled(format!(
+                "{} requires the `geo-h3` feature",
+                base.to_ascii_uppercase()
+            )));
+        }
+    }
     let projection = Projection::Function(
         name.split(':').next().unwrap_or(name).to_string(),
         arguments.to_vec(),
@@ -178,8 +191,16 @@ fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
     while let Some(expression) = pending.pop() {
         match expression {
             Expr::FunctionCall { name, args, .. } => {
+                let upper = name.to_ascii_uppercase();
+                #[cfg(not(feature = "geo-h3"))]
                 if matches!(
-                    name.to_ascii_uppercase().as_str(),
+                    upper.as_str(),
+                    "H3_INDEX" | "H3_CELL" | "H3_PARENT" | "H3_TO_LATLNG" | "H3_RING"
+                ) {
+                    return true;
+                }
+                if matches!(
+                    upper.as_str(),
                     "CONFIG"
                         | "KV"
                         | "__SECRET_REF"
@@ -418,6 +439,15 @@ impl FallibleRuntimeExpressionHost for NativeExpressionHost<'_> {
                 crate::RedDBError::query("EMBED needs a text as its first argument")
             })?;
             return embed_text(text, args.get(1)).map(Some);
+        }
+        #[cfg(not(feature = "geo-h3"))]
+        if matches!(
+            name,
+            "H3_INDEX" | "H3_CELL" | "H3_PARENT" | "H3_TO_LATLNG" | "H3_RING"
+        ) {
+            return Err(crate::RedDBError::FeatureNotEnabled(format!(
+                "{name} requires the `geo-h3` feature"
+            )));
         }
         if let Some(result) = reddb_types::rounding::evaluate(name, args) {
             return result.map(Some).map_err(|message| {
@@ -1987,6 +2017,7 @@ impl ValueFunctionHost for NativeValueFunctionHost {
                     .map(Value::text)
                     .unwrap_or(Value::Null),
             ),
+            #[cfg(feature = "geo-h3")]
             "H3_INDEX" => {
                 let lat = value_as_f64(args.first()?)?;
                 let lon = value_as_f64(args.get(1)?)?;
@@ -1995,6 +2026,7 @@ impl ValueFunctionHost for NativeValueFunctionHost {
                     lat, lon, res,
                 )))
             }
+            #[cfg(feature = "geo-h3")]
             "H3_CELL" => {
                 let Some((lat, lon)) = geo_point(args.first()?) else {
                     return Some(Value::Null);
@@ -2010,6 +2042,7 @@ impl ValueFunctionHost for NativeValueFunctionHost {
                     Some(Value::UnsignedInteger(cell))
                 }
             }
+            #[cfg(feature = "geo-h3")]
             "H3_PARENT" => {
                 let cell = value_as_u64(args.first()?)?;
                 let res_value = value_as_i64(args.get(1)?)?;
@@ -2023,11 +2056,13 @@ impl ValueFunctionHost for NativeValueFunctionHost {
                     Some(Value::UnsignedInteger(parent))
                 }
             }
+            #[cfg(feature = "geo-h3")]
             "H3_TO_LATLNG" => {
                 let cell = value_as_u64(args.first()?)?;
                 let (lat, lon) = crate::geo::h3::cell_to_lat_lng(cell);
                 Some(Value::Array(vec![Value::Float(lat), Value::Float(lon)]))
             }
+            #[cfg(feature = "geo-h3")]
             "H3_RING" => {
                 let cell = value_as_u64(args.first()?)?;
                 let k = value_as_i64(args.get(1)?)?.max(0) as u32;
