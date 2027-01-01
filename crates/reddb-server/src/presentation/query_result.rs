@@ -1078,9 +1078,11 @@ mod tests {
     fn ask_grounding_envelope_has_one_presentation_assembly_site() {
         let presentation = include_str!("query_result.rs");
         let postgres = include_str!("../wire/postgres/server.rs");
+        let postgres_encode = include_str!("../wire/postgres/server/encode.rs");
         let assembly = concat!("AskResult ", "{");
         assert_eq!(presentation.matches(assembly).count(), 1);
         assert!(!postgres.contains(assembly));
+        assert!(!postgres_encode.contains(assembly));
     }
     #[test]
     fn grpc_answers_a_read_by_row_id_like_a_scan() {

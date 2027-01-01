@@ -2251,7 +2251,10 @@ mod tests {
             ("src/server/handlers_query.rs", "QueryRequestExecutor"),
             ("src/rpc_stdio.rs", "QueryRequestExecutor"),
             ("src/wire/redwire/session.rs", "QueryRequestExecutor"),
-            ("src/wire/postgres/server.rs", "QueryRequestExecutor"),
+            (
+                "src/wire/postgres/server/extended.rs",
+                "QueryRequestExecutor",
+            ),
             ("src/grpc.rs", "QueryRequestExecutor"),
         ];
 
