@@ -177,7 +177,7 @@ artifacts. Keep reports with the revision you tested.
 | Native engine, browser, example, JS/WASM codecs | `make test-browser-native`, `make test-browser`, `make test-browser-example`, `make test-client-codecs` |
 | KV and query harness tests and captured checksums | `make check-benchmarks` |
 | KV samples against disposable Redis, columnar reads | `make bench-kv` (Docker and free port 5000), `make bench-columnar` |
-| Performance and space | `make perf-gate` or [compare two builds](../../docs/legacy/perf/paired-comparison.md) |
+| Performance and space | `make perf-gate` or [compare two builds](https://github.com/reddb-io/reddb/blob/a125f50845650ce0dd3e9c05cf9833da17a5a037/docs/legacy/perf/paired-comparison.md) |
 | Bootstrap importer and optimized runtime qualifier | `make operator-bootstrap`, `make runtime-qualification` (clean Linux x86_64 GNU checkout) |
 
 Coverage requires `rustup component add llvm-tools-preview` and
