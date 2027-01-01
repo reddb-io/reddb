@@ -403,54 +403,55 @@ impl WireRowBatch {
     }
 }
 
-/// Serializable join kind mirroring [`reddb_rql::ast::JoinType`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WireJoinType {
-    Inner,
-    LeftOuter,
-    RightOuter,
-    FullOuter,
-    Cross,
-}
+mod join_type_serde {
+    use reddb_rql::ast::JoinType;
+    use serde::{Deserialize, Deserializer, Serializer};
 
-impl From<JoinType> for WireJoinType {
-    fn from(value: JoinType) -> Self {
-        match value {
-            JoinType::Inner => Self::Inner,
-            JoinType::LeftOuter => Self::LeftOuter,
-            JoinType::RightOuter => Self::RightOuter,
-            JoinType::FullOuter => Self::FullOuter,
-            JoinType::Cross => Self::Cross,
-        }
+    pub(super) fn serialize<S: Serializer>(
+        value: &JoinType,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let tag = match value {
+            JoinType::Inner => "inner",
+            JoinType::LeftOuter => "left_outer",
+            JoinType::RightOuter => "right_outer",
+            JoinType::FullOuter => "full_outer",
+            JoinType::Cross => "cross",
+        };
+        serializer.serialize_str(tag)
     }
-}
 
-impl From<WireJoinType> for JoinType {
-    fn from(value: WireJoinType) -> Self {
-        match value {
-            WireJoinType::Inner => Self::Inner,
-            WireJoinType::LeftOuter => Self::LeftOuter,
-            WireJoinType::RightOuter => Self::RightOuter,
-            WireJoinType::FullOuter => Self::FullOuter,
-            WireJoinType::Cross => Self::Cross,
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<JoinType, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "inner" => Ok(JoinType::Inner),
+            "left_outer" => Ok(JoinType::LeftOuter),
+            "right_outer" => Ok(JoinType::RightOuter),
+            "full_outer" => Ok(JoinType::FullOuter),
+            "cross" => Ok(JoinType::Cross),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown join type '{other}'"
+            ))),
         }
     }
 }
 
 /// Identifies the left or right input relation of a binary join.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum JoinSide {
-    Left,
-    Right,
+    #[serde(rename = "left")]
+    LeftInput,
+    #[serde(rename = "right")]
+    RightInput,
 }
 
 impl JoinSide {
     pub const fn opposite(self) -> Self {
         match self {
-            Self::Left => Self::Right,
-            Self::Right => Self::Left,
+            Self::LeftInput => Self::RightInput,
+            Self::RightInput => Self::LeftInput,
         }
     }
 }
@@ -486,27 +487,39 @@ impl JoinFieldRef {
     }
 }
 
-/// Serializable SQL comparison operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum JoinCompareOp {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-}
+mod compare_op_serde {
+    use reddb_rql::ast::CompareOp;
+    use serde::{Deserialize, Deserializer, Serializer};
 
-impl From<CompareOp> for JoinCompareOp {
-    fn from(op: CompareOp) -> Self {
-        match op {
-            CompareOp::Eq => Self::Eq,
-            CompareOp::Ne => Self::Ne,
-            CompareOp::Lt => Self::Lt,
-            CompareOp::Le => Self::Le,
-            CompareOp::Gt => Self::Gt,
-            CompareOp::Ge => Self::Ge,
+    pub(super) fn serialize<S: Serializer>(
+        value: &CompareOp,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let tag = match value {
+            CompareOp::Eq => "eq",
+            CompareOp::Ne => "ne",
+            CompareOp::Lt => "lt",
+            CompareOp::Le => "le",
+            CompareOp::Gt => "gt",
+            CompareOp::Ge => "ge",
+        };
+        serializer.serialize_str(tag)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<CompareOp, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "eq" => Ok(CompareOp::Eq),
+            "ne" => Ok(CompareOp::Ne),
+            "lt" => Ok(CompareOp::Lt),
+            "le" => Ok(CompareOp::Le),
+            "gt" => Ok(CompareOp::Gt),
+            "ge" => Ok(CompareOp::Ge),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown compare op '{other}'"
+            ))),
         }
     }
 }
@@ -551,7 +564,8 @@ pub enum JoinValueExpr {
 pub enum JoinPredicate {
     Compare {
         lhs: JoinValueExpr,
-        op: JoinCompareOp,
+        #[serde(with = "compare_op_serde")]
+        op: CompareOp,
         rhs: JoinValueExpr,
     },
     And {
@@ -695,7 +709,8 @@ pub struct JoinTableSpec {
 /// Shared execution specification sent inside worker join fragment requests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinSliceSpec {
-    pub join_type: WireJoinType,
+    #[serde(with = "join_type_serde")]
+    pub join_type: JoinType,
     pub left_table: String,
     pub left_alias: String,
     pub right_table: String,
@@ -1339,7 +1354,7 @@ fn validate_slice_spec(slice: &JoinSliceSpec) -> RedDBResult<()> {
             slice.max_output_rows
         )));
     }
-    if slice.join_type != WireJoinType::Cross && slice.equi_keys.is_empty() {
+    if slice.join_type != JoinType::Cross && slice.equi_keys.is_empty() {
         return Err(RedDBError::InvalidOperation(
             "non-CROSS join slice requires at least one equi-join key pair".into(),
         ));
@@ -1632,7 +1647,8 @@ pub enum JoinStrategy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DistributedJoinPlan {
     pub strategy: JoinStrategy,
-    pub join_type: WireJoinType,
+    #[serde(with = "join_type_serde")]
+    pub join_type: JoinType,
     pub left: JoinTableSpec,
     pub right: JoinTableSpec,
     pub equi_keys: Vec<JoinKeyPair>,
@@ -1679,18 +1695,18 @@ impl<'a> SideContext<'a> {
         let matches_left_alias = qualifier == self.left_alias;
         let matches_right_alias = qualifier == self.right_alias;
         if matches_left_alias && !matches_right_alias {
-            return Some(JoinSide::Left);
+            return Some(JoinSide::LeftInput);
         }
         if matches_right_alias && !matches_left_alias {
-            return Some(JoinSide::Right);
+            return Some(JoinSide::RightInput);
         }
         let matches_left_table = qualifier == self.left_table;
         let matches_right_table = qualifier == self.right_table;
         if matches_left_table && !matches_right_table {
-            return Some(JoinSide::Left);
+            return Some(JoinSide::LeftInput);
         }
         if matches_right_table && !matches_left_table {
-            return Some(JoinSide::Right);
+            return Some(JoinSide::RightInput);
         }
         None
     }
@@ -1722,10 +1738,10 @@ pub fn plan_distributed_join<H: DistributedJoinHost + ?Sized>(
         right_table: &right_tq.table,
         right_alias,
     };
-    let join_type = WireJoinType::from(query.join_type);
+    let join_type = query.join_type;
 
     let (mut equi_keys, raw_conjuncts) = extract_equi_keys_and_conjuncts(query, &ctx)?;
-    if join_type == WireJoinType::Cross {
+    if join_type == JoinType::Cross {
         equi_keys.clear();
     } else if equi_keys.is_empty() {
         return Err(RedDBError::InvalidOperation(
@@ -2032,17 +2048,19 @@ fn extract_condition_pair(
     let l_side = ctx.resolve_table_qualifier(lt);
     let r_side = ctx.resolve_table_qualifier(rt);
     match (l_side, r_side) {
-        (Some(JoinSide::Left), Some(JoinSide::Right))
-        | (Some(JoinSide::Left), None)
-        | (None, Some(JoinSide::Right))
+        (Some(JoinSide::LeftInput), Some(JoinSide::RightInput))
+        | (Some(JoinSide::LeftInput), None)
+        | (None, Some(JoinSide::RightInput))
         | (None, None) => Ok(Some((lc.to_owned(), rc.to_owned()))),
-        (Some(JoinSide::Right), Some(JoinSide::Left))
-        | (Some(JoinSide::Right), None)
-        | (None, Some(JoinSide::Left)) => Ok(Some((rc.to_owned(), lc.to_owned()))),
-        (Some(JoinSide::Left), Some(JoinSide::Left))
-        | (Some(JoinSide::Right), Some(JoinSide::Right)) => Err(RedDBError::InvalidOperation(
-            "join ON condition must reference both left and right tables".into(),
-        )),
+        (Some(JoinSide::RightInput), Some(JoinSide::LeftInput))
+        | (Some(JoinSide::RightInput), None)
+        | (None, Some(JoinSide::LeftInput)) => Ok(Some((rc.to_owned(), lc.to_owned()))),
+        (Some(JoinSide::LeftInput), Some(JoinSide::LeftInput))
+        | (Some(JoinSide::RightInput), Some(JoinSide::RightInput)) => {
+            Err(RedDBError::InvalidOperation(
+                "join ON condition must reference both left and right tables".into(),
+            ))
+        }
     }
 }
 
@@ -2052,7 +2070,7 @@ fn try_extract_equi_pair_from_predicate(
 ) -> Option<(String, String)> {
     let JoinPredicate::Compare {
         lhs: JoinValueExpr::Column { field: lf },
-        op: JoinCompareOp::Eq,
+        op: CompareOp::Eq,
         rhs: JoinValueExpr::Column { field: rf },
     } = pred
     else {
@@ -2061,15 +2079,15 @@ fn try_extract_equi_pair_from_predicate(
     let l_side = ctx.resolve_table_qualifier(&lf.table)?;
     let r_side = ctx.resolve_table_qualifier(&rf.table)?;
     match (l_side, r_side) {
-        (JoinSide::Left, JoinSide::Right) => Some((lf.column.clone(), rf.column.clone())),
-        (JoinSide::Right, JoinSide::Left) => Some((rf.column.clone(), lf.column.clone())),
+        (JoinSide::LeftInput, JoinSide::RightInput) => Some((lf.column.clone(), rf.column.clone())),
+        (JoinSide::RightInput, JoinSide::LeftInput) => Some((rf.column.clone(), lf.column.clone())),
         _ => None,
     }
 }
 
 fn split_where_predicates(
     conjuncts: Vec<JoinPredicate>,
-    join_type: WireJoinType,
+    join_type: JoinType,
     ctx: &SideContext<'_>,
 ) -> RedDBResult<(
     Option<JoinPredicate>,
@@ -2078,11 +2096,11 @@ fn split_where_predicates(
 )> {
     let left_push_safe = matches!(
         join_type,
-        WireJoinType::Inner | WireJoinType::Cross | WireJoinType::LeftOuter
+        JoinType::Inner | JoinType::Cross | JoinType::LeftOuter
     );
     let right_push_safe = matches!(
         join_type,
-        WireJoinType::Inner | WireJoinType::Cross | WireJoinType::RightOuter
+        JoinType::Inner | JoinType::Cross | JoinType::RightOuter
     );
 
     let mut left_preds = Vec::new();
@@ -2127,8 +2145,8 @@ fn classify_predicate_sides(pred: &JoinPredicate, ctx: &SideContext<'_>) -> Side
     visit_predicate_fields(
         pred,
         &mut |field| match ctx.resolve_table_qualifier(&field.table) {
-            Some(JoinSide::Left) => usage.left = true,
-            Some(JoinSide::Right) => usage.right = true,
+            Some(JoinSide::LeftInput) => usage.left = true,
+            Some(JoinSide::RightInput) => usage.right = true,
             None => usage.ambiguous = true,
         },
     );
@@ -2328,7 +2346,7 @@ fn lower_filter(filter: &Filter, depth: usize) -> RedDBResult<JoinPredicate> {
             lhs: JoinValueExpr::Column {
                 field: field_ref_to_join_field(field)?,
             },
-            op: JoinCompareOp::from(*op),
+            op: *op,
             rhs: JoinValueExpr::Literal {
                 value: WireJoinValue::from_value(value),
             },
@@ -2337,7 +2355,7 @@ fn lower_filter(filter: &Filter, depth: usize) -> RedDBResult<JoinPredicate> {
             lhs: JoinValueExpr::Column {
                 field: field_ref_to_join_field(left)?,
             },
-            op: JoinCompareOp::from(*op),
+            op: *op,
             rhs: JoinValueExpr::Column {
                 field: field_ref_to_join_field(right)?,
             },
@@ -2432,7 +2450,7 @@ fn lower_compare_expr_filter(
     }
     Ok(JoinPredicate::Compare {
         lhs: lower_value_expr(lhs, depth, None)?,
-        op: JoinCompareOp::from(op),
+        op,
         rhs: lower_value_expr(rhs, depth, None)?,
     })
 }
@@ -2492,12 +2510,12 @@ fn lower_expr_to_predicate(
             }),
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let cmp_op = match op {
-                    BinOp::Eq => JoinCompareOp::Eq,
-                    BinOp::Ne => JoinCompareOp::Ne,
-                    BinOp::Lt => JoinCompareOp::Lt,
-                    BinOp::Le => JoinCompareOp::Le,
-                    BinOp::Gt => JoinCompareOp::Gt,
-                    BinOp::Ge => JoinCompareOp::Ge,
+                    BinOp::Eq => CompareOp::Eq,
+                    BinOp::Ne => CompareOp::Ne,
+                    BinOp::Lt => CompareOp::Lt,
+                    BinOp::Le => CompareOp::Le,
+                    BinOp::Gt => CompareOp::Gt,
+                    BinOp::Ge => CompareOp::Ge,
                     _ => unreachable!("invariant: matched comparison BinOp above"),
                 };
                 Ok(JoinPredicate::Compare {
@@ -2575,7 +2593,7 @@ fn lower_expr_to_predicate(
             lhs: JoinValueExpr::Column {
                 field: field_ref_to_join_field(field)?,
             },
-            op: JoinCompareOp::Eq,
+            op: CompareOp::Eq,
             rhs: JoinValueExpr::Literal {
                 value: WireJoinValue::Bool(true),
             },
@@ -2587,7 +2605,7 @@ fn lower_expr_to_predicate(
             lhs: JoinValueExpr::Literal {
                 value: WireJoinValue::Bool(*flag),
             },
-            op: JoinCompareOp::Eq,
+            op: CompareOp::Eq,
             rhs: JoinValueExpr::Literal {
                 value: WireJoinValue::Bool(true),
             },
@@ -3199,10 +3217,10 @@ fn compute_pruned_columns(
             return;
         }
         match ctx.resolve_table_qualifier(&f.table) {
-            Some(JoinSide::Left) => {
+            Some(JoinSide::LeftInput) => {
                 left_cols.insert(f.column.clone());
             }
-            Some(JoinSide::Right) => {
+            Some(JoinSide::RightInput) => {
                 right_cols.insert(f.column.clone());
             }
             None => ambiguous = true,
@@ -3248,13 +3266,13 @@ fn compute_pruned_columns(
 fn choose_join_strategy(
     left_table: &str,
     right_table: &str,
-    join_type: WireJoinType,
+    join_type: JoinType,
     equi_keys: &[JoinKeyPair],
     left_ranges: &[JoinRangeTarget],
     right_ranges: &[JoinRangeTarget],
     config: DistributedJoinConfig,
 ) -> JoinStrategy {
-    if join_type != WireJoinType::Cross {
+    if join_type != JoinType::Cross {
         if let Some(colocated) = try_plan_colocated(
             left_table,
             right_table,
@@ -3402,16 +3420,16 @@ fn sort_and_verify_full_keyspace_tiling(
 }
 
 fn try_plan_broadcast(
-    join_type: WireJoinType,
+    join_type: JoinType,
     left_ranges: &[JoinRangeTarget],
     right_ranges: &[JoinRangeTarget],
     config: DistributedJoinConfig,
 ) -> Option<JoinStrategy> {
     let (left_allowed, right_allowed) = match join_type {
-        WireJoinType::Inner | WireJoinType::Cross => (true, true),
-        WireJoinType::LeftOuter => (false, true),
-        WireJoinType::RightOuter => (true, false),
-        WireJoinType::FullOuter => return None,
+        JoinType::Inner | JoinType::Cross => (true, true),
+        JoinType::LeftOuter => (false, true),
+        JoinType::RightOuter => (true, false),
+        JoinType::FullOuter => return None,
     };
 
     let left_cost = if left_allowed {
@@ -3428,13 +3446,13 @@ fn try_plan_broadcast(
     let build_side = match (left_cost, right_cost) {
         (Some(lc), Some(rc)) => {
             if lc < rc {
-                JoinSide::Left
+                JoinSide::LeftInput
             } else {
-                JoinSide::Right
+                JoinSide::RightInput
             }
         }
-        (Some(_), None) => JoinSide::Left,
-        (None, Some(_)) => JoinSide::Right,
+        (Some(_), None) => JoinSide::LeftInput,
+        (None, Some(_)) => JoinSide::RightInput,
         (None, None) => return None,
     };
 
@@ -3446,7 +3464,7 @@ fn try_plan_broadcast(
 }
 
 fn broadcast_candidate_cost(
-    join_type: WireJoinType,
+    join_type: JoinType,
     ranges: &[JoinRangeTarget],
     config: DistributedJoinConfig,
 ) -> Option<(u64, usize)> {
@@ -3456,14 +3474,14 @@ fn broadcast_candidate_cost(
     let est_rows = sum_optional_u64(ranges.iter().map(|r| r.estimated_rows));
     let est_bytes = sum_optional_u64(ranges.iter().map(|r| r.estimated_bytes));
 
-    if est_rows.is_some_and(|rows| rows > max_rows_u64) && join_type != WireJoinType::Cross {
+    if est_rows.is_some_and(|rows| rows > max_rows_u64) && join_type != JoinType::Cross {
         return None;
     }
-    if est_bytes.is_some_and(|bytes| bytes > max_bytes_u64) && join_type != WireJoinType::Cross {
+    if est_bytes.is_some_and(|bytes| bytes > max_bytes_u64) && join_type != JoinType::Cross {
         return None;
     }
 
-    let eligible = join_type == WireJoinType::Cross
+    let eligible = join_type == JoinType::Cross
         || ranges.len() <= 1
         || est_rows.is_some_and(|rows| rows <= max_rows_u64);
     if !eligible {
@@ -3673,12 +3691,12 @@ impl EvalRowView for JoinedRow<'_> {
         };
         if !field.table.is_empty() {
             return match ctx.resolve_table_qualifier(&field.table) {
-                Some(JoinSide::Left) => Ok(lookup_side_column(
+                Some(JoinSide::LeftInput) => Ok(lookup_side_column(
                     self.left_cols,
                     self.left_vals,
                     &field.column,
                 )),
-                Some(JoinSide::Right) => Ok(lookup_side_column(
+                Some(JoinSide::RightInput) => Ok(lookup_side_column(
                     self.right_cols,
                     self.right_vals,
                     &field.column,
@@ -3960,14 +3978,14 @@ fn eval_predicate_3vl(pred: &JoinPredicate, row: &dyn EvalRowView) -> RedDBResul
     }
 }
 
-fn apply_compare_op(op: JoinCompareOp, ord: Ordering) -> bool {
+fn apply_compare_op(op: CompareOp, ord: Ordering) -> bool {
     match op {
-        JoinCompareOp::Eq => ord == Ordering::Equal,
-        JoinCompareOp::Ne => ord != Ordering::Equal,
-        JoinCompareOp::Lt => ord == Ordering::Less,
-        JoinCompareOp::Le => ord != Ordering::Greater,
-        JoinCompareOp::Gt => ord == Ordering::Greater,
-        JoinCompareOp::Ge => ord != Ordering::Less,
+        CompareOp::Eq => ord == Ordering::Equal,
+        CompareOp::Ne => ord != Ordering::Equal,
+        CompareOp::Lt => ord == Ordering::Less,
+        CompareOp::Le => ord != Ordering::Greater,
+        CompareOp::Gt => ord == Ordering::Greater,
+        CompareOp::Ge => ord != Ordering::Less,
     }
 }
 
@@ -4127,8 +4145,8 @@ pub fn handle_local_join_fragment<S: LocalRangeScanner + ?Sized>(
                 slice.max_output_rows,
             )?;
             let (left_batch, right_batch) = match probe_side {
-                JoinSide::Left => (probe_filtered, build_batch),
-                JoinSide::Right => (build_batch, probe_filtered),
+                JoinSide::LeftInput => (probe_filtered, build_batch),
+                JoinSide::RightInput => (build_batch, probe_filtered),
             };
             execute_local_join_core(&left_batch, &right_batch, &slice)
         }
@@ -4464,7 +4482,7 @@ fn execute_local_join_core(
         },
     };
 
-    if slice.join_type == WireJoinType::Cross {
+    if slice.join_type == JoinType::Cross {
         run_local_cross_join(
             &left_batch.columns,
             &left_rows,
@@ -4535,14 +4553,8 @@ fn run_local_hash_equi_join(
         .map(|k| right_cols.iter().position(|c| c == &k.right_column))
         .collect();
 
-    let track_right_matches = matches!(
-        slice.join_type,
-        WireJoinType::RightOuter | WireJoinType::FullOuter
-    );
-    let emit_unmatched_left = matches!(
-        slice.join_type,
-        WireJoinType::LeftOuter | WireJoinType::FullOuter
-    );
+    let track_right_matches = matches!(slice.join_type, JoinType::RightOuter | JoinType::FullOuter);
+    let emit_unmatched_left = matches!(slice.join_type, JoinType::LeftOuter | JoinType::FullOuter);
 
     let mut right_index: HashMap<Vec<u8>, Vec<usize>> = HashMap::with_capacity(right_rows.len());
     let mut key_buf = Vec::new();
@@ -4948,8 +4960,8 @@ async fn execute_broadcast_or_fallback<H: DistributedJoinHost + ?Sized>(
     metrics: &DistributedJoinMetrics,
 ) -> RedDBResult<Vec<DistributedJoinFragmentReply>> {
     let (build_spec, probe_spec) = match build_side {
-        JoinSide::Left => (&plan.left, &plan.right),
-        JoinSide::Right => (&plan.right, &plan.left),
+        JoinSide::LeftInput => (&plan.left, &plan.right),
+        JoinSide::RightInput => (&plan.right, &plan.left),
     };
     let build_ranges = host.table_ranges(&build_spec.table);
     let probe_ranges = host.table_ranges(&probe_spec.table);
@@ -5011,7 +5023,7 @@ async fn execute_broadcast_or_fallback<H: DistributedJoinHost + ?Sized>(
     }
 
     if exceeded {
-        if plan.join_type == WireJoinType::Cross {
+        if plan.join_type == JoinType::Cross {
             return Err(RedDBError::MaterializationLimitExceeded {
                 executor: "distributed_join_cross_broadcast",
                 limit: max_rows,
@@ -5058,7 +5070,7 @@ async fn execute_hash_shuffle_join<H: DistributedJoinHost + ?Sized>(
     num_partitions: usize,
     metrics: &DistributedJoinMetrics,
 ) -> RedDBResult<Vec<DistributedJoinFragmentReply>> {
-    if plan.join_type == WireJoinType::Cross || plan.equi_keys.is_empty() {
+    if plan.join_type == JoinType::Cross || plan.equi_keys.is_empty() {
         return Err(RedDBError::InvalidOperation(
             "hash-shuffle join requires at least one equi-join key pair".into(),
         ));
@@ -5118,14 +5130,8 @@ async fn dispatch_shuffle_scans<H: DistributedJoinHost + ?Sized>(
         .iter()
         .map(|k| k.right_column.clone())
         .collect();
-    let preserve_left_nulls = matches!(
-        plan.join_type,
-        WireJoinType::LeftOuter | WireJoinType::FullOuter
-    );
-    let preserve_right_nulls = matches!(
-        plan.join_type,
-        WireJoinType::RightOuter | WireJoinType::FullOuter
-    );
+    let preserve_left_nulls = matches!(plan.join_type, JoinType::LeftOuter | JoinType::FullOuter);
+    let preserve_right_nulls = matches!(plan.join_type, JoinType::RightOuter | JoinType::FullOuter);
 
     let left_count = left_ranges.len();
     let mut scan_futures = Vec::with_capacity(left_count.saturating_add(right_ranges.len()));
@@ -5197,11 +5203,11 @@ async fn dispatch_shuffle_partitions<H: DistributedJoinHost + ?Sized>(
             .unwrap_or_else(|| WireRowBatch::new(right_cols.to_vec(), Vec::new()));
 
         let active = match plan.join_type {
-            WireJoinType::Inner => !left_batch.rows.is_empty() && !right_batch.rows.is_empty(),
-            WireJoinType::LeftOuter => !left_batch.rows.is_empty(),
-            WireJoinType::RightOuter => !right_batch.rows.is_empty(),
-            WireJoinType::FullOuter => !left_batch.rows.is_empty() || !right_batch.rows.is_empty(),
-            WireJoinType::Cross => false,
+            JoinType::Inner => !left_batch.rows.is_empty() && !right_batch.rows.is_empty(),
+            JoinType::LeftOuter => !left_batch.rows.is_empty(),
+            JoinType::RightOuter => !right_batch.rows.is_empty(),
+            JoinType::FullOuter => !left_batch.rows.is_empty() || !right_batch.rows.is_empty(),
+            JoinType::Cross => false,
         };
         if !active {
             continue;
@@ -5925,7 +5931,7 @@ mod tests {
         };
         let (left_cols, left_rows) = host.all_rows_for_table(&left_tq.table);
         let (right_cols, right_rows) = host.all_rows_for_table(&right_tq.table);
-        let join_type = WireJoinType::from(query.join_type);
+        let join_type = query.join_type;
         let (equi_keys, where_conjuncts) =
             extract_equi_keys_and_conjuncts(query, &ctx).expect("extract keys");
         let full_where = fold_and_predicates(where_conjuncts);
@@ -6017,7 +6023,7 @@ mod tests {
     }
 
     fn oracle_nested_loop_pairs(
-        join_type: WireJoinType,
+        join_type: JoinType,
         equi_keys: &[JoinKeyPair],
         left_cols: &[String],
         left_rows: &[Vec<Value>],
@@ -6029,7 +6035,7 @@ mod tests {
         for (li, l_row) in left_rows.iter().enumerate() {
             let mut left_hit = false;
             for (ri, r_row) in right_rows.iter().enumerate() {
-                let is_match = if join_type == WireJoinType::Cross {
+                let is_match = if join_type == JoinType::Cross {
                     true
                 } else {
                     oracle_keys_match(equi_keys, left_cols, l_row, right_cols, r_row)
@@ -6040,14 +6046,11 @@ mod tests {
                     matched_pairs.push((Some(li), Some(ri)));
                 }
             }
-            if !left_hit && matches!(join_type, WireJoinType::LeftOuter | WireJoinType::FullOuter) {
+            if !left_hit && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
                 matched_pairs.push((Some(li), None));
             }
         }
-        if matches!(
-            join_type,
-            WireJoinType::RightOuter | WireJoinType::FullOuter
-        ) {
+        if matches!(join_type, JoinType::RightOuter | JoinType::FullOuter) {
             for (ri, &hit) in right_hit.iter().enumerate() {
                 if !hit {
                     matched_pairs.push((None, Some(ri)));
@@ -6444,7 +6447,7 @@ mod tests {
         assert!(matches!(
             inner_plan.strategy,
             JoinStrategy::Broadcast {
-                build_side: JoinSide::Right,
+                build_side: JoinSide::RightInput,
                 ..
             }
         ));
@@ -6463,7 +6466,7 @@ mod tests {
         assert!(matches!(
             left_plan.strategy,
             JoinStrategy::Broadcast {
-                build_side: JoinSide::Right,
+                build_side: JoinSide::RightInput,
                 ..
             }
         ));
@@ -6523,7 +6526,7 @@ mod tests {
         assert!(matches!(
             rb_plan.strategy,
             JoinStrategy::Broadcast {
-                build_side: JoinSide::Left,
+                build_side: JoinSide::LeftInput,
                 ..
             }
         ));
@@ -7052,7 +7055,7 @@ mod tests {
                 lhs: JoinValueExpr::Column {
                     field: JoinFieldRef::unqualified("id"),
                 },
-                op: JoinCompareOp::Ge,
+                op: CompareOp::Ge,
                 rhs: JoinValueExpr::Literal {
                     value: WireJoinValue::Int(10),
                 },
