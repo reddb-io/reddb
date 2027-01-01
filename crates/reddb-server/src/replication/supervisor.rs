@@ -3937,6 +3937,9 @@ impl SupervisorNode {
     pub(crate) fn evict_peer_channel(&self, addr: &str) {
         let normalized = normalize_endpoint_addr(addr);
         self.peer_channels.lock().remove(&normalized);
+        if let Some(coord) = self.cluster_coordinator() {
+            coord.evict_gossip_peer_channel(addr);
+        }
     }
     async fn send_heartbeat_rpc(
         &self,

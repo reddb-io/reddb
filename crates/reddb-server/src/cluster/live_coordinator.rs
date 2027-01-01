@@ -2780,6 +2780,7 @@ pub struct LiveClusterCoordinator {
     hlc_safe_time: Arc<crate::cluster::range_causal_wait::HlcSafeTimeTracker>,
     follower_read_metrics: Arc<crate::cluster::follower_read::FollowerReadMetrics>,
     gossip_state: Arc<crate::cluster::gossip_loop::GossipAdvisoryState>,
+    gossip_client: Arc<crate::cluster::gossip_loop::GossipRpcClient>,
     distributed_join_metrics: Arc<crate::cluster::distributed_join::DistributedJoinMetrics>,
     online_schema_changes: Arc<crate::cluster::online_schema_change::OnlineSchemaChangeManager>,
     dist_txn_participant: Arc<dist_txn_participant::DistTxnParticipantEngine>,
@@ -2865,6 +2866,8 @@ impl LiveClusterCoordinator {
         let gossip_state = Arc::new(crate::cluster::gossip_loop::GossipAdvisoryState::new(
             gossip_cfg,
         ));
+        let gossip_client =
+            Arc::new(crate::cluster::gossip_loop::GossipRpcClient::from_supervisor(&supervisor));
         let distributed_join_metrics =
             Arc::new(crate::cluster::distributed_join::DistributedJoinMetrics::new());
         let online_schema_changes =
@@ -2986,6 +2989,7 @@ impl LiveClusterCoordinator {
             hlc_safe_time,
             follower_read_metrics,
             gossip_state,
+            gossip_client,
             distributed_join_metrics,
             online_schema_changes,
             dist_txn_participant,
@@ -3245,9 +3249,10 @@ impl LiveClusterCoordinator {
             );
         }
         if self.gossip_state.config().enabled {
-            let _ = crate::cluster::gossip_loop::spawn_gossip_loop_on(
+            let _ = crate::cluster::gossip_loop::spawn_gossip_loop_with_client_on(
                 &recovery_handle,
                 Arc::downgrade(self),
+                Arc::clone(&self.gossip_client),
             );
         }
         let _ = online_schema_host::spawn_online_schema_change_loop_on(
@@ -3305,6 +3310,9 @@ impl LiveClusterCoordinator {
     }
     pub fn gossip_state(&self) -> &Arc<crate::cluster::gossip_loop::GossipAdvisoryState> {
         &self.gossip_state
+    }
+    pub(crate) fn evict_gossip_peer_channel(&self, addr: &str) {
+        self.gossip_client.evict_peer_channel(addr);
     }
     pub fn gossip_status_json(&self) -> serde_json::Value {
         self.gossip_state.status_json(now_epoch_ms())
