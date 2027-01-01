@@ -188,3 +188,21 @@ fn read_only_transaction_guide_reads_and_commits() {
     }
     assert_eq!(selected_remaining, Some(reddb_types::Value::Integer(12)));
 }
+
+#[test]
+fn follower_read_guide_as_of_system_time_queries_execute() {
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.execute_query("CREATE TABLE geo_orders (id INT PRIMARY KEY, region TEXT, amount INT)")
+        .unwrap();
+    rt.execute_query("INSERT INTO geo_orders (id, region, amount) VALUES (1, 'us-east', 250)")
+        .unwrap();
+    let queries = guide_sql_block("docs/pages/deploy-cluster.html", "follower-reads");
+    assert_eq!(queries.len(), 2);
+    for stmt in &queries {
+        assert!(stmt.contains("AS OF SYSTEM TIME"));
+        let res = rt
+            .execute_query(stmt)
+            .unwrap_or_else(|err| panic!("{stmt}: {err:?}"));
+        assert_eq!(res.result.columns, vec!["id", "region", "amount"]);
+    }
+}

@@ -19,3 +19,10 @@ err = pool.QueryRow(ctx, "SELECT $1::bigint", int64(42)).Scan(&amp;value)</code>
   --pg-bind 127.0.0.1:5432 --wire-tls-cert server.crt --wire-tls-key server.key
 psql 'postgres://alice@localhost:5432/reddb?sslmode=verify-full&amp;sslrootcert=root.crt&amp;channel_binding=require'</code></pre>
 <p>PostgreSQL clients 17, 18 and 19 can also request direct TLS with <code>sslnegotiation=direct</code>. The client suite exercises protocol 3.2 with versions 18 and 19. See the <a href="https://github.com/reddb-io/reddb/actions/runs/47597491864">real-client conformance run</a> for the tested combinations.</p>
+<h2 id="router">Connect through a stateless cluster router</h2>
+<p>Stateless cluster router nodes also expose a PGWire v3 listener when started with <code>--pg-bind</code> or <code>REDDB_PG_BIND_ADDR</code> (optionally with <code>--wire-tls-cert</code> and <code>--wire-tls-key</code>). Point PostgreSQL clients such as <code>psql</code> or <code>pgx</code> at the router instead of a data-bearing member.</p>
+<pre><code class="language-bash">REDDB_TOPOLOGY=cluster REDDB_CLUSTER_PEERS=cluster-0:55055,cluster-1:55055,cluster-2:55055 \
+  REDDB_SUPERVISOR_SHARED_SECRET=change-me \
+  red server --role router --pg-bind 127.0.0.1:5432
+psql 'postgres://reddb@127.0.0.1:5432/reddb' -c 'SELECT 1'</code></pre>
+<p>The router supports simple and extended queries, pins an explicit transaction (<code>BEGIN</code> through <code>COMMIT</code> or <code>ROLLBACK</code>) to a backend peer for sticky multi-range routing, and rolls back open transactions automatically if the client disconnects. See <a href="{{page:deploy-cluster}}#stateless-router">stateless router configuration</a> and <a href="{{page:deploy-cluster}}#distributed-transactions">distributed transactions</a>.</p>
