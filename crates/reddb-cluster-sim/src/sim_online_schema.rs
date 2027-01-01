@@ -674,12 +674,14 @@ impl SimClusterState {
                 lease.applied_schema_version = job.schema_version;
                 lease.barrier_epoch = job.lease_barrier_epoch;
             } else {
+                let stale_state = lease.state;
+                let lease_expires_at_ms = lease.lease_expires_at_ms;
                 assert!(
-                    local_now >= lease.lease_expires_at_ms,
+                    local_now >= lease_expires_at_ms,
                     "reproduce with SEED={seed}: peer {} had unexpired lease at stale state {} \
                      when new job {} started at {}",
                     node.node_id,
-                    lease.state,
+                    stale_state,
                     job.job_id,
                     job.state
                 );
@@ -1701,7 +1703,8 @@ impl OnlineSchemaClusterSim {
             let mut state = self.host.lock();
             state.clock.advance_by(TICK_STEP_MS);
             if chaos && tick.is_multiple_of(5) {
-                let target = state.rng.gen_usize(0..state.nodes.len());
+                let node_count = state.nodes.len();
+                let target = state.rng.gen_usize(0..node_count);
                 let drift = state.rng.gen_i64_inclusive(-5, 5);
                 state.nodes[target].clock.inject_drift_step(drift);
             }
@@ -1765,7 +1768,8 @@ impl OnlineSchemaClusterSim {
             self.long_partition_active_until_ms = Some(sim_now.saturating_add(duration_ms));
             self.long_partition_injected = true;
         } else if self.plan.inject_short_partition && !self.short_partition_injected {
-            state.network.partition_link(state.leader_idx, victim);
+            let leader_idx = state.leader_idx;
+            state.network.partition_link(leader_idx, victim);
             self.short_partition_heal_at_ms = Some(sim_now.saturating_add(120));
             self.short_partition_injected = true;
         }
@@ -2266,8 +2270,10 @@ impl OnlineSchemaClusterSim {
         state.digest.mix_u64(self.unique_violation_rollbacks);
         state.digest.mix_u64(self.operator_cancellations);
         state.digest.mix_u64(self.leader_crashes_recovered);
-        state.digest.mix_u64(state.lease_expiry_advances);
-        state.digest.mix_u64(state.live_writes_applied);
+        let lease_expiry_advances = state.lease_expiry_advances;
+        let live_writes_applied = state.live_writes_applied;
+        state.digest.mix_u64(lease_expiry_advances);
+        state.digest.mix_u64(live_writes_applied);
 
         OnlineSchemaSimSummary {
             seed,
@@ -2471,7 +2477,7 @@ mod tests {
         let mut rollback_chain = Vec::new();
         let mut terminal_status = None;
 
-        for tick in 0..240 {
+        for tick in 0usize..240 {
             {
                 let mut state = host.lock();
                 state.clock.advance_by(TICK_STEP_MS);
@@ -2567,7 +2573,7 @@ mod tests {
         let mut crashed_after_checkpoint: Option<(u64, u64)> = None;
         let mut completed = false;
 
-        for tick in 0..200 {
+        for tick in 0usize..200 {
             {
                 let mut state = host.lock();
                 state.clock.advance_by(TICK_STEP_MS);
@@ -2767,7 +2773,7 @@ mod tests {
         // Heal peer 2 and confirm clean catch-up to Public with exact index oracle parity.
         host.lock().network.heal_all();
         let mut finished = false;
-        for tick in 0..160 {
+        for tick in 0usize..160 {
             {
                 let mut state = host.lock();
                 state.clock.advance_by(TICK_STEP_MS);
