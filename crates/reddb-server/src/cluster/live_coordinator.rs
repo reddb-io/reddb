@@ -119,6 +119,7 @@ pub use dist_txn_recovery::{
     resolve_single_in_doubt_txn, spawn_dist_txn_recovery_loop, sweep_in_doubt_intents,
     DistTxnRecoveryConfig, InDoubtResolution, RecoverySweepStats, RehydrationSummary,
 };
+mod distributed_join_host;
 mod drain_member;
 pub use drain_member::LiveDrainReport;
 pub(crate) use drain_member::{drain_status_json, force_remove_audit_json};
@@ -127,6 +128,14 @@ mod failure_domains;
 mod identity_binding;
 mod managed;
 mod mirror_rebalance;
+mod online_schema_host;
+pub(crate) use online_schema_host::{
+    classify_start_error_status, decode_schema_change_admin_reply, encode_schema_change_admin_rpc,
+    SchemaChangeAdminRpc, SchemaChangeAdminRpcReply, SCHEMA_ADMIN_REPLY_COLUMN,
+};
+pub use online_schema_host::{
+    parse_sql_to_online_schema_change, ENV_ONLINE_SCHEMA_LEASE_WINDOW_MS,
+};
 pub mod placement_advice_live;
 mod read_coalescer;
 pub use read_coalescer::ReadCoalescerTelemetry;
@@ -2335,6 +2344,9 @@ pub enum ClusterCatalogEvent {
         promoted_ranges: Vec<WireRangeOwnership>,
         replica_drops: Vec<WireRangeOwnership>,
     },
+    OnlineSchemaChange {
+        event: crate::cluster::online_schema_change::SchemaChangeCatalogEvent,
+    },
 }
 
 type Evictions = BTreeMap<(String, u64), (WireRangeOwnership, bool)>;
@@ -2661,6 +2673,9 @@ pub struct ClusterPrometheusMetrics {
     pub gossip_catalog_sync_triggers_total: u64,
     pub backups_total: u64,
     pub restores_total: u64,
+    pub distributed_join: crate::cluster::distributed_join::DistributedJoinMetricsSnapshot,
+    pub online_schema_change:
+        crate::cluster::online_schema_change::OnlineSchemaChangeMetricsSnapshot,
 }
 
 pub struct LiveClusterCoordinator {
@@ -2765,6 +2780,8 @@ pub struct LiveClusterCoordinator {
     hlc_safe_time: Arc<crate::cluster::range_causal_wait::HlcSafeTimeTracker>,
     follower_read_metrics: Arc<crate::cluster::follower_read::FollowerReadMetrics>,
     gossip_state: Arc<crate::cluster::gossip_loop::GossipAdvisoryState>,
+    distributed_join_metrics: Arc<crate::cluster::distributed_join::DistributedJoinMetrics>,
+    online_schema_changes: Arc<crate::cluster::online_schema_change::OnlineSchemaChangeManager>,
     dist_txn_participant: Arc<dist_txn_participant::DistTxnParticipantEngine>,
     dist_txn_client: Arc<dist_txn_client::DistTxnRpcClient>,
     dist_txn_coordinator: Arc<dist_txn_coordinator::DistTxnCoordinator>,
@@ -2848,6 +2865,10 @@ impl LiveClusterCoordinator {
         let gossip_state = Arc::new(crate::cluster::gossip_loop::GossipAdvisoryState::new(
             gossip_cfg,
         ));
+        let distributed_join_metrics =
+            Arc::new(crate::cluster::distributed_join::DistributedJoinMetrics::new());
+        let online_schema_changes =
+            Arc::new(crate::cluster::online_schema_change::OnlineSchemaChangeManager::new());
         let dist_txn_participant = Arc::new(dist_txn_participant::DistTxnParticipantEngine::new());
         let dist_txn_client = Arc::new(dist_txn_client::DistTxnRpcClient::from_supervisor(
             &supervisor,
@@ -2965,6 +2986,8 @@ impl LiveClusterCoordinator {
             hlc_safe_time,
             follower_read_metrics,
             gossip_state,
+            distributed_join_metrics,
+            online_schema_changes,
             dist_txn_participant,
             dist_txn_client,
             dist_txn_coordinator,
@@ -3104,7 +3127,29 @@ impl LiveClusterCoordinator {
             gossip_catalog_sync_triggers_total: gossip.catalog_sync_triggers_total,
             backups_total: self.cluster_backups_total(),
             restores_total: self.cluster_restores_total(),
+            distributed_join: self.distributed_join_metrics_snapshot(),
+            online_schema_change: self.online_schema_change_metrics_snapshot(),
         }
+    }
+    pub fn distributed_join_metrics(
+        &self,
+    ) -> &crate::cluster::distributed_join::DistributedJoinMetrics {
+        &self.distributed_join_metrics
+    }
+    pub fn distributed_join_metrics_snapshot(
+        &self,
+    ) -> crate::cluster::distributed_join::DistributedJoinMetricsSnapshot {
+        self.distributed_join_metrics.snapshot()
+    }
+    pub fn online_schema_changes(
+        &self,
+    ) -> &Arc<crate::cluster::online_schema_change::OnlineSchemaChangeManager> {
+        &self.online_schema_changes
+    }
+    pub fn online_schema_change_metrics_snapshot(
+        &self,
+    ) -> crate::cluster::online_schema_change::OnlineSchemaChangeMetricsSnapshot {
+        self.online_schema_changes.metrics_snapshot()
     }
     pub fn singleflight_read_metrics(&self) -> (u64, u64) {
         self.read_coalescer.metrics()
@@ -3205,6 +3250,10 @@ impl LiveClusterCoordinator {
                 Arc::downgrade(self),
             );
         }
+        let _ = online_schema_host::spawn_online_schema_change_loop_on(
+            &recovery_handle,
+            Arc::downgrade(self),
+        );
         Ok(())
     }
     pub fn config(&self) -> &ClusterConfig {
@@ -5540,6 +5589,9 @@ impl LiveClusterCoordinator {
                     self.remove_failure_domain(&node_id);
                     self.supervisor.remove_dynamic_peer(&node_id);
                 }
+            }
+            ClusterCatalogEvent::OnlineSchemaChange { event } => {
+                self.online_schema_changes.apply_catalog_event(&event);
             }
         }
     }
@@ -8616,6 +8668,14 @@ impl LiveClusterCoordinator {
                 }
                 Err(RedDBError::InvalidOperation(reason))
             }
+            ClusterStatement::DistributedJoin { tables } => {
+                if let Some(QueryExpr::Join(jq)) = parsed_expr.as_ref() {
+                    return distributed_join_host::execute_cluster_distributed_join(
+                        self, sql, jq, &tables,
+                    );
+                }
+                Ok(None)
+            }
             ClusterStatement::Ddl {
                 collection,
                 shard_column,
@@ -8625,6 +8685,16 @@ impl LiveClusterCoordinator {
             } => {
                 if in_transaction {
                     return Err(self.reject_cluster_txn_write(connection_id, "DDL", &collection));
+                }
+                if !local_only && !is_create {
+                    if let Some(online_res) = self.try_execute_sql_online_schema_change(
+                        sql,
+                        &collection,
+                        parsed_expr.as_ref(),
+                        incoming_hops,
+                    )? {
+                        return Ok(Some(online_res));
+                    }
                 }
                 let res = {
                     let _guard = LocalExecGuard::enter();
@@ -13834,6 +13904,11 @@ impl LiveClusterCoordinator {
         }
     }
     pub fn handle_replicate_range_ddl(&self, req: ClusterDdlSyncRequest) -> ClusterDdlSyncReply {
+        if let Some(reply) =
+            online_schema_host::handle_inbound_schema_phase_sync_ddl(self, &req.sql)
+        {
+            return reply;
+        }
         if let Some(json_payload) = req.sql.strip_prefix(INTERNAL_FANOUT_GROUP_SYNC_PREFIX) {
             let payload: ReplicatedFanoutGroupSync = match serde_json::from_str(json_payload) {
                 Ok(p) => p,

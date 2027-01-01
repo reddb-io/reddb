@@ -1942,7 +1942,9 @@ fn render_cluster_prometheus_metrics(
     use std::fmt::Write as _;
 
     let usize_to_u64 = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
-    let scalars: [(&str, &str, &str, u64); 28] = [
+    let dj = metrics.distributed_join;
+    let osc = metrics.online_schema_change;
+    let scalars: [(&str, &str, &str, u64); 46] = [
         (
             "reddb_cluster_supervisor_term",
             "gauge",
@@ -2111,6 +2113,114 @@ fn render_cluster_prometheus_metrics(
             "Total cluster-wide HLC-consistent restores completed by this node.",
             metrics.restores_total,
         ),
+        (
+            "reddb_cluster_dist_join_total",
+            "counter",
+            "Total distributed SQL join queries executed by this cluster coordinator.",
+            dj.total,
+        ),
+        (
+            "reddb_cluster_dist_join_colocated_total",
+            "counter",
+            "Total distributed SQL joins executed via zero-shuffle co-located range pairs.",
+            dj.colocated_total,
+        ),
+        (
+            "reddb_cluster_dist_join_broadcast_total",
+            "counter",
+            "Total distributed SQL joins executed via broadcast build-side replication.",
+            dj.broadcast_total,
+        ),
+        (
+            "reddb_cluster_dist_join_broadcast_fallback_to_shuffle_total",
+            "counter",
+            "Total broadcast join plans that degraded to hash-shuffle after exceeding build-side row or byte budgets.",
+            dj.broadcast_fallback_to_shuffle_total,
+        ),
+        (
+            "reddb_cluster_dist_join_hash_shuffle_total",
+            "counter",
+            "Total distributed SQL joins executed via deterministic blake3 hash-shuffle partitioning.",
+            dj.hash_shuffle_total,
+        ),
+        (
+            "reddb_cluster_dist_join_partial_agg_pushdown_total",
+            "counter",
+            "Total distributed SQL joins that pushed decomposable partial aggregations down to worker nodes.",
+            dj.partial_agg_pushdown_total,
+        ),
+        (
+            "reddb_cluster_dist_join_topn_pushdown_total",
+            "counter",
+            "Total distributed SQL joins that pushed bounded ORDER BY ... LIMIT truncation down to worker legs.",
+            dj.topn_pushdown_total,
+        ),
+        (
+            "reddb_cluster_dist_join_rows_shuffled_total",
+            "counter",
+            "Total rows transmitted across cluster shuffle partitions during distributed SQL joins.",
+            dj.rows_shuffled_total,
+        ),
+        (
+            "reddb_cluster_dist_join_errors_total",
+            "counter",
+            "Total distributed SQL join planning or execution errors.",
+            dj.errors_total,
+        ),
+        (
+            "reddb_cluster_online_schema_jobs_started_total",
+            "counter",
+            "Total Google F1 online schema change jobs started by this cluster coordinator.",
+            osc.jobs_started_total,
+        ),
+        (
+            "reddb_cluster_online_schema_jobs_completed_total",
+            "counter",
+            "Total Google F1 online schema change jobs that reached Completed status.",
+            osc.jobs_completed_total,
+        ),
+        (
+            "reddb_cluster_online_schema_jobs_cancelled_total",
+            "counter",
+            "Total Google F1 online schema change jobs rolled back to Cancelled status.",
+            osc.jobs_cancelled_total,
+        ),
+        (
+            "reddb_cluster_online_schema_jobs_failed_total",
+            "counter",
+            "Total Google F1 online schema change jobs rolled back to Failed status.",
+            osc.jobs_failed_total,
+        ),
+        (
+            "reddb_cluster_online_schema_phase_transitions_total",
+            "counter",
+            "Total Google F1 schema element phase transitions committed across the cluster.",
+            osc.phase_transitions_total,
+        ),
+        (
+            "reddb_cluster_online_schema_backfill_chunks_total",
+            "counter",
+            "Total resumable range backfill chunks executed by the online schema change coordinator.",
+            osc.backfill_chunks_total,
+        ),
+        (
+            "reddb_cluster_online_schema_backfill_rows_total",
+            "counter",
+            "Total rows backfilled by the online schema change coordinator across all ranges.",
+            osc.backfill_rows_total,
+        ),
+        (
+            "reddb_cluster_online_schema_active_jobs",
+            "gauge",
+            "Current number of non-terminal Google F1 online schema change jobs.",
+            osc.active_jobs,
+        ),
+        (
+            "reddb_cluster_online_schema_rollback_transitions_total",
+            "counter",
+            "Total Google F1 rollback phase transitions executed for cancelled or failed schema changes.",
+            osc.rollback_transitions_total,
+        ),
     ];
     for (name, kind, help, value) in scalars {
         let _ = writeln!(body, "# HELP {name} {help}");
@@ -2159,7 +2269,9 @@ fn render_cluster_prometheus_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::distributed_join::DistributedJoinMetricsSnapshot;
     use crate::cluster::live_coordinator::{ClusterPrometheusMetrics, SnapshotThrottleMetrics};
+    use crate::cluster::online_schema_change::OnlineSchemaChangeMetricsSnapshot;
 
     #[test]
     fn render_cluster_prometheus_metrics_emits_all_core_and_snapshot_series() {
@@ -2204,6 +2316,28 @@ mod tests {
             gossip_catalog_sync_triggers_total: 3,
             backups_total: 6,
             restores_total: 1,
+            distributed_join: DistributedJoinMetricsSnapshot {
+                total: 30,
+                colocated_total: 12,
+                broadcast_total: 8,
+                broadcast_fallback_to_shuffle_total: 2,
+                hash_shuffle_total: 10,
+                partial_agg_pushdown_total: 5,
+                topn_pushdown_total: 7,
+                rows_shuffled_total: 1_500,
+                errors_total: 1,
+            },
+            online_schema_change: OnlineSchemaChangeMetricsSnapshot {
+                jobs_started_total: 11,
+                jobs_completed_total: 8,
+                jobs_cancelled_total: 1,
+                jobs_failed_total: 1,
+                phase_transitions_total: 36,
+                backfill_chunks_total: 24,
+                backfill_rows_total: 4_200,
+                active_jobs: 1,
+                rollback_transitions_total: 5,
+            },
         };
         let mut body = String::new();
         render_cluster_prometheus_metrics(&mut body, &snapshot);
@@ -2237,6 +2371,24 @@ mod tests {
             "# TYPE reddb_cluster_gossip_catalog_sync_triggers_total counter\nreddb_cluster_gossip_catalog_sync_triggers_total 3\n",
             "# TYPE reddb_cluster_backups_total counter\nreddb_cluster_backups_total 6\n",
             "# TYPE reddb_cluster_restores_total counter\nreddb_cluster_restores_total 1\n",
+            "# TYPE reddb_cluster_dist_join_total counter\nreddb_cluster_dist_join_total 30\n",
+            "# TYPE reddb_cluster_dist_join_colocated_total counter\nreddb_cluster_dist_join_colocated_total 12\n",
+            "# TYPE reddb_cluster_dist_join_broadcast_total counter\nreddb_cluster_dist_join_broadcast_total 8\n",
+            "# TYPE reddb_cluster_dist_join_broadcast_fallback_to_shuffle_total counter\nreddb_cluster_dist_join_broadcast_fallback_to_shuffle_total 2\n",
+            "# TYPE reddb_cluster_dist_join_hash_shuffle_total counter\nreddb_cluster_dist_join_hash_shuffle_total 10\n",
+            "# TYPE reddb_cluster_dist_join_partial_agg_pushdown_total counter\nreddb_cluster_dist_join_partial_agg_pushdown_total 5\n",
+            "# TYPE reddb_cluster_dist_join_topn_pushdown_total counter\nreddb_cluster_dist_join_topn_pushdown_total 7\n",
+            "# TYPE reddb_cluster_dist_join_rows_shuffled_total counter\nreddb_cluster_dist_join_rows_shuffled_total 1500\n",
+            "# TYPE reddb_cluster_dist_join_errors_total counter\nreddb_cluster_dist_join_errors_total 1\n",
+            "# TYPE reddb_cluster_online_schema_jobs_started_total counter\nreddb_cluster_online_schema_jobs_started_total 11\n",
+            "# TYPE reddb_cluster_online_schema_jobs_completed_total counter\nreddb_cluster_online_schema_jobs_completed_total 8\n",
+            "# TYPE reddb_cluster_online_schema_jobs_cancelled_total counter\nreddb_cluster_online_schema_jobs_cancelled_total 1\n",
+            "# TYPE reddb_cluster_online_schema_jobs_failed_total counter\nreddb_cluster_online_schema_jobs_failed_total 1\n",
+            "# TYPE reddb_cluster_online_schema_phase_transitions_total counter\nreddb_cluster_online_schema_phase_transitions_total 36\n",
+            "# TYPE reddb_cluster_online_schema_backfill_chunks_total counter\nreddb_cluster_online_schema_backfill_chunks_total 24\n",
+            "# TYPE reddb_cluster_online_schema_backfill_rows_total counter\nreddb_cluster_online_schema_backfill_rows_total 4200\n",
+            "# TYPE reddb_cluster_online_schema_active_jobs gauge\nreddb_cluster_online_schema_active_jobs 1\n",
+            "# TYPE reddb_cluster_online_schema_rollback_transitions_total counter\nreddb_cluster_online_schema_rollback_transitions_total 5\n",
             "reddb_cluster_snapshot_throttle_limit_bytes_per_sec{direction=\"send\"} 134217728\n",
             "reddb_cluster_snapshot_throttle_limit_bytes_per_sec{direction=\"recv\"} 134217728\n",
             "reddb_cluster_snapshot_bytes_total{direction=\"send\"} 8388608\n",
@@ -2274,5 +2426,23 @@ mod tests {
         assert!(!body.contains("reddb_cluster_gossip_catalog_sync_triggers_total"));
         assert!(!body.contains("reddb_cluster_backups_total"));
         assert!(!body.contains("reddb_cluster_restores_total"));
+        assert!(!body.contains("reddb_cluster_dist_join_total"));
+        assert!(!body.contains("reddb_cluster_dist_join_colocated_total"));
+        assert!(!body.contains("reddb_cluster_dist_join_broadcast_total"));
+        assert!(!body.contains("reddb_cluster_dist_join_broadcast_fallback_to_shuffle_total"));
+        assert!(!body.contains("reddb_cluster_dist_join_hash_shuffle_total"));
+        assert!(!body.contains("reddb_cluster_dist_join_partial_agg_pushdown_total"));
+        assert!(!body.contains("reddb_cluster_dist_join_topn_pushdown_total"));
+        assert!(!body.contains("reddb_cluster_dist_join_rows_shuffled_total"));
+        assert!(!body.contains("reddb_cluster_dist_join_errors_total"));
+        assert!(!body.contains("reddb_cluster_online_schema_jobs_started_total"));
+        assert!(!body.contains("reddb_cluster_online_schema_jobs_completed_total"));
+        assert!(!body.contains("reddb_cluster_online_schema_jobs_cancelled_total"));
+        assert!(!body.contains("reddb_cluster_online_schema_jobs_failed_total"));
+        assert!(!body.contains("reddb_cluster_online_schema_phase_transitions_total"));
+        assert!(!body.contains("reddb_cluster_online_schema_backfill_chunks_total"));
+        assert!(!body.contains("reddb_cluster_online_schema_backfill_rows_total"));
+        assert!(!body.contains("reddb_cluster_online_schema_active_jobs"));
+        assert!(!body.contains("reddb_cluster_online_schema_rollback_transitions_total"));
     }
 }

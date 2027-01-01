@@ -1852,4 +1852,413 @@ mod tests {
             let _ = srv.await;
         }
     }
+
+    fn exec_coord_sql(
+        coord: &Arc<LiveClusterCoordinator>,
+        sql: &str,
+    ) -> crate::runtime::RuntimeQueryResult {
+        coord
+            .intercept_query(sql, &[], None, 0, false)
+            .expect("cluster SQL must succeed")
+            .expect("cluster SQL must be handled by coordinator")
+    }
+
+    async fn wait_for_table_ranges_synced(
+        cluster: &TwoNodeWaveDCluster,
+        table: &str,
+        expected_ranges: usize,
+    ) {
+        cluster.sups[0].broadcast_heartbeat_once().await;
+        let coll_id = CollectionId::new(table).expect("valid collection id");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                cluster.coords[0].sync_from_supervisor_log();
+                cluster.coords[1].sync_from_supervisor_log();
+                let c0 = cluster.coords[0]
+                    .catalog_snapshot()
+                    .ranges_for(&coll_id)
+                    .count();
+                let c1 = cluster.coords[1]
+                    .catalog_snapshot()
+                    .ranges_for(&coll_id)
+                    .count();
+                if c0 == expected_ranges && c1 == expected_ranges {
+                    let _ = cluster.router.refresh_topology().await;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("all cluster nodes must sync table ranges");
+    }
+
+    async fn setup_wave_f_join_tables(cluster: &TwoNodeWaveDCluster) {
+        for ddl in [
+            "CREATE TABLE dj_users (id INT PRIMARY KEY, name TEXT, city TEXT)",
+            "CREATE TABLE dj_orders (customer_id INT, order_id INT, tier_id INT, amount INT)",
+            "CREATE TABLE dj_tiers (tier_id INT PRIMARY KEY, label TEXT)",
+            "CREATE TABLE dj_suppliers (id INT PRIMARY KEY, city TEXT, supplier TEXT)",
+        ] {
+            let res = exec_coord_sql(&cluster.coords[0], ddl);
+            assert_eq!(res.statement_type, "create");
+        }
+        for table in ["dj_users", "dj_orders", "dj_tiers", "dj_suppliers"] {
+            wait_for_table_ranges_synced(cluster, table, 2).await;
+        }
+        // Mark `dj_tiers` ranges with small estimated byte sizes so broadcast join is selected.
+        let tiers_id = CollectionId::new("dj_tiers").expect("valid tiers collection id");
+        let tier_rids: Vec<u64> = cluster.coords[0]
+            .catalog_snapshot()
+            .ranges_for(&tiers_id)
+            .map(|r| r.range_id().value())
+            .collect();
+        for rid in tier_rids {
+            cluster.coords[0]
+                .placement_telemetry()
+                .record_range_size_bytes("dj_tiers", rid, 512);
+        }
+        for stmt in [
+            "INSERT INTO dj_users (id, name, city) VALUES (1, 'Alice', 'NYC')",
+            "INSERT INTO dj_users (id, name, city) VALUES (2, 'Bob', 'LA')",
+            "INSERT INTO dj_users (id, name, city) VALUES (3, 'Carol', 'NYC')",
+            "INSERT INTO dj_users (id, name, city) VALUES (4, 'Dave', 'SF')",
+            "INSERT INTO dj_users (id, name, city) VALUES (5, 'Eve', 'LA')",
+            "INSERT INTO dj_users (id, name, city) VALUES (6, 'Frank', 'CHI')",
+            "INSERT INTO dj_orders (customer_id, order_id, tier_id, amount) VALUES (1, 101, 1, 100)",
+            "INSERT INTO dj_orders (customer_id, order_id, tier_id, amount) VALUES (1, 102, 2, 150)",
+            "INSERT INTO dj_orders (customer_id, order_id, tier_id, amount) VALUES (2, 103, 1, 200)",
+            "INSERT INTO dj_orders (customer_id, order_id, tier_id, amount) VALUES (3, 104, 2, 50)",
+            "INSERT INTO dj_orders (customer_id, order_id, tier_id, amount) VALUES (4, 105, 1, 300)",
+            "INSERT INTO dj_orders (customer_id, order_id, tier_id, amount) VALUES (5, 106, 2, 75)",
+            "INSERT INTO dj_tiers (tier_id, label) VALUES (1, 'Gold')",
+            "INSERT INTO dj_tiers (tier_id, label) VALUES (2, 'Silver')",
+            "INSERT INTO dj_suppliers (id, city, supplier) VALUES (10, 'NYC', 'MetroSupply')",
+            "INSERT INTO dj_suppliers (id, city, supplier) VALUES (20, 'LA', 'WestCoastCo')",
+        ] {
+            let _ = exec_coord_sql(&cluster.coords[0], stmt);
+        }
+    }
+
+    fn verify_wave_f_join_queries(coord: &Arc<LiveClusterCoordinator>) {
+        // 1. Co-located INNER JOIN.
+        let colocated = exec_coord_sql(
+            coord,
+            "SELECT u.name, o.order_id, o.amount \
+             FROM dj_users u INNER JOIN dj_orders o ON u.id = o.customer_id \
+             ORDER BY o.order_id",
+        );
+        assert_eq!(colocated.result.records.len(), 6);
+        assert!(coord.distributed_join_metrics_snapshot().colocated_total >= 1);
+
+        // 2. Co-located LEFT OUTER JOIN (preserves unmatched user Frank).
+        let left_outer = exec_coord_sql(
+            coord,
+            "SELECT u.name AS name, o.order_id AS order_id \
+             FROM dj_users u LEFT OUTER JOIN dj_orders o ON u.id = o.customer_id \
+             ORDER BY u.id, o.order_id",
+        );
+        assert_eq!(left_outer.result.records.len(), 7);
+        let frank_row = left_outer
+            .result
+            .records
+            .last()
+            .expect("left outer must include Frank");
+        assert_eq!(
+            frank_row.get("name"),
+            Some(&reddb_types::Value::text("Frank"))
+        );
+        assert_eq!(frank_row.get("order_id"), Some(&reddb_types::Value::Null));
+
+        // 3. Broadcast INNER JOIN (small lookup table dj_tiers).
+        let broadcast = exec_coord_sql(
+            coord,
+            "SELECT o.order_id, t.label \
+             FROM dj_orders o INNER JOIN dj_tiers t ON o.tier_id = t.tier_id \
+             ORDER BY o.order_id",
+        );
+        assert_eq!(broadcast.result.records.len(), 6);
+        assert!(coord.distributed_join_metrics_snapshot().broadcast_total >= 1);
+
+        // 4. Hash-Shuffle INNER JOIN (non-shard column city across multi-range tables).
+        let shuffle = exec_coord_sql(
+            coord,
+            "SELECT u.name, s.supplier \
+             FROM dj_users u INNER JOIN dj_suppliers s ON u.city = s.city \
+             ORDER BY u.name",
+        );
+        assert_eq!(shuffle.result.records.len(), 4);
+        let snap_after_shuffle = coord.distributed_join_metrics_snapshot();
+        assert!(snap_after_shuffle.hash_shuffle_total >= 1);
+        assert!(snap_after_shuffle.rows_shuffled_total > 0);
+
+        // 5. Partial aggregate pushdown (GROUP BY ... HAVING).
+        let grouped = exec_coord_sql(
+            coord,
+            "SELECT u.name, SUM(o.amount) AS total_amt, COUNT(*) AS cnt \
+             FROM dj_users u INNER JOIN dj_orders o ON u.id = o.customer_id \
+             GROUP BY u.name HAVING SUM(o.amount) >= 200 ORDER BY u.name",
+        );
+        assert_eq!(grouped.result.records.len(), 3);
+        assert_eq!(
+            grouped.result.records[0].get("total_amt"),
+            Some(&reddb_types::Value::Integer(250))
+        );
+        assert_eq!(
+            grouped.result.records[1].get("total_amt"),
+            Some(&reddb_types::Value::Integer(200))
+        );
+        assert_eq!(
+            grouped.result.records[2].get("total_amt"),
+            Some(&reddb_types::Value::Integer(300))
+        );
+        assert!(
+            coord
+                .distributed_join_metrics_snapshot()
+                .partial_agg_pushdown_total
+                >= 1
+        );
+
+        // 6. Top-N pushdown (ORDER BY ... LIMIT).
+        let topn = exec_coord_sql(
+            coord,
+            "SELECT u.name AS name, o.amount AS amount \
+             FROM dj_users u INNER JOIN dj_orders o ON u.id = o.customer_id \
+             ORDER BY o.amount DESC LIMIT 2",
+        );
+        assert_eq!(topn.result.records.len(), 2);
+        assert_eq!(
+            topn.result.records[0].get("amount"),
+            Some(&reddb_types::Value::Integer(300))
+        );
+        assert_eq!(
+            topn.result.records[1].get("amount"),
+            Some(&reddb_types::Value::Integer(200))
+        );
+        let final_snap = coord.distributed_join_metrics_snapshot();
+        assert!(final_snap.topn_pushdown_total >= 1);
+        assert_eq!(final_snap.errors_total, 0);
+        assert!(final_snap.total >= 6);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave_f_live_multinode_distributed_joins_e2e() {
+        use crate::cluster::stateless_router::Caller;
+
+        let cluster = boot_two_node_wave_d_cluster().await;
+        setup_wave_f_join_tables(&cluster).await;
+        verify_wave_f_join_queries(&cluster.coords[0]);
+
+        // Also route a distributed JOIN through the stateless router (HTTP/PGWire path).
+        let routed = cluster
+            .router
+            .forward_sql_structured(
+                &Caller::default(),
+                "SELECT u.name AS name, o.amount AS amount \
+                 FROM dj_users u INNER JOIN dj_orders o ON u.id = o.customer_id \
+                 ORDER BY o.amount DESC LIMIT 2",
+                Vec::new(),
+                None,
+                false,
+            )
+            .await
+            .expect("stateless router must execute distributed JOIN cleanly");
+        assert_eq!(routed.rows.len(), 2);
+        assert_eq!(routed.rows[0].get("amount"), Some(&serde_json::json!(300)));
+        assert_eq!(routed.rows[1].get("amount"), Some(&serde_json::json!(200)));
+
+        cluster.watcher.abort();
+        let _ = cluster.watcher.await;
+        for srv in cluster.servers {
+            srv.abort();
+            let _ = srv.await;
+        }
+    }
+
+    async fn verify_wave_f_online_schema_ddl(cluster: &TwoNodeWaveDCluster) {
+        use crate::runtime::IndexLifecycleState;
+
+        let create = exec_coord_sql(
+            &cluster.coords[0],
+            "CREATE TABLE osc_items (id INT PRIMARY KEY, sku TEXT, price INT)",
+        );
+        assert_eq!(create.statement_type, "create");
+        wait_for_table_ranges_synced(cluster, "osc_items", 2).await;
+
+        for id in 1..=6 {
+            let sql = format!(
+                "INSERT INTO osc_items (id, sku, price) VALUES ({id}, 'SKU-{id}', {})",
+                id * 10
+            );
+            let _ = exec_coord_sql(&cluster.coords[0], &sql);
+        }
+
+        // 1. Online CREATE INDEX across both data nodes with chunked backfill.
+        let idx_res = exec_coord_sql(
+            &cluster.coords[0],
+            "CREATE INDEX idx_osc_sku ON osc_items (sku)",
+        );
+        assert_eq!(idx_res.statement_type, "create");
+        for rt in &cluster.runtimes {
+            assert_eq!(
+                rt.index_store_ref()
+                    .index_lifecycle("osc_items", "idx_osc_sku"),
+                Some(IndexLifecycleState::Public),
+                "index must reach Public on every live data node"
+            );
+        }
+        let snap_after_idx = cluster.coords[0].online_schema_change_metrics_snapshot();
+        assert!(snap_after_idx.jobs_completed_total >= 1);
+        assert!(snap_after_idx.backfill_rows_total >= 6);
+        assert!(snap_after_idx.phase_transitions_total >= 4);
+
+        // 2. Online ALTER TABLE ADD COLUMN DEFAULT invoked from FOLLOWER node (forwards to leader).
+        let alter_res = exec_coord_sql(
+            &cluster.coords[1],
+            "ALTER TABLE osc_items ADD COLUMN currency TEXT DEFAULT 'USD'",
+        );
+        assert_eq!(alter_res.statement_type, "alter");
+        let rows = exec_coord_sql(
+            &cluster.coords[0],
+            "SELECT id, currency FROM osc_items ORDER BY id",
+        );
+        assert_eq!(rows.result.records.len(), 6);
+        for rec in &rows.result.records {
+            assert_eq!(
+                rec.get("currency"),
+                Some(&reddb_types::Value::text("USD")),
+                "existing rows across all ranges must be backfilled with default value"
+            );
+        }
+    }
+
+    async fn verify_wave_f_online_schema_async_cancel_and_drop(cluster: &TwoNodeWaveDCluster) {
+        use reddb_topology::online_schema::{
+            SchemaChangeDirection, SchemaChangeJobStatus, SchemaChangeKind,
+        };
+
+        let start_json = cluster.coords[0]
+            .start_online_schema_change_async(
+                "osc_items".to_owned(),
+                SchemaChangeKind::CreateIndex {
+                    index_name: "idx_osc_price".to_owned(),
+                    columns: vec!["price".to_owned()],
+                    method: "btree".to_owned(),
+                    unique: false,
+                    predicate_sql: None,
+                    raw_sql: "CREATE INDEX idx_osc_price ON osc_items (price)".to_owned(),
+                },
+                SchemaChangeDirection::Add,
+            )
+            .expect("start async online schema change");
+        let job_id = start_json
+            .get("job_id")
+            .and_then(serde_json::Value::as_str)
+            .expect("start response must include job_id")
+            .to_owned();
+
+        // Advance one F1 tick to DeleteOnly so cancel exercises F1 rollback transitions.
+        let _ = cluster.coords[0]
+            .online_schema_changes()
+            .step_once(cluster.coords[0].as_ref());
+
+        // Cancel from the FOLLOWER node to verify leader-forwarding of cancel admin RPC.
+        let cancel_json = cluster.coords[1]
+            .cancel_online_schema_change(&job_id)
+            .expect("cancel online schema change via follower");
+        assert_eq!(cancel_json["ok"], true);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let _ = cluster.coords[0]
+                    .online_schema_changes()
+                    .step_once(cluster.coords[0].as_ref());
+                if cluster.coords[0]
+                    .online_schema_changes()
+                    .get_job(&job_id)
+                    .is_some_and(|job| job.status == SchemaChangeJobStatus::Cancelled)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled F1 job must roll back to Cancelled");
+
+        for rt in &cluster.runtimes {
+            assert_eq!(
+                rt.index_store_ref()
+                    .index_lifecycle("osc_items", "idx_osc_price"),
+                None,
+                "rolled-back index must be Absent on every node"
+            );
+        }
+
+        let listed = cluster.coords[0].list_online_schema_changes_json();
+        assert_eq!(listed["ok"], true);
+        assert!(listed["total_jobs"].as_u64().unwrap_or(0) >= 3);
+
+        // Online DROP INDEX cleans up idx_osc_sku across all data nodes.
+        let drop_res = exec_coord_sql(&cluster.coords[0], "DROP INDEX idx_osc_sku ON osc_items");
+        assert_eq!(drop_res.statement_type, "drop");
+        for rt in &cluster.runtimes {
+            assert_eq!(
+                rt.index_store_ref()
+                    .index_lifecycle("osc_items", "idx_osc_sku"),
+                None,
+                "dropped index must be Absent on every node"
+            );
+        }
+
+        let osc_snap = cluster.coords[0].online_schema_change_metrics_snapshot();
+        assert!(osc_snap.jobs_started_total >= 4);
+        assert!(osc_snap.jobs_completed_total >= 3);
+        assert!(osc_snap.jobs_cancelled_total >= 1);
+        assert!(osc_snap.rollback_transitions_total >= 1);
+        assert_eq!(osc_snap.active_jobs, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave_f_live_multinode_online_schema_changes_and_metrics_e2e() {
+        let cluster = boot_two_node_wave_d_cluster().await;
+        verify_wave_f_online_schema_ddl(&cluster).await;
+        verify_wave_f_online_schema_async_cancel_and_drop(&cluster).await;
+
+        let server = crate::server::RedDBServer::new(cluster.runtimes[0].clone());
+        let metrics_body = String::from_utf8(server.handle_metrics().body.to_vec())
+            .expect("valid UTF-8 Prometheus metrics body");
+        for metric_name in [
+            "reddb_cluster_dist_join_total",
+            "reddb_cluster_dist_join_colocated_total",
+            "reddb_cluster_dist_join_broadcast_total",
+            "reddb_cluster_dist_join_broadcast_fallback_to_shuffle_total",
+            "reddb_cluster_dist_join_hash_shuffle_total",
+            "reddb_cluster_dist_join_partial_agg_pushdown_total",
+            "reddb_cluster_dist_join_topn_pushdown_total",
+            "reddb_cluster_dist_join_rows_shuffled_total",
+            "reddb_cluster_dist_join_errors_total",
+            "reddb_cluster_online_schema_jobs_started_total",
+            "reddb_cluster_online_schema_jobs_completed_total",
+            "reddb_cluster_online_schema_jobs_cancelled_total",
+            "reddb_cluster_online_schema_jobs_failed_total",
+            "reddb_cluster_online_schema_phase_transitions_total",
+            "reddb_cluster_online_schema_backfill_chunks_total",
+            "reddb_cluster_online_schema_backfill_rows_total",
+            "reddb_cluster_online_schema_active_jobs",
+            "reddb_cluster_online_schema_rollback_transitions_total",
+        ] {
+            assert!(
+                metrics_body.contains(metric_name),
+                "missing expected Wave F Prometheus metric {metric_name}"
+            );
+        }
+
+        cluster.watcher.abort();
+        let _ = cluster.watcher.await;
+        for srv in cluster.servers {
+            srv.abort();
+            let _ = srv.await;
+        }
+    }
 }

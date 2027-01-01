@@ -332,6 +332,23 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         admin_cluster_placement_advice_apply,
     ),
     RouteEntry::with_aliases(
+        "admin.cluster.schema_changes.start",
+        RouteMethod::Post,
+        "/cluster/schema-changes",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/schema-changes"),
+        admin_cluster_schema_changes_start,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.schema_changes.cancel",
+        RouteMethod::Post,
+        "/cluster/schema-changes/:id/cancel",
+        admin_aliases!(
+            RouteMethod::Post,
+            "/v1/admin/cluster/schema-changes/:id/cancel"
+        ),
+        admin_cluster_schema_changes_cancel,
+    ),
+    RouteEntry::with_aliases(
         "admin.blob_cache.flush_namespace",
         RouteMethod::Post,
         "/admin/blob_cache/flush_namespace",
@@ -608,6 +625,13 @@ const OPS_READ_ROUTES: &[RouteEntry] = &[
         "/cluster/gossip",
         ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/gossip"),
         ops_cluster_gossip,
+    ),
+    RouteEntry::with_aliases(
+        "ops.cluster.schema_changes.list",
+        RouteMethod::Get,
+        "/cluster/schema-changes",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/schema-changes"),
+        ops_cluster_schema_changes_list,
     ),
     RouteEntry::with_aliases(
         "ops.deployment.profiles",
@@ -2329,6 +2353,157 @@ fn ops_cluster_gossip(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<H
     ))
 }
 
+#[derive(serde::Deserialize)]
+struct ClusterSchemaChangeStartHttpBody {
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    kind: Option<reddb_topology::online_schema::SchemaChangeKind>,
+    #[serde(default)]
+    direction: Option<reddb_topology::online_schema::SchemaChangeDirection>,
+    #[serde(default)]
+    sql: Option<String>,
+}
+
+fn parse_cluster_schema_change_start_body(
+    body: &[u8],
+) -> Result<
+    (
+        String,
+        reddb_topology::online_schema::SchemaChangeKind,
+        reddb_topology::online_schema::SchemaChangeDirection,
+    ),
+    String,
+> {
+    let parsed: ClusterSchemaChangeStartHttpBody =
+        serde_json::from_slice(body).map_err(|err| format!("invalid JSON body: {err}"))?;
+    if let Some(kind) = parsed.kind {
+        let collection = parsed
+            .collection
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| "cluster schema change requires a non-empty `collection`".to_owned())?;
+        let direction = parsed
+            .direction
+            .unwrap_or_else(|| kind.expected_direction());
+        return Ok((collection, kind, direction));
+    }
+    if let Some(sql) = parsed.sql {
+        return crate::cluster::live_coordinator::parse_sql_to_online_schema_change(&sql);
+    }
+    Err("cluster schema change request requires either `collection` + `kind` or `sql`".to_owned())
+}
+
+fn ops_cluster_schema_changes_list(
+    server: &RedDBServer,
+    _req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let payload = coord.list_online_schema_changes_json();
+    Some(serde_json_http_response(
+        200,
+        &payload,
+        "cluster_schema_changes_serialization_failed",
+        "cluster online schema changes JSON",
+    ))
+}
+
+fn admin_cluster_schema_changes_start(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let (collection, kind, direction) = match parse_cluster_schema_change_start_body(req.body) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            return Some(json_error_code(
+                400,
+                "invalid_cluster_schema_change_request",
+                msg,
+            ));
+        }
+    };
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    Some(
+        match coord.start_online_schema_change_async(collection, kind, direction) {
+            Ok(payload) => serde_json_http_response(
+                202,
+                &payload,
+                "cluster_schema_change_serialization_failed",
+                "cluster online schema change start JSON",
+            ),
+            Err(msg) => {
+                let status = crate::cluster::live_coordinator::classify_start_error_status(&msg);
+                json_error_code(status, "cluster_schema_change_start_failed", msg)
+            }
+        },
+    )
+}
+
+fn admin_cluster_schema_changes_cancel(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let id = req.matched.params.get("id")?;
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Some(json_error_code(
+            400,
+            "invalid_cluster_schema_change_id",
+            "schema change job id must not be empty",
+        ));
+    }
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    Some(match coord.cancel_online_schema_change(trimmed) {
+        Ok(payload) => serde_json_http_response(
+            200,
+            &payload,
+            "cluster_schema_change_serialization_failed",
+            "cluster online schema change cancel JSON",
+        ),
+        Err(crate::cluster::online_schema_change::CancelJobError::NotFound(job_id)) => {
+            json_error_code(
+                404,
+                "schema_change_not_found",
+                format!("schema change job '{job_id}' was not found"),
+            )
+        }
+        Err(err @ crate::cluster::online_schema_change::CancelJobError::AlreadyTerminal { .. }) => {
+            json_error_code(409, "schema_change_already_terminal", err.to_string())
+        }
+        Err(crate::cluster::online_schema_change::CancelJobError::PersistenceFailed(msg)) => {
+            let status = if msg.contains("not control leader")
+                || msg.contains("lease")
+                || msg.contains("unavailable")
+            {
+                503
+            } else if msg.contains("cannot cancel") {
+                409
+            } else {
+                500
+            };
+            json_error_code(status, "cluster_schema_change_cancel_failed", msg)
+        }
+    })
+}
+
 fn ops_cluster_backup_inspect(
     server: &RedDBServer,
     req: &RouteRequest<'_>,
@@ -3999,5 +4174,177 @@ mod admin_cluster_backup_routes_tests {
                 .and_then(serde_json::Value::as_str),
             Some("invalid_cluster_backup_inspect_query")
         );
+    }
+
+    #[test]
+    fn cluster_schema_change_routes_are_registered_with_aliases_and_auth() {
+        let catalog = crate::server::discovered_route_catalog();
+
+        let list = catalog
+            .command("ops.cluster.schema_changes.list")
+            .expect("ops.cluster.schema_changes.list must be registered");
+        assert_eq!(list.method, RouteMethod::Get);
+        assert_eq!(list.pattern, "/cluster/schema-changes");
+        assert_eq!(list.auth, RouteAuth::OpsCapability("ops:read:cluster"));
+        assert_eq!(list.middlewares, OPS_READ_CLUSTER_MIDDLEWARE);
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Get, "/v1/ops/cluster/schema-changes")
+                .as_deref(),
+            Some("/cluster/schema-changes")
+        );
+
+        let start = catalog
+            .command("admin.cluster.schema_changes.start")
+            .expect("admin.cluster.schema_changes.start must be registered");
+        assert_eq!(start.method, RouteMethod::Post);
+        assert_eq!(start.pattern, "/cluster/schema-changes");
+        assert_eq!(start.auth, RouteAuth::PlatformAdmin);
+        assert_eq!(start.surfaces, ADMIN_SURFACES);
+        assert_eq!(start.middlewares, ADMIN_TOKEN_MIDDLEWARE);
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Post, "/v1/admin/cluster/schema-changes")
+                .as_deref(),
+            Some("/cluster/schema-changes")
+        );
+
+        let cancel = catalog
+            .command("admin.cluster.schema_changes.cancel")
+            .expect("admin.cluster.schema_changes.cancel must be registered");
+        assert_eq!(cancel.method, RouteMethod::Post);
+        assert_eq!(cancel.pattern, "/cluster/schema-changes/:id/cancel");
+        assert_eq!(cancel.auth, RouteAuth::PlatformAdmin);
+        assert_eq!(cancel.surfaces, ADMIN_SURFACES);
+        assert_eq!(cancel.middlewares, ADMIN_TOKEN_MIDDLEWARE);
+        assert_eq!(
+            catalog
+                .resolve_alias(
+                    RouteMethod::Post,
+                    "/v1/admin/cluster/schema-changes/osc-1/cancel"
+                )
+                .as_deref(),
+            Some("/cluster/schema-changes/osc-1/cancel")
+        );
+    }
+
+    #[test]
+    fn cluster_schema_change_routes_validate_inputs_and_return_503_standalone() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _token = EnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = EnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let server = standalone_server();
+
+        for path in ["/cluster/schema-changes", "/v1/ops/cluster/schema-changes"] {
+            let standalone = server.route(request("GET", path, BTreeMap::new(), b"", None));
+            assert_eq!(standalone.status, 503, "standalone GET {path}");
+            assert_eq!(
+                parse_json(&standalone.body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+        }
+
+        for path in [
+            "/cluster/schema-changes",
+            "/v1/admin/cluster/schema-changes",
+        ] {
+            let bad = server.route(request("POST", path, BTreeMap::new(), b"{bad", None));
+            assert_eq!(bad.status, 400, "invalid JSON on POST {path}");
+            let missing_fields = server.route(request("POST", path, BTreeMap::new(), b"{}", None));
+            assert_eq!(missing_fields.status, 400, "empty JSON on POST {path}");
+            let standalone = server.route(request(
+                "POST",
+                path,
+                BTreeMap::new(),
+                br#"{"sql":"CREATE INDEX idx_orders_email ON orders (email)"}"#,
+                None,
+            ));
+            assert_eq!(standalone.status, 503, "standalone POST {path}");
+        }
+
+        for path in [
+            "/cluster/schema-changes/osc-42/cancel",
+            "/v1/admin/cluster/schema-changes/osc-42/cancel",
+        ] {
+            let standalone = server.route(request("POST", path, BTreeMap::new(), b"", None));
+            assert_eq!(standalone.status, 503, "standalone POST {path}");
+        }
+    }
+
+    #[test]
+    fn cluster_schema_change_list_enforces_rbac_resource_cluster_schema_changes() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _token = EnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = EnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+
+        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.create_user("no_cap", "pw", Role::Read)
+            .expect("create no_cap");
+        auth.create_user("schema_viewer", "pw", Role::Read)
+            .expect("create schema_viewer");
+        let policy = Policy::from_json_str(
+            r#"{"id":"p_cluster_schema_changes","version":1,"statements":[{"effect":"allow","actions":["ops:read:cluster"],"resources":["ops:cluster-schema-changes"]}]}"#,
+        )
+        .expect("parse schema changes policy");
+        auth.put_policy(policy).expect("put policy");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::platform("schema_viewer")),
+            "p_cluster_schema_changes",
+        )
+        .expect("attach policy");
+        auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(Arc::clone(&auth));
+        let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
+        let no_cap_token = auth
+            .authenticate("no_cap", "pw")
+            .expect("login no_cap")
+            .token;
+        let viewer_token = auth
+            .authenticate("schema_viewer", "pw")
+            .expect("login schema_viewer")
+            .token;
+
+        for path in ["/cluster/schema-changes", "/v1/ops/cluster/schema-changes"] {
+            assert_eq!(
+                server
+                    .route(request("GET", path, BTreeMap::new(), b"", None))
+                    .status,
+                401
+            );
+            let denied = server.route(request(
+                "GET",
+                path,
+                BTreeMap::new(),
+                b"",
+                Some(&no_cap_token),
+            ));
+            assert_eq!(denied.status, 403);
+            assert_eq!(
+                parse_json(&denied.body)
+                    .get("resource")
+                    .and_then(|r| r.get("name"))
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster-schema-changes")
+            );
+            let allowed = server.route(request(
+                "GET",
+                path,
+                BTreeMap::new(),
+                b"",
+                Some(&viewer_token),
+            ));
+            assert_eq!(allowed.status, 503);
+        }
     }
 }

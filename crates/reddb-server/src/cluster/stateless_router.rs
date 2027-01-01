@@ -2980,11 +2980,14 @@ impl StatelessRouterNode {
                 "transactions require a connection to a data node".into(),
             )
         );
+        let is_distributed_join = matches!(statement, Some(QueryExpr::Join(_)));
         let rewritten_follower_sql = resolve_router_follower_read(sql, statement.as_ref())?;
         let is_follower_read = rewritten_follower_sql.is_some();
         let effective_sql = rewritten_follower_sql.as_deref().unwrap_or(sql);
         let effective_read_preference = if is_follower_read && options.read_preference.is_none() {
             Some("mirror_bounded")
+        } else if is_distributed_join && options.read_preference.is_none() {
+            Some("owner_strong")
         } else {
             options.read_preference.as_deref()
         };
@@ -2997,6 +3000,7 @@ impl StatelessRouterNode {
         };
         let effective_read_only = read_only || is_follower_read;
         let effective_allow_primary_fallback = options.allow_primary_fallback
+            || is_distributed_join
             || (is_follower_read && options.read_preference.is_none());
         let origin_region = options
             .origin_region
@@ -3205,6 +3209,26 @@ impl StatelessRouterNode {
             .route("/health", get(http_health_ready))
             .route("/metrics", get(http_metrics))
             .route("/cluster/topology", get(http_cluster_topology))
+            .route(
+                "/cluster/schema-changes",
+                get(http_cluster_schema_changes_list).post(http_cluster_schema_changes_start),
+            )
+            .route(
+                "/v1/ops/cluster/schema-changes",
+                get(http_cluster_schema_changes_list),
+            )
+            .route(
+                "/v1/admin/cluster/schema-changes",
+                post(http_cluster_schema_changes_start),
+            )
+            .route(
+                "/cluster/schema-changes/{id}/cancel",
+                post(http_cluster_schema_changes_cancel),
+            )
+            .route(
+                "/v1/admin/cluster/schema-changes/{id}/cancel",
+                post(http_cluster_schema_changes_cancel),
+            )
             .route("/query", post(http_query))
             .route(
                 "/kv/{collection}/{key}",
@@ -4467,6 +4491,261 @@ async fn http_cluster_topology(
         )
             .into_response(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct RouterSchemaChangeStartBody {
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    kind: Option<reddb_topology::online_schema::SchemaChangeKind>,
+    #[serde(default)]
+    direction: Option<reddb_topology::online_schema::SchemaChangeDirection>,
+    #[serde(default)]
+    sql: Option<String>,
+}
+
+fn require_router_platform_admin(caller: &Caller) -> Result<(), Response> {
+    if let Some(role) = caller.role {
+        if role != crate::auth::Role::Admin || !caller.tenant.is_empty() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                json_body(json!({
+                    "ok": false,
+                    "error_code": "forbidden",
+                    "error": "platform admin privileges required for cluster schema changes",
+                })),
+            )
+                .into_response());
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_router_schema_admin_target(
+    router: &StatelessRouterNode,
+) -> Result<String, Response> {
+    if !router.is_ready() {
+        if let Err(err) = router.refresh_topology().await {
+            return Err(router_error_response(StatelessRouterError::Unavailable(
+                err,
+            )));
+        }
+    }
+    let leader_addr = {
+        let guard = router.topology.read();
+        guard
+            .as_ref()
+            .map(|cached| cached.reply.supervisor_leader_addr.trim())
+            .filter(|addr| !addr.is_empty())
+            .map(|addr| router.normalize_peer_addr(addr))
+    };
+    if let Some(addr) = leader_addr {
+        return Ok(addr);
+    }
+    match router.select_target_internal(None, None, false, None, true, Some("owner_strong"), None) {
+        Ok((target, _)) => Ok(target.grpc_addr),
+        Err(err) => Err(router_error_response(err)),
+    }
+}
+
+fn decode_router_schema_admin_response(reply: &ClusterForwardReply) -> Response {
+    use crate::cluster::live_coordinator::{
+        decode_schema_change_admin_reply, SchemaChangeAdminRpcReply, SCHEMA_ADMIN_REPLY_COLUMN,
+    };
+
+    if !reply.ok {
+        return router_error_response(StatelessRouterError::Upstream(if reply.error.is_empty() {
+            "upstream data node rejected schema change admin RPC".to_owned()
+        } else {
+            reply.error.clone()
+        }));
+    }
+    let decoded = match decode_forward_reply(reply) {
+        Ok(res) => res,
+        Err(err) => return router_error_response(err),
+    };
+    let raw_reply = decoded
+        .rows
+        .first()
+        .and_then(|row| row.get(SCHEMA_ADMIN_REPLY_COLUMN))
+        .and_then(JsonValue::as_str);
+    let Some(raw_reply) = raw_reply else {
+        return router_error_response(StatelessRouterError::Unavailable(
+            "malformed schema change admin reply from cluster peer".to_owned(),
+        ));
+    };
+    match decode_schema_change_admin_reply(raw_reply) {
+        Ok(SchemaChangeAdminRpcReply::Ok { status, payload }) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+            json_body(payload),
+        )
+            .into_response(),
+        Ok(SchemaChangeAdminRpcReply::Err {
+            status,
+            code,
+            message,
+            ..
+        }) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+            json_body(json!({
+                "ok": false,
+                "code": code,
+                "error": message,
+            })),
+        )
+            .into_response(),
+        Err(err) => router_error_response(StatelessRouterError::Unavailable(err)),
+    }
+}
+
+async fn forward_router_schema_admin_rpc(
+    router: &StatelessRouterNode,
+    rpc: &crate::cluster::live_coordinator::SchemaChangeAdminRpc,
+) -> Response {
+    let grpc_addr = match resolve_router_schema_admin_target(router).await {
+        Ok(addr) => addr,
+        Err(resp) => return resp,
+    };
+    let encoded_sql = match crate::cluster::live_coordinator::encode_schema_change_admin_rpc(rpc) {
+        Ok(sql) => sql,
+        Err(err) => return router_error_response(StatelessRouterError::InvalidRequest(err)),
+    };
+    let channel = match router.peer_channel(&grpc_addr).await {
+        Ok(ch) => ch,
+        Err(err) => return router_error_response(StatelessRouterError::Unavailable(err)),
+    };
+    let mut client = supervisor_client(channel);
+    let req = ClusterForwardRequest {
+        sql: encoded_sql,
+        params_json: Vec::new(),
+        commit_policy: String::new(),
+        hop: 1,
+        collection: String::new(),
+        expected_range_id: 0,
+        expected_epoch: 0,
+        local_only: true,
+        ..Default::default()
+    };
+    let reply = match tokio::time::timeout(
+        router.config.rpc_timeout,
+        client.forward_query(router.decorate_outbound(req)),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => resp.into_inner(),
+        Ok(Err(status)) => {
+            router.evict_channel(&grpc_addr);
+            return router_error_response(StatelessRouterError::Unavailable(format!(
+                "schema change admin RPC to {grpc_addr} failed: {status}"
+            )));
+        }
+        Err(_) => {
+            router.evict_channel(&grpc_addr);
+            return router_error_response(StatelessRouterError::Unavailable(format!(
+                "schema change admin RPC to {grpc_addr} timed out"
+            )));
+        }
+    };
+    decode_router_schema_admin_response(&reply)
+}
+
+async fn http_cluster_schema_changes_list(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    if let Err(err) = router.http_caller(&headers, &extensions).await {
+        return router_error_response(err);
+    }
+    forward_router_schema_admin_rpc(
+        &router,
+        &crate::cluster::live_coordinator::SchemaChangeAdminRpc::List,
+    )
+    .await
+}
+
+async fn http_cluster_schema_changes_start(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let caller = match router.http_caller(&headers, &extensions).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    if let Err(resp) = require_router_platform_admin(&caller) {
+        return resp;
+    }
+    let body: RouterSchemaChangeStartBody = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(err) => {
+            return router_error_response(StatelessRouterError::InvalidRequest(format!(
+                "invalid JSON body: {err}"
+            )));
+        }
+    };
+    let (collection, kind, direction) = if let Some(kind) = body.kind {
+        let Some(collection) = body
+            .collection
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+        else {
+            return router_error_response(StatelessRouterError::InvalidRequest(
+                "cluster schema change requires a non-empty `collection`".to_owned(),
+            ));
+        };
+        let direction = body.direction.unwrap_or_else(|| kind.expected_direction());
+        (collection, kind, direction)
+    } else if let Some(sql) = body.sql {
+        match crate::cluster::live_coordinator::parse_sql_to_online_schema_change(&sql) {
+            Ok(parsed) => parsed,
+            Err(err) => return router_error_response(StatelessRouterError::InvalidRequest(err)),
+        }
+    } else {
+        return router_error_response(StatelessRouterError::InvalidRequest(
+            "cluster schema change request requires either `collection` + `kind` or `sql`"
+                .to_owned(),
+        ));
+    };
+    forward_router_schema_admin_rpc(
+        &router,
+        &crate::cluster::live_coordinator::SchemaChangeAdminRpc::StartAsync {
+            collection,
+            kind,
+            direction,
+        },
+    )
+    .await
+}
+
+async fn http_cluster_schema_changes_cancel(
+    State(router): State<Arc<StatelessRouterNode>>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    let caller = match router.http_caller(&headers, &extensions).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    if let Err(resp) = require_router_platform_admin(&caller) {
+        return resp;
+    }
+    let trimmed = job_id.trim();
+    if trimmed.is_empty() {
+        return router_error_response(StatelessRouterError::InvalidRequest(
+            "schema change job id must not be empty".to_owned(),
+        ));
+    }
+    forward_router_schema_admin_rpc(
+        &router,
+        &crate::cluster::live_coordinator::SchemaChangeAdminRpc::Cancel {
+            job_id: trimmed.to_owned(),
+        },
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]

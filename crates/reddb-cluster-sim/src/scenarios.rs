@@ -2312,6 +2312,10 @@ mod tests {
                 crate::sim_multi_raft::sim_multi_raft_range_groups(seed),
                 crate::sim_multi_raft::sim_multi_raft_range_groups(seed)
             );
+            assert_eq!(
+                crate::sim_online_schema::sim_online_schema_change_f1(seed),
+                crate::sim_online_schema::sim_online_schema_change_f1(seed)
+            );
         }
     }
 }
