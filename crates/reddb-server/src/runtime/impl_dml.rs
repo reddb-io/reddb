@@ -1453,9 +1453,8 @@ impl RedDBRuntime {
         {
             self.check_conflict_key_owner(t, hit.xmin)?;
             let lid = hit.logical_id();
-            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             if matches!(clause.action, OnConflictAction::DoNothing) {
-                crate::cluster::live_coordinator::record_skipped_row(ctx.query, lid);
+                super::ports::record_skipped_row(ctx.query, lid);
             }
             match &clause.action {
                 OnConflictAction::DoNothing => return Ok(RowConflictOutcome::Skip),
@@ -1668,11 +1667,7 @@ impl RedDBRuntime {
             rows,
             suppress_events: q.suppress_events,
         };
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        let capture_ids =
-            q.on_conflict.is_some() && crate::cluster::live_coordinator::capture_insert_ids(q);
-        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-        let capture_ids = false;
+        let capture_ids = q.on_conflict.is_some() && super::ports::capture_insert_ids(q);
         let needs_out = returning.is_some() || q.auto_embed.is_some() || capture_ids;
         let mut stream_ids = Vec::new();
         let prevalidated = select_returning.is_some()
@@ -1711,9 +1706,8 @@ impl RedDBRuntime {
             if !stream_coords.is_empty() && stream_ids.is_empty() {
                 stream_ids = ids().collect();
             }
-            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             if capture_ids {
-                crate::cluster::live_coordinator::record_insert_ids(ids());
+                super::ports::record_insert_ids(ids());
             }
             if q.auto_embed.is_some() {
                 ctx.embed_ids.extend(ids());
@@ -2696,8 +2690,7 @@ impl RedDBRuntime {
         {
             return Ok(None);
         }
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        if crate::cluster::live_coordinator::is_cluster_range_write_scoped(t) {
+        if super::ports::is_cluster_range_write_scoped(t) {
             return Ok(None);
         }
         let Some(filter) = effective_update_filter(query) else {
@@ -3067,9 +3060,7 @@ impl RedDBRuntime {
         };
         #[cfg(test)]
         self.dml_test_hook(t, index_store::MutationTestPhase::DmlTargetsSelected);
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        let ids =
-            crate::cluster::live_coordinator::filter_cluster_range_write_targets(&store, t, ids)?;
+        let ids = super::ports::filter_cluster_range_write_targets(&store, t, ids)?;
         let order_limit = query.claim_limit.is_none().then_some(limit_cap).flatten();
         let ids = if query.order_by.is_empty() {
             ids
@@ -3759,12 +3750,7 @@ impl RedDBRuntime {
         let (ids, batch_size) = {
             let _topo = topo_lock.read();
             let ids = scan.find_target_ids()?;
-            #[cfg(all(feature = "server", not(target_family = "wasm")))]
-            let ids = crate::cluster::live_coordinator::filter_cluster_range_write_targets(
-                &self.db().store(),
-                t,
-                ids,
-            )?;
+            let ids = super::ports::filter_cluster_range_write_targets(&self.db().store(), t, ids)?;
             let bulk = ids.len() > UPDATE_APPLY_CHUNK_SIZE && self.current_xid().is_none();
             let bulk_table = bulk
                 && self

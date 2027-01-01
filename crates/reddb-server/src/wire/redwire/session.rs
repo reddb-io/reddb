@@ -82,7 +82,10 @@ impl AuthedSession {
                 .then(|| crate::auth::UserId::from_parts(self.tenant.as_deref(), &self.username)),
             tenant: self.tenant.clone(),
             account: self.lease.as_ref().map(|lease| lease.account()),
-            browser_login: self.browser_login.clone(),
+            browser_login: self
+                .browser_login
+                .clone()
+                .map(|c| c as Arc<dyn std::any::Any + Send + Sync>),
         }
     }
 }

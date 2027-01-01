@@ -6,8 +6,6 @@ use super::execution_context::{
 use super::within_clause::{FieldOverride, ScopeOverride};
 use super::*;
 use crate::catalog::CollectionModel;
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-use crate::cluster::LiveClusterCoordinator;
 use crate::replication::CommitPolicy;
 use crate::runtime::retention_sweeper::SweeperState;
 use crate::startup::StartupMode;
@@ -124,34 +122,19 @@ impl RedDBRuntime {
             .unwrap_or(0);
         self.sweep_retention_tick_at(batch_size, now_ms);
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn owns_collection_range_for_sweep(&self, collection: &str) -> bool {
-        self.cluster_coordinator()
+        self.cluster_port()
             .as_ref()
             .is_none_or(|c| c.local_node_owns_collection_range(collection, None))
     }
-    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-    fn owns_collection_range_for_sweep(&self, _collection: &str) -> bool {
-        true
-    }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn cluster_placed_shard_column(
         &self,
         collection: &str,
-    ) -> Option<(Arc<LiveClusterCoordinator>, String)> {
-        let coord = self.cluster_coordinator()?;
-        let coll_id = crate::cluster::CollectionId::new(collection).ok()?;
-        let placed = coord
-            .catalog_snapshot()
-            .ranges_for(&coll_id)
-            .next()
-            .is_some();
-        placed.then(|| {
-            let shard_col = coord.shard_column_for(collection);
-            (coord, shard_col)
-        })
+    ) -> Option<(Arc<dyn super::ports::ClusterPort>, String)> {
+        let coord = self.cluster_port()?;
+        let shard_col = coord.placed_shard_column(collection)?;
+        Some((coord, shard_col))
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn collect_owned_expired_ttl_candidates(
         &self,
         store: &UnifiedStore,
@@ -160,7 +143,7 @@ impl RedDBRuntime {
         now_ms: u64,
         limit: usize,
     ) -> (Vec<EntityId>, bool) {
-        let Some(coord) = self.cluster_coordinator() else {
+        let Some(coord) = self.cluster_port() else {
             let mut candidates = manager.expired_metadata_ids(now_ms, limit.saturating_add(1));
             let has_more = candidates.len() > limit;
             candidates.truncate(limit);
@@ -193,21 +176,6 @@ impl RedDBRuntime {
             }
         }
     }
-    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-    fn collect_owned_expired_ttl_candidates(
-        &self,
-        _store: &UnifiedStore,
-        _collection: &str,
-        manager: &SegmentManager,
-        now_ms: u64,
-        limit: usize,
-    ) -> (Vec<EntityId>, bool) {
-        let mut candidates = manager.expired_metadata_ids(now_ms, limit.saturating_add(1));
-        let has_more = candidates.len() > limit;
-        candidates.truncate(limit);
-        (candidates, has_more)
-    }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn execute_replicated_retention_deletes(
         &self,
         store: &UnifiedStore,
@@ -293,7 +261,6 @@ impl RedDBRuntime {
         }
         Ok(total_deleted)
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn execute_replicated_ttl_deletes(
         &self,
         store: &UnifiedStore,
@@ -369,14 +336,13 @@ impl RedDBRuntime {
         }
         Ok(total_deleted)
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn retain_owned_sweep_candidates(
         &self,
         store: &UnifiedStore,
         collection: &str,
         candidates: &mut Vec<EntityId>,
     ) {
-        if let Some(coord) = self.cluster_coordinator() {
+        if let Some(coord) = self.cluster_port() {
             candidates.retain(|id| {
                 store
                     .try_get(collection, *id, usize::MAX)
@@ -385,14 +351,6 @@ impl RedDBRuntime {
                     .is_some_and(|entity| coord.local_node_owns_entity(collection, &entity))
             });
         }
-    }
-    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-    fn retain_owned_sweep_candidates(
-        &self,
-        _store: &UnifiedStore,
-        _collection: &str,
-        _candidates: &mut Vec<EntityId>,
-    ) {
     }
     pub(crate) fn sweep_retention_tick_at(&self, batch_size: usize, now_ms: u64) {
         if batch_size == 0 || self.inner.db.snapshot().is_replica_role() {
@@ -531,7 +489,6 @@ impl RedDBRuntime {
             let submitted = candidates.len();
             let first = candidates.first().copied();
             let mutations_before = store.mutations_since_checkpoint(name);
-            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             let result = self.execute_replicated_retention_deletes(
                 &store,
                 name,
@@ -541,32 +498,6 @@ impl RedDBRuntime {
                 cutoff,
                 now_ms,
             );
-            #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-            let result = {
-                let table = quote_maintenance_identifier(name);
-                if contract.retention_column.is_some() {
-                    super::retention_sweeper::with_explicit_retention_delete_candidates(
-                        candidates,
-                        name,
-                        now_ms,
-                        || {
-                            self.execute_query(&format!(
-                                "DELETE FROM {table} WHERE rid IS NOT NULL"
-                            ))
-                        },
-                    )
-                    .map(|r| r.affected_rows)
-                } else {
-                    let stmt = format!("DELETE FROM {table} WHERE {ts_column} < {cutoff}");
-                    super::retention_sweeper::with_delete_candidates(
-                        candidates,
-                        name,
-                        &ts_column,
-                        || self.execute_query(&stmt),
-                    )
-                    .map(|r| r.affected_rows)
-                }
-            };
             let unremoved = match &result {
                 Ok(0) if all_expired => Some(None),
                 Ok(_) => None,
@@ -732,7 +663,6 @@ impl RedDBRuntime {
                 });
                 candidates.extend(cascade_ids.iter().copied());
             }
-            #[cfg(all(feature = "server", not(target_family = "wasm")))]
             let result = self.execute_replicated_ttl_deletes(
                 &store,
                 collection,
@@ -740,21 +670,6 @@ impl RedDBRuntime {
                 cascade_ids,
                 now_ms,
             );
-            #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-            let result = {
-                let statement = format!(
-                    "DELETE FROM {} WHERE rid >= 0",
-                    quote_maintenance_identifier(collection)
-                );
-                super::retention_sweeper::with_ttl_delete_candidates_and_cascades(
-                    candidates,
-                    cascade_ids,
-                    collection,
-                    now_ms,
-                    || self.execute_query(&statement),
-                )
-                .map(|result| result.affected_rows)
-            };
             let (swept, pending_estimate) = match result {
                 Ok(affected_rows) => (affected_rows, u64::from(has_more)),
                 Err(_) => (0, 1),
@@ -1096,7 +1011,6 @@ fn quote_maintenance_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn extract_sql_shard_value(
     entity: &UnifiedEntity,
     shard_col: &str,
@@ -1143,13 +1057,11 @@ fn extract_sql_shard_value(
     }
 }
 
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
 type GroupedShardCandidates = (
     BTreeMap<Vec<u8>, (reddb_types::Value, Vec<EntityId>)>,
     Vec<EntityId>,
 );
 
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn partition_sweep_candidates_by_shard_value(
     store: &UnifiedStore,
     collection: &str,
@@ -1174,7 +1086,7 @@ fn partition_sweep_candidates_by_shard_value(
                 )
             });
         if let Some(val) = shard_val {
-            let key_bytes = crate::cluster::live_coordinator::value_to_shard_key_bytes(&val);
+            let key_bytes = super::ports::value_to_shard_key_bytes(&val);
             grouped
                 .entry(key_bytes)
                 .or_insert_with(|| (val, Vec::new()))

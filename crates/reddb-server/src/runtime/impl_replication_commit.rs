@@ -26,26 +26,17 @@ impl RedDBRuntime {
             .unwrap_or(0)
     }
     pub fn replication_reconnects_count(&self) -> u64 {
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        {
-            self.inner.replica_link_metrics.reconnects_total()
-        }
-        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-        {
-            0
-        }
+        self.inner
+            .replica_link_metrics
+            .as_ref()
+            .map_or(0, |metrics| metrics.reconnects_total())
     }
     pub fn replication_replica_id(&self) -> String {
         self.config_string("replication.replica_id", "")
     }
     pub fn observe_replica_link_state(&self, state: &str) {
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        {
-            self.inner.replica_link_metrics.observe_state(state);
-        }
-        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-        {
-            let _ = state;
+        if let Some(metrics) = self.inner.replica_link_metrics.as_ref() {
+            metrics.observe_state(state);
         }
     }
     pub fn enforce_primary_replica_retention_limits(
@@ -174,8 +165,7 @@ impl RedDBRuntime {
             Ok(CommitPolicy::Local | CommitPolicy::AckN(0)) | Err(_) => return None,
             Ok(policy) => policy,
         };
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        if self.cluster_coordinator().is_some() {
+        if self.has_cluster_coordinator() {
             return None;
         }
         Some(policy)
@@ -221,10 +211,7 @@ impl RedDBRuntime {
                 Some(quorum) => quorum
                     .wait_for_quorum(post_lsn)
                     .map_err(|err| err.to_string()),
-                #[cfg(all(feature = "server", not(target_family = "wasm")))]
-                None if self.cluster_coordinator().is_some() => {
-                    return Ok(AwaitOutcome::NotRequired)
-                }
+                None if self.has_cluster_coordinator() => return Ok(AwaitOutcome::NotRequired),
                 None => Err("this node is no longer a replication primary".to_string()),
             };
             return match waited {
@@ -312,8 +299,7 @@ impl RedDBRuntime {
             CommitPolicy::AckN(n) if n > u32::from(u16::MAX) => Err(RedDBError::invalid_config(
                 "ack_n exceeds the supported replica quorum size",
             )),
-            #[cfg(all(feature = "server", not(target_family = "wasm")))]
-            _ if self.cluster_coordinator().is_some() => Ok(()),
+            _ if self.has_cluster_coordinator() => Ok(()),
             _ if self.primary_replication().is_none() => Err(RedDBError::invalid_config(
                 "synchronous commit policy requires a replication primary",
             )),

@@ -1489,16 +1489,7 @@ impl RedDBRuntime {
                     {
                         crate::bail!(Query, "table '{name}' cannot specify COLOCATE_WITH itself");
                     }
-                    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-                    crate::cluster::placement_ddl::compile_table_placement_policy(options)
-                        .map_err(RedDBError::query)?;
-                    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-                    if !options.is_empty() {
-                        crate::bail!(
-                            Query,
-                            "table placement policies require RedDB built with the `server` feature"
-                        );
-                    }
+                    super::ports::validate_alter_placement(options)?;
                     match partition {
                         Some(part) => {
                             format!("placement policy updated for partition '{part}' on '{name}'")
@@ -3122,66 +3113,12 @@ fn validate_create_table_placement(query: &CreateTableQuery) -> RedDBResult<()> 
                 query.name
             );
         }
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        crate::cluster::placement_ddl::compile_table_placement_policy(placement)
-            .map_err(RedDBError::query)?;
-        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-        if !placement.is_empty() {
-            crate::bail!(
-                Query,
-                "table placement policies require RedDB built with the `server` feature"
-            );
-        }
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    if let Some(partition_spec) = query.partition_by.as_ref() {
-        let compiled = crate::cluster::placement_ddl::compile_partition_definitions(partition_spec)
-            .map_err(RedDBError::query)?;
-        if let Some(table_placement) = query
-            .placement
-            .as_ref()
-            .filter(|_| !compiled.partition_layers.is_empty())
-        {
-            let mut check_store = crate::cluster::placement_policy::PlacementPolicyStore::new();
-            let mut table_only = table_placement.clone();
-            table_only.colocate_with = None;
-            if !table_only.is_empty() {
-                crate::cluster::placement_ddl::apply_set_placement_to_store(
-                    &mut check_store,
-                    "default",
-                    &query.name,
-                    None,
-                    &table_only,
-                )
-                .map_err(RedDBError::query)?;
-            }
-            for def in &partition_spec.list_partitions {
-                if let Some(part_placement) = def.placement.as_ref() {
-                    crate::cluster::placement_ddl::apply_set_placement_to_store(
-                        &mut check_store,
-                        "default",
-                        &query.name,
-                        Some(&def.name),
-                        part_placement,
-                    )
-                    .map_err(RedDBError::query)?;
-                }
-            }
-        }
-    }
-    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-    if let Some(partition_spec) = query.partition_by.as_ref() {
-        if partition_spec
-            .list_partitions
-            .iter()
-            .any(|def| def.placement.as_ref().is_some_and(|p| !p.is_empty()))
-        {
-            crate::bail!(
-                Query,
-                "partition placement policies require RedDB built with the `server` feature"
-            );
-        }
-    }
+    super::ports::validate_create_table_placement(
+        &query.name,
+        query.placement.as_ref(),
+        query.partition_by.as_ref(),
+    )?;
     Ok(())
 }
 

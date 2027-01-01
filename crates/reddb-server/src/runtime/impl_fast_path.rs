@@ -2404,10 +2404,7 @@ impl RedDBRuntime {
         if self.index_store_ref().mutation_hook.lock().is_some() {
             return false;
         }
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        if self.cluster_coordinator().is_some()
-            && !crate::cluster::live_coordinator::in_cluster_local_exec()
-        {
+        if self.has_cluster_coordinator() && !super::ports::in_cluster_local_exec() {
             return false;
         }
         true
@@ -2501,8 +2498,7 @@ impl RedDBRuntime {
         param: &Value,
     ) -> Option<RedDBResult<(&'a [Arc<str>], Option<Vec<Value>>)>> {
         let plan = token.downcast_ref::<FastPointLookupPlan>()?;
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        if self.cluster_coordinator().is_some() {
+        if self.has_cluster_coordinator() {
             return None;
         }
         if !plan.is_unique_index
@@ -2544,8 +2540,7 @@ impl RedDBRuntime {
     ) -> Option<Result<RedDBResult<bool>, E>> {
         use crate::telemetry::slow_query_logger::QueryKind;
         let plan = token.downcast_ref::<FastPointLookupPlan>()?;
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        if self.cluster_coordinator().is_some() {
+        if self.has_cluster_coordinator() {
             return None;
         }
         if !plan.is_unique_index
@@ -5897,10 +5892,7 @@ impl RedDBRuntime {
         if self.index_store_ref().mutation_hook.lock().is_some() {
             return false;
         }
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        if self.cluster_coordinator().is_some()
-            && !crate::cluster::live_coordinator::in_cluster_local_exec()
-        {
+        if self.has_cluster_coordinator() && !super::ports::in_cluster_local_exec() {
             return false;
         }
         true

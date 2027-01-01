@@ -125,8 +125,7 @@ impl RedDBRuntime {
         store.config().resident_memory_bytes_max.is_none()
     }
     fn may_refuse_growth(&self) -> bool {
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        if self.cluster_coordinator().is_some() {
+        if self.has_cluster_coordinator() {
             return false;
         }
         !self.is_replica()

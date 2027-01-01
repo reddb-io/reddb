@@ -92,8 +92,7 @@ impl RedDBRuntime {
         {
             return;
         }
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        if self.cluster_coordinator().is_some() {
+        if self.has_cluster_coordinator() {
             return;
         }
         if db.store().maintenance_allowance_up_to(collection, 1) > 0 {
