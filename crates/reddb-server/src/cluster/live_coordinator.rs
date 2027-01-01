@@ -201,6 +201,7 @@ mod placement_ops;
 mod query_classify;
 #[cfg(test)]
 use query_classify::build_count_star_result;
+pub(crate) use query_classify::is_missing_forwarded_range;
 use query_classify::{
     add_columns, build_count_star_result_with_name, build_sub_insert_sql, checked_count_star,
     classify_cluster_query_with_expr, cmp_range_bound, count_star_output_name,

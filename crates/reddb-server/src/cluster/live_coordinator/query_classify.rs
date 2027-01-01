@@ -3483,6 +3483,19 @@ pub(super) fn serde_json_to_value(val: serde_json::Value) -> Value {
     }
 }
 
+pub(crate) fn is_missing_forwarded_range(msg: &str) -> bool {
+    let Some((id, collection)) = msg
+        .strip_prefix("expected range ")
+        .and_then(|rest| rest.strip_suffix('\''))
+        .and_then(|rest| rest.split_once(" not found in collection '"))
+    else {
+        return false;
+    };
+    matches!(id.as_bytes().first(), Some(b'1'..=b'9'))
+        && id.parse::<u64>().is_ok()
+        && !collection.trim().is_empty()
+}
+
 pub(super) fn forward_error(err: &RedDBError) -> String {
     match err {
         RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => msg.clone(),

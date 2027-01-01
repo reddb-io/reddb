@@ -507,7 +507,8 @@ fn is_cluster_scatter_unavailable_message(msg: &str) -> bool {
 
 fn map_cluster_query_error(err: &RedDBError) -> Option<HttpResponse> {
     use crate::cluster::live_coordinator::{
-        CLUSTER_NOT_READY, FORWARD_UNCERTAIN, MIRROR_QUORUM_UNAVAILABLE, OWNER_UNAVAILABLE,
+        is_missing_forwarded_range, CLUSTER_NOT_READY, FORWARD_UNCERTAIN,
+        MIRROR_QUORUM_UNAVAILABLE, OWNER_UNAVAILABLE,
     };
     match err {
         RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => {
@@ -522,6 +523,9 @@ fn map_cluster_query_error(err: &RedDBError) -> Option<HttpResponse> {
                 || is_cluster_scatter_unavailable_message(msg) =>
         {
             Some(json_error_code(503, "cluster_unavailable", msg))
+        }
+        RedDBError::Query(msg) if is_missing_forwarded_range(msg) => {
+            Some(json_error_code(503, "range_unavailable", msg))
         }
         RedDBError::Query(msg) if msg == FORWARD_UNCERTAIN => {
             Some(json_error_code(504, "forward_uncertain", msg))
@@ -3381,6 +3385,62 @@ mod tests {
             400
         );
         assert_eq!(post("/v1/query", &[], &[], bad).status, 400);
+    }
+    #[test]
+    fn http_query_classifies_missing_forwarded_ranges_before_execution() {
+        use crate::cluster::{ClusterConfig, LiveClusterCoordinator};
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorNode};
+        use crate::replication::FailoverProfile;
+        use reddb_grpc_proto::supervisor::ClusterForwardRequest;
+
+        let node = "http-missing-forwarded-range";
+        let addr = "http://127.0.0.1:5001";
+        let config = SupervisorConfig::from_failover_profile(
+            node,
+            addr,
+            vec![],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new("rejoin", node, addr, "", "", vec![]),
+            SupervisorNode::new_data(RedDBRuntime::mem(), config),
+        );
+        for (local_only, sql) in [
+            (false, "INSERT INTO bulk_3b (id) VALUES (30003)"),
+            (true, "SELECT id FROM bulk_3b"),
+        ] {
+            let reply = coord.handle_forward_query(ClusterForwardRequest {
+                sql: sql.into(),
+                collection: "bulk_3b".into(),
+                expected_range_id: 9,
+                expected_epoch: 1,
+                local_only,
+                hop: 1,
+                ..Default::default()
+            });
+            assert!(!reply.ok && reply.served_ranges.is_empty());
+            let resp = map_query_exec_error(&RedDBError::Query(reply.error));
+            assert_eq!(resp.status, 503, "{}", body_str(&resp));
+            let json: JsonValue = crate::json::from_str(&body_str(&resp)).unwrap();
+            assert_eq!(json["code"].as_str(), Some("range_unavailable"));
+            assert_eq!(
+                json["error"].as_str(),
+                Some("expected range 9 not found in collection 'bulk_3b'")
+            );
+        }
+        for msg in [
+            "expected range 9 not found in collection 'bulk_3b' at line 1",
+            "expected range 0 not found in collection 'bulk_3b'",
+            "expected range +9 not found in collection 'bulk_3b'",
+            "expected range 18446744073709551616 not found in collection 'bulk_3b'",
+            "expected range x not found in collection 'bulk_3b'",
+            "expected range 9 not found in collection ''",
+            "incomplete expected range_id/epoch on forwarded query",
+        ] {
+            let resp = map_query_exec_error(&RedDBError::Query(msg.into()));
+            assert_eq!(resp.status, 400, "{msg}");
+        }
     }
     #[test]
     fn http_query_maps_causal_bookmark_timeout_and_scatter_unavailability_to_503() {
