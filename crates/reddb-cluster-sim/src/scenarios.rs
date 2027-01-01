@@ -61,26 +61,26 @@ const _: () = assert!(LEASE_SAFETY_MARGIN_MS >= LEASE_MAX_DRIFT_MS);
 const _: () = assert!(LEASE_MAX_DRIFT_MS == 20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DigestHasher(u64);
+pub(crate) struct DigestHasher(u64);
 
 impl DigestHasher {
-    const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         Self(0xcbf2_9ce4_8422_2325 ^ seed)
     }
 
-    fn mix_u64(&mut self, value: u64) {
+    pub(crate) fn mix_u64(&mut self, value: u64) {
         self.0 ^= value;
         self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
     }
 
-    fn mix_bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn mix_bytes(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.0 ^= u64::from(byte);
             self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
         }
     }
 
-    const fn finish(self) -> u64 {
+    pub(crate) const fn finish(self) -> u64 {
         self.0
     }
 }
@@ -2291,6 +2291,26 @@ mod tests {
             assert_eq!(
                 sim_geo_placement_policy_invariants(seed),
                 sim_geo_placement_policy_invariants(seed)
+            );
+            assert_eq!(
+                crate::sim_wave2::sim_gossip_anti_entropy_convergence(seed),
+                crate::sim_wave2::sim_gossip_anti_entropy_convergence(seed)
+            );
+            assert_eq!(
+                crate::sim_wave2::sim_follower_read_hlc_safe_time(seed),
+                crate::sim_wave2::sim_follower_read_hlc_safe_time(seed)
+            );
+            assert_eq!(
+                crate::sim_wave2::sim_voter_joint_quorum_and_regional_failover(seed),
+                crate::sim_wave2::sim_voter_joint_quorum_and_regional_failover(seed)
+            );
+            assert_eq!(
+                crate::sim_wave2::sim_topology_split_move_and_reconciler(seed),
+                crate::sim_wave2::sim_topology_split_move_and_reconciler(seed)
+            );
+            assert_eq!(
+                crate::sim_multi_raft::sim_multi_raft_range_groups(seed),
+                crate::sim_multi_raft::sim_multi_raft_range_groups(seed)
             );
         }
     }
