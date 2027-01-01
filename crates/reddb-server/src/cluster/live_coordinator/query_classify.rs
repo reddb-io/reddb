@@ -469,7 +469,62 @@ pub(super) enum ClusterStatement {
     DistributedJoin {
         tables: Vec<String>,
     },
+    Explain {
+        analyze: bool,
+        inner_sql: String,
+    },
     Unsupported(String),
+}
+
+pub(super) fn strip_explain_analyze_prefix_ci(sql: &str) -> Option<&str> {
+    let trimmed = sql.trim_start();
+    let head = trimmed.get(..7)?;
+    if !head.eq_ignore_ascii_case("EXPLAIN") {
+        return None;
+    }
+    let after_explain = &trimmed[7..];
+    if after_explain
+        .chars()
+        .next()
+        .is_none_or(|ch| !ch.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let rest = after_explain.trim_start();
+    let analyze_head = rest.get(..7)?;
+    if !analyze_head.eq_ignore_ascii_case("ANALYZE") {
+        return None;
+    }
+    let after_analyze = &rest[7..];
+    if after_analyze
+        .chars()
+        .next()
+        .is_none_or(|ch| !ch.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let inner = after_analyze.trim_start();
+    (!inner.is_empty()).then_some(inner)
+}
+
+fn bind_parsed_expr_with_params(
+    expr: QueryExpr,
+    vectors: &reddb_rql::parser::VectorBindings,
+    params: &[Value],
+) -> Option<QueryExpr> {
+    if let QueryExpr::Explain(explain) = expr {
+        let bound_inner = bind_parsed_expr_with_params(*explain.inner, vectors, params)?;
+        return Some(QueryExpr::Explain(reddb_rql::ast::ExplainQuery {
+            inner: Box::new(bound_inner),
+        }));
+    }
+    if !vectors.searches().is_empty() {
+        crate::storage::query::user_params::bind_with_vectors(&expr, vectors, params).ok()
+    } else if params.is_empty() {
+        Some(expr)
+    } else {
+        Some(crate::storage::query::user_params::bind(&expr, params).unwrap_or(expr))
+    }
 }
 
 impl ClusterStatement {
@@ -498,6 +553,27 @@ where
     B: Fn(&str) -> Option<u64>,
 {
     if preparsed_expr.is_none() {
+        if let Some(inner_sql) = strip_explain_analyze_prefix_ci(sql) {
+            let Ok((inner_expr, vectors)) = reddb_rql::modes::parse_multi_for_binding(inner_sql)
+            else {
+                return (ClusterStatement::LocalOnly, None);
+            };
+            let Some(bound_inner) = bind_parsed_expr_with_params(inner_expr, &vectors, params)
+            else {
+                return (ClusterStatement::LocalOnly, None);
+            };
+            let resolved_inner = runtime.resolve_keyword_columns(bound_inner);
+            let wrapped = QueryExpr::Explain(reddb_rql::ast::ExplainQuery {
+                inner: Box::new(resolved_inner),
+            });
+            return (
+                ClusterStatement::Explain {
+                    analyze: true,
+                    inner_sql: inner_sql.to_owned(),
+                },
+                Some(wrapped),
+            );
+        }
         if let Some(fast) = runtime.try_classify_cluster_fast_key(sql, params, &shard_col_lookup) {
             match fast {
                 crate::runtime::ClusterFastKey::TableValue {
@@ -540,18 +616,10 @@ where
         let Ok((expr, vectors)) = reddb_rql::modes::parse_multi_for_binding(sql) else {
             return (ClusterStatement::LocalOnly, None);
         };
-        if !vectors.searches().is_empty() {
-            let Ok(bound) =
-                crate::storage::query::user_params::bind_with_vectors(&expr, &vectors, params)
-            else {
-                return (ClusterStatement::LocalOnly, None);
-            };
-            bound
-        } else if params.is_empty() {
-            expr
-        } else {
-            crate::storage::query::user_params::bind(&expr, params).unwrap_or(expr)
-        }
+        let Some(bound) = bind_parsed_expr_with_params(expr, &vectors, params) else {
+            return (ClusterStatement::LocalOnly, None);
+        };
+        bound
     };
     let bound_expr = runtime.resolve_keyword_columns(bound_expr);
     let classified = match &bound_expr {
@@ -1365,6 +1433,15 @@ where
                 ClusterStatement::DistributedJoin { tables }
             }
         }
+        QueryExpr::Explain(_) => {
+            let inner_sql = crate::runtime::impl_core::strip_explain_prefix(sql)
+                .unwrap_or(sql)
+                .to_owned();
+            ClusterStatement::Explain {
+                analyze: false,
+                inner_sql,
+            }
+        }
         QueryExpr::Graph(_)
         | QueryExpr::Path(_)
         | QueryExpr::GraphCommand(_)
@@ -1376,7 +1453,6 @@ where
         | QueryExpr::SetTenant(_)
         | QueryExpr::ShowPolicies { .. }
         | QueryExpr::ShowEffectivePermissions { .. }
-        | QueryExpr::Explain(_)
         | QueryExpr::ExplainAlter(_)
         | QueryExpr::ExplainMigration(_)
         | QueryExpr::SimulatePolicy { .. }

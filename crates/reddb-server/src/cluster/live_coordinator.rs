@@ -119,6 +119,7 @@ pub use dist_txn_recovery::{
     resolve_single_in_doubt_txn, spawn_dist_txn_recovery_loop, sweep_in_doubt_intents,
     DistTxnRecoveryConfig, InDoubtResolution, RecoverySweepStats, RehydrationSummary,
 };
+mod distributed_explain;
 mod distributed_join_host;
 mod drain_member;
 pub use drain_member::LiveDrainReport;
@@ -739,7 +740,6 @@ fn is_pure_local_read(expr: Option<&QueryExpr>) -> bool {
             QueryExpr::KvCommand(reddb_rql::ast::KvCommand::List { .. })
                 | QueryExpr::ConfigCommand(reddb_rql::ast::ConfigCommand::List { .. })
                 | QueryExpr::Table(_)
-                | QueryExpr::Explain(_)
         )
     )
 }
@@ -8681,6 +8681,21 @@ impl LiveClusterCoordinator {
                     return distributed_join_host::execute_cluster_distributed_join(
                         self, sql, jq, &tables,
                     );
+                }
+                Ok(None)
+            }
+            ClusterStatement::Explain { analyze, inner_sql } => {
+                if let Some(QueryExpr::Explain(explain)) = parsed_expr.as_ref() {
+                    if let Some(res) = distributed_explain::try_explain_cluster_query(
+                        self,
+                        sql,
+                        &inner_sql,
+                        explain.inner.as_ref(),
+                        params,
+                        analyze,
+                    )? {
+                        return Ok(Some(res));
+                    }
                 }
                 Ok(None)
             }
