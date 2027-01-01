@@ -364,7 +364,7 @@ fn rust_files(folder: &Path, found: &mut Vec<std::path::PathBuf>) {
 #[test]
 fn nothing_else_makes_an_account_for_the_caller() {
     let known = [
-        ("cluster/live_coordinator.rs", 1),
+        ("cluster/live_coordinator/ddl_and_forward.rs", 1),
         ("runtime/authz/policy_columns.rs", 1),
         ("runtime/authz/statements.rs", 10),
         ("runtime/continuous_materialized_view.rs", 1),
