@@ -390,8 +390,7 @@ impl LiveClusterCoordinator {
                     continue;
                 }
             }
-            let mut retry = Vec::new();
-            self.block_on_cluster(async {
+            let (affected, retry) = self.block_on_cluster(async {
                 let mut set = JoinSet::new();
                 let keyed = conflict.is_some();
                 for ((owner, range_id, epoch), indices) in groups {
@@ -447,25 +446,18 @@ impl LiveClusterCoordinator {
                         });
                     }
                 }
-                let mut failure = None;
+                let mut round = InsertRound::default();
                 while let Some(joined) = set.join_next().await {
                     let (indices, result) = joined.map_err(RedDBError::internal)?;
-                    match result {
-                        Ok(n) => total = total.saturating_add(n),
-                        Err(err) if conflict.is_some() && deadline.is_some() && retryable(&err) => {
-                            uncertain = true;
-                            retry.extend(indices);
-                        }
-                        Err(err) => {
-                            failure.get_or_insert(err);
-                        }
-                    }
+                    round.record(indices, result, keyed && deadline.is_some());
                 }
-                failure.map_or(Ok(()), Err)
+                round.finish(uncertain)
             })??;
+            total = total.saturating_add(affected);
             if retry.is_empty() {
                 return Ok(total);
             }
+            uncertain = true;
             std::thread::sleep(Duration::from_millis(40));
             self.sync_from_supervisor_log();
             self.wait_for_admission(deadline)
@@ -515,9 +507,62 @@ impl LiveClusterCoordinator {
     }
 }
 
+#[derive(Default)]
+struct InsertRound {
+    acknowledged: Option<u64>,
+    missing_range: Option<RedDBError>,
+    commit_uncertain: Option<RedDBError>,
+    failure: Option<RedDBError>,
+    retry: Vec<usize>,
+}
+
+impl InsertRound {
+    fn record(&mut self, indices: Vec<usize>, result: RedDBResult<u64>, can_retry: bool) {
+        match result {
+            Ok(n) => {
+                self.acknowledged = Some(self.acknowledged.unwrap_or_default().saturating_add(n));
+            }
+            Err(RedDBError::Query(msg)) if is_missing_forwarded_range(&msg) => {
+                self.missing_range.get_or_insert(RedDBError::Query(msg));
+            }
+            Err(err @ RedDBError::CommitUncertain { .. }) => {
+                if can_retry {
+                    self.retry.extend(indices);
+                }
+                self.commit_uncertain.get_or_insert(err);
+            }
+            Err(err) if can_retry && retryable(&err) => self.retry.extend(indices),
+            Err(err) => {
+                self.failure.get_or_insert(err);
+            }
+        }
+    }
+
+    fn finish(self, prior_uncertainty: bool) -> RedDBResult<(u64, Vec<usize>)> {
+        if self.missing_range.is_some() || self.failure.is_some() || self.retry.is_empty() {
+            if let Some(err) = self.commit_uncertain {
+                return Err(err);
+            }
+        }
+        if let Some(missing) = self.missing_range {
+            if prior_uncertainty
+                || self.acknowledged.is_some()
+                || self.failure.is_some()
+                || !self.retry.is_empty()
+            {
+                return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
+            }
+            return Err(missing);
+        }
+        if let Some(err) = self.failure {
+            return Err(err);
+        }
+        Ok((self.acknowledged.unwrap_or_default(), self.retry))
+    }
+}
+
 fn retryable(err: &RedDBError) -> bool {
     match err {
-        RedDBError::CommitUncertain { .. } => true,
         RedDBError::ReadOnly(msg) | RedDBError::Query(msg) => {
             matches!(
                 msg.as_str(),
@@ -535,6 +580,87 @@ fn retryable(err: &RedDBError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_range_only_rejects_the_whole_insert_before_execution_if_every_group_refused() {
+        let missing =
+            || RedDBError::Query("expected range 9 not found in collection 'bulk_3b'".into());
+        let uncertain = |round: InsertRound, prior| {
+            assert!(
+                matches!(round.finish(prior), Err(RedDBError::Query(msg)) if msg == FORWARD_UNCERTAIN)
+            );
+        };
+        for reversed in [false, true] {
+            for can_retry in [false, true] {
+                for other in [
+                    Ok(1),
+                    Ok(0),
+                    Err(RedDBError::Query(FORWARD_UNCERTAIN.into())),
+                ] {
+                    let mut replies = [Err(missing()), other];
+                    if reversed {
+                        replies.reverse();
+                    }
+                    let mut round = InsertRound::default();
+                    for (i, result) in replies.into_iter().enumerate() {
+                        round.record(vec![i], result, can_retry);
+                    }
+                    uncertain(round, false);
+                }
+            }
+        }
+        for prior in [false, true] {
+            let mut round = InsertRound::default();
+            round.record(vec![0], Err(missing()), true);
+            round.record(vec![1], Err(missing()), true);
+            if prior {
+                uncertain(round, true);
+            } else {
+                assert!(
+                    matches!(round.finish(false), Err(RedDBError::Query(msg)) if is_missing_forwarded_range(&msg))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn insert_round_preserves_commit_uncertainty_and_only_retries_eligible_groups() {
+        let commit = || RedDBError::CommitUncertain {
+            lsn: 19,
+            detail: "epoch changed".into(),
+        };
+        for can_retry in [true, false] {
+            for reversed in [true, false] {
+                let mut replies = [
+                    RedDBError::Query("expected range 9 not found in collection 'bulk_3b'".into()),
+                    RedDBError::Query(FORWARD_UNCERTAIN.into()),
+                    commit(),
+                ];
+                if reversed {
+                    replies.reverse();
+                }
+                let mut round = InsertRound::default();
+                for (i, err) in replies.into_iter().enumerate() {
+                    round.record(vec![i], Err(err), can_retry);
+                }
+                assert!(matches!(
+                    round.finish(false),
+                    Err(RedDBError::CommitUncertain { lsn: 19, .. })
+                ));
+            }
+        }
+        let mut round = InsertRound::default();
+        round.record(vec![0], Ok(1), true);
+        round.record(
+            vec![1, 2],
+            Err(RedDBError::Query(FORWARD_UNCERTAIN.into())),
+            true,
+        );
+        round.record(vec![3], Ok(1), true);
+        round.record(vec![4], Err(commit()), true);
+        assert_eq!(round.finish(false).unwrap(), (2, vec![1, 2, 4]));
+    }
+
     #[test]
     fn split_insert_keeps_the_model_and_selected_values() {
         let runtime = RedDBRuntime::mem();

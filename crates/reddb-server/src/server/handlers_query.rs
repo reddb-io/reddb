@@ -505,22 +505,10 @@ fn is_cluster_scatter_unavailable_message(msg: &str) -> bool {
         || msg.starts_with("incomplete scatter read")
 }
 
-fn is_missing_forwarded_range(msg: &str) -> bool {
-    let Some((id, collection)) = msg
-        .strip_prefix("expected range ")
-        .and_then(|rest| rest.strip_suffix('\''))
-        .and_then(|rest| rest.split_once(" not found in collection '"))
-    else {
-        return false;
-    };
-    matches!(id.as_bytes().first(), Some(b'1'..=b'9'))
-        && id.parse::<u64>().is_ok()
-        && !collection.trim().is_empty()
-}
-
 fn map_cluster_query_error(err: &RedDBError) -> Option<HttpResponse> {
     use crate::cluster::live_coordinator::{
-        CLUSTER_NOT_READY, FORWARD_UNCERTAIN, MIRROR_QUORUM_UNAVAILABLE, OWNER_UNAVAILABLE,
+        is_missing_forwarded_range, CLUSTER_NOT_READY, FORWARD_UNCERTAIN,
+        MIRROR_QUORUM_UNAVAILABLE, OWNER_UNAVAILABLE,
     };
     match err {
         RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => {
