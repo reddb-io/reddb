@@ -221,8 +221,9 @@ pub fn visibility_check(ctx: &SnapshotContext, xmin: u64, xmax: u64) -> bool {
     } else {
         xmax
     };
-    let own_xmin = xmin != 0 && ctx.own_xids.contains(&xmin);
-    let own_xmax = effective_xmax != 0 && ctx.own_xids.contains(&effective_xmax);
+    let has_own = !ctx.own_xids.is_empty();
+    let own_xmin = has_own && xmin != 0 && ctx.own_xids.contains(&xmin);
+    let own_xmax = has_own && effective_xmax != 0 && ctx.own_xids.contains(&effective_xmax);
     if own_xmax {
         return false;
     }

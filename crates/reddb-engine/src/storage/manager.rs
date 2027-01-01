@@ -3559,6 +3559,53 @@ impl SegmentManager {
             reduce,
         )
     }
+    pub(super) fn fast_resident_visibility(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+    ) -> (Option<Arc<Vec<String>>>, Option<u64>) {
+        let no_mod_schema = self.column_schema().filter(|cols| {
+            !cols
+                .iter()
+                .any(|c| c == super::visibility::MODERATION_STATUS_FIELD)
+        });
+        let fast_mvcc_xid = snapshot.and_then(|ctx| {
+            (!ctx.is_as_of
+                && ctx.branch.is_none()
+                && ctx.serializable_reader.is_none()
+                && ctx.own_xids.is_empty()
+                && ctx.snapshot.in_progress.is_empty()
+                && !ctx.manager.has_aborted_xids())
+            .then_some(ctx.snapshot.xid)
+        });
+        (no_mod_schema, fast_mvcc_xid)
+    }
+    #[inline(always)]
+    pub(super) fn scan_entity_visible_fast(
+        snapshot: Option<&SnapshotContext>,
+        no_mod_schema: Option<&Arc<Vec<String>>>,
+        fast_mvcc_xid: Option<u64>,
+        entity: &UnifiedEntity,
+    ) -> bool {
+        let mod_safe = no_mod_schema.is_some_and(|schema_arc| {
+            entity.data.as_row().is_some_and(|row| {
+                row.named.is_none()
+                    && row
+                        .schema
+                        .as_ref()
+                        .is_some_and(|s| Arc::ptr_eq(s, schema_arc))
+            })
+        });
+        if mod_safe {
+            if let Some(snap_xid) = fast_mvcc_xid {
+                if entity.xmax == 0 && !entity.has_aux() {
+                    return entity.xmin <= snap_xid;
+                }
+            } else if snapshot.is_none() {
+                return true;
+            }
+        }
+        Self::scan_entity_visible(snapshot, entity)
+    }
     pub fn scan_fold_with_workers<T, FInit, FFold, FReduce>(
         &self,
         snapshot: Option<&SnapshotContext>,
@@ -3577,11 +3624,22 @@ impl SegmentManager {
         if let Some(growing) = growing {
             segments.insert(0, growing);
         }
+        let (no_mod_schema, fast_mvcc_xid) = self.fast_resident_visibility(snapshot);
+        let no_mod_ref = no_mod_schema.as_ref();
+        let scan_slice = |entities: &[UnifiedEntity]| {
+            let mut local = init();
+            for entity in entities {
+                if Self::scan_entity_visible_fast(snapshot, no_mod_ref, fast_mvcc_xid, entity) {
+                    fold(&mut local, entity);
+                }
+            }
+            local
+        };
         let scan = |segments: &[Arc<ShardedRwLock<GrowingSegment>>]| {
             let mut local = init();
             for seg in segments {
                 seg.read_fast().for_each_fast(|entity| {
-                    if Self::scan_entity_visible(snapshot, entity) {
+                    if Self::scan_entity_visible_fast(snapshot, no_mod_ref, fast_mvcc_xid, entity) {
                         fold(&mut local, entity);
                     }
                     true
@@ -3590,7 +3648,7 @@ impl SegmentManager {
             local
         };
         #[cfg(target_arch = "wasm32")]
-        let _ = (workers, reduce);
+        let _ = (workers, reduce, scan_slice);
         #[cfg(not(target_arch = "wasm32"))]
         if workers > 1 && segments.len() > 1 {
             let workers = workers
@@ -3610,6 +3668,32 @@ impl SegmentManager {
             return partials.into_iter().fold(first, |acc, partial| {
                 reduce(acc, partial.expect("segment scan completed"))
             });
+        } else if workers > 1 && segments.len() == 1 {
+            let guard = segments[0].read_fast();
+            if let Some(slice) = guard.live_flat_slice() {
+                const MIN_PARALLEL_FLAT_ROWS: usize = 16_384;
+                let n = slice.len();
+                let eff_workers = workers
+                    .min(n / (MIN_PARALLEL_FLAT_ROWS / 2))
+                    .min(rayon::current_num_threads());
+                if n >= MIN_PARALLEL_FLAT_ROWS && eff_workers > 1 {
+                    let mut partials = Vec::with_capacity(eff_workers - 1);
+                    partials.resize_with(eff_workers - 1, || None);
+                    let first = rayon::in_place_scope(|scope| {
+                        let scan_slice = &scan_slice;
+                        for (i, slot) in partials.iter_mut().enumerate() {
+                            let start = n * (i + 1) / eff_workers;
+                            let end = n * (i + 2) / eff_workers;
+                            let chunk = &slice[start..end];
+                            scope.spawn(move |_| *slot = Some(scan_slice(chunk)));
+                        }
+                        scan_slice(&slice[..n / eff_workers])
+                    });
+                    return partials.into_iter().fold(first, |acc, partial| {
+                        reduce(acc, partial.expect("flat chunk scan completed"))
+                    });
+                }
+            }
         }
         scan(&segments)
     }

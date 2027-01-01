@@ -16,17 +16,17 @@ pub fn is_visible(
         if xmin > snapshot_xid {
             return false;
         }
-        if in_progress.contains(&xmin) {
+        if !in_progress.is_empty() && in_progress.contains(&xmin) {
             return false;
         }
-        if aborted.contains(&xmin) {
+        if !aborted.is_empty() && aborted.contains(&xmin) {
             return false;
         }
     }
     !(xmax != XID_NONE
         && xmax <= snapshot_xid
-        && !in_progress.contains(&xmax)
-        && !aborted.contains(&xmax))
+        && (in_progress.is_empty() || !in_progress.contains(&xmax))
+        && (aborted.is_empty() || !aborted.contains(&xmax)))
 }
 
 #[cfg(test)]

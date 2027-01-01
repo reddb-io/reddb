@@ -1357,6 +1357,10 @@ impl SnapshotManager {
                 || !self.state.read().aborted.iter().any(affects_count))
     }
     #[inline]
+    pub fn has_aborted_xids(&self) -> bool {
+        self.aborted_count.load(Ordering::Acquire) != 0
+    }
+    #[inline]
     pub fn is_aborted(&self, xid: Xid) -> bool {
         if self.aborted_count.load(Ordering::Acquire) == 0 {
             return false;

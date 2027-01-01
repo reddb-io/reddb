@@ -1646,19 +1646,44 @@ impl SegmentManager {
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
         let format_version = backing.format_version;
         let table_name = self.collection.as_str();
-        let mut identities = Vec::new();
+        let max_backed_id = backing.max_entity_id().unwrap_or(u64::MAX);
+        let (no_mod_schema, fast_mvcc_xid) = self.fast_resident_visibility(snapshot);
+        let no_mod_ref = no_mod_schema.as_ref();
+        let mut overlay_set: HashSet<EntityId> = HashSet::new();
+        let mut resident_err: Option<StoreError> = None;
+        let mut stopped = false;
         self.for_each_entity(|entity| {
-            identities.push(entity.id);
+            if entity.id.raw() <= max_backed_id && !overlay_set.insert(entity.id) {
+                return true;
+            }
+            if !Self::scan_entity_visible_fast(snapshot, no_mod_ref, fast_mvcc_xid, entity) {
+                return true;
+            }
+            if limit_bytes != usize::MAX {
+                let required_bytes = crate::storage::memory_size::entity_bytes(entity);
+                if required_bytes > limit_bytes {
+                    resident_err = Some(StoreError::ReadLimitExceeded {
+                        required_bytes,
+                        limit_bytes,
+                    });
+                    stopped = true;
+                    return false;
+                }
+            }
+            if !visit(ProjectedGroupScanItem::Entity(entity)) {
+                stopped = true;
+                return false;
+            }
             true
         });
+        if let Some(err) = resident_err {
+            return Err(err);
+        }
+        if stopped {
+            return Ok(());
+        }
         let mut vocab_cache = LeafVocabCache::default();
         let mut sealed_cache = Some(SealedBlockCache::default());
-        let mut stopped = false;
-        let overlay_set: HashSet<EntityId> = if identities.is_empty() {
-            HashSet::new()
-        } else {
-            identities.iter().copied().collect()
-        };
         let mut deferred_fallback: Vec<EncodedRecord> = Vec::new();
         let mut leaf_cb =
             |rec_id: EntityId, payload: BorrowedRecordPayload<'_>| -> Result<bool, StoreError> {
@@ -1730,97 +1755,19 @@ impl SegmentManager {
                     return Ok(());
                 }
             }
-            if !identities.is_empty() {
-                identities.sort_unstable();
-                identities.dedup();
-                for id in identities {
-                    let result = self.get_with(id, |entity| {
-                        if !Self::scan_entity_visible(snapshot, entity) {
-                            return Ok(true);
-                        }
-                        let required_bytes = if limit_bytes == usize::MAX {
-                            0
-                        } else {
-                            crate::storage::memory_size::entity_bytes(entity)
-                        };
-                        if required_bytes > limit_bytes {
-                            return Err(StoreError::ReadLimitExceeded {
-                                required_bytes,
-                                limit_bytes,
-                            });
-                        }
-                        Ok(visit(ProjectedGroupScanItem::Entity(entity)))
-                    });
-                    if result.transpose()? == Some(false) {
-                        return Ok(());
-                    }
-                }
-            }
             return Ok(());
         }
         let mut cursor = backing.source.cursor()?;
-        if identities.is_empty() && backing.removed.is_empty() {
-            while !stopped {
-                let mut cb = |rec_id: EntityId, payload: BorrowedRecordPayload<'_>| {
-                    self.visit_backed_projected_payload(
-                        rec_id,
-                        &payload,
-                        snapshot,
-                        table_name,
-                        format_version,
-                        limit_bytes,
-                        spec,
-                        &mut vocab_cache,
-                        &mut sealed_cache,
-                        &mut visit,
-                        &mut stopped,
-                    )
-                };
-                if !cursor.visit_next_record_payload(limit_bytes, &mut cb)? {
-                    break;
-                }
-            }
-            return Ok(());
-        }
-        identities.sort_unstable();
-        identities.dedup();
-        let mut identities = identities.into_iter().peekable();
+        let has_skips = !overlay_set.is_empty() || !backing.removed.is_empty();
         while !stopped {
-            let base = cursor.peek_id()?;
-            let resident = identities.peek().copied();
-            if let Some(id) = resident.filter(|id| base.is_none_or(|base| *id <= base)) {
-                if base == Some(id) {
+            if has_skips {
+                let Some(base_id) = cursor.peek_id()? else {
+                    break;
+                };
+                if overlay_set.contains(&base_id) || backing.removed.contains(&base_id) {
                     cursor.skip_record()?;
+                    continue;
                 }
-                identities.next();
-                let result = self.get_with(id, |entity| {
-                    if !Self::scan_entity_visible(snapshot, entity) {
-                        return Ok(true);
-                    }
-                    let required_bytes = if limit_bytes == usize::MAX {
-                        0
-                    } else {
-                        crate::storage::memory_size::entity_bytes(entity)
-                    };
-                    if required_bytes > limit_bytes {
-                        return Err(StoreError::ReadLimitExceeded {
-                            required_bytes,
-                            limit_bytes,
-                        });
-                    }
-                    Ok(visit(ProjectedGroupScanItem::Entity(entity)))
-                });
-                if result.transpose()? == Some(false) {
-                    return Ok(());
-                }
-                continue;
-            }
-            let Some(base_id) = base else {
-                break;
-            };
-            if backing.removed.contains(&base_id) {
-                cursor.skip_record()?;
-                continue;
             }
             let mut cb = |rec_id: EntityId, payload: BorrowedRecordPayload<'_>| {
                 self.visit_backed_projected_payload(
