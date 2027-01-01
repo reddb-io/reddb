@@ -1091,6 +1091,44 @@ pub enum DistributedJoinFragmentRequest {
     },
 }
 
+mod usize_map_serde {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S, V>(
+        map: &BTreeMap<usize, V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        V: Serialize,
+    {
+        use serde::ser::SerializeMap;
+        let mut s = serializer.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            s.serialize_entry(&k.to_string(), v)?;
+        }
+        s.end()
+    }
+
+    pub(super) fn deserialize<'de, D, V>(deserializer: D) -> Result<BTreeMap<usize, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        V: Deserialize<'de>,
+    {
+        let raw = BTreeMap::<String, V>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in raw {
+            let pid = k
+                .parse::<usize>()
+                .map_err(|_| serde::de::Error::custom(format!("invalid partition id '{k}'")))?;
+            out.insert(pid, v);
+        }
+        Ok(out)
+    }
+}
+
 /// Internal fragment reply returned by a worker node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1107,6 +1145,7 @@ pub enum DistributedJoinFragmentReply {
         num_partitions: usize,
         #[serde(default)]
         columns: Vec<String>,
+        #[serde(with = "usize_map_serde")]
         buckets: BTreeMap<usize, WireRowBatch>,
         total_rows: usize,
     },
