@@ -46,6 +46,7 @@ pub enum Progress {
     Idle,
     Waiting,
     RepairRequired { missing_from: u64 },
+    Rejected { status: u16 },
     Replaying { after_seq: u64 },
     Retry { reason: RetryReason, after_ms: u64 },
     Confirmed(ReclaimOutcome),
@@ -202,6 +203,9 @@ impl<F: VfsFile> Leaf<F> {
             return Ok(self.retry(now_ms, RetryReason::Transport));
         };
         drop(body);
+        if matches!(status, 400 | 403 | 409 | 413 | 422) {
+            return Ok(Progress::Rejected { status });
+        }
         if status != 200 {
             return Ok(self.retry(now_ms, RetryReason::Http(status)));
         }

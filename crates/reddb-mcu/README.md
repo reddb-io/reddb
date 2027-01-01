@@ -55,7 +55,10 @@ Run the callback on a task that can wait for the network.
    cursor at most through the submitted batch. Only completely covered
    segments return to the free pool. A partially covered segment can repair
    a gap. On `RepairRequired`, restore the receiver's missing prefix from a
-   surviving copy before resuming. Keep the journal intact.
+   surviving copy before resuming. A permanent HTTP rejection returns
+   `Rejected`. Stop automatic retries, check the response and repair the
+   receiver or configuration. A gap beyond the receiver's out-of-order
+   window can return HTTP 400. Keep the journal intact.
 
 The minimum journal is 16 KiB with two 4 KiB control blocks and two data
 segments. Each request holds at most four records and 1,024 bytes of raw

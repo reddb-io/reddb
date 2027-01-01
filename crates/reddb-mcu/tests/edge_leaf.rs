@@ -79,6 +79,11 @@ fn replays_retained_gaps_but_reports_a_missing_reclaimed_prefix() {
         Progress::RepairRequired { missing_from: 1 }
     );
     assert_eq!(leaf.stats().unacked_sample_count, 1);
+    let rejection = leaf
+        .tick(3, true, &mut scratch, |_, _, _| Ok((400, 0)))
+        .unwrap();
+    assert_eq!(rejection, Progress::Rejected { status: 400 });
+    assert_eq!(leaf.stats().unacked_sample_count, 1);
 }
 
 fn open(dir: &tempfile::TempDir, mode: Destination) -> Leaf<impl VfsFile> {

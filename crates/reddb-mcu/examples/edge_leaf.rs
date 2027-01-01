@@ -81,6 +81,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Progress::RepairRequired { missing_from } => {
                 return Err(format!("restore missing prefix from {missing_from}").into())
             }
+            Progress::Rejected { status } => {
+                return Err(format!(
+                    "receiver rejected the batch (HTTP {status}), journal retained"
+                )
+                .into())
+            }
             Progress::Confirmed(_) | Progress::Replaying { .. } => {}
         }
     }
