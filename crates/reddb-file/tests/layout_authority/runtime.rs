@@ -349,8 +349,9 @@ fn server_uses_reddb_file_for_replica_rebootstrap_paths() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/replication/replica.rs"));
     let runtime = read(root.join("crates/reddb-server/src/runtime/impl_primary_replica_file.rs"));
+    let snapshot = read(root.join("crates/reddb-server/src/grpc/replica_snapshot.rs"));
     let open = read(root.join("crates/reddb-server/src/storage/unified/devx/reddb/impl_core_a.rs"));
-    let combined = format!("{text}\n{runtime}\n{open}");
+    let combined = format!("{text}\n{runtime}\n{snapshot}\n{open}");
     for forbidden in [
         "with_extension(\"rebootstrap.redbase\")",
         "with_extension(\"rebootstrap.pending.rdb\")",
@@ -499,6 +500,7 @@ fn server_primary_replica_wal_segments_are_file_owned() {
     let files = [
         "crates/reddb-server/src/replication/primary.rs",
         "crates/reddb-server/src/runtime/impl_primary_replica_file.rs",
+        "crates/reddb-server/src/grpc/replica_snapshot.rs",
         "crates/reddb-server/src/runtime/impl_backup.rs",
         "crates/reddb-server/src/server/handlers_replication.rs",
         "crates/reddb-server/src/grpc/service_impl.rs",
