@@ -2393,9 +2393,9 @@ mod tests {
     ) -> ThreeNodeBlock3Cluster {
         let secret = "block3-e2e-secret";
         let node_ids = vec![
-            format!("{label}-us"),
-            format!("{label}-eu"),
-            format!("{label}-ap"),
+            format!("{label}-a-us"),
+            format!("{label}-b-eu"),
+            format!("{label}-c-ap"),
         ];
         let listeners: Vec<std::net::TcpListener> = (0..3)
             .map(|_| {
