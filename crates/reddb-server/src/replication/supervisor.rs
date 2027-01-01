@@ -397,6 +397,7 @@ struct SupervisorTracker {
     peer_delta_rejects: HashMap<String, (u64, u8)>,
     peer_requires_full_control_log: HashMap<String, u64>,
     synced_control_leader: Option<(String, u64)>,
+    rejoin_commit_floor: u64,
     election_round: u64,
     commit_watermark_cache: u64,
     ownership_epoch: u64,
@@ -742,6 +743,7 @@ impl SupervisorNode {
                 peer_delta_rejects: HashMap::new(),
                 peer_requires_full_control_log: HashMap::new(),
                 synced_control_leader: None,
+                rejoin_commit_floor: 0,
                 election_round: 0,
                 commit_watermark_cache: persisted_wm,
                 ownership_epoch: 1,
@@ -869,6 +871,7 @@ impl SupervisorNode {
                 peer_delta_rejects: HashMap::new(),
                 peer_requires_full_control_log: HashMap::new(),
                 synced_control_leader: None,
+                rejoin_commit_floor: 0,
                 election_round: 0,
                 commit_watermark_cache: persisted_wm,
                 ownership_epoch: 0,
@@ -2100,12 +2103,15 @@ impl SupervisorNode {
         let has_gap = entries
             .first()
             .is_some_and(|first| first.index > local_last_index.saturating_add(1));
-        let synced_with_leader = {
+        let (synced_with_leader, rejoin_floor) = {
             let tracker = self.tracker.lock();
-            tracker
-                .synced_control_leader
-                .as_ref()
-                .is_some_and(|(id, t)| id == &req.leader_id && *t == req.term)
+            (
+                tracker
+                    .synced_control_leader
+                    .as_ref()
+                    .is_some_and(|(id, t)| id == &req.leader_id && *t == req.term),
+                tracker.rejoin_commit_floor,
+            )
         };
         let committed_floor = self
             .cached_control_plane_commit_index()
@@ -2145,6 +2151,36 @@ impl SupervisorNode {
             };
         }
         let _ = self.adopt_term(req.term);
+        if sharded && self.inventory_id.is_some() {
+            let received_tip = entries.last().map_or(local_last_index, |e| e.index);
+            let incomplete = received_tip < req.control_plane_commit_index
+                || req.control_plane_commit_index < rejoin_floor;
+            let unsafe_rejoin = !incomplete
+                && local_commit_index == 0
+                && !entries.is_empty()
+                && self.boots_data_plane()
+                && !crate::cluster::live_coordinator::initial_catalog_safe(
+                    self.node_id(),
+                    entries,
+                    req.control_plane_commit_index,
+                    (synced_with_leader && local_last_index > 0).then_some(req.term),
+                );
+            if incomplete || unsafe_rejoin {
+                let mut tracker = self.tracker.lock();
+                tracker.rejoin_commit_floor = rejoin_floor.max(req.control_plane_commit_index);
+                tracker.last_leader_contact = Instant::now();
+                tracker.synced_control_leader = None;
+                tracker.cluster_lease_deadline = None;
+                drop(tracker);
+                return SupervisorHeartbeatReply {
+                    peer_term: self.current_term(),
+                    peer_applied_lsn: local_applied,
+                    peer_control_plane_last_index: local_last_index,
+                    peer_id: self.config.node_id.clone(),
+                    ..Default::default()
+                };
+            }
+        }
         let new_watermark = self.advance_watermark(req.commit_watermark);
         let (cp_last_index, cp_ok) = if req.control_plane_entries.is_empty()
             && req.control_plane_commit_index <= local_commit_index
@@ -5638,6 +5674,181 @@ mod tests {
         assert!(!a.confirm_control_leadership(&marker).await);
         server.abort();
     }
+    #[tokio::test]
+    async fn managed_blank_rejoin_waits_for_committed_failover_before_accepting_a_lease() {
+        use crate::cluster::live_coordinator::{
+            ClusterCatalogEvent, ClusterConfig, LiveClusterCoordinator, WireRangeOwnership,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join(name)))
+                .unwrap();
+            let cfg = SupervisorConfig::from_failover_profile(
+                "c",
+                "http://c:5001",
+                ["a", "b", "c"]
+                    .map(|id| SupervisorPeer::data(id, format!("http://{id}:5001")))
+                    .into(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data_with_inventory(rt, cfg, Some("abc".into()))
+        };
+        let entry = |index, event: ClusterCatalogEvent| SupervisorControlPlaneEntry {
+            index,
+            term: 2,
+            kind: DurableControlPlaneKind::OwnershipTransition.as_u8().into(),
+            payload: serde_json::to_vec(&event).unwrap(),
+        };
+        let original = WireRangeOwnership {
+            collection: "items".into(),
+            range_id: 1,
+            shard_key_mode: "hash".into(),
+            slot_start: 0,
+            slot_end: 1024,
+            owner_id: "c".into(),
+            hot_mirror_replicas: vec!["a".into(), "b".into()],
+            replication_factor: 3,
+            ownership_epoch: 1,
+            catalog_version: 1,
+        };
+        let create = entry(
+            1,
+            ClusterCatalogEvent::EstablishCollection {
+                collection: "items".into(),
+                shard_column: "id".into(),
+                shard_key_mode: "hash".into(),
+                ranges: vec![original.clone()],
+                time_bucket_ns: None,
+            },
+        );
+        let promote = entry(
+            2,
+            ClusterCatalogEvent::FailoverRanges {
+                ranges: vec![WireRangeOwnership {
+                    owner_id: "a".into(),
+                    hot_mirror_replicas: vec!["b".into()],
+                    ownership_epoch: 2,
+                    catalog_version: 2,
+                    ..original.clone()
+                }],
+            },
+        );
+        let heartbeat = |commit, entries| SupervisorHeartbeatRequest {
+            leader_id: "a".into(),
+            term: 2,
+            lease_duration_ms: 5000,
+            control_plane_commit_index: commit,
+            control_plane_entries: entries,
+            ..Default::default()
+        };
+
+        let marker = SupervisorControlPlaneEntry {
+            index: 1,
+            term: 2,
+            kind: DurableControlPlaneKind::LeaderConfiguration.as_u8().into(),
+            payload: vec![],
+        };
+        let blank = open("blank.rdb");
+        for req in [
+            heartbeat(0, vec![create.clone()]),
+            heartbeat(1, vec![]),
+            heartbeat(1, vec![create.clone()]),
+            heartbeat(1, vec![create.clone(), promote.clone()]),
+            heartbeat(2, vec![create.clone()]),
+            heartbeat(1, vec![marker.clone()]),
+        ] {
+            let reply = blank.handle_heartbeat(req);
+            assert!(!reply.accepted);
+            assert_eq!(reply.peer_control_plane_last_index, 0);
+            assert!(reply.peer_range_watermarks.is_empty());
+            assert!(!blank.has_valid_cluster_lease());
+            assert!(blank.tracker.lock().synced_control_leader.is_none());
+            assert_eq!(blank.control_log().last_index().unwrap(), 0);
+        }
+        drop(blank);
+        let blank = open("blank.rdb");
+        assert!(
+            !blank
+                .handle_heartbeat(heartbeat(1, vec![create.clone()]))
+                .accepted
+        );
+        assert!(
+            blank
+                .handle_heartbeat(heartbeat(2, vec![create.clone(), promote]))
+                .accepted
+        );
+        assert_eq!(blank.control_plane_commit_index(), 2);
+        assert!(blank.has_valid_cluster_lease());
+
+        let mirror = open("mirror.rdb");
+        let SupervisorProfileInner::Data { runtime, .. } = &mirror.profile else {
+            unreachable!()
+        };
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new("test", "c", "http://c:5001", "", "", vec![]),
+            Arc::clone(&mirror),
+        );
+        coord
+            .attach_runtime(runtime.clone(), tokio::runtime::Handle::current())
+            .unwrap();
+        let assign_mirror = entry(
+            1,
+            ClusterCatalogEvent::EstablishCollection {
+                collection: "items".into(),
+                shard_column: "id".into(),
+                shard_key_mode: "hash".into(),
+                ranges: vec![WireRangeOwnership {
+                    owner_id: "a".into(),
+                    hot_mirror_replicas: vec!["b".into(), "c".into()],
+                    ..original
+                }],
+                time_bucket_ns: None,
+            },
+        );
+        let reply = mirror.handle_heartbeat(heartbeat(1, vec![assign_mirror]));
+        assert!(reply.accepted);
+        assert!(coord.range_install_incomplete("items", 1));
+        assert!(reply.peer_range_watermarks.is_empty());
+        runtime.detach_cluster_coordinator();
+
+        let fresh = open("fresh.rdb");
+        let mut placement = create;
+        placement.index = 2;
+        let pending = heartbeat(1, vec![marker.clone(), placement.clone()]);
+        let inherited = open("inherited.rdb");
+        assert!(!inherited.handle_heartbeat(pending.clone()).accepted);
+        let delta = open("delta.rdb");
+        assert!(
+            delta
+                .handle_heartbeat(heartbeat(0, vec![marker.clone()]))
+                .accepted
+        );
+        assert!(
+            delta
+                .handle_heartbeat(heartbeat(1, vec![placement.clone()]))
+                .accepted
+        );
+        assert!(delta.handle_heartbeat(heartbeat(2, vec![])).accepted);
+        assert_eq!(delta.control_plane_commit_index(), 2);
+        assert!(
+            fresh
+                .handle_heartbeat(heartbeat(0, vec![marker.clone()]))
+                .accepted
+        );
+        assert!(fresh.handle_heartbeat(pending).accepted);
+        assert!(fresh.handle_heartbeat(heartbeat(2, vec![])).accepted);
+        assert_eq!(fresh.control_plane_commit_index(), 2);
+        drop(fresh);
+        let intact = open("fresh.rdb");
+        assert!(
+            intact
+                .handle_heartbeat(heartbeat(2, vec![marker, placement]))
+                .accepted
+        );
+        assert!(intact.has_valid_cluster_lease());
+    }
     #[test]
     fn managed_vote_requires_control_history_even_with_current_data_lsn() {
         let dir = tempfile::tempdir().unwrap();
@@ -6273,7 +6484,7 @@ mod tests {
         let leader = open("leader");
         let follower = open("follower");
         let term = leader.current_term();
-        let kind = DurableControlPlaneKind::OwnershipTransition;
+        let kind = DurableControlPlaneKind::LeaderConfiguration;
         for i in 1..=3u8 {
             let entry = leader.control_log().append(term, kind, vec![i]).unwrap();
             leader.control_log().commit_entry(&entry).unwrap();
