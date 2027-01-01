@@ -21,4 +21,4 @@ row as release-relevant when `relevant` is `yes`; any relevant row marked
 | sql_text.insert_multi_row | insert | relational_table | yes | covered | tests/grouped/auth_security/iam_policy_runtime.rs::insert_column_policy_applies_to_multi_row_insert |
 | sql_text.insert_tenant_autofill | insert | tenant_table | yes | covered | tests/grouped/auth_security/iam_policy_runtime.rs::insert_column_policy_denies_tenant_auto_fill_target |
 | vector_search.result_content | select | vector_search | no | not_relevant | docs/security/policies.md documents vector result-content policy separately from the relational column-policy gate |
-| graph_path.traversal_projection | select | graph_path | no | not_relevant | docs/security/select-relational-column-policy-audit-2026-05-08.md scopes graph/path traversal out of the relational SELECT wiring |
+| graph_path.traversal_projection | select | graph_path | no | not_relevant | Historical audit (2026-05-08, archived in Git history at `f1106b7a210585016b21074b297acd1ff86eea21`) scopes graph/path traversal out of the relational SELECT wiring |

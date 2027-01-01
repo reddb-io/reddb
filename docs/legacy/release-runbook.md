@@ -191,7 +191,7 @@ The asynchronous Python driver and Helm chart follow their own release schedules
 
 ## Publish state across registries
 
-The docs in `docs/clients/drivers/*.md` advertise install commands for
+The driver READMEs (`drivers/*/README.md` and `crates/reddb-client/README.md`) advertise install commands for
 every supported language. Several of those registry coordinates are
 **not yet published** — the package name is reserved but no version has
 shipped. Track each registry below; until a row turns green, the
@@ -222,16 +222,16 @@ curl -fsSL https://proxy.golang.org/github.com/reddb-io/reddb-go/@latest
 | Go proxy      | `github.com/reddb-io/reddb-go`            | [Go][go]                                  | Pending module tag  |
 | GHCR          | `ghcr.io/reddb-io/{reddb,reddb-client}`   | [Docker][docker]                          | Published           |
 
-[jsguide]: /guides/javascript-typescript-driver.md
-[bun]: /clients/drivers/bun.md
-[rust]: /clients/drivers/rust.md
-[emb]: /api/embedded.md
-[py]: /clients/drivers/python.md
-[pyasy]: /clients/drivers/python-asyncio.md
-[php]: /clients/drivers/php.md
-[dart]: /clients/drivers/dart.md
-[go]: /clients/drivers/go.md
-[docker]: /getting-started/docker.md
+[jsguide]: ./guides/javascript-typescript-driver.md
+[bun]: ../../drivers/bun/README.md
+[rust]: ../../crates/reddb-client/README.md
+[emb]: ./api/embedded.md
+[py]: ../../drivers/python/README.md
+[pyasy]: ../../drivers/python-asyncio/README.md
+[php]: ../../drivers/php/README.md
+[dart]: ../../drivers/dart/README.md
+[go]: ../../drivers/go/README.md
+[docker]: ./getting-started/docker.md
 
 ### First-time publish steps per registry
 
@@ -303,7 +303,7 @@ flipping the switch.
 
 > When a registry flips from "pending" to "published", come back to
 > this table and mark the row, and remove any "build from source"
-> caveats from the corresponding `docs/clients/drivers/<lang>.md`.
+> caveats from the corresponding `drivers/<lang>/README.md`.
 
 ## Release asset contract
 
