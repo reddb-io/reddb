@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use reddb_topology::online_schema::{
     compute_lease_barrier_deadline_ms, lease_barrier_satisfied, next_add_state, next_drop_state,
     next_rollback_state, RangeBackfillCheckpoint, SchemaChangeDirection, SchemaChangeJob,
@@ -314,6 +314,7 @@ impl Default for ManagerState {
 /// Control-plane orchestrator driving online schema change jobs through Google F1 phases.
 #[derive(Debug)]
 pub struct OnlineSchemaChangeManager {
+    driver_lock: Mutex<()>,
     state: RwLock<ManagerState>,
     metrics: OnlineSchemaChangeMetrics,
     backfill_chunk_size: usize,
@@ -332,6 +333,7 @@ impl OnlineSchemaChangeManager {
 
     pub fn with_backfill_chunk_size(chunk_size: usize) -> Self {
         Self {
+            driver_lock: Mutex::new(()),
             state: RwLock::new(ManagerState::default()),
             metrics: OnlineSchemaChangeMetrics::default(),
             backfill_chunk_size: chunk_size.max(1),
@@ -389,11 +391,14 @@ impl OnlineSchemaChangeManager {
                 updated_at_ms,
                 error,
             } => {
-                state.next_schema_version = state
-                    .next_schema_version
-                    .max(schema_version.saturating_add(1));
+                let mut applied = true;
                 if let Some(job) = state.jobs.get_mut(job_id) {
-                    if *schema_version >= job.schema_version {
+                    let downgrades_cancelling = job.status == SchemaChangeJobStatus::Cancelling
+                        && *status == SchemaChangeJobStatus::Running;
+                    if !job.is_terminal()
+                        && !downgrades_cancelling
+                        && *schema_version >= job.schema_version
+                    {
                         job.schema_version = *schema_version;
                         job.state = *next_state;
                         job.status = *status;
@@ -404,7 +409,14 @@ impl OnlineSchemaChangeManager {
                         if error.is_some() {
                             job.error = error.clone();
                         }
+                    } else {
+                        applied = false;
                     }
+                }
+                if applied {
+                    state.next_schema_version = state
+                        .next_schema_version
+                        .max(schema_version.saturating_add(1));
                 }
             }
             SchemaChangeCatalogEvent::RecordBackfill {
@@ -441,6 +453,7 @@ impl OnlineSchemaChangeManager {
         kind: SchemaChangeKind,
         direction: SchemaChangeDirection,
     ) -> Result<SchemaChangeJob, String> {
+        let _driver_guard = self.driver_lock.lock();
         if !host.is_control_leader() || !host.has_valid_cluster_lease() {
             return Err("node is not control leader with a valid cluster lease".to_owned());
         }
@@ -516,6 +529,7 @@ impl OnlineSchemaChangeManager {
         host: &dyn OnlineSchemaChangeHost,
         job_id: &str,
     ) -> Result<SchemaChangeJob, CancelJobError> {
+        let _driver_guard = self.driver_lock.lock();
         if !host.is_control_leader() || !host.has_valid_cluster_lease() {
             return Err(CancelJobError::PersistenceFailed(
                 "node is not control leader with a valid cluster lease".to_owned(),
@@ -574,6 +588,7 @@ impl OnlineSchemaChangeManager {
 
     /// Executes one deterministic control-plane tick across active online schema change jobs.
     pub fn step_once(&self, host: &dyn OnlineSchemaChangeHost) -> StepOutcome {
+        let _driver_guard = self.driver_lock.lock();
         if !host.is_control_leader() || !host.has_valid_cluster_lease() {
             return StepOutcome::NotLeaderOrNoLease;
         }
@@ -1126,7 +1141,6 @@ fn is_unique_violation_error(message: &str) -> bool {
 mod tests {
     use std::collections::{BTreeSet, HashSet};
 
-    use parking_lot::Mutex;
     use reddb_topology::online_schema::verify_f1_two_version_invariant;
 
     use super::*;
@@ -1181,6 +1195,14 @@ mod tests {
                     backfill_calls: Vec::new(),
                     event_log: Vec::new(),
                 }),
+            }
+        }
+
+        fn reset_peers(&self, version: u64, state: SchemaElementState) {
+            let mut inner = self.inner.lock();
+            let peers = inner.all_peers.clone();
+            for peer in peers {
+                inner.peer_states.insert(peer, (version, state));
             }
         }
 
@@ -1878,5 +1900,160 @@ mod tests {
             decode_backfill_chunk_reply(&encoded_reply).expect("decode reply"),
             bf_reply
         );
+    }
+
+    #[test]
+    fn apply_catalog_event_never_resurrects_terminal_or_cancelling_job() {
+        let host = MockSchemaChangeHost::new(&["n1", "n2"], SchemaElementState::Absent);
+        let manager = OnlineSchemaChangeManager::new();
+        let job = manager
+            .submit_job(
+                &host,
+                "orders".to_owned(),
+                create_index_kind(false),
+                SchemaChangeDirection::Add,
+            )
+            .expect("submit job");
+
+        // Cancel while Pending -> immediately terminal Cancelled.
+        let cancelled = manager
+            .request_cancel(&host, &job.job_id)
+            .expect("cancel pending job");
+        assert_eq!(cancelled.status, SchemaChangeJobStatus::Cancelled);
+
+        // Stale higher-version Running event must NEVER resurrect a terminal job.
+        let stale_running = SchemaChangeCatalogEvent::AdvancePhase {
+            job_id: job.job_id.clone(),
+            schema_version: cancelled.schema_version.saturating_add(1),
+            state: SchemaElementState::DeleteOnly,
+            status: SchemaChangeJobStatus::Running,
+            lease_barrier_epoch: cancelled.lease_barrier_epoch.saturating_add(1),
+            phase_started_at_ms: 2_000,
+            lease_barrier_deadline_ms: 4_000,
+            updated_at_ms: 2_000,
+            error: None,
+        };
+        manager.apply_catalog_event(&stale_running);
+        let after = manager.get_job(&job.job_id).expect("job still present");
+        assert_eq!(after.status, SchemaChangeJobStatus::Cancelled);
+        assert_eq!(after.state, SchemaElementState::Absent);
+
+        // Also verify Cancelling cannot be downgraded back to Running.
+        let job2 = manager
+            .submit_job(
+                &host,
+                "orders".to_owned(),
+                create_index_kind(false),
+                SchemaChangeDirection::Add,
+            )
+            .expect("submit second job");
+        let _ = manager.step_once(&host);
+        let cancelling = manager
+            .request_cancel(&host, &job2.job_id)
+            .expect("cancel running job");
+        assert_eq!(cancelling.status, SchemaChangeJobStatus::Cancelling);
+        manager.apply_catalog_event(&SchemaChangeCatalogEvent::AdvancePhase {
+            job_id: job2.job_id.clone(),
+            schema_version: cancelling.schema_version.saturating_add(1),
+            state: SchemaElementState::WriteOnly,
+            status: SchemaChangeJobStatus::Running,
+            lease_barrier_epoch: cancelling.lease_barrier_epoch.saturating_add(1),
+            phase_started_at_ms: 3_000,
+            lease_barrier_deadline_ms: 5_000,
+            updated_at_ms: 3_000,
+            error: None,
+        });
+        let after2 = manager.get_job(&job2.job_id).expect("job2 still present");
+        assert_eq!(after2.status, SchemaChangeJobStatus::Cancelling);
+        assert_eq!(after2.state, SchemaElementState::DeleteOnly);
+        assert_eq!(after2.schema_version, cancelling.schema_version);
+    }
+
+    #[test]
+    fn concurrent_step_once_and_cancel_preserve_terminal_status_and_metric_parity() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let host = Arc::new(MockSchemaChangeHost::new(
+            &["n1", "n2", "n3"],
+            SchemaElementState::Absent,
+        ));
+        host.set_range_rows(1, vec![(1, "a"), (2, "b"), (3, "c")]);
+        host.set_range_rows(2, vec![(4, "d"), (5, "e"), (6, "f")]);
+
+        let manager = Arc::new(OnlineSchemaChangeManager::with_backfill_chunk_size(1));
+        for round in 0..8 {
+            let collection = format!("orders_{round}");
+            host.set_ranges(&collection, vec![(1, "n1", 1), (2, "n2", 1)]);
+            let job = manager
+                .submit_job(
+                    host.as_ref(),
+                    collection,
+                    create_index_kind(false),
+                    SchemaChangeDirection::Add,
+                )
+                .expect("submit job");
+            host.reset_peers(job.schema_version, SchemaElementState::Absent);
+
+            let barrier = Arc::new(Barrier::new(3));
+            let m1 = Arc::clone(&manager);
+            let h1 = Arc::clone(&host);
+            let b1 = Arc::clone(&barrier);
+            let t1 = thread::spawn(move || {
+                b1.wait();
+                for _ in 0..16 {
+                    if matches!(m1.step_once(h1.as_ref()), StepOutcome::Idle) {
+                        break;
+                    }
+                }
+            });
+
+            let m2 = Arc::clone(&manager);
+            let h2 = Arc::clone(&host);
+            let b2 = Arc::clone(&barrier);
+            let t2 = thread::spawn(move || {
+                b2.wait();
+                for _ in 0..16 {
+                    if matches!(m2.step_once(h2.as_ref()), StepOutcome::Idle) {
+                        break;
+                    }
+                }
+            });
+
+            barrier.wait();
+            let cancel_res = manager.request_cancel(host.as_ref(), &job.job_id);
+            t1.join().expect("driver 1 join");
+            t2.join().expect("driver 2 join");
+
+            // Drain any remaining rollback steps if cancel won before completion.
+            for _ in 0..32 {
+                if matches!(manager.step_once(host.as_ref()), StepOutcome::Idle) {
+                    break;
+                }
+            }
+
+            let final_job = manager.get_job(&job.job_id).expect("final job");
+            match cancel_res {
+                Ok(_) => {
+                    assert_eq!(final_job.status, SchemaChangeJobStatus::Cancelled);
+                    assert_eq!(final_job.state, SchemaElementState::Absent);
+                }
+                Err(CancelJobError::AlreadyTerminal { status, .. }) => {
+                    assert_eq!(status, SchemaChangeJobStatus::Completed);
+                    assert_eq!(final_job.status, SchemaChangeJobStatus::Completed);
+                    assert_eq!(final_job.state, SchemaElementState::Public);
+                }
+                Err(other) => panic!("unexpected cancel error: {other}"),
+            }
+        }
+
+        let snap = manager.metrics_snapshot();
+        assert_eq!(snap.jobs_started_total, 8);
+        assert_eq!(
+            snap.jobs_completed_total + snap.jobs_cancelled_total + snap.jobs_failed_total,
+            snap.jobs_started_total,
+            "terminal job counters must equal jobs_started_total with zero double-counting"
+        );
+        assert_eq!(snap.active_jobs, 0);
     }
 }
