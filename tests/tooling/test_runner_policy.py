@@ -329,7 +329,7 @@ for (const trial of ['true', 'false', '']) {
       ctx.env = {CACHE_PGO_DEPS:render(job.env.CACHE_PGO_DEPS)};
       const enabled = trial === 'true' && part === 'server' && target.endsWith('-linux-gnu');
       assert.equal(ctx.env.CACHE_PGO_DEPS, String(enabled));
-      const normal = 'release-Linux-' + target + (part ? '-trial-' + part : '');
+      const normal = 'release-Linux-' + target + (trial === 'true' && part ? '-trial-' + part : '');
       assert.equal(render(cache['shared-key']), enabled ? 'release-Linux-' + target + '-trial-pgo' : normal);
       assert.equal(render(cache['cache-on-failure']), String(!enabled));
     }
@@ -456,7 +456,7 @@ for (const trial of ['true', 'false', '']) {
         self.assertIn('GITHUB_STEP_SUMMARY', docs)
         self.assertNotIn('sleep', docs)
 
-    def test_native_trial_splits_only_selected_targets_and_keeps_their_checks(self):
+    def test_native_builds_split_only_selected_targets_and_keep_their_checks(self):
         jobs = RELEASE['jobs']
         select = jobs['platforms']['steps'][0]
         defaults = json.loads(select['env']['PLATFORM_DEFAULTS'])
@@ -473,20 +473,33 @@ const assert = require('node:assert/strict');
 const [build, outputs] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const normal = JSON.parse(outputs.matrix_native).include;
 assert.deepEqual(normal.map(row => row.asset_name).sort(), ['linux-aarch64', 'linux-x86_64', 'windows-x86_64']);
-for (const native_trial of ['true', 'false', '']) {
-  const needs = {plan: {outputs: {native_trial, archives: ''}}, platforms: {outputs}};
-  const run = (expr, matrix) => vm.runInNewContext(expr, {needs, matrix, fromJSON: JSON.parse});
+for (const [native_trial, ref, build_only, archives, mode] of [
+  ['true', 'refs/heads/main', true, '', 'trial'],
+  ['false', 'refs/tags/v1.65.1', false, '', 'gnu'],
+  ['false', 'refs/tags/v1.65.1', false, 'approved', 'bundled'],
+  ['false', 'refs/tags/v1.65.1', true, '', 'bundled'],
+  ['false', 'refs/heads/main', true, '', 'bundled'],
+  ['', 'refs/heads/main', false, '', 'bundled'],
+]) {
+  const needs = {plan: {outputs: {native_trial, archives}}, platforms: {outputs}};
+  const run = (expr, matrix) => vm.runInNewContext(expr, {
+    needs, matrix, github: {ref}, inputs: {build_only}, fromJSON: JSON.parse,
+    startsWith: (value, prefix) => value.startsWith(prefix),
+  });
   const rows = run(build.strategy.matrix.trim().slice(3, -2), {}).include;
-  const split = native_trial === 'true';
-  assert.deepEqual(rows, split ? normal.flatMap(row => ['server','ffi'].map(part => ({...row, part}))) : normal);
+  const expected = normal.flatMap(row =>
+    mode === 'trial' || (mode === 'gnu' && row.target.endsWith('-linux-gnu'))
+      ? ['server', 'ffi'].map(part => ({...row, part})) : [row]);
+  assert.deepEqual(rows, expected);
   for (const matrix of rows) {
+    if (mode !== 'trial') assert.equal(run(build['runs-on'].trim().slice(3, -2), matrix), matrix.os);
     const enabled = name => {
       const step = build.steps.find(s => s.name === name);
       return !step.if || run(step.if, matrix);
     };
-    assert.equal(enabled('Package assets'), matrix.part !== 'ffi');
+    assert.equal(enabled('Package assets'), !archives && matrix.part !== 'ffi');
     assert.equal(enabled('Smoke test'), matrix.part !== 'ffi');
-    assert.equal(enabled('Package shared embedded ABI'), matrix.part !== 'server');
+    assert.equal(enabled('Package shared embedded ABI'), !archives && matrix.part !== 'server');
     const render = text => text.replace(/\$\{\{(.*?)\}\}/g, (_, expr) => run(expr, matrix));
     const name = render(build.steps.at(-1).with.name);
     assert.equal(name, (matrix.part === 'ffi' ? 'ffi-' : '') + matrix.asset_name);

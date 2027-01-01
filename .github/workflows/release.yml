@@ -77,6 +77,7 @@ jobs:
       docker_platforms: ${{ steps.select.outputs.docker_platforms }}
       matrix_build: ${{ steps.select.outputs.matrix_build }}
       matrix_native: ${{ steps.select.outputs.matrix_native }}
+      matrix_tag: ${{ steps.select.outputs.matrix_tag }}
       matrix_trial: ${{ steps.select.outputs.matrix_trial }}
       matrix_static: ${{ steps.select.outputs.matrix_static }}
       enabled_build: ${{ steps.select.outputs.enabled_build }}
@@ -213,6 +214,13 @@ jobs:
                   output["matrix_native"] = json.dumps({"include": native or [entries[0]["row"]]}, separators=(",", ":"))
                   trial = [dict(row, part=part) for row in native for part in ("server", "ffi")]
                   output["matrix_trial"] = json.dumps({"include": trial or [entries[0]["row"]]}, separators=(",", ":"))
+                  tag = []
+                  for row in native:
+                      if row["target"].endswith("-linux-gnu"):
+                          tag.extend(dict(row, part=part) for part in ("server", "ffi"))
+                      else:
+                          tag.append(row)
+                  output["matrix_tag"] = json.dumps({"include": tag or [entries[0]["row"]]}, separators=(",", ":"))
                   output["matrix_static"] = json.dumps({"include": static or [fallback_static]}, separators=(",", ":"))
                   output["enabled_static"] = str(bool(static)).lower()
           docker = [target for key, target in (("linux_x64", "linux/amd64"), ("linux_arm64", "linux/arm64")) if enabled[key]]
@@ -418,7 +426,10 @@ jobs:
     continue-on-error: ${{ matrix.optional == true && needs.plan.outputs.archives == '' }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.native_trial == 'true' && needs.platforms.outputs.matrix_trial || needs.platforms.outputs.matrix_native) }}
+      matrix: >-
+        ${{ fromJSON(needs.plan.outputs.native_trial == 'true' && needs.platforms.outputs.matrix_trial ||
+            (startsWith(github.ref, 'refs/tags/v') && !inputs.build_only && needs.plan.outputs.archives == '') &&
+            needs.platforms.outputs.matrix_tag || needs.platforms.outputs.matrix_native) }}
     env:
       CACHE_PGO_DEPS: >-
         ${{ needs.plan.outputs.native_trial == 'true' && matrix.part == 'server' &&
@@ -489,7 +500,7 @@ jobs:
         id: native_cache
         if: needs.plan.outputs.archives == ''
         with:
-          shared-key: release-${{ runner.os }}-${{ matrix.target }}${{ env.CACHE_PGO_DEPS == 'true' && '-trial-pgo' || matrix.part == 'server' && '-trial-server' || matrix.part == 'ffi' && '-trial-ffi' || '' }}
+          shared-key: release-${{ runner.os }}-${{ matrix.target }}${{ env.CACHE_PGO_DEPS == 'true' && '-trial-pgo' || needs.plan.outputs.native_trial == 'true' && matrix.part == 'server' && '-trial-server' || needs.plan.outputs.native_trial == 'true' && matrix.part == 'ffi' && '-trial-ffi' || '' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: ${{ env.CACHE_PGO_DEPS != 'true' }}
           workspaces: |

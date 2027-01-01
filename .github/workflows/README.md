@@ -284,8 +284,13 @@ hosted runner alongside the server. This keeps Cargo from enabling server
 features in library dependencies. Check both the `ffi-<platform>` and
 `<platform>` artifacts and confirm the ABI, CLI and SDK checks pass. Compare
 the time until both jobs finish, including queues, and record total runner
-minutes, cache transfers and disk usage. A normal release still packages
-the library and binaries together.
+minutes, cache transfers and disk usage.
+
+Stable tags built from source also split the GNU Linux library from the
+server and client on GitHub-hosted runners. Both jobs must pass before
+publication. The release collects their files under the same download names.
+Manual qualification and approved archive promotion keep one bundle per
+platform. Stable tags use the existing release cache keys.
 
 In this trial the static ARM64 build stays on GitHub and uses a separate
 cache for dependencies built with profile instrumentation. Run the trial
