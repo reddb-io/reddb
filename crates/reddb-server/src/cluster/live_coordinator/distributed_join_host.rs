@@ -451,7 +451,10 @@ fn build_wire_batch_from_result(
     } else if !declared_columns.is_empty() {
         declared_columns.to_vec()
     } else if let Some(first) = result.records.first() {
-        first.iter_fields().map(|(k, _)| k.to_owned()).collect()
+        first
+            .iter_fields()
+            .map(|(k, _)| k.as_ref().to_owned())
+            .collect()
     } else {
         Vec::new()
     };
