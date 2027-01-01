@@ -75,6 +75,10 @@ spec:
             - 0.0.0.0:{{ .Values.router.service.httpPort }}
             - --wire-bind
             - 0.0.0.0:{{ .Values.router.service.wirePort }}
+            {{- if and .Values.router.pgWire .Values.router.pgWire.enabled }}
+            - --pg-bind
+            - 0.0.0.0:{{ .Values.router.pgWire.port }}
+            {{- end }}
           env:
             - name: RUST_LOG
               value: {{ .Values.config.logLevel | quote }}
@@ -119,6 +123,11 @@ spec:
             - name: http
               containerPort: {{ .Values.router.service.httpPort }}
               protocol: TCP
+            {{- if and .Values.router.pgWire .Values.router.pgWire.enabled }}
+            - name: pgwire
+              containerPort: {{ .Values.router.pgWire.port }}
+              protocol: TCP
+            {{- end }}
           {{- include "reddb.probes" . | nindent 10 }}
           resources:
             {{- toYaml .Values.router.resources | nindent 12 }}

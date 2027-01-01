@@ -37,9 +37,11 @@ pub mod placement_advisor;
 pub mod placement_apply;
 pub mod placement_ddl;
 pub mod placement_policy;
+pub mod protocol_version;
 pub mod range_trace;
 pub mod routing;
 pub mod slot;
+pub mod split_merge;
 pub mod topology;
 
 pub use changefeed::{
@@ -94,6 +96,13 @@ pub use placement::{
     PlacementPolicy, PlacementSignals, PlacementWarning, PlannedMove, PlannedReplicaReplacement,
     RangeLoad, RebalancePlan, SplitPolicy, WeightedPlacementPlanner, NEUTRAL_OPERATOR_WEIGHT,
 };
+pub use protocol_version::{
+    capabilities_for_version, ClusterCapability, ClusterProtocolState, ClusterProtocolVersion,
+    NodeProtocolAdvertisement, ProtocolClusterSummary, ProtocolCompatibilityError,
+    ALL_KNOWN_CAPABILITIES, CURRENT_CLUSTER_PROTOCOL_VERSION,
+    MIN_SUPPORTED_CLUSTER_PROTOCOL_VERSION, V1_BASELINE, V2_DIST_TXN_AND_TOPOLOGY,
+    V3_FOLLOWER_READS_AND_DIST_SQL, V4_MULTI_RAFT_CHANGEFEED_MERGE,
+};
 pub use routing::{
     ForwardContext, ForwardCoordinator, ForwardError, ForwardMetadata, ForwardMetricsSnapshot,
     ForwardOutcome, RedirectReason, RequestOperation, RouteDecision, RoutedRequest, RoutingHint,
@@ -103,6 +112,9 @@ pub use routing::{
 pub use slot::{
     hash_shard_key_to_range_key, hash_shard_key_to_slot, HashSlot, HashSlotError,
     HASH_SLOT_GOLDEN_VECTORS, PRODUCTION_HASH_SLOT_COUNT,
+};
+pub use split_merge::{
+    AutoSplitMergeConfig, AutoSplitMergePlanner, RangeLoadSample, SplitMergeAction,
 };
 pub use topology::{
     CatalogVersionSignal, ClientTopology, HintOutcome, RefreshOutcome, TopologyAuthority,

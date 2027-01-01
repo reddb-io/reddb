@@ -45,6 +45,7 @@ pub use reddb_topology::placement_apply;
 pub use reddb_topology::placement_ddl;
 pub use reddb_topology::placement_policy;
 pub mod placement_reconciler;
+pub use reddb_topology::protocol_version;
 pub mod range_causal_wait;
 pub use reddb_topology::range_trace;
 pub mod regional_failover;
@@ -53,6 +54,7 @@ pub mod router_pgwire;
 pub use reddb_topology::routing;
 pub mod scatter_partial;
 pub use reddb_topology::slot;
+pub use reddb_topology::split_merge;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod stateless_router;
 pub mod storage_port;
@@ -142,8 +144,9 @@ pub use live_coordinator::{
     RangeRestoreOutcome, WireRangeArchiveManifest, WireRangeOwnership, WireTieringPolicy,
 };
 pub use move_range::{
-    classify_move, recover_interrupted_move, split_range, MoveError, MoveKind, MovePhase,
-    MoveRange, MoveRecovery, RangeSplit, SplitError, SplitPolicy, SplitSide,
+    classify_move, merge_ranges, recover_interrupted_move, split_range, MoveError, MoveKind,
+    MovePhase, MoveRange, MoveRangeError, MoveRecovery, RangeMerge, RangeSplit, SplitError,
+    SplitPolicy, SplitSide,
 };
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use multi_raft_runtime::{
@@ -221,6 +224,13 @@ pub use reddb_topology::placement::{
     PlannedMove, PlannedReplicaReplacement, RangeLoad, RebalancePlan, WeightedPlacementPlanner,
     NEUTRAL_OPERATOR_WEIGHT,
 };
+pub use reddb_topology::protocol_version::{
+    capabilities_for_version, ClusterCapability, ClusterProtocolState, ClusterProtocolVersion,
+    NodeProtocolAdvertisement, ProtocolClusterSummary, ProtocolCompatibilityError,
+    ALL_KNOWN_CAPABILITIES, CURRENT_CLUSTER_PROTOCOL_VERSION,
+    MIN_SUPPORTED_CLUSTER_PROTOCOL_VERSION, V1_BASELINE, V2_DIST_TXN_AND_TOPOLOGY,
+    V3_FOLLOWER_READS_AND_DIST_SQL, V4_MULTI_RAFT_CHANGEFEED_MERGE,
+};
 pub use reddb_topology::routing::{
     ForwardContext, ForwardCoordinator, ForwardError, ForwardMetadata, ForwardMetricsSnapshot,
     ForwardOutcome, RedirectReason, RequestOperation, RouteDecision, RoutedRequest, RoutingHint,
@@ -230,6 +240,9 @@ pub use reddb_topology::routing::{
 pub use reddb_topology::slot::{
     hash_shard_key_to_range_key, hash_shard_key_to_slot, HashSlot, HashSlotError,
     PRODUCTION_HASH_SLOT_COUNT,
+};
+pub use reddb_topology::split_merge::{
+    AutoSplitMergeConfig, AutoSplitMergePlanner, RangeLoadSample, SplitMergeAction,
 };
 pub use reddb_topology::topology::{
     ClientTopology, HintOutcome, RefreshOutcome, TopologyAuthority, TopologyRange,

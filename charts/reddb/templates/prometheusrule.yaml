@@ -124,6 +124,50 @@ spec:
           annotations:
             summary: 'RedDB data volume free space low on {{ "{{ $labels.pod }}" }}'
             description: 'RedDB pod {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} has free space ratio below {{ $t.volumeLowAvailableRatioWarning }} (current: {{ "{{ printf \"%.2f\" $value }}" }}) for more than {{ $t.volumeLowAvailableFor }}.'
+
+        - alert: RedDBAutonomousPlacementCircuitOpen
+          expr: |
+            reddb_cluster_autonomous_placement_circuit_open{namespace="{{ $ns }}"} == 1
+          for: {{ default "2m" $t.autonomousPlacementCircuitOpenFor }}
+          labels:
+            severity: warning
+            component: cluster
+          annotations:
+            summary: 'RedDB autonomous placement circuit breaker open on {{ "{{ $labels.pod }}" }}'
+            description: 'RedDB node {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} tripped the autonomous placement reconciler circuit breaker after consecutive placement aborts and has stayed open for more than {{ default "2m" $t.autonomousPlacementCircuitOpenFor }}.'
+
+        - alert: RedDBOnlineSchemaChangeFailures
+          expr: |
+            increase(reddb_cluster_online_schema_jobs_failed_total{namespace="{{ $ns }}"}[15m]) > 0
+          for: {{ default "1m" $t.onlineSchemaChangeFailuresFor }}
+          labels:
+            severity: warning
+            component: cluster
+          annotations:
+            summary: 'RedDB online schema change job failed on {{ "{{ $labels.pod }}" }}'
+            description: 'RedDB node {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} recorded {{ "{{ $value }}" }} failed Google F1 online schema change job(s) in the last 15m.'
+
+        - alert: RedDBDistributedJoinErrors
+          expr: |
+            rate(reddb_cluster_dist_join_errors_total{namespace="{{ $ns }}"}[5m]) > 0
+          for: {{ default "5m" $t.distributedJoinErrorsFor }}
+          labels:
+            severity: warning
+            component: cluster
+          annotations:
+            summary: 'RedDB distributed SQL join errors on {{ "{{ $labels.pod }}" }}'
+            description: 'RedDB node {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} is experiencing sustained distributed SQL join planning or execution errors ({{ "{{ printf \"%.3f\" $value }}" }} err/s over 5m).'
+
+        - alert: RedDBRouterTlsReloadFailures
+          expr: |
+            increase(reddb_router_tls_reload_failures_total{namespace="{{ $ns }}"}[15m]) > 0
+          for: {{ default "1m" $t.routerTlsReloadFailuresFor }}
+          labels:
+            severity: critical
+            component: router
+          annotations:
+            summary: 'RedDB router TLS reload failure on {{ "{{ $labels.pod }}" }}'
+            description: 'Stateless router {{ "{{ $labels.pod }}" }} in namespace {{ $ns }} recorded {{ "{{ $value }}" }} outbound gRPC TLS certificate/CA reload failure(s) in the last 15m. Check mounted TLS secrets before certificate expiration.'
         {{- with .Values.monitoring.prometheusRule.additionalRules }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

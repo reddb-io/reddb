@@ -239,12 +239,16 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # Stateless router accepts client RedWire + HTTP ONLY (never exposes gRPC).
+    # Stateless router accepts client RedWire, HTTP, and optional PGWire ONLY (never exposes gRPC).
     - ports:
         - port: {{ .Values.router.service.wirePort }}
           protocol: TCP
         - port: {{ .Values.router.service.httpPort }}
           protocol: TCP
+        {{- if and .Values.router.pgWire .Values.router.pgWire.enabled }}
+        - port: pgwire
+          protocol: TCP
+        {{- end }}
       from:
         {{- with .Values.networkPolicy.ingressFrom }}
         {{- toYaml . | nindent 8 }}

@@ -570,6 +570,16 @@ impl RangeBounds {
         };
         Ok((lower, upper))
     }
+    pub fn merge_adjacent(&self, right: &RangeBounds) -> Result<RangeBounds, RangeBoundsError> {
+        match (&self.upper, &right.lower) {
+            (RangeBound::Key(left_end), RangeBound::Key(right_start))
+                if left_end == right_start =>
+            {
+                RangeBounds::new(self.lower.clone(), right.upper.clone())
+            }
+            _ => Err(RangeBoundsError),
+        }
+    }
 }
 
 impl std::fmt::Display for RangeBounds {
@@ -886,6 +896,19 @@ impl RangeOwnership {
             ..self.clone()
         }
     }
+    pub fn with_merged_bounds(
+        &self,
+        bounds: RangeBounds,
+        absorbed_epoch: OwnershipEpoch,
+        absorbed_version: CatalogVersion,
+    ) -> Self {
+        Self {
+            bounds,
+            epoch: self.epoch.max(absorbed_epoch).next(),
+            version: self.version.max(absorbed_version).next(),
+            ..self.clone()
+        }
+    }
     pub fn role_of(&self, node: &NodeIdentity) -> RangeRole {
         if self.owner == *node {
             RangeRole::Owner
@@ -1004,6 +1027,16 @@ pub enum CatalogError {
         collection: CollectionId,
         range_id: RangeId,
     },
+    UnknownRange {
+        collection: CollectionId,
+        range_id: RangeId,
+    },
+    InvalidMerge {
+        collection: CollectionId,
+        surviving: RangeId,
+        absorbed: RangeId,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for CatalogError {
@@ -1040,6 +1073,19 @@ impl std::fmt::Display for CatalogError {
             } => write!(
                 f,
                 "range {range_id} of collection {collection} has invalid replica role metadata"
+            ),
+            Self::UnknownRange {
+                collection,
+                range_id,
+            } => write!(f, "range {range_id} of collection {collection} does not exist"),
+            Self::InvalidMerge {
+                collection,
+                surviving,
+                absorbed,
+                reason,
+            } => write!(
+                f,
+                "invalid range merge on {collection} ({surviving} absorbing {absorbed}): {reason}"
             ),
         }
     }
@@ -1116,6 +1162,15 @@ fn overlapping_in_index(
     bounds: &RangeBounds,
     self_id: RangeId,
 ) -> Option<RangeId> {
+    overlapping_in_index_excluding(index, bounds, self_id, self_id)
+}
+
+fn overlapping_in_index_excluding(
+    index: &[IndexedRangeBound],
+    bounds: &RangeBounds,
+    exclude_a: RangeId,
+    exclude_b: RangeId,
+) -> Option<RangeId> {
     let new_lower = bounds.lower().position();
     let new_upper = bounds.upper().position();
     let start = index.partition_point(|existing| existing.bounds.upper().position() <= new_lower);
@@ -1123,11 +1178,92 @@ fn overlapping_in_index(
         if existing.bounds.lower().position() >= new_upper {
             break;
         }
-        if existing.range_id != self_id {
+        if existing.range_id != exclude_a && existing.range_id != exclude_b {
             return Some(existing.range_id);
         }
     }
     None
+}
+
+fn validate_merged_range_bounds(
+    collection: &CollectionId,
+    surviving: &RangeOwnership,
+    existing_surviving: &RangeOwnership,
+    existing_absorbed: &RangeOwnership,
+) -> Result<(), CatalogError> {
+    let surviving_id = surviving.range_id();
+    let absorbed_id = existing_absorbed.range_id();
+    let expected_bounds = existing_surviving
+        .bounds()
+        .merge_adjacent(existing_absorbed.bounds())
+        .or_else(|_| {
+            existing_absorbed
+                .bounds()
+                .merge_adjacent(existing_surviving.bounds())
+        })
+        .map_err(|_| CatalogError::InvalidMerge {
+            collection: collection.clone(),
+            surviving: surviving_id,
+            absorbed: absorbed_id,
+            reason: String::from("ranges are not contiguous and cannot be merged"),
+        })?;
+    if surviving.bounds() != &expected_bounds {
+        return Err(CatalogError::InvalidMerge {
+            collection: collection.clone(),
+            surviving: surviving_id,
+            absorbed: absorbed_id,
+            reason: format!(
+                "surviving bounds {} do not match contiguous union {expected_bounds}",
+                surviving.bounds()
+            ),
+        });
+    }
+    match (
+        existing_surviving.range_bounds(),
+        existing_absorbed.range_bounds(),
+    ) {
+        (Some(left_exp), Some(right_exp)) => {
+            let expected_explicit = left_exp
+                .merge_adjacent(right_exp)
+                .or_else(|_| right_exp.merge_adjacent(left_exp))
+                .map_err(|_| CatalogError::InvalidMerge {
+                    collection: collection.clone(),
+                    surviving: surviving_id,
+                    absorbed: absorbed_id,
+                    reason: String::from("explicit range_bounds are not contiguous"),
+                })?;
+            if surviving.range_bounds() != Some(&expected_explicit) {
+                return Err(CatalogError::InvalidMerge {
+                    collection: collection.clone(),
+                    surviving: surviving_id,
+                    absorbed: absorbed_id,
+                    reason: format!(
+                        "surviving explicit range_bounds must match contiguous union \
+                         {expected_explicit}"
+                    ),
+                });
+            }
+        }
+        (None, None) => {
+            if surviving.range_bounds().is_some() {
+                return Err(CatalogError::InvalidMerge {
+                    collection: collection.clone(),
+                    surviving: surviving_id,
+                    absorbed: absorbed_id,
+                    reason: String::from("unexpected explicit range_bounds on merged range"),
+                });
+            }
+        }
+        _ => {
+            return Err(CatalogError::InvalidMerge {
+                collection: collection.clone(),
+                surviving: surviving_id,
+                absorbed: absorbed_id,
+                reason: String::from("cannot merge ranges with mismatched explicit range_bounds"),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn replace_indexed_bound(
@@ -1280,6 +1416,156 @@ impl ShardOwnershipCatalog {
                 Ok(UpdateOutcome::Created)
             }
         }
+    }
+    pub fn apply_merge(
+        &mut self,
+        surviving: RangeOwnership,
+        absorbed_range_id: RangeId,
+    ) -> Result<(), CatalogError> {
+        surviving.validate_replica_roles()?;
+        let collection = surviving.collection().clone();
+        match self.collections.get(&collection) {
+            Some(&declared) if declared != surviving.shard_key_mode() => {
+                return Err(CatalogError::ShardKeyModeMismatch {
+                    collection,
+                    declared,
+                    attempted: surviving.shard_key_mode(),
+                });
+            }
+            _ => {}
+        }
+        let surviving_id = surviving.range_id();
+        if surviving_id == absorbed_range_id {
+            return Err(CatalogError::InvalidMerge {
+                collection,
+                surviving: surviving_id,
+                absorbed: absorbed_range_id,
+                reason: String::from("cannot merge a range with itself"),
+            });
+        }
+        let coll = self
+            .ranges
+            .get(&collection)
+            .ok_or_else(|| CatalogError::UnknownRange {
+                collection: collection.clone(),
+                range_id: surviving_id,
+            })?;
+        let existing_surviving =
+            coll.by_id
+                .get(&surviving_id)
+                .ok_or_else(|| CatalogError::UnknownRange {
+                    collection: collection.clone(),
+                    range_id: surviving_id,
+                })?;
+        let existing_absorbed =
+            coll.by_id
+                .get(&absorbed_range_id)
+                .ok_or_else(|| CatalogError::UnknownRange {
+                    collection: collection.clone(),
+                    range_id: absorbed_range_id,
+                })?;
+        if surviving.version() <= existing_surviving.version() {
+            return Err(CatalogError::StaleVersion {
+                collection,
+                range_id: surviving_id,
+                current: existing_surviving.version(),
+                attempted: surviving.version(),
+            });
+        }
+        let max_existing_epoch = existing_surviving.epoch().max(existing_absorbed.epoch());
+        if surviving.epoch() <= max_existing_epoch {
+            return Err(CatalogError::InvalidMerge {
+                collection,
+                surviving: surviving_id,
+                absorbed: absorbed_range_id,
+                reason: format!(
+                    "surviving epoch {} must strictly exceed max merged epoch {max_existing_epoch}",
+                    surviving.epoch()
+                ),
+            });
+        }
+        validate_merged_range_bounds(
+            &collection,
+            &surviving,
+            existing_surviving,
+            existing_absorbed,
+        )?;
+        if let Some(existing) = overlapping_in_index_excluding(
+            &coll.by_bounds,
+            surviving.bounds(),
+            surviving_id,
+            absorbed_range_id,
+        ) {
+            return Err(CatalogError::OverlappingRange {
+                collection,
+                existing,
+                attempted: surviving_id,
+            });
+        }
+        if let Some(explicit) = surviving.range_bounds() {
+            if let Some(existing) = overlapping_in_index_excluding(
+                &coll.by_explicit_bounds,
+                explicit,
+                surviving_id,
+                absorbed_range_id,
+            ) {
+                return Err(CatalogError::OverlappingRange {
+                    collection,
+                    existing,
+                    attempted: surviving_id,
+                });
+            }
+        }
+        let absorbed_old_lower = existing_absorbed.bounds().lower().clone();
+        let absorbed_old_explicit_lower =
+            existing_absorbed.range_bounds().map(|b| b.lower().clone());
+        let surviving_old_lower = existing_surviving.bounds().lower().clone();
+        let surviving_old_explicit_lower =
+            existing_surviving.range_bounds().map(|b| b.lower().clone());
+
+        let coll = self
+            .ranges
+            .get_mut(&collection)
+            .expect("invariant: collection validated above");
+        replace_indexed_bound(
+            &mut coll.by_bounds,
+            absorbed_range_id,
+            Some(&absorbed_old_lower),
+            None,
+        );
+        if let Some(ref old_exp) = absorbed_old_explicit_lower {
+            replace_indexed_bound(
+                &mut coll.by_explicit_bounds,
+                absorbed_range_id,
+                Some(old_exp),
+                None,
+            );
+        }
+        let removed = coll.by_id.remove(&absorbed_range_id);
+        assert!(
+            removed.is_some(),
+            "invariant: absorbed range existed immediately before removal"
+        );
+        replace_indexed_bound(
+            &mut coll.by_bounds,
+            surviving_id,
+            Some(&surviving_old_lower),
+            Some(surviving.bounds()),
+        );
+        if surviving_old_explicit_lower.is_some() || surviving.range_bounds().is_some() {
+            replace_indexed_bound(
+                &mut coll.by_explicit_bounds,
+                surviving_id,
+                surviving_old_explicit_lower.as_ref(),
+                surviving.range_bounds(),
+            );
+        }
+        coll.by_id.insert(surviving_id, surviving);
+        self.total_ranges = self
+            .total_ranges
+            .checked_sub(1)
+            .expect("invariant: total_ranges must be >= 1 when removing absorbed range");
+        Ok(())
     }
     fn overlapping_sibling(&self, entry: &RangeOwnership) -> Option<RangeId> {
         let coll = self.ranges.get(entry.collection())?;
@@ -2788,6 +3074,166 @@ mod tests {
                 .expect("")
                 .range_id(),
             RangeId::new(1)
+        );
+    }
+    #[test]
+    fn range_bounds_merge_adjacent_accepts_contiguous_and_rejects_gaps_or_swapped_order() {
+        let (left, right) = RangeBounds::full().split_at(b"m").expect("split");
+        let merged = left.merge_adjacent(&right).expect("contiguous merge");
+        assert_eq!(merged, RangeBounds::full());
+
+        // Swapped order, gap, overlap, and unbounded full merges must fail.
+        assert!(right.merge_adjacent(&left).is_err());
+        assert!(bounds(b"a", b"g")
+            .merge_adjacent(&bounds(b"m", b"z"))
+            .is_err());
+        assert!(bounds(b"a", b"n")
+            .merge_adjacent(&bounds(b"m", b"z"))
+            .is_err());
+        assert!(RangeBounds::full()
+            .merge_adjacent(&RangeBounds::full())
+            .is_err());
+    }
+    #[test]
+    fn catalog_split_then_merge_roundtrip_restores_full_keyspace_range() {
+        let mut catalog = ShardOwnershipCatalog::new();
+        let orders = collection("orders");
+        let initial = RangeOwnership::establish(
+            orders.clone(),
+            RangeId::new(1),
+            ShardKeyMode::Ordered,
+            RangeBounds::full(),
+            ident("CN=node-a"),
+            [ident("CN=node-b")],
+            PlacementMetadata::with_replication_factor(2),
+        );
+        catalog.apply_update(initial.clone()).expect("initial");
+
+        let (left_bounds, right_bounds) = initial.bounds().split_at(b"m").expect("split");
+        catalog
+            .apply_update(initial.with_bounds(left_bounds))
+            .expect("shrink left");
+        catalog
+            .apply_update(RangeOwnership::establish(
+                orders.clone(),
+                RangeId::new(2),
+                ShardKeyMode::Ordered,
+                right_bounds,
+                ident("CN=node-a"),
+                [ident("CN=node-b")],
+                PlacementMetadata::with_replication_factor(2),
+            ))
+            .expect("insert right");
+        assert_eq!(catalog.range_count(), 2);
+
+        let left = catalog
+            .range(&orders, RangeId::new(1))
+            .expect("left")
+            .clone();
+        let right = catalog
+            .range(&orders, RangeId::new(2))
+            .expect("right")
+            .clone();
+        let merged_bounds = left.bounds().merge_adjacent(right.bounds()).expect("merge");
+
+        // Stale epoch (equal to existing max) must be rejected without mutating catalog.
+        let stale_epoch_surviving = left.with_bounds(merged_bounds.clone());
+        assert!(matches!(
+            catalog.apply_merge(stale_epoch_surviving, RangeId::new(2)),
+            Err(CatalogError::InvalidMerge { .. })
+        ));
+        assert_eq!(catalog.range_count(), 2);
+
+        // Valid merge restores exact [Min, Max) full-keyspace coverage with bumped epoch/version.
+        let surviving = left.with_merged_bounds(merged_bounds, right.epoch(), right.version());
+        catalog
+            .apply_merge(surviving, RangeId::new(2))
+            .expect("merge succeeds");
+        assert_eq!(catalog.range_count(), 1);
+        assert!(catalog.range(&orders, RangeId::new(2)).is_none());
+        let restored = catalog.range(&orders, RangeId::new(1)).expect("restored");
+        assert_eq!(restored.bounds(), &RangeBounds::full());
+        assert!(restored.epoch() > left.epoch());
+        assert_eq!(
+            catalog.route(&orders, b"a").expect("route a").range_id(),
+            RangeId::new(1)
+        );
+        assert_eq!(
+            catalog.route(&orders, b"z").expect("route z").range_id(),
+            RangeId::new(1)
+        );
+    }
+    #[test]
+    fn catalog_apply_merge_rejects_non_adjacent_self_and_missing_ranges() {
+        let mut catalog = ShardOwnershipCatalog::new();
+        let events = collection("events");
+        let r1 = RangeOwnership::establish(
+            events.clone(),
+            RangeId::new(1),
+            ShardKeyMode::Ordered,
+            RangeBounds::new(RangeBound::Min, RangeBound::key(b"g".to_vec())).expect("bounds"),
+            ident("CN=node-a"),
+            [],
+            PlacementMetadata::with_replication_factor(1),
+        );
+        let r2 = RangeOwnership::establish(
+            events.clone(),
+            RangeId::new(2),
+            ShardKeyMode::Ordered,
+            bounds(b"g", b"m"),
+            ident("CN=node-a"),
+            [],
+            PlacementMetadata::with_replication_factor(1),
+        );
+        let r3 = RangeOwnership::establish(
+            events.clone(),
+            RangeId::new(3),
+            ShardKeyMode::Ordered,
+            RangeBounds::new(RangeBound::key(b"m".to_vec()), RangeBound::Max).expect("bounds"),
+            ident("CN=node-a"),
+            [],
+            PlacementMetadata::with_replication_factor(1),
+        );
+        for r in [&r1, &r2, &r3] {
+            catalog.apply_update(r.clone()).expect("apply");
+        }
+
+        // Self-merge rejected.
+        let self_attempt = r1.with_merged_bounds(r1.bounds().clone(), r1.epoch(), r1.version());
+        assert!(matches!(
+            catalog.apply_merge(self_attempt, RangeId::new(1)),
+            Err(CatalogError::InvalidMerge { .. })
+        ));
+
+        // Non-adjacent r1 + r3 rejected.
+        let non_adj = r1.with_merged_bounds(RangeBounds::full(), r3.epoch(), r3.version());
+        assert!(matches!(
+            catalog.apply_merge(non_adj, RangeId::new(3)),
+            Err(CatalogError::InvalidMerge { .. })
+        ));
+
+        // Missing absorbed range rejected.
+        let missing = r1.with_merged_bounds(RangeBounds::full(), r1.epoch(), r1.version());
+        assert!(matches!(
+            catalog.apply_merge(missing, RangeId::new(99)),
+            Err(CatalogError::UnknownRange { .. })
+        ));
+
+        // Right-surviving merge (r3 absorbs r2 -> [g, Max)) also works and updates by_bounds.
+        let union_23 = r2.bounds().merge_adjacent(r3.bounds()).expect("union");
+        let surviving_r3 = r3.with_merged_bounds(union_23, r2.epoch(), r2.version());
+        catalog
+            .apply_merge(surviving_r3, RangeId::new(2))
+            .expect("right-surviving merge");
+        assert_eq!(catalog.range_count(), 2);
+        assert!(catalog.range(&events, RangeId::new(2)).is_none());
+        assert_eq!(
+            catalog.route(&events, b"h").expect("route h").range_id(),
+            RangeId::new(3)
+        );
+        assert_eq!(
+            catalog.route(&events, b"z").expect("route z").range_id(),
+            RangeId::new(3)
         );
     }
 }

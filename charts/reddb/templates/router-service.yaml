@@ -1,6 +1,6 @@
 {{- include "reddb.validateMode" . -}}
 {{- if .Values.router.enabled -}}
-# Stateless Router Client Service — exposes client-facing RedWire & HTTP ONLY
+# Stateless Router Client Service — exposes client-facing RedWire, HTTP, & optional PGWire ONLY
 # with sessionAffinity: None. Internal gRPC (55055) is NEVER exposed here.
 apiVersion: v1
 kind: Service
@@ -29,6 +29,13 @@ spec:
       targetPort: http
       protocol: TCP
       appProtocol: http
+    {{- if and .Values.router.pgWire .Values.router.pgWire.enabled }}
+    - name: pgwire
+      port: {{ .Values.router.service.pgPort }}
+      targetPort: pgwire
+      protocol: TCP
+      appProtocol: tcp
+    {{- end }}
   selector:
     {{- include "reddb.router.selectorLabels" . | nindent 4 }}
 {{- end }}
