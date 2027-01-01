@@ -21,6 +21,9 @@ pub mod live_coordinator;
 pub mod manual_recovery;
 pub use reddb_topology::membership;
 pub mod move_range;
+pub use reddb_topology::online_schema;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub mod online_schema_change;
 pub mod op_dedup;
 pub use reddb_topology::ownership;
 pub mod ownership_force;
@@ -104,6 +107,16 @@ pub use move_range::{
     classify_move, recover_interrupted_move, split_range, MoveError, MoveKind, MovePhase,
     MoveRange, MoveRecovery, RangeSplit, SplitError, SplitPolicy, SplitSide,
 };
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub use online_schema_change::{
+    decode_backfill_chunk_reply, decode_backfill_chunk_request, decode_phase_sync_request,
+    encode_backfill_chunk_reply, encode_backfill_chunk_request, encode_phase_sync_request,
+    CancelJobError, OnlineSchemaChangeHost, OnlineSchemaChangeManager, OnlineSchemaChangeMetrics,
+    OnlineSchemaChangeMetricsSnapshot, SchemaChangeBackfillChunkReply,
+    SchemaChangeBackfillChunkRequest, SchemaChangeCatalogEvent, SchemaChangePhaseSyncRequest,
+    StepOutcome, DEFAULT_BACKFILL_CHUNK_SIZE, INTERNAL_SCHEMA_CHANGE_BACKFILL_PREFIX,
+    INTERNAL_SCHEMA_CHANGE_SYNC_PREFIX, MAX_RETAINED_SCHEMA_JOBS,
+};
 pub use ownership_force::{
     force_transition, EmptyOperatorReason, ForceDenial, ForceFailure, ForceTransitionCapability,
     ForcedTransitionAudit, ForcedTransitionDisposition, ForcedTransitionRequest, OperatorReason,
@@ -125,6 +138,12 @@ pub use reddb_topology::identity::{
 pub use reddb_topology::membership::{
     AdmissionOutcome, BaselineAssessment, ClusterId, ClusterIdError, ClusterMember, MemberKind,
     MemberState, MembershipCatalog, RESILIENT_DATA_MEMBER_BASELINE,
+};
+pub use reddb_topology::online_schema::{
+    compute_lease_barrier_deadline_ms, lease_barrier_satisfied, next_add_state, next_drop_state,
+    next_rollback_state, verify_f1_two_version_invariant, F1InvariantViolation,
+    RangeBackfillCheckpoint, SchemaChangeDirection, SchemaChangeJob, SchemaChangeJobStatus,
+    SchemaChangeKind, SchemaElementState,
 };
 pub use reddb_topology::ownership::{
     CatalogError, CatalogVersion, CollectionGroupAuthority, CollectionGroupId,

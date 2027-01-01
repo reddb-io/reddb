@@ -91,6 +91,17 @@ impl SortedColumnIndex {
         self.entry_memory_bytes += std::mem::size_of::<EntityId>();
         entry.or_default().push(entity_id);
     }
+    pub fn insert_idempotent(&mut self, key: CanonicalKey, entity_id: EntityId) -> bool {
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|postings| postings.as_slice().contains(&entity_id))
+        {
+            return false;
+        }
+        self.insert(key, entity_id);
+        true
+    }
     fn range_enabled(&self, family: CanonicalKeyFamily) -> bool {
         !self.has_mixed_families && self.range_family == Some(family)
     }
@@ -732,6 +743,51 @@ impl SortedCompositeIndex {
             self.insert_key(key, entity_id);
         } else {
             self.unindexed_rows = self.unindexed_rows.saturating_add(1);
+        }
+    }
+    fn insert_key_idempotent(&mut self, key: CompositeKey, entity_id: EntityId) -> bool {
+        let already_present = match &self.entries {
+            CompositeEntries::Empty => false,
+            CompositeEntries::PairScalar { f0, f1, map } => {
+                if let CompositeKey::Pair([ref k0, ref k1]) = key {
+                    if let (Some((kf0, o0)), Some((kf1, o1))) =
+                        (canonical_key_to_scalar(k0), canonical_key_to_scalar(k1))
+                    {
+                        kf0 == *f0
+                            && kf1 == *f1
+                            && map
+                                .get(&(o0, o1))
+                                .is_some_and(|postings| postings.as_slice().contains(&entity_id))
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            CompositeEntries::Generic(map) => map
+                .get(&key)
+                .is_some_and(|postings| postings.as_slice().contains(&entity_id)),
+        };
+        if already_present {
+            return false;
+        }
+        self.insert_key(key, entity_id);
+        true
+    }
+    fn insert_fields_with_model_idempotent(
+        &mut self,
+        columns: &[String],
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+        is_document: bool,
+    ) -> bool {
+        if let Some(key) =
+            Self::extract_composite_key_for_entity(columns, fields, is_document, entity_id)
+        {
+            self.insert_key_idempotent(key, entity_id)
+        } else {
+            false
         }
     }
     pub fn memory_bytes(&self) -> usize {
@@ -1457,6 +1513,19 @@ impl SortedIndexManager {
             Self::insert_into_index(index, value, entity_id);
         });
     }
+    pub(crate) fn partial_insert_one_idempotent(
+        &self,
+        collection: &str,
+        index_name: &str,
+        value: &Value,
+        entity_id: EntityId,
+    ) -> bool {
+        let mut inserted = false;
+        self.with_partial_index_mut(collection, index_name, |index| {
+            inserted = Self::insert_into_index_idempotent(index, value, entity_id);
+        });
+        inserted
+    }
     pub(crate) fn partial_delete_one(
         &self,
         collection: &str,
@@ -1480,6 +1549,22 @@ impl SortedIndexManager {
         self.with_partial_composite_mut(collection, index_name, |idx| {
             idx.insert_fields_with_model(columns, entity_id, fields, is_document);
         });
+    }
+    pub(crate) fn partial_composite_insert_one_idempotent(
+        &self,
+        collection: &str,
+        index_name: &str,
+        columns: &[String],
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+        is_document: bool,
+    ) -> bool {
+        let mut inserted = false;
+        self.with_partial_composite_mut(collection, index_name, |idx| {
+            inserted =
+                idx.insert_fields_with_model_idempotent(columns, entity_id, fields, is_document);
+        });
+        inserted
     }
     pub(crate) fn partial_composite_delete_one(
         &self,
@@ -1750,6 +1835,21 @@ impl SortedIndexManager {
             idx.insert_fields_with_model(columns, entity_id, fields, is_document);
         });
     }
+    fn composite_insert_one_idempotent(
+        &self,
+        collection: &str,
+        columns: &[String],
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+        is_document: bool,
+    ) -> bool {
+        let mut inserted = false;
+        self.with_composite_index_mut(collection, columns, |idx| {
+            inserted =
+                idx.insert_fields_with_model_idempotent(columns, entity_id, fields, is_document);
+        });
+        inserted
+    }
     pub fn composite_insert_batch(
         &self,
         collection: &str,
@@ -1945,6 +2045,19 @@ impl SortedIndexManager {
             Self::insert_into_index(index, value, entity_id);
         });
     }
+    pub(crate) fn insert_one_idempotent(
+        &self,
+        collection: &str,
+        column: &str,
+        value: &Value,
+        entity_id: EntityId,
+    ) -> bool {
+        let mut inserted = false;
+        self.with_index_mut(collection, column, |index| {
+            inserted = Self::insert_into_index_idempotent(index, value, entity_id);
+        });
+        inserted
+    }
     pub(crate) fn delete_one(
         &self,
         collection: &str,
@@ -1979,6 +2092,14 @@ impl SortedIndexManager {
         }
     }
     #[inline]
+    pub(crate) fn insert_into_index_idempotent(
+        index: &mut SortedColumnIndex,
+        value: &Value,
+        entity_id: EntityId,
+    ) -> bool {
+        value_to_canonical_key(value).is_some_and(|key| index.insert_idempotent(key, entity_id))
+    }
+    #[inline]
     pub(crate) fn delete_from_index(
         index: &mut SortedColumnIndex,
         value: &Value,
@@ -2000,6 +2121,122 @@ impl SortedIndexManager {
 pub(crate) fn value_to_sorted_key(val: &Value) -> Option<CanonicalKey> {
     value_to_canonical_key(val)
 }
+
+/// Google F1 online index lifecycle state controlling planner visibility and live write
+/// maintenance without blocking concurrent reads or writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum IndexLifecycleState {
+    DeleteOnly,
+    WriteOnly,
+    #[default]
+    Public,
+}
+
+impl IndexLifecycleState {
+    /// Returns `true` iff query planners may select this index to serve reads.
+    #[inline]
+    pub const fn is_query_visible(self) -> bool {
+        matches!(self, Self::Public)
+    }
+
+    /// Returns `true` iff live writes should insert new entries (and enforce uniqueness)
+    /// into this index.
+    #[inline]
+    pub const fn accepts_inserts(self) -> bool {
+        matches!(self, Self::WriteOnly | Self::Public)
+    }
+
+    /// Returns `true` iff live deletes/updates should remove entries from this index.
+    #[inline]
+    pub const fn accepts_deletes(self) -> bool {
+        matches!(self, Self::DeleteOnly | Self::WriteOnly | Self::Public)
+    }
+
+    /// Maps a cluster F1 [`reddb_topology::online_schema::SchemaElementState`] to its
+    /// local runtime [`IndexLifecycleState`].
+    #[inline]
+    pub const fn from_schema_element_state(
+        state: reddb_topology::online_schema::SchemaElementState,
+    ) -> Option<Self> {
+        match state {
+            reddb_topology::online_schema::SchemaElementState::Absent => None,
+            reddb_topology::online_schema::SchemaElementState::DeleteOnly => Some(Self::DeleteOnly),
+            reddb_topology::online_schema::SchemaElementState::WriteOnly
+            | reddb_topology::online_schema::SchemaElementState::Backfill => Some(Self::WriteOnly),
+            reddb_topology::online_schema::SchemaElementState::Public => Some(Self::Public),
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeleteOnly => "delete_only",
+            Self::WriteOnly => "write_only",
+            Self::Public => "public",
+        }
+    }
+}
+
+impl std::fmt::Display for IndexLifecycleState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned by idempotent online index backfill operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexBackfillError {
+    IndexNotFound {
+        collection: String,
+        index_name: String,
+    },
+    InvalidLifecycle {
+        collection: String,
+        index_name: String,
+        lifecycle: IndexLifecycleState,
+    },
+    DuplicateUniqueKey {
+        collection: String,
+        index_name: String,
+        existing_entity_id: u64,
+        conflicting_entity_id: u64,
+    },
+    Storage(String),
+}
+
+impl std::fmt::Display for IndexBackfillError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::IndexNotFound {
+                collection,
+                index_name,
+            } => write!(
+                f,
+                "index '{index_name}' on collection '{collection}' was not found"
+            ),
+            Self::InvalidLifecycle {
+                collection,
+                index_name,
+                lifecycle,
+            } => write!(
+                f,
+                "index '{index_name}' on collection '{collection}' is in lifecycle state '{lifecycle}' and cannot accept backfill inserts"
+            ),
+            Self::DuplicateUniqueKey {
+                collection,
+                index_name,
+                existing_entity_id,
+                conflicting_entity_id,
+            } => write!(
+                f,
+                "duplicate key violates unique index '{index_name}' on collection '{collection}' (existing entity {existing_entity_id}, conflicting entity {conflicting_entity_id})"
+            ),
+            Self::Storage(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for IndexBackfillError {}
 
 #[derive(Debug, Clone)]
 pub struct RegisteredIndex {
@@ -2168,6 +2405,8 @@ pub struct IndexStore {
     pub(super) has_paged_btrees: AtomicBool,
     pub(super) tree_copies: RwLock<()>,
     pub(super) registry: RwLock<HashMap<(String, String), RegisteredIndex>>,
+    lifecycles: RwLock<HashMap<(String, String), IndexLifecycleState>>,
+    non_public_lifecycle_count: AtomicUsize,
     non_queryable_collections: RwLock<HashSet<String>>,
     incomplete_collections: Mutex<HashSet<String>>,
     non_queryable_count: AtomicUsize,
@@ -2428,6 +2667,8 @@ impl IndexStore {
             has_paged_btrees: AtomicBool::new(false),
             tree_copies: RwLock::new(()),
             registry: RwLock::default(),
+            lifecycles: RwLock::default(),
+            non_public_lifecycle_count: AtomicUsize::new(0),
             non_queryable_collections: RwLock::default(),
             incomplete_collections: Mutex::default(),
             non_queryable_count: AtomicUsize::new(0),
@@ -2459,6 +2700,8 @@ impl IndexStore {
         self.paged_btrees.write().clear();
         self.has_paged_btrees.store(false, Ordering::Release);
         self.registry.write().clear();
+        self.lifecycles.write().clear();
+        self.non_public_lifecycle_count.store(0, Ordering::Release);
         self.incomplete_collections.lock().clear();
         self.non_queryable_collections.write().clear();
         self.non_queryable_count.store(0, Ordering::Release);
@@ -2837,6 +3080,16 @@ impl IndexStore {
         self.has_paged_btrees
             .store(!paged.is_empty(), Ordering::Release);
         swap_collection_entries(&mut registry, prepared.registry.into_inner(), collection);
+        {
+            let mut lifecycles = self.lifecycles.write();
+            swap_collection_entries(
+                &mut lifecycles,
+                prepared.lifecycles.into_inner(),
+                collection,
+            );
+            self.non_public_lifecycle_count
+                .store(lifecycles.len(), Ordering::Release);
+        }
         drop((
             paged,
             partial_composite,
@@ -3595,6 +3848,12 @@ impl IndexStore {
         let Some(info) = registry.remove(&key) else {
             return false;
         };
+        if self.non_public_lifecycle_count.load(Ordering::Acquire) != 0 {
+            let mut lifecycles = self.lifecycles.write();
+            lifecycles.remove(&key);
+            self.non_public_lifecycle_count
+                .store(lifecycles.len(), Ordering::Release);
+        }
         if !registry.keys().any(|(table, _)| table == collection) {
             self.uuid_columns.write().remove(collection);
         }
@@ -3647,9 +3906,81 @@ impl IndexStore {
         }
     }
     pub fn register(&self, info: RegisteredIndex) {
+        let key = (info.collection.clone(), info.name.clone());
+        let mut registry = self.registry.write();
+        if self.non_public_lifecycle_count.load(Ordering::Acquire) != 0 {
+            let mut lifecycles = self.lifecycles.write();
+            lifecycles.remove(&key);
+            self.non_public_lifecycle_count
+                .store(lifecycles.len(), Ordering::Release);
+        }
+        registry.insert(key, info);
+    }
+    pub fn register_with_lifecycle(&self, info: RegisteredIndex, lifecycle: IndexLifecycleState) {
+        let key = (info.collection.clone(), info.name.clone());
+        let mut registry = self.registry.write();
+        let mut lifecycles = self.lifecycles.write();
+        if lifecycle == IndexLifecycleState::Public {
+            lifecycles.remove(&key);
+        } else {
+            lifecycles.insert(key.clone(), lifecycle);
+        }
+        self.non_public_lifecycle_count
+            .store(lifecycles.len(), Ordering::Release);
+        registry.insert(key, info);
+    }
+    pub fn set_index_lifecycle(
+        &self,
+        collection: &str,
+        name: &str,
+        lifecycle: IndexLifecycleState,
+    ) -> bool {
+        let registry = self.registry.read();
+        let key = (collection.to_owned(), name.to_owned());
+        if !registry.contains_key(&key) {
+            return false;
+        }
+        let mut lifecycles = self.lifecycles.write();
+        if lifecycle == IndexLifecycleState::Public {
+            lifecycles.remove(&key);
+        } else {
+            lifecycles.insert(key, lifecycle);
+        }
+        self.non_public_lifecycle_count
+            .store(lifecycles.len(), Ordering::Release);
+        true
+    }
+    pub fn index_lifecycle(&self, collection: &str, name: &str) -> Option<IndexLifecycleState> {
+        let registry = self.registry.read();
+        let key = (collection.to_owned(), name.to_owned());
+        if !registry.contains_key(&key) {
+            return None;
+        }
+        Some(self.lifecycle_for_registered(collection, name))
+    }
+    #[inline]
+    fn lifecycle_for_registered(&self, collection: &str, name: &str) -> IndexLifecycleState {
+        if self.non_public_lifecycle_count.load(Ordering::Acquire) == 0 {
+            return IndexLifecycleState::Public;
+        }
+        self.lifecycles
+            .read()
+            .iter()
+            .find(|((coll, idx_name), _)| coll == collection && idx_name == name)
+            .map_or(IndexLifecycleState::Public, |(_, state)| *state)
+    }
+    pub fn list_public_indices(&self, collection: &str) -> Vec<RegisteredIndex> {
         self.registry
-            .write()
-            .insert((info.collection.clone(), info.name.clone()), info);
+            .read()
+            .values()
+            .filter(|idx| {
+                idx.collection == collection
+                    && self
+                        .lifecycle_for_registered(&idx.collection, &idx.name)
+                        .is_query_visible()
+            })
+            .cloned()
+            .collect()
     }
     pub fn hash_lookup(
         &self,
@@ -3687,10 +4018,12 @@ impl IndexStore {
             .insert((table.to_owned(), name.to_owned()), index);
     }
     pub(super) fn has_cron_index(&self, table: &str, column: &str) -> bool {
-        self.registry
-            .read()
-            .values()
-            .any(|idx| idx.is_cron_on(table, column))
+        self.registry.read().values().any(|idx| {
+            idx.is_cron_on(table, column)
+                && self
+                    .lifecycle_for_registered(&idx.collection, &idx.name)
+                    .is_query_visible()
+        })
     }
     pub(super) fn cron_candidates(
         &self,
@@ -3700,9 +4033,12 @@ impl IndexStore {
         end: i64,
     ) -> Option<Vec<EntityId>> {
         let registry = self.registry.read();
-        let (key, _) = registry
-            .iter()
-            .find(|(_, idx)| idx.is_cron_on(collection, column))?;
+        let (key, _) = registry.iter().find(|(_, idx)| {
+            idx.is_cron_on(collection, column)
+                && self
+                    .lifecycle_for_registered(&idx.collection, &idx.name)
+                    .is_query_visible()
+        })?;
         self.cron.read().get(key)?.candidates(start, end)
     }
     fn update_cron_postings(
@@ -3728,6 +4064,9 @@ impl IndexStore {
                     && !index.is_partial()
                     && index.columns.len() == 1
                     && index.columns[0] == column
+                    && self
+                        .lifecycle_for_registered(&index.collection, &index.name)
+                        .is_query_visible()
             })
             .cloned()
     }
@@ -3747,6 +4086,9 @@ impl IndexStore {
                     && index.columns.len() == 1
                     && index.columns[0] == column
                     && matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
+                    && self
+                        .lifecycle_for_registered(&index.collection, &index.name)
+                        .is_query_visible()
             })
             .cloned()
     }
@@ -3766,6 +4108,9 @@ impl IndexStore {
                     && index.columns.len() == 1
                     && index.columns[0] == column
                     && matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
+                    && self
+                        .lifecycle_for_registered(&index.collection, &index.name)
+                        .is_query_visible()
                     && index.predicate_implied_by(Some(filter))
             })
             .min_by(|left, right| {
@@ -3801,15 +4146,22 @@ impl IndexStore {
         self.registry
             .read()
             .values()
-            .filter(|index| is_enforced_unique(collection, index))
+            .filter(|index| {
+                is_enforced_unique(collection, index)
+                    && self
+                        .lifecycle_for_registered(&index.collection, &index.name)
+                        .accepts_inserts()
+            })
             .cloned()
             .collect()
     }
     pub(crate) fn has_unique_index(&self, collection: &str) -> bool {
-        self.registry
-            .read()
-            .values()
-            .any(|index| is_enforced_unique(collection, index))
+        self.registry.read().values().any(|index| {
+            is_enforced_unique(collection, index)
+                && self
+                    .lifecycle_for_registered(&index.collection, &index.name)
+                    .accepts_inserts()
+        })
     }
     pub(crate) fn touches_unique_index(
         &self,
@@ -3818,6 +4170,9 @@ impl IndexStore {
     ) -> bool {
         self.registry.read().values().any(|index| {
             is_enforced_unique(collection, index)
+                && self
+                    .lifecycle_for_registered(&index.collection, &index.name)
+                    .accepts_inserts()
                 && index
                     .columns
                     .iter()
@@ -4030,7 +4385,13 @@ impl IndexStore {
         let registry = self.registry.read();
         let relevant: Vec<&RegisteredIndex> = registry
             .values()
-            .filter(|idx| idx.collection == collection && !self.index_is_paged(idx))
+            .filter(|idx| {
+                idx.collection == collection
+                    && !self.index_is_paged(idx)
+                    && self
+                        .lifecycle_for_registered(&idx.collection, &idx.name)
+                        .accepts_inserts()
+            })
             .collect();
         if relevant.is_empty() {
             return Ok(());
@@ -4189,10 +4550,13 @@ impl IndexStore {
             return Ok(());
         }
         let registry = self.registry.read();
-        for idx in registry
-            .values()
-            .filter(|idx| idx.collection == collection && !self.index_is_paged(idx))
-        {
+        for idx in registry.values().filter(|idx| {
+            idx.collection == collection
+                && !self.index_is_paged(idx)
+                && self
+                    .lifecycle_for_registered(&idx.collection, &idx.name)
+                    .accepts_inserts()
+        }) {
             if matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() == 2 {
                 let (Some(c0), Some(c1)) = (
                     schema.iter().position(|s| s == &idx.columns[0]),
@@ -4471,6 +4835,13 @@ impl IndexStore {
             .values()
             .filter(|idx| idx.collection == collection && !self.index_is_paged(idx))
         {
+            let lifecycle = self.lifecycle_for_registered(&idx.collection, &idx.name);
+            if insert && !lifecycle.accepts_inserts() {
+                continue;
+            }
+            if !insert && !lifecycle.accepts_deletes() {
+                continue;
+            }
             if idx.is_partial() && !include_partial {
                 continue;
             }
@@ -4487,6 +4858,219 @@ impl IndexStore {
             )?;
         }
         Ok(())
+    }
+    /// Idempotently backfills a single entity into `index_name` during online schema change
+    /// (`WriteOnly` / `Backfill` / `Public`).
+    ///
+    /// Returns `Ok(true)` if the entity was newly inserted, `Ok(false)` if it was already
+    /// indexed (e.g., by a concurrent live write) or excluded by a partial predicate / NULL
+    /// key, and `Err(IndexBackfillError::DuplicateUniqueKey)` if a different entity already
+    /// holds the same unique key.
+    pub fn backfill_index_entity_values(
+        &self,
+        collection: &str,
+        index_name: &str,
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+    ) -> Result<bool, IndexBackfillError> {
+        let (idx, lifecycle) = {
+            let registry = self.registry.read();
+            let key = (collection.to_owned(), index_name.to_owned());
+            let Some(idx) = registry.get(&key).cloned() else {
+                return Err(IndexBackfillError::IndexNotFound {
+                    collection: collection.to_owned(),
+                    index_name: index_name.to_owned(),
+                });
+            };
+            let lifecycle = self.lifecycle_for_registered(&idx.collection, &idx.name);
+            (idx, lifecycle)
+        };
+        if !lifecycle.accepts_inserts() {
+            return Err(IndexBackfillError::InvalidLifecycle {
+                collection: collection.to_owned(),
+                index_name: index_name.to_owned(),
+                lifecycle,
+            });
+        }
+        let fields = self.bound_fields(collection, fields);
+        let fields = fields.as_ref();
+        let is_document = self.is_document_collection(collection);
+        if idx.is_partial() && !idx.matches_fields(fields, is_document, entity_id) {
+            return Ok(false);
+        }
+        if idx.unique && matches!(idx.method, IndexMethodKind::Hash | IndexMethodKind::BTree) {
+            if let Some(unique_key) = idx.unique_key_for_fields(fields, is_document, entity_id) {
+                let pocket = idx.hash_lookup_name();
+                let candidates = self
+                    .hash_lookup(collection, &pocket, &unique_key)
+                    .map_err(IndexBackfillError::Storage)?;
+                if let Some(existing) = candidates.iter().copied().find(|&id| id != entity_id) {
+                    return Err(IndexBackfillError::DuplicateUniqueKey {
+                        collection: collection.to_owned(),
+                        index_name: idx.name.clone(),
+                        existing_entity_id: existing.raw(),
+                        conflicting_entity_id: entity_id.raw(),
+                    });
+                }
+            }
+        }
+        let mut inserted = false;
+        let composite_btree = matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
+        if composite_btree {
+            let sorted_inserted = if idx.is_partial() {
+                self.sorted.partial_composite_insert_one_idempotent(
+                    collection,
+                    &idx.name,
+                    &idx.columns,
+                    entity_id,
+                    fields,
+                    is_document,
+                )
+            } else {
+                self.sorted.composite_insert_one_idempotent(
+                    collection,
+                    &idx.columns,
+                    entity_id,
+                    fields,
+                    is_document,
+                )
+            };
+            inserted |= sorted_inserted;
+        }
+        if let Some(pocket) = idx.composite_key_pocket() {
+            let key = if idx.unique {
+                unique_index_key_for_entity(&idx.columns, fields, is_document, entity_id)
+            } else {
+                hash_index_key_for_entity(&idx.columns, fields, is_document, entity_id)
+            };
+            if let Some(key) = key {
+                inserted |= self.insert_hash_slice_idempotent(
+                    collection, &idx.name, &pocket, &key, entity_id, idx.unique,
+                )?;
+            }
+            return Ok(inserted);
+        }
+        if composite_btree {
+            return Ok(inserted);
+        }
+        let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
+        let Some(value) = index_field_value_for_entity(fields, col, is_document, entity_id) else {
+            return Ok(false);
+        };
+        let mut stack = [0u8; 16];
+        match idx.method {
+            IndexMethodKind::Cron => {
+                self.update_cron_postings(&idx, entity_id, value.as_ref(), true)
+                    .map_err(IndexBackfillError::Storage)?;
+                Ok(true)
+            }
+            IndexMethodKind::Hash => {
+                if idx.unique && matches!(value.as_ref(), Value::Null) {
+                    return Ok(false);
+                }
+                let key = value_to_bytes_cow(value.as_ref(), &mut stack);
+                self.insert_hash_slice_idempotent(
+                    collection, &idx.name, &idx.name, &key, entity_id, idx.unique,
+                )
+            }
+            IndexMethodKind::Bitmap => {
+                let key = value_to_bytes_cow(value.as_ref(), &mut stack);
+                let already_present = self
+                    .bitmap_lookup(collection, col, &key)
+                    .map_err(IndexBackfillError::Storage)?
+                    .contains(&entity_id);
+                if already_present {
+                    return Ok(false);
+                }
+                self.bitmap
+                    .insert(collection, col, entity_id, &key)
+                    .map_err(|err| IndexBackfillError::Storage(err.to_string()))?;
+                Ok(true)
+            }
+            IndexMethodKind::BTree => {
+                let key = value_to_bytes_cow(value.as_ref(), &mut stack);
+                let mut name_buf = [0u8; 128];
+                let pocket = hash_pocket_name_cow(&idx.name, &mut name_buf);
+                let sorted_inserted = if idx.is_partial() {
+                    self.sorted.partial_insert_one_idempotent(
+                        collection,
+                        &idx.name,
+                        value.as_ref(),
+                        entity_id,
+                    )
+                } else {
+                    self.require_sorted(collection, col)
+                        .map_err(IndexBackfillError::Storage)?;
+                    self.sorted
+                        .insert_one_idempotent(collection, col, value.as_ref(), entity_id)
+                };
+                let hash_inserted = self.insert_hash_slice_idempotent(
+                    collection,
+                    &idx.name,
+                    &pocket,
+                    &key,
+                    entity_id,
+                    idx.unique && !matches!(value.as_ref(), Value::Null),
+                )?;
+                Ok(sorted_inserted || hash_inserted)
+            }
+            IndexMethodKind::H3 { resolution } => {
+                self.require_sorted(collection, col)
+                    .map_err(IndexBackfillError::Storage)?;
+                let Some(cell) = h3_cell_value(value.as_ref(), resolution) else {
+                    return Ok(false);
+                };
+                Ok(self
+                    .sorted
+                    .insert_one_idempotent(collection, col, &cell, entity_id))
+            }
+        }
+    }
+    /// Idempotently backfills a batch of `(EntityId, fields)` rows into `index_name`,
+    /// returning the count of rows newly inserted.
+    pub fn backfill_index_entity_batch(
+        &self,
+        collection: &str,
+        index_name: &str,
+        rows: &[(EntityId, Vec<(String, Value)>)],
+    ) -> Result<u64, IndexBackfillError> {
+        let mut backfilled = 0u64;
+        for (entity_id, fields) in rows {
+            if self.backfill_index_entity_values(collection, index_name, *entity_id, fields)? {
+                backfilled = backfilled.saturating_add(1);
+            }
+        }
+        Ok(backfilled)
+    }
+    fn insert_hash_slice_idempotent(
+        &self,
+        collection: &str,
+        index_name: &str,
+        pocket: &str,
+        key: &[u8],
+        entity_id: EntityId,
+        enforce_unique: bool,
+    ) -> Result<bool, IndexBackfillError> {
+        let existing = self
+            .hash_lookup(collection, pocket, key)
+            .map_err(IndexBackfillError::Storage)?;
+        if enforce_unique {
+            if let Some(other) = existing.iter().copied().find(|&id| id != entity_id) {
+                return Err(IndexBackfillError::DuplicateUniqueKey {
+                    collection: collection.to_owned(),
+                    index_name: index_name.to_owned(),
+                    existing_entity_id: other.raw(),
+                    conflicting_entity_id: entity_id.raw(),
+                });
+            }
+        }
+        if existing.contains(&entity_id) {
+            return Ok(false);
+        }
+        self.hash
+            .insert_slice(collection, pocket, key, entity_id)
+            .map_err(|err| IndexBackfillError::Storage(err.to_string()))?;
+        Ok(true)
     }
     fn mutate_single_resident_index(
         &self,
@@ -4775,12 +5359,17 @@ impl IndexStore {
             .values()
             .filter(|idx| idx.collection == collection && !self.index_is_paged(idx))
         {
-            let old_matches = idx.matches_fields(old_fields, is_document, old_id);
-            let new_matches = idx.matches_fields(new_fields, is_document, new_id);
+            let lifecycle = self.lifecycle_for_registered(&idx.collection, &idx.name);
+            let accepts_inserts = lifecycle.accepts_inserts();
+            let old_matches =
+                lifecycle.accepts_deletes() && idx.matches_fields(old_fields, is_document, old_id);
+            let new_matches =
+                accepts_inserts && idx.matches_fields(new_fields, is_document, new_id);
             if !old_matches && !new_matches {
                 continue;
             }
-            let keep_old = keep_moved && old_matches && is_enforced_unique(collection, idx);
+            let keep_old =
+                keep_moved && old_matches && accepts_inserts && is_enforced_unique(collection, idx);
             let composite_btree =
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
             if composite_btree {
@@ -4814,13 +5403,15 @@ impl IndexStore {
                         &[],
                         is_document,
                     );
-                    self.sorted.composite_insert_one(
-                        collection,
-                        &idx.columns,
-                        new_id,
-                        new_fields,
-                        is_document,
-                    );
+                    if accepts_inserts {
+                        self.sorted.composite_insert_one(
+                            collection,
+                            &idx.columns,
+                            new_id,
+                            new_fields,
+                            is_document,
+                        );
+                    }
                 }
             }
             if let Some(pocket) = idx.composite_key_pocket() {
@@ -5032,6 +5623,11 @@ impl IndexStore {
             {
                 continue;
             }
+            let lifecycle = self.lifecycle_for_registered(&idx.collection, &idx.name);
+            if (insert && !lifecycle.accepts_inserts()) || (!insert && !lifecycle.accepts_deletes())
+            {
+                continue;
+            }
             let col = idx.columns[0].as_str();
             let Some(val) = index_field_value_for_entity(fields, col, is_document, entity_id)
             else {
@@ -5155,19 +5751,23 @@ impl IndexStore {
             .cloned()
             .collect();
         for idx in &partial_resident {
+            let lifecycle = self.lifecycle_for_registered(&idx.collection, &idx.name);
+            let accepts_inserts = lifecycle.accepts_inserts();
             let old_matches = idx.matches_fields(old_fields, is_document, entity_id);
             let new_matches = idx.matches_fields(new_fields, is_document, entity_id);
             match (old_matches, new_matches) {
                 (false, false) => {}
                 (false, true) => {
-                    self.mutate_single_resident_index(
-                        collection,
-                        idx,
-                        entity_id,
-                        new_fields,
-                        true,
-                        is_document,
-                    )?;
+                    if accepts_inserts {
+                        self.mutate_single_resident_index(
+                            collection,
+                            idx,
+                            entity_id,
+                            new_fields,
+                            true,
+                            is_document,
+                        )?;
+                    }
                 }
                 (true, false) => {
                     self.mutate_single_resident_index(
@@ -5193,14 +5793,16 @@ impl IndexStore {
                             false,
                             is_document,
                         )?;
-                        self.mutate_single_resident_index(
-                            collection,
-                            idx,
-                            entity_id,
-                            new_fields,
-                            true,
-                            is_document,
-                        )?;
+                        if accepts_inserts {
+                            self.mutate_single_resident_index(
+                                collection,
+                                idx,
+                                entity_id,
+                                new_fields,
+                                true,
+                                is_document,
+                            )?;
+                        }
                     }
                 }
             }
@@ -5213,6 +5815,9 @@ impl IndexStore {
             .filter_map(|idx| Some((idx.clone(), idx.composite_key_pocket()?.into_owned())))
             .collect();
         for (idx, pocket) in &composite_pockets {
+            let accepts_inserts = self
+                .lifecycle_for_registered(&idx.collection, &idx.name)
+                .accepts_inserts();
             let old_key =
                 hash_index_key_for_entity(&idx.columns, old_fields, is_document, entity_id);
             let new_key =
@@ -5223,10 +5828,12 @@ impl IndexStore {
             if let Some(key) = old_key {
                 let _ = self.hash.remove(collection, pocket, &key, entity_id);
             }
-            if let Some(key) = new_key {
-                self.hash
-                    .insert(collection, pocket, key, entity_id)
-                    .map_err(|err| err.to_string())?;
+            if accepts_inserts {
+                if let Some(key) = new_key {
+                    self.hash
+                        .insert(collection, pocket, key, entity_id)
+                        .map_err(|err| err.to_string())?;
+                }
             }
         }
         let damage = crate::application::entity::row_damage_vector(old_fields, new_fields);
@@ -6811,5 +7418,244 @@ mod indexed_lsn_tests {
                 .await
         );
         updater.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod online_index_lifecycle_tests {
+    use super::*;
+
+    fn row(pairs: &[(&str, Value)]) -> Vec<(String, Value)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect()
+    }
+
+    fn cols(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn create_and_register(
+        store: &IndexStore,
+        name: &str,
+        collection: &str,
+        columns: &[&str],
+        method: IndexMethodKind,
+        unique: bool,
+        lifecycle: IndexLifecycleState,
+    ) {
+        let col_vec = cols(columns);
+        store
+            .create_index(name, collection, &col_vec, method, unique, &[])
+            .expect("create empty index");
+        store.register_with_lifecycle(
+            RegisteredIndex {
+                name: name.to_owned(),
+                collection: collection.to_owned(),
+                columns: col_vec,
+                method,
+                unique,
+                predicate: None,
+            },
+            lifecycle,
+        );
+    }
+
+    #[test]
+    fn delete_only_hides_index_from_planners_skips_inserts_and_processes_deletes() {
+        let store = IndexStore::new();
+        create_and_register(
+            &store,
+            "idx_email",
+            "users",
+            &["email"],
+            IndexMethodKind::Hash,
+            true,
+            IndexLifecycleState::Public,
+        );
+        // Seed one entry while Public, then transition to DeleteOnly (simulating drop or pre-existing key).
+        let alice = row(&[("email", Value::text("alice@example.com"))]);
+        store
+            .index_entity_insert("users", EntityId::new(1), &alice)
+            .expect("seed insert");
+        assert!(store.set_index_lifecycle("users", "idx_email", IndexLifecycleState::DeleteOnly));
+        assert_eq!(
+            store.index_lifecycle("users", "idx_email"),
+            Some(IndexLifecycleState::DeleteOnly)
+        );
+        // Hidden from query planners & unique admission in DeleteOnly.
+        assert!(store.find_index_for_column("users", "email").is_none());
+        assert!(store.find_hash_index_for_column("users", "email").is_none());
+        assert!(!store.has_unique_index("users"));
+        assert!(store.unique_indexes("users").is_empty());
+        assert!(store.list_public_indices("users").is_empty());
+        assert_eq!(store.list_indices("users").len(), 1);
+
+        // Live inserts are skipped in DeleteOnly.
+        let bob = row(&[("email", Value::text("bob@example.com"))]);
+        store
+            .index_entity_insert("users", EntityId::new(2), &bob)
+            .expect("insert skipped in delete_only");
+        store
+            .index_entity_insert_batch("users", &[(EntityId::new(3), bob.clone())])
+            .expect("batch insert skipped in delete_only");
+        assert!(store
+            .hash_lookup("users", "idx_email", b"bob@example.com")
+            .expect("lookup")
+            .is_empty());
+
+        // Live deletes STILL remove existing entries in DeleteOnly.
+        store
+            .index_entity_delete("users", EntityId::new(1), &alice)
+            .expect("delete in delete_only");
+        assert!(store
+            .hash_lookup("users", "idx_email", b"alice@example.com")
+            .expect("lookup")
+            .is_empty());
+
+        // Backfill is rejected while in DeleteOnly.
+        assert!(matches!(
+            store.backfill_index_entity_values("users", "idx_email", EntityId::new(2), &bob),
+            Err(IndexBackfillError::InvalidLifecycle {
+                lifecycle: IndexLifecycleState::DeleteOnly,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn write_only_maintains_writes_and_unique_checks_while_hidden_from_planners() {
+        let store = IndexStore::new();
+        create_and_register(
+            &store,
+            "idx_code",
+            "orders",
+            &["code"],
+            IndexMethodKind::BTree,
+            true,
+            IndexLifecycleState::WriteOnly,
+        );
+        assert!(store.find_index_for_column("orders", "code").is_none());
+        assert!(store.find_hash_index_for_column("orders", "code").is_none());
+        assert!(store.has_unique_index("orders"));
+        assert!(store.touches_unique_index("orders", &["code".to_owned()]));
+
+        // Live insert maintains both BTree and hash pocket while WriteOnly.
+        let r1 = row(&[("code", Value::text("A-1"))]);
+        store
+            .index_entity_insert("orders", EntityId::new(10), &r1)
+            .expect("write_only insert");
+        assert_eq!(
+            store
+                .hash_lookup("orders", "idx_code_hash", b"A-1")
+                .expect("pocket lookup"),
+            vec![EntityId::new(10)]
+        );
+
+        // Transition to Public makes the index visible to planners.
+        assert!(store.set_index_lifecycle("orders", "idx_code", IndexLifecycleState::Public));
+        assert_eq!(
+            store.index_lifecycle("orders", "idx_code"),
+            Some(IndexLifecycleState::Public)
+        );
+        assert!(store.find_index_for_column("orders", "code").is_some());
+        assert!(store.find_hash_index_for_column("orders", "code").is_some());
+        assert_eq!(store.list_public_indices("orders").len(), 1);
+        assert!(!store.set_index_lifecycle("orders", "missing", IndexLifecycleState::Public));
+        assert_eq!(store.index_lifecycle("orders", "missing"), None);
+    }
+
+    #[test]
+    fn idempotent_backfill_skips_same_entity_and_rejects_duplicate_unique_other_entity() {
+        let store = IndexStore::new();
+        create_and_register(
+            &store,
+            "idx_sku",
+            "products",
+            &["sku"],
+            IndexMethodKind::BTree,
+            true,
+            IndexLifecycleState::WriteOnly,
+        );
+
+        // Concurrent live write already indexed entity 1 with sku="SKU-1".
+        let row1 = row(&[("sku", Value::text("SKU-1"))]);
+        store
+            .index_entity_insert("products", EntityId::new(1), &row1)
+            .expect("concurrent live write");
+
+        // Backfilling the same entity 1 again is an idempotent no-op (no error, no duplicate BTree posting).
+        let inserted = store
+            .backfill_index_entity_values("products", "idx_sku", EntityId::new(1), &row1)
+            .expect("idempotent backfill for same entity");
+        assert!(!inserted);
+        let btree_idx = store
+            .list_indices("products")
+            .into_iter()
+            .next()
+            .expect("registered index");
+        assert_eq!(store.entries_indexed(&btree_idx), Some(1));
+
+        // Backfilling a new entity 2 with a distinct key succeeds.
+        let row2 = row(&[("sku", Value::text("SKU-2"))]);
+        let null_row3 = row(&[("sku", Value::Null)]);
+        let null_row4 = row(&[("sku", Value::Null)]);
+        let count = store
+            .backfill_index_entity_batch(
+                "products",
+                "idx_sku",
+                &[
+                    (EntityId::new(1), row1.clone()),
+                    (EntityId::new(2), row2.clone()),
+                    (EntityId::new(3), null_row3),
+                    (EntityId::new(4), null_row4),
+                ],
+            )
+            .expect("batch backfill");
+        assert!(count >= 1);
+
+        // Backfilling a DIFFERENT entity 99 with duplicate unique key "SKU-1" MUST fail!
+        let err = store
+            .backfill_index_entity_values("products", "idx_sku", EntityId::new(99), &row1)
+            .expect_err("duplicate unique key on different entity must fail");
+        assert_eq!(
+            err,
+            IndexBackfillError::DuplicateUniqueKey {
+                collection: "products".to_owned(),
+                index_name: "idx_sku".to_owned(),
+                existing_entity_id: 1,
+                conflicting_entity_id: 99,
+            }
+        );
+
+        // Dropping the index cleans up lifecycle tracking cleanly.
+        assert!(store.drop_index("idx_sku", "products"));
+        assert_eq!(store.index_lifecycle("products", "idx_sku"), None);
+    }
+
+    #[test]
+    fn from_schema_element_state_maps_every_f1_phase() {
+        use reddb_topology::online_schema::SchemaElementState;
+        assert_eq!(
+            IndexLifecycleState::from_schema_element_state(SchemaElementState::Absent),
+            None
+        );
+        assert_eq!(
+            IndexLifecycleState::from_schema_element_state(SchemaElementState::DeleteOnly),
+            Some(IndexLifecycleState::DeleteOnly)
+        );
+        assert_eq!(
+            IndexLifecycleState::from_schema_element_state(SchemaElementState::WriteOnly),
+            Some(IndexLifecycleState::WriteOnly)
+        );
+        assert_eq!(
+            IndexLifecycleState::from_schema_element_state(SchemaElementState::Backfill),
+            Some(IndexLifecycleState::WriteOnly)
+        );
+        assert_eq!(
+            IndexLifecycleState::from_schema_element_state(SchemaElementState::Public),
+            Some(IndexLifecycleState::Public)
+        );
     }
 }
