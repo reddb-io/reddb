@@ -23,6 +23,9 @@ pub mod live_coordinator;
 pub mod manual_recovery;
 pub use reddb_topology::membership;
 pub mod move_range;
+pub use reddb_topology::multi_raft;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub mod multi_raft_runtime;
 pub use reddb_topology::online_schema;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod online_schema_change;
@@ -123,6 +126,16 @@ pub use live_coordinator::{
 pub use move_range::{
     classify_move, recover_interrupted_move, split_range, MoveError, MoveKind, MovePhase,
     MoveRange, MoveRecovery, RangeSplit, SplitError, SplitPolicy, SplitSide,
+};
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub use multi_raft_runtime::{
+    normalize_multi_raft_endpoint, raft_role_as_str, FsRangeRaftStore, GrpcMultiRaftTransport,
+    InMemoryMultiRaftTransport, InMemoryRangeRaftStore, MultiRaftEngine, MultiRaftMetrics,
+    MultiRaftMetricsSnapshot, MultiRaftRuntimeConfig, MultiRaftTransport, NoopRangeRaftApplySink,
+    PeerAddrResolver, RangeGroupStatusSnapshot, RangeRaftApplySink, RangeRaftStateStore,
+    DEFAULT_MULTI_RAFT_ELECTION_TIMEOUT_MS, DEFAULT_MULTI_RAFT_HEARTBEAT_INTERVAL_MS,
+    DEFAULT_MULTI_RAFT_PROPOSAL_TIMEOUT_MS, DEFAULT_MULTI_RAFT_TICK_INTERVAL_MS,
+    ENV_MULTI_RAFT_ENABLED, MAX_RAFT_BATCH_MESSAGES,
 };
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use online_schema_change::{
