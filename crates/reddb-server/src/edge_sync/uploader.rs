@@ -236,7 +236,7 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
         }
         let stats = self.journal.stats();
         let Some((resume_after_seq, read_limit)) =
-            choose_resume_plan(stats, status.last_contiguous_seq, self.batch_records_max)
+            choose_resume_plan(stats, self.batch_records_max)
         else {
             return Ok(SyncRoundOutcome {
                 uploaded_records: 0,
@@ -274,13 +274,14 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
             )?);
         }
         let uploaded_records = records.len();
+        let sent_through = records.last().expect("nonempty upload").sequence;
         let batch = SyncBatch::new(self.stream.clone(), records)?;
         let receipt = self.transport.upload_batch(batch)?;
         self.trust.verify_for_eviction(&receipt, &self.stream)?;
         let custody_is_gateway = receipt.payload.custody_tier == CustodyTier::RedundantGateway;
         let reclaim = self.journal.apply_custody_receipt_with_tier(
             receipt.payload.stream.generation,
-            receipt.payload.contiguous_seq,
+            receipt.payload.contiguous_seq.min(sent_through),
             custody_is_gateway,
             true,
         )?;
@@ -388,7 +389,7 @@ impl RedundantGatewayCluster {
             replicas,
             min_quorum_replicas,
             gateway_authority,
-            cloud_trust,
+            cloud_trust: cloud_trust.require_redundancy(),
             cloud_acked_seq: Mutex::new(BTreeMap::new()),
         })
     }
@@ -573,7 +574,11 @@ impl RedundantGatewayCluster {
                 "invariant: gateway backlog reclamation requires CustodyTier::Cloud"
             );
             forwarded_records += chunk.len();
-            let acked_seq = ingest.receipt.payload.contiguous_seq;
+            let acked_seq = ingest
+                .receipt
+                .payload
+                .contiguous_seq
+                .min(chunk.last().expect("nonempty chunk").sequence);
             self.record_cloud_ack(stream, acked_seq);
             for replica in &self.replicas {
                 reclaimed_replica_records += replica.reclaim_payloads_through(stream, acked_seq);
@@ -880,20 +885,14 @@ impl MeshPeerRelay {
     }
 }
 
-fn choose_resume_plan(
-    stats: EdgeJournalStats,
-    remote_contiguous_seq: u64,
-    batch_records_max: usize,
-) -> Option<(u64, usize)> {
+fn choose_resume_plan(stats: EdgeJournalStats, batch_records_max: usize) -> Option<(u64, usize)> {
     assert!(
         stats.next_seq >= 1,
         "invariant: journal next_seq is always >= 1"
     );
     let local_receipt_seq = stats.durable_receipt_seq;
     let local_max_seq = stats.next_seq - 1;
-    if remote_contiguous_seq > local_receipt_seq && remote_contiguous_seq < local_max_seq {
-        Some((remote_contiguous_seq, batch_records_max))
-    } else if local_receipt_seq < local_max_seq {
+    if local_receipt_seq < local_max_seq {
         Some((local_receipt_seq, batch_records_max))
     } else if stats.active_segments > 0 {
         Some((0, 1))

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
@@ -50,6 +50,7 @@ const _: () = {
 pub enum EdgeNodeRole {
     #[default]
     Cloud,
+    ReplicatedCloud,
     RedundantGateway,
     PeerRelay,
 }
@@ -58,10 +59,11 @@ impl EdgeNodeRole {
     pub fn parse_env(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "cloud" => Ok(Self::Cloud),
+            "replicated_cloud" => Ok(Self::ReplicatedCloud),
             "redundant_gateway" | "gateway" => Ok(Self::RedundantGateway),
             "relay" | "peer_relay" => Ok(Self::PeerRelay),
             other => Err(format!(
-                "unknown REDDB_EDGE_CUSTODY_TIER `{other}` (expected `cloud`, \
+                "unknown REDDB_EDGE_CUSTODY_TIER `{other}` (expected `cloud`, `replicated_cloud`, \
                  `redundant_gateway`, `gateway`, `relay`, or `peer_relay`)"
             )),
         }
@@ -69,6 +71,7 @@ impl EdgeNodeRole {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Cloud => "cloud",
+            Self::ReplicatedCloud => "replicated_cloud",
             Self::RedundantGateway => "redundant_gateway",
             Self::PeerRelay => "peer_relay",
         }
@@ -189,8 +192,11 @@ impl EdgeSyncServerConfig {
         if self.relay_max_buffered == 0 {
             return Err("REDDB_EDGE_RELAY_MAX_BUFFERED must be >= 1".to_string());
         }
+        let mut endpoints = BTreeSet::new();
         for peer in &self.gateway_peers {
-            let _ = validate_http_base_url("REDDB_EDGE_GATEWAY_PEERS", peer)?;
+            if !endpoints.insert(validate_http_base_url("REDDB_EDGE_GATEWAY_PEERS", peer)?) {
+                return Err("REDDB_EDGE_GATEWAY_PEERS must contain distinct endpoints".into());
+            }
         }
         if let Some(upstream_url) = &self.upstream_url {
             let _ = validate_http_base_url("REDDB_EDGE_UPSTREAM_URL", upstream_url)?;
@@ -199,17 +205,23 @@ impl EdgeSyncServerConfig {
             validate_edge_identifier("key_id", key_id)
                 .map_err(|err| format!("invalid REDDB_EDGE_UPSTREAM_CLOUD_KEYS key_id: {err}"))?;
         }
-        if self.role == EdgeNodeRole::RedundantGateway {
+        if self.role == EdgeNodeRole::ReplicatedCloud && self.upstream_url.is_some() {
+            return Err("replicated_cloud is a final destination and cannot drain upstream".into());
+        }
+        if matches!(
+            self.role,
+            EdgeNodeRole::RedundantGateway | EdgeNodeRole::ReplicatedCloud
+        ) {
             if self.gateway_min_quorum < 2 {
                 return Err(format!(
-                    "REDDB_EDGE_GATEWAY_MIN_QUORUM {} must be >= 2 for redundant_gateway",
+                    "REDDB_EDGE_GATEWAY_MIN_QUORUM {} must be >= 2 for replicated custody",
                     self.gateway_min_quorum
                 ));
             }
             let total_replicas = 1usize.saturating_add(self.gateway_peers.len());
             if total_replicas < self.gateway_min_quorum {
                 return Err(format!(
-                    "redundant_gateway requires at least {} replicas (1 local + {} configured \
+                    "replicated custody requires at least {} replicas (1 local + {} configured \
                      peers is insufficient)",
                     self.gateway_min_quorum,
                     self.gateway_peers.len()
@@ -223,7 +235,7 @@ impl EdgeSyncServerConfig {
         if self.upstream_cloud_keys.is_empty() {
             return Ok(None);
         }
-        let mut policy = CustodyTrustPolicy::new();
+        let mut policy = CustodyTrustPolicy::new().require_redundancy();
         for (key_id, verifying_key) in &self.upstream_cloud_keys {
             policy
                 .add_cloud_key(key_id.as_str(), *verifying_key)
@@ -564,10 +576,15 @@ impl LiveGatewayCoordinator {
         config
             .validate()
             .map_err(|reason| EdgeCoordinatorError::InvalidConfig { reason })?;
-        if authority.custody_tier() != CustodyTier::RedundantGateway {
+        if !matches!(
+            (config.role, authority.custody_tier()),
+            (
+                EdgeNodeRole::RedundantGateway,
+                CustodyTier::RedundantGateway
+            ) | (EdgeNodeRole::ReplicatedCloud, CustodyTier::Cloud)
+        ) {
             return Err(EdgeCoordinatorError::InvalidConfig {
-                reason: "gateway coordinator requires CustodyTier::RedundantGateway authority"
-                    .to_string(),
+                reason: "replication coordinator requires a matching custody authority".to_string(),
             });
         }
         let mut peers = Vec::with_capacity(config.gateway_peers.len());
@@ -651,6 +668,7 @@ impl LiveGatewayCoordinator {
         let auth_header = self.peer_auth_header.as_deref().or(caller_auth_header);
         let replicate_path = internal_replicate_path(&batch.stream);
         let mut peer_acked = Vec::with_capacity(self.peers.len());
+        let mut identities = BTreeSet::from([self.authority.verifying_key().to_bytes()]);
         for peer in &self.peers {
             let url = format!("{peer}{replicate_path}");
             let reply =
@@ -663,8 +681,12 @@ impl LiveGatewayCoordinator {
                 };
             match reply.status {
                 200 => {
-                    if let Ok(peer_commit) = decode_commit_outcome_json(&reply.body) {
-                        peer_acked.push(peer_commit);
+                    if let Ok((key, peer_commit)) =
+                        decode_commit_outcome_json(&reply.body, self.authority.custody_tier())
+                    {
+                        if identities.insert(key) {
+                            peer_acked.push(peer_commit);
+                        }
                     }
                 }
                 400 | 403 | 409 => return Err(peer_fatal_error(reply.status, &reply.body)),
@@ -740,8 +762,8 @@ impl LiveGatewayCoordinator {
             .map_err(EdgeReceiverError::from)?;
         assert_eq!(
             receipt.payload.custody_tier,
-            CustodyTier::RedundantGateway,
-            "invariant: gateway coordinator always signs RedundantGateway receipts"
+            self.authority.custody_tier(),
+            "invariant: coordinator signs with its configured custody authority"
         );
         Ok(LiveGatewayIngestOutcome {
             accepted_records,
@@ -766,6 +788,7 @@ impl LiveGatewayCoordinator {
         let auth_header = self.peer_auth_header.as_deref().or(caller_auth_header);
         let status_path = internal_status_path(stream);
         let mut statuses = Vec::with_capacity(1 + self.peers.len());
+        let mut identities = BTreeSet::from([self.authority.verifying_key().to_bytes()]);
         statuses.push(local);
         for peer in &self.peers {
             let url = format!("{peer}{status_path}");
@@ -775,8 +798,14 @@ impl LiveGatewayCoordinator {
             };
             match reply.status {
                 200 => {
-                    if let Ok(status) = decode_stream_status_json_matching(&reply.body, stream) {
-                        statuses.push(status);
+                    if let Ok((key, status)) = decode_stream_status_json_matching(
+                        &reply.body,
+                        stream,
+                        self.authority.custody_tier(),
+                    ) {
+                        if identities.insert(key) {
+                            statuses.push(status);
+                        }
                     }
                 }
                 400 | 403 => return Err(peer_fatal_error(reply.status, &reply.body)),
@@ -861,9 +890,10 @@ impl LiveGatewayCoordinator {
                 CustodyTier::Cloud,
                 "invariant: gateway payload reclamation requires verified CustodyTier::Cloud"
             );
-            let reclaimed = self
-                .store
-                .record_cloud_ack_and_reclaim(stream, receipt.payload.contiguous_seq)?;
+            let reclaimed = self.store.record_cloud_ack_and_reclaim(
+                stream,
+                receipt.payload.contiguous_seq.min(chunk_last_seq),
+            )?;
             forwarded_records = forwarded_records.saturating_add(chunk_len);
             reclaimed_records = reclaimed_records.saturating_add(reclaimed);
             last_cloud_receipt = Some(receipt);
@@ -937,6 +967,36 @@ impl LivePeerRelay {
             upstream_auth_header: config.upstream_token.as_deref().map(format_bearer_header),
             http_client: HttpEdgeClient::new(config.http_timeout_ms),
         })
+    }
+    pub(crate) fn forward_for_receipt(
+        &self,
+        caller_tenant: &str,
+        batch: SyncBatch,
+        hop_count: u8,
+        caller_auth_header: Option<&str>,
+    ) -> Result<CustodyReceipt, EdgeCoordinatorError> {
+        ensure_tenant_matches(caller_tenant, &batch.stream)?;
+        let max_hops = crate::edge_sync::uploader::EDGE_RELAY_MAX_HOPS;
+        if hop_count >= max_hops {
+            return Err(EdgeCoordinatorError::RelayHopLimitExceeded {
+                hop_count,
+                max_hops,
+            });
+        }
+        let upstream = self
+            .upstream_url
+            .as_deref()
+            .ok_or(EdgeCoordinatorError::UpstreamUnconfigured)?;
+        let envelope = RelayEnvelope::new(self.relay.relay_peer_id(), hop_count + 1, batch)?;
+        let reply =
+            self.send_envelope(upstream, caller_tenant, &envelope, caller_auth_header, true)?;
+        let receipt = parse_upstream_receipt(&reply)?;
+        if receipt.payload.stream != envelope.batch.stream {
+            return Err(EdgeCoordinatorError::UpstreamReceiptInvalid {
+                reason: "upstream receipt stream mismatch".into(),
+            });
+        }
+        Ok(receipt)
     }
     pub fn accept_and_maybe_forward(
         &self,
@@ -1040,9 +1100,38 @@ impl LivePeerRelay {
         envelope: &RelayEnvelope,
         caller_auth_header: Option<&str>,
     ) -> Result<(), EdgeCoordinatorError> {
+        let reply = self.send_envelope(
+            upstream_url,
+            caller_tenant,
+            envelope,
+            caller_auth_header,
+            false,
+        )?;
+        match reply.status {
+            200 => Ok(()),
+            202 if is_forwarded_only_json(&reply.body) => Ok(()),
+            400 | 403 | 409 => Err(peer_fatal_error(reply.status, &reply.body)),
+            other => Err(EdgeCoordinatorError::UpstreamUnavailable {
+                reason: format!("upstream relay returned HTTP {other}"),
+            }),
+        }
+    }
+    fn send_envelope(
+        &self,
+        upstream_url: &str,
+        caller_tenant: &str,
+        envelope: &RelayEnvelope,
+        caller_auth_header: Option<&str>,
+        require_receipt: bool,
+    ) -> Result<EdgeHttpReply, EdgeCoordinatorError> {
         let auth_header = self.upstream_auth_header.as_deref().or(caller_auth_header);
+        let suffix = if require_receipt {
+            "?receipt=required"
+        } else {
+            ""
+        };
         let url = format!(
-            "{upstream_url}{}",
+            "{upstream_url}{}{suffix}",
             stream_relay_path(&envelope.batch.stream)
         );
         let body = ::serde_json::to_vec(&envelope.to_json_value()?).map_err(|err| {
@@ -1050,21 +1139,9 @@ impl LivePeerRelay {
                 reason: format!("failed to serialize relay envelope: {err}"),
             }
         })?;
-        let reply = self
-            .http_client
+        self.http_client
             .post_json(&url, caller_tenant, auth_header, &body)
-            .map_err(|reason| EdgeCoordinatorError::UpstreamUnavailable { reason })?;
-        match reply.status {
-            200 => Ok(()),
-            202 if is_forwarded_only_json(&reply.body) => Ok(()),
-            400 | 403 | 409 => Err(peer_fatal_error(reply.status, &reply.body)),
-            other => Err(EdgeCoordinatorError::UpstreamUnavailable {
-                reason: format!(
-                    "upstream relay returned HTTP {other}: {}",
-                    String::from_utf8_lossy(&reply.body)
-                ),
-            }),
-        }
+            .map_err(|reason| EdgeCoordinatorError::UpstreamUnavailable { reason })
     }
 }
 
@@ -1090,6 +1167,12 @@ impl EdgeSyncService {
                 let receiver = Arc::new(EdgeReceiver::new(store, authority, 1)?);
                 Ok(Self::Cloud(receiver))
             }
+            EdgeNodeRole::ReplicatedCloud => {
+                let authority = RedDbEdgeStore::load_or_init_cloud_authority(runtime)?;
+                let store = RedDbEdgeStore::new(Arc::new(runtime.clone()));
+                let coordinator = LiveGatewayCoordinator::new(store, authority, config)?;
+                Ok(Self::Gateway(Arc::new(coordinator)))
+            }
             EdgeNodeRole::RedundantGateway => {
                 let authority_id = config
                     .authority_id
@@ -1097,7 +1180,7 @@ impl EdgeSyncService {
                     .unwrap_or(DEFAULT_GATEWAY_AUTHORITY_ID);
                 let authority =
                     RedDbEdgeStore::load_or_init_gateway_authority(runtime, authority_id)?;
-                let store = RedDbEdgeStore::new(Arc::new(runtime.clone()));
+                let store = RedDbEdgeStore::gateway(Arc::new(runtime.clone()));
                 let coordinator = Arc::new(LiveGatewayCoordinator::new(store, authority, config)?);
                 Ok(Self::Gateway(coordinator))
             }
@@ -1259,7 +1342,24 @@ fn stream_relay_path(stream: &StreamIdentity) -> String {
     )
 }
 
-fn decode_commit_outcome_json(bytes: &[u8]) -> Result<CommitBatchOutcome, String> {
+fn replica_identity(value: &SerdeValue, tier: CustodyTier) -> Result<[u8; 32], String> {
+    if value.get("custody_tier").and_then(SerdeValue::as_str) != Some(tier.as_wire_str()) {
+        return Err("replica custody tier mismatch".into());
+    }
+    let hex_key = value
+        .get("replica_key")
+        .and_then(SerdeValue::as_str)
+        .ok_or("missing replica key")?;
+    let mut key = [0; 32];
+    hex::decode_to_slice(hex_key, &mut key).map_err(|_| "invalid replica key")?;
+    VerifyingKey::from_bytes(&key).map_err(|_| "invalid replica key")?;
+    Ok(key)
+}
+
+fn decode_commit_outcome_json(
+    bytes: &[u8],
+    tier: CustodyTier,
+) -> Result<([u8; 32], CommitBatchOutcome), String> {
     let value: SerdeValue = ::serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
     let obj = value
         .as_object()
@@ -1276,32 +1376,32 @@ fn decode_commit_outcome_json(bytes: &[u8]) -> Result<CommitBatchOutcome, String
     for item in gaps_arr {
         known_gaps.push(GapRange::from_json_value(item).map_err(|err| err.to_string())?);
     }
-    Ok(CommitBatchOutcome {
-        accepted_records,
-        deduplicated_records,
-        contiguous_seq,
-        last_contact_ms,
-        known_gaps,
-    })
+    Ok((
+        replica_identity(&value, tier)?,
+        CommitBatchOutcome {
+            accepted_records,
+            deduplicated_records,
+            contiguous_seq,
+            last_contact_ms,
+            known_gaps,
+        },
+    ))
 }
 
 fn decode_stream_status_json_matching(
     bytes: &[u8],
     expected_stream: &StreamIdentity,
-) -> Result<StreamStatus, String> {
+    tier: CustodyTier,
+) -> Result<([u8; 32], StreamStatus), String> {
     let value: SerdeValue = ::serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
     let status = StreamStatus::from_json_value(&value).map_err(|err| err.to_string())?;
     if &status.stream != expected_stream {
         return Err("peer internal status stream identity mismatch".to_string());
     }
-    Ok(status)
+    Ok((replica_identity(&value, tier)?, status))
 }
 
-fn verify_upstream_cloud_reply(
-    reply: &EdgeHttpReply,
-    stream: &StreamIdentity,
-    cloud_trust: &CustodyTrustPolicy,
-) -> Result<CustodyReceipt, EdgeCoordinatorError> {
+fn parse_upstream_receipt(reply: &EdgeHttpReply) -> Result<CustodyReceipt, EdgeCoordinatorError> {
     match reply.status {
         200 => {}
         400 | 403 | 409 => return Err(peer_fatal_error(reply.status, &reply.body)),
@@ -1330,6 +1430,15 @@ fn verify_upstream_cloud_reply(
             reason: format!("malformed upstream custody receipt: {err}"),
         }
     })?;
+    Ok(receipt)
+}
+
+fn verify_upstream_cloud_reply(
+    reply: &EdgeHttpReply,
+    stream: &StreamIdentity,
+    cloud_trust: &CustodyTrustPolicy,
+) -> Result<CustodyReceipt, EdgeCoordinatorError> {
+    let receipt = parse_upstream_receipt(reply)?;
     if receipt.payload.custody_tier != CustodyTier::Cloud {
         return Err(EdgeCoordinatorError::UpstreamReceiptInvalid {
             reason: format!(

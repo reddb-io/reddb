@@ -215,6 +215,7 @@ pub struct CustodyTrustPolicy {
     cloud_keys: BTreeMap<String, VerifyingKey>,
     gateway_keys: BTreeMap<String, VerifyingKey>,
     allow_gateway_custody: bool,
+    require_redundancy: bool,
 }
 
 impl CustodyTrustPolicy {
@@ -267,6 +268,10 @@ impl CustodyTrustPolicy {
     pub const fn allow_gateway_custody(&self) -> bool {
         self.allow_gateway_custody
     }
+    pub fn require_redundancy(mut self) -> Self {
+        self.require_redundancy = true;
+        self
+    }
     pub fn verify_for_eviction(
         &self,
         receipt: &CustodyReceipt,
@@ -298,7 +303,11 @@ impl CustodyTrustPolicy {
         if !tier.authorizes_eviction(self.allow_gateway_custody) {
             return Err(EdgeCustodyError::TierNotAuthorizedForEviction { custody_tier: tier });
         }
-        let min_required = tier.min_durable_replica_count();
+        let min_required = if self.require_redundancy {
+            tier.min_durable_replica_count().max(2)
+        } else {
+            tier.min_durable_replica_count()
+        };
         if receipt.payload.durable_replica_count < min_required {
             return Err(EdgeCustodyError::Wire(EdgeSyncError::InvalidReplicaCount {
                 custody_tier: tier,

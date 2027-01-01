@@ -25,6 +25,88 @@ belong in the concrete board `VfsFile`, never in the SQL engine or `.rdb`
 format. Flash adapters must implement `VfsFile::reserve` so capacity exhaustion
 is reported before a prepared double-write frame is sealed.
 
+## Offline sensors
+
+Enable `edge-sync` to use `reddb_mcu::edge::Leaf` on a Rust host with
+`std`. A sensor owns a journal and sends batches to a RedDB HTTP endpoint.
+It can keep sampling without a connection. It does not join the voting group.
+The application supplies a durable `VfsFile`, a monotonic millisecond clock,
+connectivity state and a blocking POST callback with a bounded network timeout.
+Run the callback on a task that can wait for the network.
+
+1. Provision a unique tenant, device, stream and generation, the destination
+   policy and the final signer's 32-byte Ed25519 public key. Pin the key through
+   trusted provisioning. A relay never supplies this trust decision.
+2. Open the same journal on each boot. New scoped journals bind the identity
+   in both checksummed control blocks. Keep the original file and generation
+   across updates. Use a new generation after loss or replacement of a file.
+   Never recycle an identity and generation for a different history. Older
+   unscoped journals need to finish uploading with their original client.
+3. Call `append` to persist each reading before reporting local success. On
+   `BufferFull`, pause sampling or retain the rejected sample for retry. Older
+   unconfirmed readings stay intact.
+4. Call `tick(now_ms, connected, &mut reply, post)` from the device loop.
+   Pass the supplied path and body unchanged to the configured server or
+   relay with the correct tenant and credentials. Return HTTP status and the
+   exact byte count. Reject oversized responses. Use TLS on untrusted links.
+   The first connected tick retries immediately. After failure, retries
+   back off from 500 ms to 30 seconds. No thread or timer runs inside the leaf.
+5. Continue until `Idle`. A verified contiguous receipt advances the durable
+   cursor at most through the submitted batch. Only completely covered
+   segments return to the free pool. A partially covered segment can repair
+   a gap. On `RepairRequired`, restore the receiver's missing prefix from a
+   surviving copy before resuming. A permanent HTTP rejection returns
+   `Rejected`. Stop automatic retries, check the response and repair the
+   receiver or configuration. A gap beyond the receiver's out-of-order
+   window can return HTTP 400. Keep the journal intact.
+
+The minimum journal is 16 KiB with two 4 KiB control blocks and two data
+segments. Each request holds at most four records and 1,024 bytes of raw
+payload in total. Allow additional memory for JSON, base64, the 2,048-byte
+reply buffer, cryptography, network buffers and metadata per active segment.
+Reuse releases logical space inside the fixed allocation. Physical erase,
+wear leveling and truthful sync completion belong to the board's storage
+adapter. The example runs on the host. It does not qualify an ESP32 board,
+its power-loss behavior or its peak RAM consumption.
+
+### Choosing a destination
+
+| Leaf policy | Server configuration | Required signed proof |
+| --- | --- | --- |
+| `Standalone` | `REDDB_EDGE_CUSTODY_TIER=cloud` | One durable cloud copy. Loss of that disk can lose data. |
+| `ReplicatedCloud` | `REDDB_EDGE_CUSTODY_TIER=replicated_cloud` | At least two durable cloud copies. |
+| `RedundantGateway` | `REDDB_EDGE_CUSTODY_TIER=redundant_gateway` | At least two durable gateway copies. The gateway can later drain to replicated cloud. |
+
+For both replicated roles, configure `REDDB_EDGE_GATEWAY_PEERS` with
+same-tier peer URLs and `REDDB_EDGE_GATEWAY_MIN_QUORUM` with the desired
+minimum (default two). Provision distinct durable disks, independent keys
+and authenticated peer links. The coordinator counts distinct signer keys
+and attests to persistence. A receipt cannot establish physical separation
+of hosts or disks. These are explicitly configured edge peers. Membership
+of an ordinary database cluster alone does not establish this policy.
+
+For an intermediate relay use `REDDB_EDGE_CUSTODY_TIER=peer_relay` and
+`REDDB_EDGE_UPSTREAM_URL`. The sensor sends
+`POST /v1/edge/streams/{device}/{stream}/batches?receipt=required`.
+This mode returns the final signed receipt over the relay chain. A buffered
+202, an unavailable peer, a gap or a lost reply leaves unconfirmed data
+on the sensor. A gateway draining to cloud must also pin the destination
+using `REDDB_EDGE_UPSTREAM_CLOUD_KEYS`. Upgrade the cloud replicas first,
+then gateways and relays, then sensors. During mixed versions, older peers
+that omit replica identity do not count toward quorum. Allow storage for
+pending samples while upgrading. Never promote a reclaimed gateway data
+file into a cloud copy. Restore the full payloads on a fresh receiver.
+
+Run the host example against a test receiver using its provisioned key.
+The final argument is the number of new readings to append. Use zero after
+a restart to drain only the existing journal. Supply `REDDB_EDGE_TOKEN` when
+the endpoint requires a bearer token.
+
+```sh
+cargo run --locked -p reddb-io-mcu --features edge-sync --example edge_leaf -- \
+  http://127.0.0.1:8080 pump.rdej pump-1 1 cluster "$PINNED_KEY_HEX" 7
+```
+
 ## Nano ESP32 cross-check
 
 `reddb-io-mcu` disables the canonical crates' default `full` features while

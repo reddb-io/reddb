@@ -1486,6 +1486,15 @@ impl UnifiedStore {
             }
         }
     }
+    pub(crate) fn sync_custody_wal(&self) -> Result<(), StoreError> {
+        let commit = self
+            .commit
+            .as_ref()
+            .ok_or_else(|| io_err("edge custody requires a persistent WAL"))?;
+        commit.sync_pending().map_err(StoreError::Io)?;
+        commit.force_sync().map_err(StoreError::Io)
+    }
+
     pub(crate) fn flush_paged_state(&self) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());

@@ -490,6 +490,7 @@ fn verify_degraded_gw2_refusal_and_cloud_drain(
     let cloud_receipt =
         CustodyReceipt::from_json_value(&json_drain["cloud_receipt"]).expect("cloud receipt");
     assert_eq!(cloud_receipt.payload.custody_tier, CustodyTier::Cloud);
+    assert_eq!(cloud_receipt.payload.durable_replica_count, 2);
     cloud_only_trust
         .verify_for_eviction(&cloud_receipt, stream)
         .expect("drained cloud receipt verifies");
@@ -567,7 +568,25 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
     let gw2_db = dir.path().join("gw2.rdb");
     let journal_path = dir.path().join("device.rdej");
     let client = HttpEdgeClient::new(15_000);
-    let cloud = ManagedHttpNode::start(&cloud_db, EdgeSyncServerConfig::default(), true);
+    let replica_proxy = SwitchableProxy::new();
+    let cloud = ManagedHttpNode::start(
+        &cloud_db,
+        EdgeSyncServerConfig {
+            role: EdgeNodeRole::ReplicatedCloud,
+            gateway_peers: vec![replica_proxy.base_url()],
+            ..Default::default()
+        },
+        true,
+    );
+    let replica = ManagedHttpNode::start(
+        &dir.path().join("replica.rdb"),
+        EdgeSyncServerConfig {
+            role: EdgeNodeRole::ReplicatedCloud,
+            gateway_peers: vec![cloud.base_url()],
+            ..Default::default()
+        },
+        true,
+    );
     let cloud_key = fetch_custody_key(&client, &cloud.base_url());
     assert_eq!(cloud_key.custody_tier, "cloud");
     let gw1_proxy = SwitchableProxy::new();
@@ -618,6 +637,13 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
     );
     gw1_proxy.set_offline();
     gw1.kill();
+    let (failed, _) = post_drain(&client, &gw2.base_url(), &stream, 4);
+    assert!(matches!(failed, 502 | 503));
+    let (status, retained) = get_samples(&client, &gw2.base_url(), &stream);
+    assert_eq!(status, 200);
+    assert_eq!(retained["cloud_acked_seq"], 0);
+    assert_eq!(retained["samples"].as_array().unwrap().len(), 4);
+    replica_proxy.set_target(replica.addr);
     verify_degraded_gw2_refusal_and_cloud_drain(
         &client,
         &gw2.base_url(),
@@ -640,7 +666,13 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
     );
     gw1_restarted.kill();
     gw2.kill();
+    let promoted = ManagedHttpNode::start(&gw2_db, EdgeSyncServerConfig::default(), true);
+    let old = SyncBatch::new(stream.clone(), vec![make_record(1, b"gw-sample-1")]).unwrap();
+    assert_eq!(post_batch(&client, &promoted.base_url(), &old).0, 503);
+    promoted.kill();
     cloud.kill();
+    assert_cloud_samples_exact(&client, &replica.base_url(), &stream, "gw-sample-", 6);
+    replica.kill();
 }
 
 #[test]
@@ -898,6 +930,42 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
     assert_eq!(online_json["authorizes_eviction"].as_bool(), Some(false));
     assert!(online_json.get("receipt").is_none());
     assert_cloud_samples_exact(&client, &cloud_restarted.base_url(), &stream, "relay-", 5);
+    let outer = ManagedHttpNode::start(
+        &dir.path().join("outer.rdb"),
+        EdgeSyncServerConfig {
+            role: EdgeNodeRole::PeerRelay,
+            upstream_url: Some(relay.base_url()),
+            ..Default::default()
+        },
+        false,
+    );
+    let url = format!(
+        "{}/v1/edge/streams/{}/{}/batches?receipt=required",
+        outer.base_url(),
+        stream.device,
+        stream.stream
+    );
+    let bytes = reddb_wire::edge_sync::encode_sync_batch_json(&env_b1.batch).unwrap();
+    let reply = client
+        .post_json(&url, &stream.tenant, None, &bytes)
+        .unwrap();
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    let receipt = reddb_wire::edge_sync::decode_custody_receipt_json(&reply.body).unwrap();
+    let key = fetch_custody_key(&client, &cloud_restarted.base_url());
+    CustodyTrustPolicy::new()
+        .with_cloud_key(key.key_id.as_str(), key.verifying_key)
+        .unwrap()
+        .verify_for_eviction(&receipt, &stream)
+        .unwrap();
+    assert_eq!(receipt.payload.durable_replica_count, 1);
+    cloud_proxy.set_offline();
+    assert_ne!(
+        client
+            .post_json(&url, &stream.tenant, None, &bytes)
+            .unwrap()
+            .status,
+        200
+    );
     relay.kill();
     cloud_restarted.kill();
 }

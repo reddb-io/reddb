@@ -41,8 +41,15 @@ def step09_gateway_relay_workload(binary: Path, root: Path, stack: ExitStack) ->
         root,
         "cloud",
         stack,
-        extra_env={"REDDB_EDGE_CUSTODY_TIER": "cloud", "REDDB_EDGE_AUTHORITY_ID": "cloud-step09"},
+        extra_env={"REDDB_EDGE_CUSTODY_TIER": "replicated_cloud", "REDDB_EDGE_AUTHORITY_ID": "cloud-step09"},
     )
+    replica = EdgeNodeProcess(binary, root, "cloud-copy", stack, extra_env={
+        "REDDB_EDGE_CUSTODY_TIER": "replicated_cloud",
+        "REDDB_EDGE_GATEWAY_PEERS": cloud.relay_url,
+    })
+    cloud.extra_env["REDDB_EDGE_GATEWAY_PEERS"] = replica.relay_url
+    replica.start()
+    replica.wait_ready()
     cloud.start()
     cloud.wait_ready()
     cloud_client = cloud.direct_client()
@@ -159,6 +166,7 @@ def step09_gateway_relay_workload(binary: Path, root: Path, stack: ExitStack) ->
     require(st_drain == 200, "surviving gw-2 drain failed", st_drain, body_drain)
     require(body_drain["forwarded_records"] == 4 and body_drain["reclaimed_records"] == 4, body_drain)
     require(body_drain["cloud_acked_seq"] == 4, body_drain)
+    require(body_drain["cloud_receipt"]["payload"]["durable_replica_count"] == 2, body_drain)
     cloud_only_trust.verify_for_eviction(body_drain["cloud_receipt"], gw_stream)
 
     st_gw2_after, gw2_samples = gw2_client.stream_samples(gw_stream)
@@ -188,7 +196,15 @@ def step09_gateway_relay_workload(binary: Path, root: Path, stack: ExitStack) ->
 
     gw_cloud_rows = _fetch_rows(cloud_client, gw_stream)
     require(len(gw_cloud_rows) == 4, gw_cloud_rows)
+    require(_fetch_rows(replica.direct_client(), gw_stream) == gw_cloud_rows, gw_cloud_rows)
     journal.check(gw_cloud_rows)
+    cloud.stop(require_alive=True)
+    replica.stop(require_alive=True)
+    for node in (replica, cloud):
+        node.start()
+        node.wait_ready()
+        require(_fetch_rows(node.direct_client(), gw_stream) == gw_cloud_rows, node.name)
+    journal.event("both_cloud_copies_survived_restart")
 
     # 6. Mesh peer relay: non-evicting 202, offline buffer when cloud link is cut, online drain.
     relay_stream = make_stream("default", "mesh-device-09", "telemetry", generation=1)
@@ -258,9 +274,10 @@ def step09_gateway_relay_workload(binary: Path, root: Path, stack: ExitStack) ->
 def run_step09_gateway_relay(binary, root, *, seed=None, commit=None):
     scenario_name = "step09.gateway_relay"
     topology = {
-        "nodes": ["cloud", "gw-1", "gw-2", "relay-1"],
+        "nodes": ["cloud", "cloud-copy", "gw-1", "gw-2", "relay-1"],
         "roles": {
-            "cloud": "cloud",
+            "cloud": "replicated_cloud",
+            "cloud-copy": "replicated_cloud",
             "gw-1": "redundant_gateway",
             "gw-2": "redundant_gateway",
             "relay-1": "peer_relay",

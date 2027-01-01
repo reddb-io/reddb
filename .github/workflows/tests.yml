@@ -199,9 +199,9 @@ jobs:
             . -> target/persistent-tests
       - *nextest
       - *temp
-      - name: Qualify bounded MCU flash profiles
+      - name: Qualify bounded MCU flash profiles and offline sync
         if: ${{ !cancelled() }}
-        run: cargo nextest run --locked -p reddb-io-mcu --features host-flash-model --profile ci
+        run: cargo nextest run --locked -p reddb-io-mcu --features host-flash-model,edge-sync --profile ci
       - name: Doctests
         if: ${{ !cancelled() }}
         run: cargo test --workspace --locked --doc

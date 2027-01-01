@@ -18,14 +18,22 @@ name = "reddb_mcu"
 [features]
 default = []
 host-flash-model = []
+edge-sync = ["dep:reddb-wire", "dep:ed25519-dalek"]
 
 [dependencies]
 reddb-engine = { package = "reddb-io-engine", path = "../reddb-engine", version = "1.0", default-features = false }
 reddb-file = { package = "reddb-io-file", path = "../reddb-file", version = "1.0", default-features = false }
 reddb-types = { workspace = true }
+reddb-wire = { package = "reddb-io-wire", path = "../reddb-wire", version = "1.65.0", default-features = false, optional = true }
+ed25519-dalek = { version = "3", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+ureq = { version = "3.3", default-features = false, features = ["rustls"] }
+
+[[example]]
+name = "edge_leaf"
+required-features = ["edge-sync"]
 
 [[test]]
 name = "flash_emulator"
