@@ -1025,7 +1025,7 @@ impl MultiRaftMetrics {
 }
 
 /// Serializable point-in-time snapshot of [`MultiRaftMetrics`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultiRaftMetricsSnapshot {
     pub groups_total: u64,
     pub leaders_total: u64,

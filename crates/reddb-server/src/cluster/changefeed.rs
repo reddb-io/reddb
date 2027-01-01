@@ -825,6 +825,74 @@ impl ClusterChangefeedManager {
         Ok(updated_count)
     }
 
+    /// Reconciles active changefeed cursors locally during deterministic Raft log replay
+    /// of a range split without issuing additional Raft proposals.
+    pub fn observe_range_split_local(
+        &self,
+        collection: &str,
+        parent_range_id: u64,
+        right_range_id: u64,
+        new_epoch: u64,
+    ) {
+        let mut state = self.state.write();
+        let job_ids: Vec<String> = state
+            .jobs
+            .values()
+            .filter(|job| {
+                !job.is_terminal() && job.spec.collections.iter().any(|col| col == collection)
+            })
+            .map(|job| job.job_id.clone())
+            .collect();
+        for job_id in job_ids {
+            if let Some(job) = state.jobs.get_mut(&job_id) {
+                reconcile_range_split(
+                    &mut job.cursors,
+                    collection,
+                    parent_range_id,
+                    right_range_id,
+                    new_epoch,
+                );
+            }
+            if let Some(tracker) = state.trackers.get_mut(&job_id) {
+                tracker.observe_split(collection, parent_range_id, right_range_id);
+            }
+        }
+    }
+
+    /// Reconciles active changefeed cursors locally during deterministic Raft log replay
+    /// of a range merge without issuing additional Raft proposals.
+    pub fn observe_range_merge_local(
+        &self,
+        collection: &str,
+        surviving_range_id: u64,
+        absorbed_range_id: u64,
+        new_epoch: u64,
+    ) {
+        let mut state = self.state.write();
+        let job_ids: Vec<String> = state
+            .jobs
+            .values()
+            .filter(|job| {
+                !job.is_terminal() && job.spec.collections.iter().any(|col| col == collection)
+            })
+            .map(|job| job.job_id.clone())
+            .collect();
+        for job_id in job_ids {
+            if let Some(job) = state.jobs.get_mut(&job_id) {
+                reconcile_range_merge(
+                    &mut job.cursors,
+                    collection,
+                    surviving_range_id,
+                    absorbed_range_id,
+                    new_epoch,
+                );
+            }
+            if let Some(tracker) = state.trackers.get_mut(&job_id) {
+                tracker.observe_merge(collection, surviving_range_id, absorbed_range_id);
+            }
+        }
+    }
+
     /// Executes one deterministic control-plane polling tick across all `Running` changefeeds.
     pub fn step_once(&self, host: &dyn ClusterChangefeedHost) -> ChangefeedStepOutcome {
         let _driver_guard = self.driver_lock.lock();

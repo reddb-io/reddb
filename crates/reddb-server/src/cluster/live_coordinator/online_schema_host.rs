@@ -420,7 +420,7 @@ impl LiveClusterCoordinator {
         }))
     }
 
-    fn control_leader_grpc_addr(&self) -> Result<String, String> {
+    pub(super) fn control_leader_grpc_addr(&self) -> Result<String, String> {
         if let Some(addr) = self
             .supervisor
             .leader_addr()

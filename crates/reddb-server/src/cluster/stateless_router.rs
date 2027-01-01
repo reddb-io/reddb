@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -3232,6 +3232,83 @@ impl StatelessRouterNode {
                 "/v1/admin/cluster/schema-changes/{id}/cancel",
                 post(http_cluster_schema_changes_cancel),
             )
+            .route("/cluster/protocol", get(http_cluster_protocol))
+            .route("/v1/ops/cluster/protocol", get(http_cluster_protocol))
+            .route("/cluster/multi-raft", get(http_cluster_multi_raft_status))
+            .route(
+                "/v1/ops/cluster/multi-raft",
+                get(http_cluster_multi_raft_status),
+            )
+            .route(
+                "/cluster/multi-raft/propose",
+                post(http_cluster_multi_raft_propose),
+            )
+            .route(
+                "/v1/admin/cluster/multi-raft/propose",
+                post(http_cluster_multi_raft_propose),
+            )
+            .route(
+                "/cluster/multi-raft/transfer-leader",
+                post(http_cluster_multi_raft_transfer_leader),
+            )
+            .route(
+                "/v1/admin/cluster/multi-raft/transfer-leader",
+                post(http_cluster_multi_raft_transfer_leader),
+            )
+            .route(
+                "/cluster/changefeeds",
+                get(http_cluster_changefeeds_list).post(http_cluster_changefeeds_create),
+            )
+            .route(
+                "/v1/ops/cluster/changefeeds",
+                get(http_cluster_changefeeds_list),
+            )
+            .route(
+                "/v1/admin/cluster/changefeeds",
+                post(http_cluster_changefeeds_create),
+            )
+            .route(
+                "/cluster/changefeeds/{job_id}/events",
+                get(http_cluster_changefeeds_events),
+            )
+            .route(
+                "/v1/ops/cluster/changefeeds/{job_id}/events",
+                get(http_cluster_changefeeds_events),
+            )
+            .route(
+                "/cluster/changefeeds/{job_id}/pause",
+                post(http_cluster_changefeeds_pause),
+            )
+            .route(
+                "/v1/admin/cluster/changefeeds/{job_id}/pause",
+                post(http_cluster_changefeeds_pause),
+            )
+            .route(
+                "/cluster/changefeeds/{job_id}/resume",
+                post(http_cluster_changefeeds_resume),
+            )
+            .route(
+                "/v1/admin/cluster/changefeeds/{job_id}/resume",
+                post(http_cluster_changefeeds_resume),
+            )
+            .route(
+                "/cluster/changefeeds/{job_id}/cancel",
+                post(http_cluster_changefeeds_cancel),
+            )
+            .route(
+                "/v1/admin/cluster/changefeeds/{job_id}/cancel",
+                post(http_cluster_changefeeds_cancel),
+            )
+            .route("/cluster/ranges/merge", post(http_cluster_ranges_merge))
+            .route(
+                "/v1/admin/cluster/ranges/merge",
+                post(http_cluster_ranges_merge),
+            )
+            .route("/cluster/ranges/split", post(http_cluster_ranges_split))
+            .route(
+                "/v1/admin/cluster/ranges/split",
+                post(http_cluster_ranges_split),
+            )
             .route("/query", post(http_query))
             .route(
                 "/kv/{collection}/{key}",
@@ -4756,6 +4833,596 @@ async fn http_cluster_schema_changes_cancel(
         &router,
         &crate::cluster::live_coordinator::SchemaChangeAdminRpc::Cancel {
             job_id: trimmed.to_owned(),
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+struct RouterChangefeedCreateBody {
+    collections: Vec<String>,
+    #[serde(default)]
+    sink: crate::cluster::changefeed::ChangefeedSinkKind,
+    #[serde(default)]
+    start_hlc: Option<crate::cluster::changefeed::ChangefeedHlc>,
+    #[serde(default)]
+    start_from_now: bool,
+    #[serde(default)]
+    resolved_interval_ms: Option<u64>,
+    #[serde(default)]
+    include_before: bool,
+    #[serde(default)]
+    max_batch_rows: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RouterChangefeedEventsQuery {
+    #[serde(default)]
+    after_seq: u64,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RouterMultiRaftProposeBody {
+    collection: String,
+    range_id: u64,
+    key: String,
+    #[serde(default)]
+    payload: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RouterMultiRaftTransferLeaderBody {
+    collection: String,
+    range_id: u64,
+    target_node_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RouterRangeMergeBody {
+    collection: String,
+    left_range_id: u64,
+    right_range_id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RouterRangeSplitBody {
+    collection: String,
+    range_id: u64,
+    #[serde(default)]
+    target_replica_id: Option<String>,
+}
+
+async fn forward_router_internal_admin_sql(
+    router: &StatelessRouterNode,
+    encoded_sql: String,
+    label: &str,
+) -> Result<ClusterForwardReply, Response> {
+    let grpc_addr = resolve_router_schema_admin_target(router).await?;
+    let channel = router
+        .peer_channel(&grpc_addr)
+        .await
+        .map_err(|err| router_error_response(StatelessRouterError::Unavailable(err)))?;
+    let mut client = supervisor_client(channel);
+    let req = ClusterForwardRequest {
+        sql: encoded_sql,
+        params_json: Vec::new(),
+        commit_policy: String::new(),
+        hop: 1,
+        collection: String::new(),
+        expected_range_id: 0,
+        expected_epoch: 0,
+        local_only: true,
+        ..Default::default()
+    };
+    match tokio::time::timeout(
+        router.config.rpc_timeout,
+        client.forward_query(router.decorate_outbound(req)),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => Ok(resp.into_inner()),
+        Ok(Err(status)) => {
+            router.evict_channel(&grpc_addr);
+            Err(router_error_response(StatelessRouterError::Unavailable(
+                format!("{label} RPC to {grpc_addr} failed: {status}"),
+            )))
+        }
+        Err(_) => {
+            router.evict_channel(&grpc_addr);
+            Err(router_error_response(StatelessRouterError::Unavailable(
+                format!("{label} RPC to {grpc_addr} timed out"),
+            )))
+        }
+    }
+}
+
+async fn forward_router_changefeed_admin_rpc(
+    router: &StatelessRouterNode,
+    rpc: &crate::cluster::changefeed::ChangefeedAdminRpc,
+) -> Response {
+    use crate::cluster::changefeed::{
+        decode_changefeed_admin_reply, encode_changefeed_admin_rpc, ChangefeedAdminRpcReply,
+        CHANGEFEED_ADMIN_REPLY_COLUMN,
+    };
+
+    let encoded_sql = match encode_changefeed_admin_rpc(rpc) {
+        Ok(sql) => sql,
+        Err(err) => return router_error_response(StatelessRouterError::InvalidRequest(err)),
+    };
+    let reply =
+        match forward_router_internal_admin_sql(router, encoded_sql, "changefeed admin").await {
+            Ok(reply) => reply,
+            Err(resp) => return resp,
+        };
+    if !reply.ok {
+        return router_error_response(StatelessRouterError::Upstream(if reply.error.is_empty() {
+            "upstream data node rejected changefeed admin RPC".to_owned()
+        } else {
+            reply.error
+        }));
+    }
+    let decoded = match decode_forward_reply(&reply) {
+        Ok(res) => res,
+        Err(err) => return router_error_response(err),
+    };
+    let raw_reply = decoded
+        .rows
+        .first()
+        .and_then(|row| row.get(CHANGEFEED_ADMIN_REPLY_COLUMN))
+        .and_then(JsonValue::as_str);
+    let Some(raw_reply) = raw_reply else {
+        return router_error_response(StatelessRouterError::Unavailable(
+            "malformed changefeed admin reply from cluster peer".to_owned(),
+        ));
+    };
+    match decode_changefeed_admin_reply(raw_reply) {
+        Ok(ChangefeedAdminRpcReply::Ok { status, payload }) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+            json_body(payload),
+        )
+            .into_response(),
+        Ok(ChangefeedAdminRpcReply::Err {
+            status,
+            code,
+            message,
+        }) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+            json_body(json!({
+                "ok": false,
+                "code": code,
+                "error": message,
+            })),
+        )
+            .into_response(),
+        Err(err) => router_error_response(StatelessRouterError::Unavailable(err)),
+    }
+}
+
+async fn forward_router_block3_admin_rpc(
+    router: &StatelessRouterNode,
+    rpc: &crate::cluster::live_coordinator::Block3AdminRpc,
+) -> Response {
+    use crate::cluster::live_coordinator::{
+        decode_block3_admin_reply, encode_block3_admin_rpc, Block3AdminRpcReply,
+        BLOCK3_ADMIN_REPLY_COLUMN,
+    };
+
+    let encoded_sql = match encode_block3_admin_rpc(rpc) {
+        Ok(sql) => sql,
+        Err(err) => return router_error_response(StatelessRouterError::InvalidRequest(err)),
+    };
+    let reply = match forward_router_internal_admin_sql(router, encoded_sql, "block3 admin").await {
+        Ok(reply) => reply,
+        Err(resp) => return resp,
+    };
+    if !reply.ok {
+        return router_error_response(StatelessRouterError::Upstream(if reply.error.is_empty() {
+            "upstream data node rejected block3 admin RPC".to_owned()
+        } else {
+            reply.error
+        }));
+    }
+    let decoded = match decode_forward_reply(&reply) {
+        Ok(res) => res,
+        Err(err) => return router_error_response(err),
+    };
+    let raw_reply = decoded
+        .rows
+        .first()
+        .and_then(|row| row.get(BLOCK3_ADMIN_REPLY_COLUMN))
+        .and_then(JsonValue::as_str);
+    let Some(raw_reply) = raw_reply else {
+        return router_error_response(StatelessRouterError::Unavailable(
+            "malformed block3 admin reply from cluster peer".to_owned(),
+        ));
+    };
+    match decode_block3_admin_reply(raw_reply) {
+        Ok(Block3AdminRpcReply::Ok { status, payload }) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+            json_body(payload),
+        )
+            .into_response(),
+        Ok(Block3AdminRpcReply::Err {
+            status,
+            code,
+            message,
+        }) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+            json_body(json!({
+                "ok": false,
+                "code": code,
+                "error": message,
+            })),
+        )
+            .into_response(),
+        Err(err) => router_error_response(StatelessRouterError::Unavailable(err)),
+    }
+}
+
+async fn http_cluster_protocol(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    if let Err(err) = router.http_caller(&headers, &extensions).await {
+        return router_error_response(err);
+    }
+    forward_router_block3_admin_rpc(
+        &router,
+        &crate::cluster::live_coordinator::Block3AdminRpc::ProtocolStatus,
+    )
+    .await
+}
+
+async fn http_cluster_multi_raft_status(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    if let Err(err) = router.http_caller(&headers, &extensions).await {
+        return router_error_response(err);
+    }
+    forward_router_block3_admin_rpc(
+        &router,
+        &crate::cluster::live_coordinator::Block3AdminRpc::MultiRaftStatus,
+    )
+    .await
+}
+
+async fn http_cluster_multi_raft_propose(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let caller = match router.http_caller(&headers, &extensions).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    if let Err(resp) = require_router_platform_admin(&caller) {
+        return resp;
+    }
+    let body: RouterMultiRaftProposeBody = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(err) => {
+            return router_error_response(StatelessRouterError::InvalidRequest(format!(
+                "invalid JSON body: {err}"
+            )));
+        }
+    };
+    if body.collection.trim().is_empty() || body.range_id == 0 {
+        return router_error_response(StatelessRouterError::InvalidRequest(
+            "multi-raft propose requires non-empty `collection` and `range_id` > 0".to_owned(),
+        ));
+    }
+    forward_router_block3_admin_rpc(
+        &router,
+        &crate::cluster::live_coordinator::Block3AdminRpc::MultiRaftProposeProbe {
+            collection: body.collection,
+            range_id: body.range_id,
+            key: body.key,
+            payload: body.payload,
+            forward_hop: 0,
+        },
+    )
+    .await
+}
+
+async fn http_cluster_multi_raft_transfer_leader(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let caller = match router.http_caller(&headers, &extensions).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    if let Err(resp) = require_router_platform_admin(&caller) {
+        return resp;
+    }
+    let body: RouterMultiRaftTransferLeaderBody = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(err) => {
+            return router_error_response(StatelessRouterError::InvalidRequest(format!(
+                "invalid JSON body: {err}"
+            )));
+        }
+    };
+    if body.collection.trim().is_empty()
+        || body.range_id == 0
+        || body.target_node_id.trim().is_empty()
+    {
+        return router_error_response(StatelessRouterError::InvalidRequest(
+            "multi-raft transfer requires `collection`, `range_id` > 0, and `target_node_id`"
+                .to_owned(),
+        ));
+    }
+    forward_router_block3_admin_rpc(
+        &router,
+        &crate::cluster::live_coordinator::Block3AdminRpc::MultiRaftTransferLeader {
+            collection: body.collection,
+            range_id: body.range_id,
+            target_node_id: body.target_node_id,
+        },
+    )
+    .await
+}
+
+async fn http_cluster_changefeeds_list(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    if let Err(err) = router.http_caller(&headers, &extensions).await {
+        return router_error_response(err);
+    }
+    forward_router_changefeed_admin_rpc(
+        &router,
+        &crate::cluster::changefeed::ChangefeedAdminRpc::List,
+    )
+    .await
+}
+
+async fn http_cluster_changefeeds_create(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    bytes: axum::body::Bytes,
+) -> Response {
+    use crate::cluster::changefeed::{
+        ChangefeedAdminRpc, ChangefeedHlc, ChangefeedSpec, DEFAULT_CHANGEFEED_MAX_BATCH_ROWS,
+        DEFAULT_CHANGEFEED_RESOLVED_INTERVAL_MS,
+    };
+
+    let caller = match router.http_caller(&headers, &extensions).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    if let Err(resp) = require_router_platform_admin(&caller) {
+        return resp;
+    }
+    let body: RouterChangefeedCreateBody = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(err) => {
+            return router_error_response(StatelessRouterError::InvalidRequest(format!(
+                "invalid JSON body: {err}"
+            )));
+        }
+    };
+    let mut start_hlc = body.start_hlc.unwrap_or(ChangefeedHlc::ZERO);
+    if body.start_from_now && start_hlc.is_zero() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        start_hlc = ChangefeedHlc::from_parts(now_ms, 0);
+    }
+    let raw_spec = ChangefeedSpec {
+        collections: body.collections,
+        sink: body.sink,
+        start_hlc,
+        resolved_interval_ms: body
+            .resolved_interval_ms
+            .unwrap_or(DEFAULT_CHANGEFEED_RESOLVED_INTERVAL_MS),
+        include_before: body.include_before,
+        max_batch_rows: body
+            .max_batch_rows
+            .unwrap_or(DEFAULT_CHANGEFEED_MAX_BATCH_ROWS),
+    };
+    let spec = match raw_spec.normalized() {
+        Ok(valid) => valid,
+        Err(err) => return router_error_response(StatelessRouterError::InvalidRequest(err)),
+    };
+    forward_router_changefeed_admin_rpc(&router, &ChangefeedAdminRpc::Create { spec }).await
+}
+
+async fn http_cluster_changefeeds_events(
+    State(router): State<Arc<StatelessRouterNode>>,
+    Path(job_id): Path<String>,
+    Query(query): Query<RouterChangefeedEventsQuery>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    if let Err(err) = router.http_caller(&headers, &extensions).await {
+        return router_error_response(err);
+    }
+    let trimmed = job_id.trim();
+    if trimmed.is_empty() {
+        return router_error_response(StatelessRouterError::InvalidRequest(
+            "changefeed job_id must not be empty".to_owned(),
+        ));
+    }
+    let limit = query
+        .limit
+        .filter(|&v| v > 0)
+        .unwrap_or(crate::cluster::changefeed::DEFAULT_POLL_EVENTS_LIMIT);
+    forward_router_changefeed_admin_rpc(
+        &router,
+        &crate::cluster::changefeed::ChangefeedAdminRpc::PollEvents {
+            job_id: trimmed.to_owned(),
+            after_seq: query.after_seq,
+            limit,
+        },
+    )
+    .await
+}
+
+async fn http_cluster_changefeeds_pause(
+    State(router): State<Arc<StatelessRouterNode>>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    let caller = match router.http_caller(&headers, &extensions).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    if let Err(resp) = require_router_platform_admin(&caller) {
+        return resp;
+    }
+    let trimmed = job_id.trim();
+    if trimmed.is_empty() {
+        return router_error_response(StatelessRouterError::InvalidRequest(
+            "changefeed job_id must not be empty".to_owned(),
+        ));
+    }
+    forward_router_changefeed_admin_rpc(
+        &router,
+        &crate::cluster::changefeed::ChangefeedAdminRpc::Pause {
+            job_id: trimmed.to_owned(),
+        },
+    )
+    .await
+}
+
+async fn http_cluster_changefeeds_resume(
+    State(router): State<Arc<StatelessRouterNode>>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    let caller = match router.http_caller(&headers, &extensions).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    if let Err(resp) = require_router_platform_admin(&caller) {
+        return resp;
+    }
+    let trimmed = job_id.trim();
+    if trimmed.is_empty() {
+        return router_error_response(StatelessRouterError::InvalidRequest(
+            "changefeed job_id must not be empty".to_owned(),
+        ));
+    }
+    forward_router_changefeed_admin_rpc(
+        &router,
+        &crate::cluster::changefeed::ChangefeedAdminRpc::Resume {
+            job_id: trimmed.to_owned(),
+        },
+    )
+    .await
+}
+
+async fn http_cluster_changefeeds_cancel(
+    State(router): State<Arc<StatelessRouterNode>>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    let caller = match router.http_caller(&headers, &extensions).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    if let Err(resp) = require_router_platform_admin(&caller) {
+        return resp;
+    }
+    let trimmed = job_id.trim();
+    if trimmed.is_empty() {
+        return router_error_response(StatelessRouterError::InvalidRequest(
+            "changefeed job_id must not be empty".to_owned(),
+        ));
+    }
+    forward_router_changefeed_admin_rpc(
+        &router,
+        &crate::cluster::changefeed::ChangefeedAdminRpc::Cancel {
+            job_id: trimmed.to_owned(),
+        },
+    )
+    .await
+}
+
+async fn http_cluster_ranges_merge(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let caller = match router.http_caller(&headers, &extensions).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    if let Err(resp) = require_router_platform_admin(&caller) {
+        return resp;
+    }
+    let body: RouterRangeMergeBody = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(err) => {
+            return router_error_response(StatelessRouterError::InvalidRequest(format!(
+                "invalid JSON body: {err}"
+            )));
+        }
+    };
+    if body.collection.trim().is_empty() || body.left_range_id == 0 || body.right_range_id == 0 {
+        return router_error_response(StatelessRouterError::InvalidRequest(
+            "range merge requires `collection`, `left_range_id` > 0, and `right_range_id` > 0"
+                .to_owned(),
+        ));
+    }
+    forward_router_block3_admin_rpc(
+        &router,
+        &crate::cluster::live_coordinator::Block3AdminRpc::MergeRanges {
+            collection: body.collection,
+            left_range_id: body.left_range_id,
+            right_range_id: body.right_range_id,
+        },
+    )
+    .await
+}
+
+async fn http_cluster_ranges_split(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let caller = match router.http_caller(&headers, &extensions).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    if let Err(resp) = require_router_platform_admin(&caller) {
+        return resp;
+    }
+    let body: RouterRangeSplitBody = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(err) => {
+            return router_error_response(StatelessRouterError::InvalidRequest(format!(
+                "invalid JSON body: {err}"
+            )));
+        }
+    };
+    if body.collection.trim().is_empty() || body.range_id == 0 {
+        return router_error_response(StatelessRouterError::InvalidRequest(
+            "range split requires `collection` and `range_id` > 0".to_owned(),
+        ));
+    }
+    forward_router_block3_admin_rpc(
+        &router,
+        &crate::cluster::live_coordinator::Block3AdminRpc::SplitRange {
+            collection: body.collection,
+            range_id: body.range_id,
+            target_replica_id: body.target_replica_id,
         },
     )
     .await
