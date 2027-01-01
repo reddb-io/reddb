@@ -128,6 +128,12 @@ fn owner_subject_for_actor(actor_id: &str) -> String {
     format!("CN={cn},O=reddb")
 }
 
+fn lease_remaining_ms(remaining: std::time::Duration) -> u64 {
+    u64::try_from(remaining.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(u64::from(!remaining.is_zero()))
+}
+
 impl RedDBRuntime {
     pub fn replication_role(&self) -> ReplicationRole {
         self.inner.write_gate.role()
@@ -481,7 +487,7 @@ impl RedDBRuntime {
     }
     pub fn supervisor_lease_remaining_ms(&self) -> u64 {
         if matches!(self.inner.write_gate.lease_state(), LeaseGateState::Held) {
-            self.inner.write_gate.lease_remaining().as_millis() as u64
+            lease_remaining_ms(self.inner.write_gate.lease_remaining())
         } else {
             0
         }
@@ -766,6 +772,18 @@ mod tests {
     use super::*;
     use crate::replication::{AwaitOutcome, CausalBookmark, ReplicationConfig};
     use crate::storage::StorageDeployPreset;
+    #[test]
+    fn only_an_expired_supervisor_lease_reports_zero_milliseconds() {
+        use std::time::Duration;
+
+        assert_eq!(lease_remaining_ms(Duration::ZERO), 0);
+        assert_eq!(lease_remaining_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(lease_remaining_ms(Duration::from_micros(999)), 1);
+        assert_eq!(lease_remaining_ms(Duration::from_millis(1)), 1);
+        assert_eq!(lease_remaining_ms(Duration::from_micros(2_500)), 2);
+        assert_eq!(lease_remaining_ms(Duration::MAX), u64::MAX);
+    }
+
     #[test]
     fn durable_file_term_store_survives_reopen_and_fences_lower_cli_term() {
         let dir = tempfile::tempdir().expect("");
