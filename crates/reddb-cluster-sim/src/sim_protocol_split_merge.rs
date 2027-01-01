@@ -760,9 +760,15 @@ impl AutoSplitMergeSim {
         explicit_locked_ids.insert(("locked_parts".to_owned(), 100));
         explicit_locked_ids.insert(("locked_parts".to_owned(), 101));
 
-        let mut orders_ranges: Vec<&RangeOwnership> =
-            self.catalog.ranges_for(&self.orders_coll).collect();
-        orders_ranges.sort_by(cmp_range_ownership_ref_by_bounds);
+        let orders_meta: Vec<(u64, bool)> = {
+            let mut orders_ranges: Vec<&RangeOwnership> =
+                self.catalog.ranges_for(&self.orders_coll).collect();
+            orders_ranges.sort_by(cmp_range_ownership_ref_by_bounds);
+            orders_ranges
+                .into_iter()
+                .map(|r| (r.range_id().value(), draining_owners.contains(r.owner())))
+                .collect()
+        };
 
         // Regime schedule: hot-spot spike -> deadband -> cool-down -> chaotic mixed phases.
         let regime = match cycle {
@@ -772,21 +778,19 @@ impl AutoSplitMergeSim {
             _ => self.rng.gen_usize(0..3),
         };
 
-        let hot_target_idx = if orders_ranges.is_empty() {
+        let hot_target_idx = if orders_meta.is_empty() {
             0
         } else {
-            self.rng.gen_usize(0..orders_ranges.len())
+            self.rng.gen_usize(0..orders_meta.len())
         };
-        let lock_idx = if orders_ranges.len() >= 2 && self.rng.chance_pct(25) {
-            Some(self.rng.gen_usize(0..orders_ranges.len()))
+        let lock_idx = if orders_meta.len() >= 2 && self.rng.chance_pct(25) {
+            Some(self.rng.gen_usize(0..orders_meta.len()))
         } else {
             None
         };
 
-        let mut samples = Vec::with_capacity(orders_ranges.len() + 2);
-        for (idx, range) in orders_ranges.iter().enumerate() {
-            let rid = range.range_id().value();
-            let owner_draining = draining_owners.contains(range.owner());
+        let mut samples = Vec::with_capacity(orders_meta.len() + 2);
+        for (idx, (rid, owner_draining)) in orders_meta.into_iter().enumerate() {
             let has_explicit_partition = lock_idx == Some(idx);
             if has_explicit_partition {
                 explicit_locked_ids.insert(("orders".to_owned(), rid));

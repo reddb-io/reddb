@@ -180,12 +180,12 @@ impl OracleMutation {
         format!("{}={}", self.key, self.value)
     }
 
-    fn delivery_tuple(&self) -> (String, ChangefeedHlc, u64, ChangefeedEventKind, String) {
+    fn delivery_tuple(&self) -> (String, ChangefeedHlc, u64, &'static str, String) {
         (
             self.collection.clone(),
             self.hlc,
             self.entity_id,
-            self.kind,
+            self.kind.as_str(),
             self.encoded_key(),
         )
     }
@@ -831,7 +831,7 @@ struct JobOracleConsumer {
     last_emitted_resolved_hlc: ChangefeedHlc,
     data_events_delivered: u64,
     resolved_events_delivered: u64,
-    delivered_mutations: BTreeSet<(String, ChangefeedHlc, u64, ChangefeedEventKind, String)>,
+    delivered_mutations: BTreeSet<(String, ChangefeedHlc, u64, &'static str, String)>,
 }
 
 impl JobOracleConsumer {
@@ -919,8 +919,13 @@ impl JobOracleConsumer {
                     );
                     digest.mix_bytes(coll.as_bytes());
                     digest.mix_u64(entity_id);
-                    self.delivered_mutations
-                        .insert((coll, env.hlc, entity_id, env.kind, key));
+                    self.delivered_mutations.insert((
+                        coll,
+                        env.hlc,
+                        entity_id,
+                        env.kind.as_str(),
+                        key,
+                    ));
                     self.data_events_delivered = self.data_events_delivered.saturating_add(1);
                 }
             }
@@ -1027,7 +1032,8 @@ impl ChangefeedClusterSim {
             let mut state = self.host.lock();
             state.clock.advance_by(TICK_STEP_MS);
             if tick.is_multiple_of(5) {
-                let target = state.rng.gen_usize(0..state.nodes.len());
+                let node_count = state.nodes.len();
+                let target = state.rng.gen_usize(0..node_count);
                 let drift = state.rng.gen_i64_inclusive(-4, 4);
                 state.nodes[target].clock.inject_drift_step(drift);
             }
