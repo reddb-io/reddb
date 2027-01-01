@@ -13,7 +13,7 @@ impl LiveClusterCoordinator {
         incoming_hops: u8,
         local_only: bool,
     ) -> RedDBResult<RuntimeQueryResult> {
-        let runtime = self.runtime_ref()?;
+        let _ = self.runtime_ref()?;
         let coll_name = coll_id.as_str();
         let shard_col = self.shard_column_for(coll_name);
         let time_bucket_ns = self.time_bucket_ns_for(coll_name);
@@ -95,72 +95,19 @@ impl LiveClusterCoordinator {
         }
         let ordered_spec = self.ordered_partition_spec_for(coll_name);
         let ack_timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
-        let execute_local_ranges =
-            || -> RedDBResult<(u64, Vec<u64>, Option<RangeCausalBookmark>)> {
-                let mut local_affected = 0u64;
-                let mut served = Vec::with_capacity(local_ranges.len());
-                let mut frontier: Option<RangeCausalBookmark> = None;
-                for (range_id, epoch, slot_start, slot_end, ordered_bounds) in &local_ranges {
-                    let range_id = *range_id;
-                    let epoch = *epoch;
-                    let slot_start = *slot_start;
-                    let slot_end = *slot_end;
-                    let ordered_filter = ordered_spec
-                        .as_ref()
-                        .zip(ordered_bounds.as_ref())
-                        .map(|(s, b)| (s.clone(), b.clone()));
-                    let expr_for_range = parsed_expr.clone();
-                    let shard_col_ref = shard_col.as_str();
-                    let (res, range_bm) = self.execute_local_range_write_for_range_with_bookmark(
-                        coll_id,
-                        range_id,
-                        epoch,
-                        requested_commit_policy,
-                        ack_timeout,
-                        || {
-                            let before = runtime.cdc_current_lsn();
-                            let mut scope_guard = ClusterRangeWriteScopeGuard::enter(
-                                coll_name.to_string(),
-                                shard_col_ref.to_string(),
-                                time_bucket_ns,
-                                slot_start,
-                                slot_end,
-                                ordered_filter.clone(),
-                            );
-                            let res = match expr_for_range {
-                                Some(expr) => runtime.execute_prepared_query(sql, expr)?,
-                                None => runtime.execute_query_with_params(sql, params)?,
-                            };
-                            let matched_ids = scope_guard.take_matched_ids();
-                            drop(scope_guard);
-                            if res.affected_rows == 0 && matched_ids.is_empty() {
-                                return Ok((res, 0u64, Vec::new().into_iter()));
-                            }
-                            let poll_cap = matched_ids.len().saturating_mul(4).max(4096);
-                            let cdc = runtime.cdc_poll(before, poll_cap);
-                            let changes: Vec<(ChangeOperation, u64, String)> = cdc
-                                .into_iter()
-                                .filter(|event| {
-                                    event.collection == coll_name
-                                        && (event.operation != ChangeOperation::Delete
-                                            || matched_ids.contains(&event.entity_id))
-                                })
-                                .map(|event| (event.operation, event.entity_id, event.entity_kind))
-                                .collect();
-                            let affected = res.affected_rows;
-                            Ok((res, affected, changes.into_iter()))
-                        },
-                    )?;
-                    local_affected = local_affected.saturating_add(res.affected_rows);
-                    served.push(range_id.value());
-                    if let Some(bm) = range_bm {
-                        merge_optional_bookmark(&mut frontier, bm);
-                    }
-                }
-                Ok((local_affected, served, frontier))
-            };
         if local_only {
-            let (local_affected, _, local_frontier) = execute_local_ranges()?;
+            let (local_affected, _, local_frontier) = self.execute_scatter_write_local_ranges(
+                coll_id,
+                &shard_col,
+                time_bucket_ns,
+                sql,
+                params,
+                parsed_expr.as_ref(),
+                ordered_spec.as_ref(),
+                &local_ranges,
+                requested_commit_policy,
+                ack_timeout,
+            )?;
             let mut res = RuntimeQueryResult::dml_result(
                 sql.to_string(),
                 local_affected,
@@ -170,64 +117,113 @@ impl LiveClusterCoordinator {
             res.bookmark = local_frontier.map(|bm| bm.encode_token());
             return Ok(res);
         }
-        let (local_affected, local_served, mut frontier) = execute_local_ranges()?;
+        let (local_affected, local_served, mut frontier, remote_results) =
+            if remote_owners.is_empty() {
+                let (affected, served, bm) = self.execute_scatter_write_local_ranges(
+                    coll_id,
+                    &shard_col,
+                    time_bucket_ns,
+                    sql,
+                    params,
+                    parsed_expr.as_ref(),
+                    ordered_spec.as_ref(),
+                    &local_ranges,
+                    requested_commit_policy,
+                    ack_timeout,
+                )?;
+                (affected, served, bm, Vec::new())
+            } else {
+                let params_json = encode_values_json(params)?;
+                let policy_str = requested_commit_policy
+                    .map(CommitPolicy::detail_label)
+                    .unwrap_or_default();
+                let fwd_snap = self.capture_forwarded_identity_snapshot();
+                let caller_context = crate::runtime::execution_context::snapshot_bundle();
+                let next_hop = u32::from(incoming_hops.saturating_add(1));
+                let local_coord = Arc::clone(self);
+                let local_coll_id = coll_id.clone();
+                let local_sql = sql.to_string();
+                let local_params = params.to_vec();
+                let (local_res, remote_out) = self.block_on_cluster(async move {
+                    let mut set = JoinSet::new();
+                    for (owner_id, grpc_addr, expected_cuts) in remote_owners {
+                        let sup = Arc::clone(&self.supervisor);
+                        let cut_policy =
+                            encode_leg_cut_v1(&policy_str, coll_name, &owner_id, &expected_cuts);
+                        let (exp_rid, exp_epoch) = if expected_cuts.len() == 1 {
+                            (expected_cuts[0].range_id, expected_cuts[0].epoch)
+                        } else {
+                            (0, 0)
+                        };
+                        let mut req = ClusterForwardRequest {
+                            sql: sql.to_string(),
+                            params_json: params_json.clone(),
+                            commit_policy: cut_policy,
+                            hop: next_hop,
+                            collection: coll_name.to_string(),
+                            expected_range_id: exp_rid,
+                            expected_epoch: exp_epoch,
+                            local_only: true,
+                            ..Default::default()
+                        };
+                        fwd_snap.apply_to(&mut req);
+                        set.spawn(async move {
+                            let res = sup
+                                .send_forward_query_rpc(&grpc_addr, req, ack_timeout)
+                                .await
+                                .map_err(|e| e.to_string());
+                            (owner_id, expected_cuts, res)
+                        });
+                    }
+                    let local_handle = (!local_ranges.is_empty()).then(|| {
+                        tokio::task::spawn_blocking(move || {
+                            crate::runtime::execution_context::with_snapshot_bundle(
+                                &caller_context,
+                                || {
+                                    local_coord.execute_scatter_write_local_ranges(
+                                        &local_coll_id,
+                                        &shard_col,
+                                        time_bucket_ns,
+                                        &local_sql,
+                                        &local_params,
+                                        parsed_expr.as_ref(),
+                                        ordered_spec.as_ref(),
+                                        &local_ranges,
+                                        requested_commit_policy,
+                                        ack_timeout,
+                                    )
+                                },
+                            )
+                        })
+                    });
+                    let mut out = Vec::new();
+                    while let Some(joined) = set.join_next().await {
+                        match joined {
+                            Ok(item) => out.push(item),
+                            Err(err) => out.push((
+                                String::from("<join>"),
+                                Vec::new(),
+                                Err(format!("scatter-write task panicked: {err}")),
+                            )),
+                        }
+                    }
+                    let local_outcome = match local_handle {
+                        Some(handle) => match handle.await {
+                            Ok(res) => res,
+                            Err(err) => Err(RedDBError::Internal(format!(
+                                "scatter-write local leg panicked: {err}"
+                            ))),
+                        },
+                        None => Ok((0u64, Vec::new(), None)),
+                    };
+                    (local_outcome, out)
+                })?;
+                let (affected, served, bm) = local_res?;
+                (affected, served, bm, remote_out)
+            };
         let mut total_affected = local_affected;
         let mut covered_ranges: BTreeSet<u64> = local_served.into_iter().collect();
-        if !remote_owners.is_empty() {
-            let params_json = encode_values_json(params)?;
-            let policy_str = requested_commit_policy
-                .map(CommitPolicy::detail_label)
-                .unwrap_or_default();
-            let fwd_snap = self.capture_forwarded_identity_snapshot();
-            let next_hop = u32::from(incoming_hops.saturating_add(1));
-            let remote_results: Vec<(
-                String,
-                Vec<LegRangeCut>,
-                Result<ClusterForwardReply, String>,
-            )> = self.block_on_cluster(async move {
-                let mut set = JoinSet::new();
-                for (owner_id, grpc_addr, expected_cuts) in remote_owners {
-                    let sup = Arc::clone(&self.supervisor);
-                    let cut_policy =
-                        encode_leg_cut_v1(&policy_str, coll_name, &owner_id, &expected_cuts);
-                    let (exp_rid, exp_epoch) = if expected_cuts.len() == 1 {
-                        (expected_cuts[0].range_id, expected_cuts[0].epoch)
-                    } else {
-                        (0, 0)
-                    };
-                    let mut req = ClusterForwardRequest {
-                        sql: sql.to_string(),
-                        params_json: params_json.clone(),
-                        commit_policy: cut_policy,
-                        hop: next_hop,
-                        collection: coll_name.to_string(),
-                        expected_range_id: exp_rid,
-                        expected_epoch: exp_epoch,
-                        local_only: true,
-                        ..Default::default()
-                    };
-                    fwd_snap.apply_to(&mut req);
-                    set.spawn(async move {
-                        let res = sup
-                            .send_forward_query_rpc(&grpc_addr, req, ack_timeout)
-                            .await
-                            .map_err(|e| e.to_string());
-                        (owner_id, expected_cuts, res)
-                    });
-                }
-                let mut out = Vec::new();
-                while let Some(joined) = set.join_next().await {
-                    match joined {
-                        Ok(item) => out.push(item),
-                        Err(err) => out.push((
-                            String::from("<join>"),
-                            Vec::new(),
-                            Err(format!("scatter-write task panicked: {err}")),
-                        )),
-                    }
-                }
-                out
-            })?;
+        if !remote_results.is_empty() {
             for (owner_id, expected_cuts, reply_res) in remote_results {
                 let expected_rids: Vec<u64> = expected_cuts.iter().map(|c| c.range_id).collect();
                 let reply = reply_res.map_err(|err| {
@@ -287,6 +283,82 @@ impl LiveClusterCoordinator {
         );
         res.bookmark = frontier.map(|bm| bm.encode_token());
         Ok(res)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn execute_scatter_write_local_ranges(
+        self: &Arc<Self>,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        time_bucket_ns: Option<u64>,
+        sql: &str,
+        params: &[Value],
+        parsed_expr: Option<&QueryExpr>,
+        ordered_spec: Option<&crate::cluster::partitioning::PartitionSpec>,
+        local_ranges: &[(RangeId, OwnershipEpoch, u16, u16, Option<RangeBounds>)],
+        requested_commit_policy: Option<CommitPolicy>,
+        ack_timeout: Duration,
+    ) -> RedDBResult<(u64, Vec<u64>, Option<RangeCausalBookmark>)> {
+        let runtime = self.runtime_ref()?;
+        let coll_name = coll_id.as_str();
+        let mut local_affected = 0u64;
+        let mut served = Vec::with_capacity(local_ranges.len());
+        let mut frontier: Option<RangeCausalBookmark> = None;
+        for (range_id, epoch, slot_start, slot_end, ordered_bounds) in local_ranges {
+            let range_id = *range_id;
+            let epoch = *epoch;
+            let slot_start = *slot_start;
+            let slot_end = *slot_end;
+            let ordered_filter = ordered_spec
+                .zip(ordered_bounds.as_ref())
+                .map(|(s, b)| (s.clone(), b.clone()));
+            let expr_for_range = parsed_expr.cloned();
+            let (res, range_bm) = self.execute_local_range_write_for_range_with_bookmark(
+                coll_id,
+                range_id,
+                epoch,
+                requested_commit_policy,
+                ack_timeout,
+                || {
+                    let before = runtime.cdc_current_lsn();
+                    let mut scope_guard = ClusterRangeWriteScopeGuard::enter(
+                        coll_name.to_string(),
+                        shard_col.to_string(),
+                        time_bucket_ns,
+                        slot_start,
+                        slot_end,
+                        ordered_filter.clone(),
+                    );
+                    let res = match expr_for_range {
+                        Some(expr) => runtime.execute_prepared_query(sql, expr)?,
+                        None => runtime.execute_query_with_params(sql, params)?,
+                    };
+                    let matched_ids = scope_guard.take_matched_ids();
+                    drop(scope_guard);
+                    if res.affected_rows == 0 && matched_ids.is_empty() {
+                        return Ok((res, 0u64, Vec::new().into_iter()));
+                    }
+                    let poll_cap = matched_ids.len().saturating_mul(4).max(4096);
+                    let cdc = runtime.cdc_poll(before, poll_cap);
+                    let changes: Vec<(ChangeOperation, u64, String)> = cdc
+                        .into_iter()
+                        .filter(|event| {
+                            event.collection == coll_name
+                                && (event.operation != ChangeOperation::Delete
+                                    || matched_ids.contains(&event.entity_id))
+                        })
+                        .map(|event| (event.operation, event.entity_id, event.entity_kind))
+                        .collect();
+                    let affected = res.affected_rows;
+                    Ok((res, affected, changes.into_iter()))
+                },
+            )?;
+            local_affected = local_affected.saturating_add(res.affected_rows);
+            served.push(range_id.value());
+            if let Some(bm) = range_bm {
+                merge_optional_bookmark(&mut frontier, bm);
+            }
+        }
+        Ok((local_affected, served, frontier))
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_scatter_read(

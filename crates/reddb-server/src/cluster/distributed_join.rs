@@ -75,8 +75,15 @@ pub const MAX_DIST_JOIN_RPC_BYTES: usize = 32 * 1024 * 1024;
 /// Hard nesting depth limit for predicates and expressions (DoS protection).
 pub const MAX_PREDICATE_DEPTH: usize = 64;
 
+/// Maximum number of tables allowed in a single multi-way distributed join query.
+pub const MAX_MULTIWAY_JOIN_TABLES: usize = 8;
+
+/// Maximum number of concurrent fragment RPCs dispatched per distributed join round.
+pub const MAX_CONCURRENT_JOIN_RPCS: usize = 16;
+
 const SHUFFLE_HASH_DOMAIN: &[u8] = b"reddb.cluster.dist_join.shuffle.v1\0";
 const HIDDEN_SORT_COL_PREFIX: &str = "__reddb_dist_join_sort_";
+const MULTIWAY_LEFT_SYNTH_ALIAS: &str = "__reddb_multiway_left";
 
 const _: () = assert!(MAX_BROADCAST_ROWS > 0);
 const _: () = assert!(MAX_BROADCAST_BYTES >= 64 * 1024);
@@ -85,6 +92,8 @@ const _: () = assert!(DEFAULT_SHUFFLE_PARTITIONS <= MAX_SHUFFLE_PARTITIONS);
 const _: () = assert!(MAX_JOIN_MATERIALIZED_ROWS >= MAX_BROADCAST_ROWS);
 const _: () = assert!(MAX_DIST_JOIN_RPC_BYTES >= MAX_BROADCAST_BYTES);
 const _: () = assert!(MAX_PREDICATE_DEPTH == 64);
+const _: () = assert!(MAX_MULTIWAY_JOIN_TABLES >= 2);
+const _: () = assert!(MAX_CONCURRENT_JOIN_RPCS >= 1);
 
 /// Runtime cost and safety limits for distributed join planning and execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1558,53 +1567,109 @@ pub trait LocalRangeScanner: Send + Sync {
     ) -> RedDBResult<WireRowBatch>;
 }
 
-struct JoinAllFutures<'a, T> {
-    futures: Vec<Option<BoxJoinFuture<'a, T>>>,
+struct TryJoinAllBounded<'a, T> {
+    futures: Vec<Option<BoxJoinFuture<'a, RedDBResult<T>>>>,
     results: Vec<Option<T>>,
+    active: Vec<usize>,
+    next_idx: usize,
+    max_concurrency: usize,
 }
 
-impl<'a, T: Unpin> Future for JoinAllFutures<'a, T> {
-    type Output = Vec<T>;
+impl<'a, T: Unpin> Future for TryJoinAllBounded<'a, T> {
+    type Output = RedDBResult<Vec<T>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let mut all_ready = true;
-        for (fut_slot, res_slot) in this.futures.iter_mut().zip(this.results.iter_mut()) {
-            if let Some(fut) = fut_slot.as_mut() {
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(output) => {
-                        *fut_slot = None;
-                        *res_slot = Some(output);
+        loop {
+            while this.active.len() < this.max_concurrency && this.next_idx < this.futures.len() {
+                this.active.push(this.next_idx);
+                this.next_idx += 1;
+            }
+            if this.active.is_empty() {
+                let mut out = Vec::with_capacity(this.results.len());
+                for slot in &mut this.results {
+                    if let Some(val) = slot.take() {
+                        out.push(val);
+                    }
+                }
+                return Poll::Ready(Ok(out));
+            }
+            let mut made_progress = false;
+            let mut idx = 0;
+            while idx < this.active.len() {
+                let slot = this.active[idx];
+                let poll_res = match this.futures[slot].as_mut() {
+                    Some(fut) => fut.as_mut().poll(cx),
+                    None => {
+                        this.active.swap_remove(idx);
+                        continue;
+                    }
+                };
+                match poll_res {
+                    Poll::Ready(Ok(val)) => {
+                        this.futures[slot] = None;
+                        this.results[slot] = Some(val);
+                        this.active.swap_remove(idx);
+                        made_progress = true;
+                    }
+                    Poll::Ready(Err(err)) => {
+                        this.futures.clear();
+                        this.active.clear();
+                        return Poll::Ready(Err(err));
                     }
                     Poll::Pending => {
-                        all_ready = false;
+                        idx += 1;
                     }
                 }
             }
-        }
-        if !all_ready {
-            return Poll::Pending;
-        }
-        let mut out = Vec::with_capacity(this.results.len());
-        for slot in &mut this.results {
-            if let Some(val) = slot.take() {
-                out.push(val);
+            if !made_progress {
+                return Poll::Pending;
             }
         }
-        Poll::Ready(out)
     }
 }
 
-fn join_all_futures<'a, T: Unpin>(futures: Vec<BoxJoinFuture<'a, T>>) -> JoinAllFutures<'a, T> {
+fn try_join_all_bounded<'a, T: Unpin>(
+    futures: Vec<BoxJoinFuture<'a, RedDBResult<T>>>,
+    max_concurrency: usize,
+) -> TryJoinAllBounded<'a, T> {
     let count = futures.len();
     let mut results = Vec::with_capacity(count);
     for _ in 0..count {
         results.push(None);
     }
-    JoinAllFutures {
+    let bounded = max_concurrency.max(1);
+    TryJoinAllBounded {
         futures: futures.into_iter().map(Some).collect(),
         results,
+        active: Vec::with_capacity(bounded.min(count)),
+        next_idx: 0,
+        max_concurrency: bounded,
     }
+}
+
+async fn execute_fragments_bounded<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    dispatches: Vec<(String, DistributedJoinFragmentRequest)>,
+) -> RedDBResult<Vec<DistributedJoinFragmentReply>> {
+    if dispatches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_JOIN_RPCS));
+    let mut futures: Vec<BoxJoinFuture<'_, RedDBResult<DistributedJoinFragmentReply>>> =
+        Vec::with_capacity(dispatches.len());
+    for (target_node_id, req) in dispatches {
+        let sem = Arc::clone(&semaphore);
+        futures.push(Box::pin(async move {
+            let _permit = sem.acquire_owned().await.map_err(|_| {
+                RedDBError::Internal(
+                    "distributed join concurrency semaphore closed unexpectedly".into(),
+                )
+            })?;
+            host.execute_fragment(&target_node_id, req).await
+        }));
+    }
+    try_join_all_bounded(futures, MAX_CONCURRENT_JOIN_RPCS).await
 }
 
 /// Matched 1-to-1 pair of left and right ranges owned by the exact same node with identical bounds.
@@ -4931,7 +4996,7 @@ async fn execute_colocated_join<H: DistributedJoinHost + ?Sized>(
     pairs: &[ColocatedRangePair],
 ) -> RedDBResult<Vec<DistributedJoinFragmentReply>> {
     let slice = plan.slice_spec();
-    let mut futures = Vec::with_capacity(pairs.len());
+    let mut dispatches = Vec::with_capacity(pairs.len());
     for pair in pairs {
         let req = DistributedJoinFragmentRequest::ExecuteColocatedSlice {
             left_range_id: pair.left_range_id,
@@ -4944,10 +5009,9 @@ async fn execute_colocated_join<H: DistributedJoinHost + ?Sized>(
             right_required_columns: plan.right.required_columns.clone(),
             slice: Box::new(slice.clone()),
         };
-        futures.push(host.execute_fragment(&pair.owner_id, req));
+        dispatches.push((pair.owner_id.clone(), req));
     }
-    let results = join_all_futures(futures).await;
-    results.into_iter().collect()
+    execute_fragments_bounded(host, dispatches).await
 }
 
 async fn execute_broadcast_or_fallback<H: DistributedJoinHost + ?Sized>(
@@ -4972,7 +5036,7 @@ async fn execute_broadcast_or_fallback<H: DistributedJoinHost + ?Sized>(
         )));
     }
 
-    let mut gather_futures = Vec::with_capacity(build_ranges.len());
+    let mut gather_dispatches = Vec::with_capacity(build_ranges.len());
     for range in &build_ranges {
         let req = DistributedJoinFragmentRequest::ScanRangeSlice {
             table: build_spec.table.clone(),
@@ -4987,40 +5051,12 @@ async fn execute_broadcast_or_fallback<H: DistributedJoinHost + ?Sized>(
             soft_byte_limit: Some(max_bytes),
             max_rows: plan.max_output_rows,
         };
-        gather_futures.push(host.execute_fragment(&range.owner_id, req));
+        gather_dispatches.push((range.owner_id.clone(), req));
     }
 
-    let gather_results = join_all_futures(gather_futures).await;
-    let mut build_batches = Vec::with_capacity(gather_results.len());
-    let mut exceeded = false;
-    let mut total_rows = 0usize;
-    let mut total_bytes = 0usize;
-
-    for res in gather_results {
-        match res? {
-            DistributedJoinFragmentReply::Rows {
-                batch,
-                budget_exceeded,
-            } => {
-                if budget_exceeded {
-                    exceeded = true;
-                    break;
-                }
-                total_rows = total_rows.saturating_add(batch.rows.len());
-                total_bytes = total_bytes.saturating_add(batch.estimated_bytes());
-                if total_rows > max_rows || total_bytes > max_bytes {
-                    exceeded = true;
-                    break;
-                }
-                build_batches.push(batch);
-            }
-            other => {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "unexpected reply during broadcast build gather: {other:?}"
-                )));
-            }
-        }
-    }
+    let gather_replies = execute_fragments_bounded(host, gather_dispatches).await?;
+    let (build_batches, exceeded, total_rows) =
+        collect_broadcast_build_batches(gather_replies, max_rows, max_bytes)?;
 
     if exceeded {
         if plan.join_type == JoinType::Cross {
@@ -5046,7 +5082,7 @@ async fn execute_broadcast_or_fallback<H: DistributedJoinHost + ?Sized>(
 
     let probe_side = build_side.opposite();
     let slice = plan.slice_spec();
-    let mut probe_futures = Vec::with_capacity(probe_ranges.len());
+    let mut probe_dispatches = Vec::with_capacity(probe_ranges.len());
     for range in &probe_ranges {
         let req = DistributedJoinFragmentRequest::ExecuteBroadcastProbe {
             probe_side,
@@ -5058,10 +5094,47 @@ async fn execute_broadcast_or_fallback<H: DistributedJoinHost + ?Sized>(
             build_batch: build_batch.clone(),
             slice: Box::new(slice.clone()),
         };
-        probe_futures.push(host.execute_fragment(&range.owner_id, req));
+        probe_dispatches.push((range.owner_id.clone(), req));
     }
-    let probe_results = join_all_futures(probe_futures).await;
-    probe_results.into_iter().collect()
+    execute_fragments_bounded(host, probe_dispatches).await
+}
+
+fn collect_broadcast_build_batches(
+    replies: Vec<DistributedJoinFragmentReply>,
+    max_rows: usize,
+    max_bytes: usize,
+) -> RedDBResult<(Vec<WireRowBatch>, bool, usize)> {
+    let mut build_batches = Vec::with_capacity(replies.len());
+    let mut exceeded = false;
+    let mut total_rows = 0usize;
+    let mut total_bytes = 0usize;
+
+    for reply in replies {
+        match reply {
+            DistributedJoinFragmentReply::Rows {
+                batch,
+                budget_exceeded,
+            } => {
+                if budget_exceeded {
+                    exceeded = true;
+                    break;
+                }
+                total_rows = total_rows.saturating_add(batch.rows.len());
+                total_bytes = total_bytes.saturating_add(batch.estimated_bytes());
+                if total_rows > max_rows || total_bytes > max_bytes {
+                    exceeded = true;
+                    break;
+                }
+                build_batches.push(batch);
+            }
+            other => {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "unexpected reply during broadcast build gather: {other:?}"
+                )));
+            }
+        }
+    }
+    Ok((build_batches, exceeded, total_rows))
 }
 
 async fn execute_hash_shuffle_join<H: DistributedJoinHost + ?Sized>(
@@ -5134,7 +5207,7 @@ async fn dispatch_shuffle_scans<H: DistributedJoinHost + ?Sized>(
     let preserve_right_nulls = matches!(plan.join_type, JoinType::RightOuter | JoinType::FullOuter);
 
     let left_count = left_ranges.len();
-    let mut scan_futures = Vec::with_capacity(left_count.saturating_add(right_ranges.len()));
+    let mut dispatches = Vec::with_capacity(left_count.saturating_add(right_ranges.len()));
     for range in left_ranges {
         let req = DistributedJoinFragmentRequest::ScanRangeSlice {
             table: plan.left.table.clone(),
@@ -5149,7 +5222,7 @@ async fn dispatch_shuffle_scans<H: DistributedJoinHost + ?Sized>(
             soft_byte_limit: None,
             max_rows: plan.max_output_rows,
         };
-        scan_futures.push(host.execute_fragment(&range.owner_id, req));
+        dispatches.push((range.owner_id.clone(), req));
     }
     for range in right_ranges {
         let req = DistributedJoinFragmentRequest::ScanRangeSlice {
@@ -5165,18 +5238,12 @@ async fn dispatch_shuffle_scans<H: DistributedJoinHost + ?Sized>(
             soft_byte_limit: None,
             max_rows: plan.max_output_rows,
         };
-        scan_futures.push(host.execute_fragment(&range.owner_id, req));
+        dispatches.push((range.owner_id.clone(), req));
     }
 
-    let scan_results = join_all_futures(scan_futures).await;
-    let mut scan_iter = scan_results.into_iter();
-    let left_replies: Vec<DistributedJoinFragmentReply> = scan_iter
-        .by_ref()
-        .take(left_count)
-        .collect::<RedDBResult<Vec<_>>>()?;
-    let right_replies: Vec<DistributedJoinFragmentReply> =
-        scan_iter.collect::<RedDBResult<Vec<_>>>()?;
-    Ok((left_replies, right_replies))
+    let mut all_replies = execute_fragments_bounded(host, dispatches).await?;
+    let right_replies = all_replies.split_off(left_count);
+    Ok((all_replies, right_replies))
 }
 
 async fn dispatch_shuffle_partitions<H: DistributedJoinHost + ?Sized>(
@@ -5190,7 +5257,7 @@ async fn dispatch_shuffle_partitions<H: DistributedJoinHost + ?Sized>(
 ) -> RedDBResult<Vec<DistributedJoinFragmentReply>> {
     let worker_nodes = sorted_worker_node_ids(host);
     let slice = plan.slice_spec();
-    let mut partition_futures = Vec::new();
+    let mut dispatches = Vec::new();
 
     for partition_id in 0..num_partitions {
         let left_batch = left_buckets
@@ -5212,17 +5279,17 @@ async fn dispatch_shuffle_partitions<H: DistributedJoinHost + ?Sized>(
         if !active {
             continue;
         }
-        let target_node = &worker_nodes[partition_id % worker_nodes.len()];
+        let target_node = worker_nodes[partition_id % worker_nodes.len()].clone();
         let req = DistributedJoinFragmentRequest::ExecuteShufflePartition {
             partition_id,
             left_batch,
             right_batch,
             slice: Box::new(slice.clone()),
         };
-        partition_futures.push(host.execute_fragment(target_node, req));
+        dispatches.push((target_node, req));
     }
 
-    if partition_futures.is_empty() {
+    if dispatches.is_empty() {
         let empty_reply = if plan.agg.is_some() {
             DistributedJoinFragmentReply::PartialAgg {
                 batch: PartialAggBatch::default(),
@@ -5237,8 +5304,7 @@ async fn dispatch_shuffle_partitions<H: DistributedJoinHost + ?Sized>(
         return Ok(vec![empty_reply]);
     }
 
-    let part_results = join_all_futures(partition_futures).await;
-    part_results.into_iter().collect()
+    execute_fragments_bounded(host, dispatches).await
 }
 
 fn collect_shuffled_side(
@@ -5564,6 +5630,2354 @@ fn build_unified_result(columns: Vec<String>, rows: Vec<Vec<Value>>) -> RedDBRes
         records,
         ..Default::default()
     })
+}
+
+/// Equi-join key pair connecting an already-materialized left-tree column (`alias.col`)
+/// with a column on the stage's right input table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MultiWayStageKey {
+    pub left_field: JoinFieldRef,
+    pub right_column: String,
+}
+
+/// Single incremental join stage beyond stage 0 in a left-deep multi-way distributed join.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiWayJoinStage {
+    pub stage_index: usize,
+    #[serde(with = "join_type_serde")]
+    pub join_type: JoinType,
+    pub strategy: JoinStrategy,
+    pub right: JoinTableSpec,
+    pub equi_keys: Vec<MultiWayStageKey>,
+    pub using_columns: Vec<String>,
+    pub stage_filter: Option<JoinPredicate>,
+    pub left_aliases: Vec<(String, String)>,
+}
+
+/// Physical execution plan for a 2..=8 table distributed join query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MultiWayJoinPlan {
+    TwoWay(Box<DistributedJoinPlan>),
+    Staged {
+        stage0: Box<DistributedJoinPlan>,
+        stages: Vec<MultiWayJoinStage>,
+        tables: Vec<(String, String)>,
+        using_columns: Vec<String>,
+        residual_filter: Option<JoinPredicate>,
+        projections: Option<Vec<JoinProjectionCol>>,
+        agg: Option<JoinAggPlan>,
+        top_n: Option<JoinTopNPlan>,
+        max_output_rows: usize,
+    },
+}
+
+/// One node in the distributed EXPLAIN tree produced by [`explain_distributed_join_plan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistributedJoinExplainNode {
+    pub op: String,
+    pub source: String,
+    pub estimated_rows: Option<u64>,
+    pub estimated_cost: u64,
+    pub depth: usize,
+    pub strategy: String,
+    pub target_ranges: Vec<u64>,
+    pub target_nodes: Vec<String>,
+    pub details: String,
+}
+
+struct FlattenedJoinStep<'a> {
+    join_query: &'a JoinQuery,
+    right_table: &'a TableQuery,
+}
+
+struct MultiWayIntermediate {
+    tables: Vec<(String, String)>,
+    columns: Vec<String>,
+    rows: Vec<Vec<Value>>,
+}
+
+struct MultiWayRowView<'a> {
+    tables: &'a [(String, String)],
+    columns: &'a [String],
+    values: &'a [Value],
+    using_columns: &'a [String],
+}
+
+impl EvalRowView for MultiWayRowView<'_> {
+    fn resolve_field(&self, field: &JoinFieldRef) -> RedDBResult<Value> {
+        resolve_multiway_field(
+            self.tables,
+            self.columns,
+            Some(self.values),
+            self.using_columns,
+            field,
+        )
+    }
+}
+
+struct MultiWayStageRowView<'a> {
+    left_tables: &'a [(String, String)],
+    left_cols: &'a [String],
+    left_vals: Option<&'a [Value]>,
+    right_table: &'a str,
+    right_alias: &'a str,
+    right_cols: &'a [String],
+    right_vals: Option<&'a [Value]>,
+    using_columns: &'a [String],
+}
+
+impl EvalRowView for MultiWayStageRowView<'_> {
+    fn resolve_field(&self, field: &JoinFieldRef) -> RedDBResult<Value> {
+        if !field.table.is_empty() {
+            let matches_right = field.table == self.right_alias
+                || (field.table == self.right_table
+                    && resolve_table_in_scope(self.left_tables, &field.table).is_none());
+            if matches_right {
+                return Ok(lookup_side_column(
+                    self.right_cols,
+                    self.right_vals,
+                    &field.column,
+                ));
+            }
+            return resolve_multiway_field(
+                self.left_tables,
+                self.left_cols,
+                self.left_vals,
+                self.using_columns,
+                field,
+            );
+        }
+        let left_matches: Vec<usize> = self
+            .left_cols
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, col)| {
+                let bare = col.rsplit_once('.').map_or(col.as_str(), |(_, c)| c);
+                (bare == field.column).then_some(idx)
+            })
+            .collect();
+        let right_match = self.right_cols.iter().position(|c| c == &field.column);
+        let total = left_matches
+            .len()
+            .saturating_add(usize::from(right_match.is_some()));
+        if total == 0 {
+            return Ok(Value::Null);
+        }
+        if total == 1 {
+            if let Some(&li) = left_matches.first() {
+                return Ok(self
+                    .left_vals
+                    .and_then(|v| v.get(li))
+                    .cloned()
+                    .unwrap_or(Value::Null));
+            }
+            return Ok(right_match
+                .and_then(|ri| self.right_vals.and_then(|v| v.get(ri)))
+                .cloned()
+                .unwrap_or(Value::Null));
+        }
+        if self.using_columns.contains(&field.column) {
+            for li in left_matches {
+                let val = self
+                    .left_vals
+                    .and_then(|v| v.get(li))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if !val.is_null() {
+                    return Ok(val);
+                }
+            }
+            return Ok(right_match
+                .and_then(|ri| self.right_vals.and_then(|v| v.get(ri)))
+                .cloned()
+                .unwrap_or(Value::Null));
+        }
+        Err(RedDBError::Query(format!(
+            "ambiguous unqualified column '{}'",
+            field.column
+        )))
+    }
+}
+
+fn resolve_table_in_scope(tables: &[(String, String)], qualifier: &str) -> Option<usize> {
+    if qualifier.is_empty() {
+        return None;
+    }
+    let mut alias_match = None;
+    for (idx, (_, alias)) in tables.iter().enumerate() {
+        if alias == qualifier {
+            if alias_match.is_some() {
+                return None;
+            }
+            alias_match = Some(idx);
+        }
+    }
+    if alias_match.is_some() {
+        return alias_match;
+    }
+    let mut table_match = None;
+    for (idx, (table, _)) in tables.iter().enumerate() {
+        if table == qualifier {
+            if table_match.is_some() {
+                return None;
+            }
+            table_match = Some(idx);
+        }
+    }
+    table_match
+}
+
+fn resolve_multiway_field(
+    tables: &[(String, String)],
+    columns: &[String],
+    values: Option<&[Value]>,
+    using_columns: &[String],
+    field: &JoinFieldRef,
+) -> RedDBResult<Value> {
+    if !field.table.is_empty() {
+        let Some(tidx) = resolve_table_in_scope(tables, &field.table) else {
+            return Err(RedDBError::Query(format!(
+                "unknown table qualifier '{}' in column '{}'",
+                field.table,
+                field.display_name()
+            )));
+        };
+        let qualified = format!("{}.{}", tables[tidx].1, field.column);
+        return Ok(lookup_side_column(columns, values, &qualified));
+    }
+    let matches: Vec<usize> = columns
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, col)| {
+            let bare = col.rsplit_once('.').map_or(col.as_str(), |(_, c)| c);
+            (bare == field.column).then_some(idx)
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(Value::Null),
+        [only] => Ok(values
+            .and_then(|v| v.get(*only))
+            .cloned()
+            .unwrap_or(Value::Null)),
+        many => {
+            if using_columns.contains(&field.column) {
+                for &idx in many {
+                    let val = values
+                        .and_then(|v| v.get(idx))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    if !val.is_null() {
+                        return Ok(val);
+                    }
+                }
+                return Ok(Value::Null);
+            }
+            Err(RedDBError::Query(format!(
+                "ambiguous unqualified column '{}'",
+                field.column
+            )))
+        }
+    }
+}
+
+/// Analyze a 2..=8 table [`JoinQuery`] against cluster topology and produce a validated
+/// [`MultiWayJoinPlan`]. Two-table joins delegate directly to [`plan_distributed_join`].
+pub fn plan_multiway_distributed_join<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    query: &JoinQuery,
+    config: DistributedJoinConfig,
+) -> RedDBResult<MultiWayJoinPlan> {
+    let config = config.normalized();
+    let (base_tq, steps) = flatten_left_deep_join(query)?;
+    if steps.len() == 1 {
+        let plan = plan_distributed_join(host, query, config)?;
+        return Ok(MultiWayJoinPlan::TwoWay(Box::new(plan)));
+    }
+    plan_staged_multiway_join(host, query, base_tq, &steps, config)
+}
+
+fn flatten_left_deep_join(
+    query: &JoinQuery,
+) -> RedDBResult<(&TableQuery, Vec<FlattenedJoinStep<'_>>)> {
+    let mut steps = Vec::new();
+    let mut current: &QueryExpr = query.left.as_ref();
+    let outer_right = extract_plain_table_query(query.right.as_ref(), "right")?;
+    steps.push(FlattenedJoinStep {
+        join_query: query,
+        right_table: outer_right,
+    });
+    while let QueryExpr::Join(inner) = current {
+        validate_intermediate_join_node(inner)?;
+        if steps.len().saturating_add(2) > MAX_MULTIWAY_JOIN_TABLES {
+            return Err(RedDBError::InvalidOperation(format!(
+                "distributed join supports at most {MAX_MULTIWAY_JOIN_TABLES} tables"
+            )));
+        }
+        let right_tq = extract_plain_table_query(inner.right.as_ref(), "right")?;
+        steps.push(FlattenedJoinStep {
+            join_query: inner,
+            right_table: right_tq,
+        });
+        current = inner.left.as_ref();
+    }
+    let base_tq = extract_plain_table_query(current, "left")?;
+    steps.reverse();
+    Ok((base_tq, steps))
+}
+
+fn validate_intermediate_join_node(query: &JoinQuery) -> RedDBResult<()> {
+    if query.lateral {
+        return Err(RedDBError::InvalidOperation(
+            "distributed join does not support LATERAL joins".into(),
+        ));
+    }
+    if !query.group_by.is_empty()
+        || query.having.is_some()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.offset.is_some()
+        || query.limit_param.is_some()
+        || query.offset_param.is_some()
+    {
+        return Err(RedDBError::InvalidOperation(
+            "distributed multi-way join does not support nested GROUP BY/ORDER BY/LIMIT clauses"
+                .into(),
+        ));
+    }
+    if let Some(filter) = effective_join_filter(query) {
+        check_filter_supported_for_distributed_join(&filter, 1)?;
+    }
+    Ok(())
+}
+
+fn collect_multiway_tables(
+    base_tq: &TableQuery,
+    steps: &[FlattenedJoinStep<'_>],
+) -> RedDBResult<Vec<(String, String)>> {
+    let mut tables = Vec::with_capacity(steps.len().saturating_add(1));
+    let mut seen_aliases = BTreeSet::new();
+    let base_alias = base_tq.alias.as_deref().unwrap_or(&base_tq.table);
+    seen_aliases.insert(base_alias.to_owned());
+    tables.push((base_tq.table.clone(), base_alias.to_owned()));
+    for step in steps {
+        let alias = step
+            .right_table
+            .alias
+            .as_deref()
+            .unwrap_or(&step.right_table.table);
+        if !seen_aliases.insert(alias.to_owned()) {
+            return Err(RedDBError::InvalidOperation(format!(
+                "distributed join requires distinct table names or aliases (duplicate '{alias}')"
+            )));
+        }
+        tables.push((step.right_table.table.clone(), alias.to_owned()));
+    }
+    Ok(tables)
+}
+
+fn plan_staged_multiway_join<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    outer_query: &JoinQuery,
+    base_tq: &TableQuery,
+    steps: &[FlattenedJoinStep<'_>],
+    config: DistributedJoinConfig,
+) -> RedDBResult<MultiWayJoinPlan> {
+    validate_join_query_eligibility(outer_query)?;
+    let tables = collect_multiway_tables(base_tq, steps)?;
+
+    let mut table_filters: Vec<Option<JoinPredicate>> = Vec::with_capacity(tables.len());
+    table_filters.push(lower_table_leaf_filter(base_tq)?);
+    for step in steps {
+        table_filters.push(lower_table_leaf_filter(step.right_table)?);
+    }
+
+    let (equi_keys0, stage0_residual) =
+        extract_stage0_keys_and_filters(steps[0].join_query, &tables, &mut table_filters)?;
+    let (stage_specs_raw, outer_where_conjuncts) =
+        extract_subsequent_stages(steps, &tables, &mut table_filters)?;
+    let push_safe = compute_multiway_push_safe(steps);
+    let outer_residual = split_multiway_where_predicates(
+        outer_where_conjuncts,
+        &tables,
+        &push_safe,
+        &mut table_filters,
+    );
+
+    let (projections, mut agg) = plan_projections_and_agg(outer_query)?;
+    let top_n = plan_top_n(outer_query, projections.as_deref(), agg.as_mut())?;
+    let all_using = collect_all_using_columns(steps);
+    let pruned_cols = compute_multiway_pruned_columns(
+        &tables,
+        &equi_keys0,
+        &stage_specs_raw,
+        &all_using,
+        &table_filters,
+        stage0_residual.as_ref(),
+        outer_residual.as_ref(),
+        projections.as_deref(),
+        agg.as_ref(),
+        top_n.as_ref(),
+    );
+
+    let all_ranges = collect_multiway_table_ranges(host, &tables)?;
+    let stage0 = build_multiway_stage0_plan(
+        steps[0].join_query.join_type,
+        &tables,
+        equi_keys0,
+        stage0_residual,
+        &table_filters,
+        &pruned_cols,
+        &all_ranges,
+        config,
+    );
+    let stages = build_subsequent_multiway_stages(
+        stage_specs_raw,
+        &tables,
+        &table_filters,
+        &pruned_cols,
+        &all_ranges,
+        config,
+    );
+
+    Ok(MultiWayJoinPlan::Staged {
+        stage0: Box::new(stage0),
+        stages,
+        tables,
+        using_columns: all_using,
+        residual_filter: outer_residual,
+        projections,
+        agg,
+        top_n,
+        max_output_rows: config.max_materialized_rows,
+    })
+}
+
+fn extract_stage0_keys_and_filters(
+    step0_query: &JoinQuery,
+    tables: &[(String, String)],
+    table_filters: &mut [Option<JoinPredicate>],
+) -> RedDBResult<(Vec<JoinKeyPair>, Option<JoinPredicate>)> {
+    let ctx0 = SideContext {
+        left_table: &tables[0].0,
+        left_alias: &tables[0].1,
+        right_table: &tables[1].0,
+        right_alias: &tables[1].1,
+    };
+    let join_type0 = step0_query.join_type;
+    let (mut equi_keys0, conjuncts0) = extract_equi_keys_and_conjuncts(step0_query, &ctx0)?;
+    if join_type0 == JoinType::Cross {
+        equi_keys0.clear();
+    } else if equi_keys0.is_empty() {
+        return Err(RedDBError::InvalidOperation(
+            "distributed non-CROSS join requires at least one equi-join ON/USING key".into(),
+        ));
+    }
+    let (left_p0, right_p0, stage0_residual) =
+        split_where_predicates(conjuncts0, join_type0, &ctx0)?;
+    table_filters[0] = combine_optional_and(table_filters[0].take(), left_p0);
+    table_filters[1] = combine_optional_and(table_filters[1].take(), right_p0);
+    Ok((equi_keys0, stage0_residual))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_multiway_stage0_plan(
+    join_type0: JoinType,
+    tables: &[(String, String)],
+    equi_keys0: Vec<JoinKeyPair>,
+    stage0_residual: Option<JoinPredicate>,
+    table_filters: &[Option<JoinPredicate>],
+    pruned_cols: &[Option<Vec<String>>],
+    all_ranges: &[Vec<JoinRangeTarget>],
+    config: DistributedJoinConfig,
+) -> DistributedJoinPlan {
+    let strategy0 = choose_join_strategy(
+        &tables[0].0,
+        &tables[1].0,
+        join_type0,
+        &equi_keys0,
+        &all_ranges[0],
+        &all_ranges[1],
+        config,
+    );
+    DistributedJoinPlan {
+        strategy: strategy0,
+        join_type: join_type0,
+        left: JoinTableSpec {
+            table: tables[0].0.clone(),
+            alias: tables[0].1.clone(),
+            pushed_filter: table_filters[0].clone(),
+            required_columns: pruned_cols[0].clone(),
+        },
+        right: JoinTableSpec {
+            table: tables[1].0.clone(),
+            alias: tables[1].1.clone(),
+            pushed_filter: table_filters[1].clone(),
+            required_columns: pruned_cols[1].clone(),
+        },
+        equi_keys: equi_keys0,
+        using_columns: Vec::new(),
+        residual_filter: stage0_residual,
+        projections: None,
+        agg: None,
+        top_n: None,
+        max_output_rows: config.max_materialized_rows,
+    }
+}
+
+fn build_subsequent_multiway_stages(
+    stage_specs_raw: Vec<RawMultiWayStage>,
+    tables: &[(String, String)],
+    table_filters: &[Option<JoinPredicate>],
+    pruned_cols: &[Option<Vec<String>>],
+    all_ranges: &[Vec<JoinRangeTarget>],
+    config: DistributedJoinConfig,
+) -> Vec<MultiWayJoinStage> {
+    let mut stages = Vec::with_capacity(stage_specs_raw.len());
+    for raw in stage_specs_raw {
+        let tidx = raw.stage_index.saturating_add(1);
+        let strategy = choose_multiway_stage_strategy(raw.join_type, &all_ranges[tidx], config);
+        stages.push(MultiWayJoinStage {
+            stage_index: raw.stage_index,
+            join_type: raw.join_type,
+            strategy,
+            right: JoinTableSpec {
+                table: tables[tidx].0.clone(),
+                alias: tables[tidx].1.clone(),
+                pushed_filter: table_filters[tidx].clone(),
+                required_columns: pruned_cols[tidx].clone(),
+            },
+            equi_keys: raw.equi_keys,
+            using_columns: raw.using_columns,
+            stage_filter: raw.stage_filter,
+            left_aliases: tables[..tidx].to_vec(),
+        });
+    }
+    stages
+}
+
+struct RawMultiWayStage {
+    stage_index: usize,
+    join_type: JoinType,
+    equi_keys: Vec<MultiWayStageKey>,
+    using_columns: Vec<String>,
+    stage_filter: Option<JoinPredicate>,
+}
+
+fn extract_subsequent_stages(
+    steps: &[FlattenedJoinStep<'_>],
+    tables: &[(String, String)],
+    table_filters: &mut [Option<JoinPredicate>],
+) -> RedDBResult<(Vec<RawMultiWayStage>, Vec<JoinPredicate>)> {
+    let last_idx = steps.len().saturating_sub(1);
+    let mut raw_stages = Vec::with_capacity(steps.len().saturating_sub(1));
+    let mut outer_where = Vec::new();
+
+    for (stage_index, step) in steps.iter().enumerate().skip(1) {
+        let tidx = stage_index.saturating_add(1);
+        let left_scope = &tables[..tidx];
+        let right_pair = &tables[tidx];
+        let jt = step.join_query.join_type;
+        let (mut equi_keys, remaining) =
+            extract_stage_equi_and_conjuncts(step.join_query, left_scope, right_pair)?;
+        if jt == JoinType::Cross {
+            equi_keys.clear();
+        } else if equi_keys.is_empty() {
+            return Err(RedDBError::InvalidOperation(
+                "distributed non-CROSS join requires at least one equi-join ON/USING key".into(),
+            ));
+        }
+        let stage_filter = if stage_index == last_idx {
+            outer_where = remaining;
+            None
+        } else {
+            let mut kept_stage_preds = Vec::new();
+            for pred in remaining {
+                if jt == JoinType::Inner && predicate_only_touches_table(&pred, tables, tidx) {
+                    let pushed = strip_table_qualifier_predicate(pred);
+                    table_filters[tidx] =
+                        combine_optional_and(table_filters[tidx].take(), Some(pushed));
+                } else {
+                    kept_stage_preds.push(pred);
+                }
+            }
+            fold_and_predicates(kept_stage_preds)
+        };
+        raw_stages.push(RawMultiWayStage {
+            stage_index,
+            join_type: jt,
+            equi_keys,
+            using_columns: step.join_query.using_columns.clone(),
+            stage_filter,
+        });
+    }
+    Ok((raw_stages, outer_where))
+}
+
+fn extract_stage_equi_and_conjuncts(
+    query: &JoinQuery,
+    left_scope: &[(String, String)],
+    right_pair: &(String, String),
+) -> RedDBResult<(Vec<MultiWayStageKey>, Vec<JoinPredicate>)> {
+    let mut keys = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_key = |key: MultiWayStageKey| {
+        let dedup_id = (
+            key.left_field.table.clone(),
+            key.left_field.column.clone(),
+            key.right_column.clone(),
+        );
+        if seen.insert(dedup_id) {
+            keys.push(key);
+        }
+    };
+
+    if query.join_type != JoinType::Cross {
+        if let Some(key) = extract_multiway_condition_pair(
+            &query.on.left_field,
+            &query.on.right_field,
+            left_scope,
+            right_pair,
+        )? {
+            push_key(key);
+        }
+        for col in &query.using_columns {
+            if col.trim().is_empty() {
+                return Err(RedDBError::InvalidOperation(
+                    "JOIN USING column name must not be empty".into(),
+                ));
+            }
+            push_key(MultiWayStageKey {
+                left_field: JoinFieldRef::unqualified(col.clone()),
+                right_column: col.clone(),
+            });
+        }
+    }
+
+    let mut remaining = Vec::new();
+    if let Some(filter) = effective_join_filter(query) {
+        let mut raw_filters = Vec::new();
+        flatten_filter_and(&filter, &mut raw_filters, 1)?;
+        for f in raw_filters {
+            let lowered = lower_filter(&f, 1)?;
+            let mut conjuncts = Vec::new();
+            flatten_join_predicate_and(lowered, &mut conjuncts);
+            for pred in conjuncts {
+                if query.join_type == JoinType::Inner {
+                    if let Some(key) = try_extract_multiway_equi_pair(&pred, left_scope, right_pair)
+                    {
+                        push_key(key);
+                        continue;
+                    }
+                }
+                remaining.push(pred);
+            }
+        }
+    }
+    Ok((keys, remaining))
+}
+
+fn resolve_stage_qualifier(
+    qualifier: &str,
+    left_scope: &[(String, String)],
+    right_pair: &(String, String),
+) -> Option<Result<usize, ()>> {
+    if qualifier.is_empty() {
+        return None;
+    }
+    let left_idx = resolve_table_in_scope(left_scope, qualifier);
+    let is_right_alias = qualifier == right_pair.1;
+    let is_right_table = qualifier == right_pair.0;
+    if is_right_alias && left_idx.is_none() {
+        return Some(Err(()));
+    }
+    if let Some(idx) = left_idx {
+        if !is_right_alias {
+            return Some(Ok(idx));
+        }
+        return None;
+    }
+    if is_right_table {
+        return Some(Err(()));
+    }
+    None
+}
+
+fn extract_multiway_condition_pair(
+    left_field: &FieldRef,
+    right_field: &FieldRef,
+    left_scope: &[(String, String)],
+    right_pair: &(String, String),
+) -> RedDBResult<Option<MultiWayStageKey>> {
+    let (lt, lc) = field_ref_table_col(left_field)?;
+    let (rt, rc) = field_ref_table_col(right_field)?;
+    if lc.is_empty() && rc.is_empty() {
+        return Ok(None);
+    }
+    if lc.is_empty() || rc.is_empty() {
+        return Err(RedDBError::InvalidOperation(
+            "join ON condition has an empty column name".into(),
+        ));
+    }
+    let l_res = resolve_stage_qualifier(lt, left_scope, right_pair);
+    let r_res = resolve_stage_qualifier(rt, left_scope, right_pair);
+    match (l_res, r_res) {
+        (Some(Ok(li)), Some(Err(()))) | (Some(Ok(li)), None) => Ok(Some(MultiWayStageKey {
+            left_field: JoinFieldRef::new(&left_scope[li].1, lc),
+            right_column: rc.to_owned(),
+        })),
+        (None, Some(Err(()))) | (None, None) => Ok(Some(MultiWayStageKey {
+            left_field: JoinFieldRef::unqualified(lc),
+            right_column: rc.to_owned(),
+        })),
+        (Some(Err(())), Some(Ok(ri))) | (None, Some(Ok(ri))) => Ok(Some(MultiWayStageKey {
+            left_field: JoinFieldRef::new(&left_scope[ri].1, rc),
+            right_column: lc.to_owned(),
+        })),
+        (Some(Err(())), None) => Ok(Some(MultiWayStageKey {
+            left_field: JoinFieldRef::unqualified(rc),
+            right_column: lc.to_owned(),
+        })),
+        (Some(Ok(_)), Some(Ok(_))) | (Some(Err(())), Some(Err(()))) => {
+            Err(RedDBError::InvalidOperation(
+                "join ON condition must reference both left input and right table".into(),
+            ))
+        }
+    }
+}
+
+fn try_extract_multiway_equi_pair(
+    pred: &JoinPredicate,
+    left_scope: &[(String, String)],
+    right_pair: &(String, String),
+) -> Option<MultiWayStageKey> {
+    let JoinPredicate::Compare {
+        lhs: JoinValueExpr::Column { field: lf },
+        op: CompareOp::Eq,
+        rhs: JoinValueExpr::Column { field: rf },
+    } = pred
+    else {
+        return None;
+    };
+    let l_res = resolve_stage_qualifier(&lf.table, left_scope, right_pair)?;
+    let r_res = resolve_stage_qualifier(&rf.table, left_scope, right_pair)?;
+    match (l_res, r_res) {
+        (Ok(li), Err(())) => Some(MultiWayStageKey {
+            left_field: JoinFieldRef::new(&left_scope[li].1, &lf.column),
+            right_column: rf.column.clone(),
+        }),
+        (Err(()), Ok(ri)) => Some(MultiWayStageKey {
+            left_field: JoinFieldRef::new(&left_scope[ri].1, &rf.column),
+            right_column: lf.column.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn compute_multiway_push_safe(steps: &[FlattenedJoinStep<'_>]) -> Vec<bool> {
+    let num_tables = steps.len().saturating_add(1);
+    let mut safe = vec![true; num_tables];
+    for (table_idx, slot) in safe.iter_mut().enumerate() {
+        if table_idx > 0
+            && matches!(
+                steps[table_idx - 1].join_query.join_type,
+                JoinType::LeftOuter | JoinType::FullOuter
+            )
+        {
+            *slot = false;
+            continue;
+        }
+        for later in &steps[table_idx..] {
+            if matches!(
+                later.join_query.join_type,
+                JoinType::RightOuter | JoinType::FullOuter
+            ) {
+                *slot = false;
+                break;
+            }
+        }
+    }
+    safe
+}
+
+fn predicate_single_table_owner(
+    pred: &JoinPredicate,
+    tables: &[(String, String)],
+) -> Option<usize> {
+    let mut owner: Option<usize> = None;
+    let mut invalid = false;
+    visit_predicate_fields(pred, &mut |field| {
+        if invalid {
+            return;
+        }
+        match resolve_table_in_scope(tables, &field.table) {
+            Some(idx) => {
+                if let Some(prev) = owner {
+                    if prev != idx {
+                        invalid = true;
+                    }
+                } else {
+                    owner = Some(idx);
+                }
+            }
+            None => invalid = true,
+        }
+    });
+    if invalid {
+        None
+    } else {
+        owner
+    }
+}
+
+fn predicate_only_touches_table(
+    pred: &JoinPredicate,
+    tables: &[(String, String)],
+    target_idx: usize,
+) -> bool {
+    predicate_single_table_owner(pred, tables) == Some(target_idx)
+}
+
+fn split_multiway_where_predicates(
+    conjuncts: Vec<JoinPredicate>,
+    tables: &[(String, String)],
+    push_safe: &[bool],
+    table_filters: &mut [Option<JoinPredicate>],
+) -> Option<JoinPredicate> {
+    let mut residual = Vec::new();
+    for pred in conjuncts {
+        if let Some(tidx) = predicate_single_table_owner(&pred, tables) {
+            if push_safe.get(tidx).copied().unwrap_or(false) {
+                let pushed = strip_table_qualifier_predicate(pred);
+                table_filters[tidx] =
+                    combine_optional_and(table_filters[tidx].take(), Some(pushed));
+                continue;
+            }
+        }
+        residual.push(pred);
+    }
+    fold_and_predicates(residual)
+}
+
+fn collect_all_using_columns(steps: &[FlattenedJoinStep<'_>]) -> Vec<String> {
+    let mut out = Vec::new();
+    for step in steps {
+        for col in &step.join_query.using_columns {
+            if !out.contains(col) {
+                out.push(col.clone());
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_multiway_pruned_columns(
+    tables: &[(String, String)],
+    equi_keys0: &[JoinKeyPair],
+    raw_stages: &[RawMultiWayStage],
+    all_using: &[String],
+    table_filters: &[Option<JoinPredicate>],
+    stage0_residual: Option<&JoinPredicate>,
+    outer_residual: Option<&JoinPredicate>,
+    projections: Option<&[JoinProjectionCol]>,
+    agg: Option<&JoinAggPlan>,
+    top_n: Option<&JoinTopNPlan>,
+) -> Vec<Option<Vec<String>>> {
+    let num_tables = tables.len();
+    if projections.is_none() && agg.is_none() {
+        return vec![None; num_tables];
+    }
+    let mut cols: Vec<BTreeSet<String>> = vec![BTreeSet::new(); num_tables];
+    let mut ambiguous = false;
+
+    for pair in equi_keys0 {
+        cols[0].insert(pair.left_column.clone());
+        cols[1].insert(pair.right_column.clone());
+    }
+    for (tidx, filter_opt) in table_filters.iter().enumerate() {
+        if let Some(pred) = filter_opt {
+            visit_predicate_fields(pred, &mut |f| {
+                cols[tidx].insert(f.column.clone());
+            });
+        }
+    }
+
+    if let Some(pred) = stage0_residual {
+        visit_predicate_fields(pred, &mut |f| {
+            record_multiway_field_col(&mut cols, &mut ambiguous, tables, all_using, f, 2);
+        });
+    }
+    for raw in raw_stages {
+        let tidx = raw.stage_index.saturating_add(1);
+        for key in &raw.equi_keys {
+            record_multiway_field_col(
+                &mut cols,
+                &mut ambiguous,
+                tables,
+                all_using,
+                &key.left_field,
+                tidx,
+            );
+            cols[tidx].insert(key.right_column.clone());
+        }
+        if let Some(pred) = &raw.stage_filter {
+            visit_predicate_fields(pred, &mut |f| {
+                record_multiway_field_col(
+                    &mut cols,
+                    &mut ambiguous,
+                    tables,
+                    all_using,
+                    f,
+                    tidx.saturating_add(1),
+                );
+            });
+        }
+    }
+    if let Some(pred) = outer_residual {
+        visit_predicate_fields(pred, &mut |f| {
+            record_multiway_field_col(&mut cols, &mut ambiguous, tables, all_using, f, num_tables);
+        });
+    }
+    record_outer_clause_fields(projections, agg, top_n, &mut |f| {
+        record_multiway_field_col(&mut cols, &mut ambiguous, tables, all_using, f, num_tables);
+    });
+
+    if ambiguous {
+        return vec![None; num_tables];
+    }
+    cols.into_iter()
+        .map(|set| Some(set.into_iter().collect()))
+        .collect()
+}
+
+fn record_multiway_field_col(
+    cols: &mut [BTreeSet<String>],
+    ambiguous: &mut bool,
+    tables: &[(String, String)],
+    all_using: &[String],
+    field: &JoinFieldRef,
+    scope_len: usize,
+) {
+    if field.table.is_empty() && all_using.contains(&field.column) {
+        for set in cols.iter_mut().take(scope_len) {
+            set.insert(field.column.clone());
+        }
+        return;
+    }
+    match resolve_table_in_scope(&tables[..scope_len], &field.table) {
+        Some(tidx) => {
+            cols[tidx].insert(field.column.clone());
+        }
+        None => *ambiguous = true,
+    }
+}
+
+fn record_outer_clause_fields(
+    projections: Option<&[JoinProjectionCol]>,
+    agg: Option<&JoinAggPlan>,
+    top_n: Option<&JoinTopNPlan>,
+    record: &mut impl FnMut(&JoinFieldRef),
+) {
+    if let Some(projs) = projections {
+        for p in projs {
+            visit_value_expr_fields(&p.expr, record);
+        }
+    }
+    if let Some(agg_plan) = agg {
+        for g in &agg_plan.group_by {
+            record(g);
+        }
+        for item in &agg_plan.aggregates {
+            if let Some(input) = &item.input {
+                visit_value_expr_fields(input, record);
+            }
+        }
+        if let Some(having) = &agg_plan.having {
+            visit_predicate_fields(having, record);
+        }
+    }
+    if let Some(tn) = top_n {
+        for order in &tn.order_by {
+            visit_value_expr_fields(&order.expr, record);
+        }
+    }
+}
+
+fn collect_multiway_table_ranges<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    tables: &[(String, String)],
+) -> RedDBResult<Vec<Vec<JoinRangeTarget>>> {
+    let mut all = Vec::with_capacity(tables.len());
+    for (table, _) in tables {
+        let ranges = host.table_ranges(table);
+        if ranges.is_empty() {
+            return Err(RedDBError::NotFound(format!(
+                "no cluster ranges found for join table '{table}'"
+            )));
+        }
+        all.push(ranges);
+    }
+    Ok(all)
+}
+
+fn choose_multiway_stage_strategy(
+    join_type: JoinType,
+    right_ranges: &[JoinRangeTarget],
+    config: DistributedJoinConfig,
+) -> JoinStrategy {
+    if join_type == JoinType::Cross
+        || broadcast_candidate_cost(join_type, right_ranges, config).is_some()
+    {
+        return JoinStrategy::Broadcast {
+            build_side: JoinSide::RightInput,
+            max_rows: config.max_broadcast_rows,
+            max_bytes: config.max_broadcast_bytes,
+        };
+    }
+    JoinStrategy::HashShuffle {
+        num_partitions: config.default_shuffle_partitions,
+    }
+}
+
+/// Execute a pre-built [`MultiWayJoinPlan`] across cluster nodes.
+pub async fn execute_multiway_distributed_join<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    plan: &MultiWayJoinPlan,
+    config: DistributedJoinConfig,
+    metrics: &DistributedJoinMetrics,
+) -> RedDBResult<UnifiedResult> {
+    match plan {
+        MultiWayJoinPlan::TwoWay(inner) => {
+            execute_distributed_join_plan(host, inner, config, metrics).await
+        }
+        MultiWayJoinPlan::Staged {
+            stage0,
+            stages,
+            tables,
+            using_columns,
+            residual_filter,
+            projections,
+            agg,
+            top_n,
+            max_output_rows,
+        } => {
+            let config = config.normalized();
+            metrics.total.fetch_add(1, AtomicOrdering::Relaxed);
+            let result = execute_staged_multiway_inner(
+                host,
+                stage0,
+                stages,
+                tables,
+                using_columns,
+                residual_filter.as_ref(),
+                projections.as_deref(),
+                agg.as_ref(),
+                top_n.as_ref(),
+                *max_output_rows,
+                config,
+                metrics,
+            )
+            .await;
+            if result.is_err() {
+                metrics.errors_total.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            result
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_staged_multiway_inner<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    stage0: &DistributedJoinPlan,
+    stages: &[MultiWayJoinStage],
+    tables: &[(String, String)],
+    using_columns: &[String],
+    residual_filter: Option<&JoinPredicate>,
+    projections: Option<&[JoinProjectionCol]>,
+    agg: Option<&JoinAggPlan>,
+    top_n: Option<&JoinTopNPlan>,
+    max_output_rows: usize,
+    config: DistributedJoinConfig,
+    metrics: &DistributedJoinMetrics,
+) -> RedDBResult<UnifiedResult> {
+    let stage0_res = execute_plan_inner(host, stage0, config, metrics).await?;
+    let mut intermediate = unified_result_to_intermediate(stage0, stage0_res);
+    for stage in stages {
+        intermediate = execute_multiway_stage(
+            host,
+            intermediate,
+            stage,
+            using_columns,
+            max_output_rows,
+            config,
+            metrics,
+        )
+        .await?;
+    }
+    finalize_multiway_result(
+        intermediate,
+        tables,
+        using_columns,
+        residual_filter,
+        projections,
+        agg,
+        top_n,
+        max_output_rows,
+    )
+}
+
+fn unified_result_to_intermediate(
+    stage0: &DistributedJoinPlan,
+    res: UnifiedResult,
+) -> MultiWayIntermediate {
+    let columns = if !res.columns.is_empty() {
+        res.columns
+    } else {
+        let mut seeded = Vec::new();
+        if let Some(cols) = &stage0.left.required_columns {
+            for c in cols {
+                seeded.push(format!("{}.{c}", stage0.left.alias));
+            }
+        }
+        if let Some(cols) = &stage0.right.required_columns {
+            for c in cols {
+                seeded.push(format!("{}.{c}", stage0.right.alias));
+            }
+        }
+        seeded
+    };
+    let mut rows = Vec::with_capacity(res.records.len());
+    for rec in res.records {
+        let vals = columns
+            .iter()
+            .map(|c| rec.get(c).cloned().unwrap_or(Value::Null))
+            .collect();
+        rows.push(vals);
+    }
+    MultiWayIntermediate {
+        tables: vec![
+            (stage0.left.table.clone(), stage0.left.alias.clone()),
+            (stage0.right.table.clone(), stage0.right.alias.clone()),
+        ],
+        columns,
+        rows,
+    }
+}
+
+async fn execute_multiway_stage<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    left: MultiWayIntermediate,
+    stage: &MultiWayJoinStage,
+    using_columns: &[String],
+    max_output_rows: usize,
+    config: DistributedJoinConfig,
+    metrics: &DistributedJoinMetrics,
+) -> RedDBResult<MultiWayIntermediate> {
+    match &stage.strategy {
+        JoinStrategy::Broadcast {
+            max_rows,
+            max_bytes,
+            ..
+        } => {
+            execute_multiway_stage_broadcast(
+                host,
+                left,
+                stage,
+                using_columns,
+                *max_rows,
+                *max_bytes,
+                max_output_rows,
+                config.default_shuffle_partitions,
+                metrics,
+            )
+            .await
+        }
+        JoinStrategy::HashShuffle { num_partitions } => {
+            metrics
+                .hash_shuffle_total
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            execute_multiway_stage_hash_shuffle(
+                host,
+                left,
+                stage,
+                using_columns,
+                *num_partitions,
+                max_output_rows,
+                metrics,
+            )
+            .await
+        }
+        JoinStrategy::Colocated { .. } => {
+            metrics
+                .hash_shuffle_total
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            execute_multiway_stage_hash_shuffle(
+                host,
+                left,
+                stage,
+                using_columns,
+                config.default_shuffle_partitions,
+                max_output_rows,
+                metrics,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_multiway_stage_broadcast<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    left: MultiWayIntermediate,
+    stage: &MultiWayJoinStage,
+    using_columns: &[String],
+    max_rows: usize,
+    max_bytes: usize,
+    max_output_rows: usize,
+    fallback_partitions: usize,
+    metrics: &DistributedJoinMetrics,
+) -> RedDBResult<MultiWayIntermediate> {
+    let right_ranges = host.table_ranges(&stage.right.table);
+    if right_ranges.is_empty() {
+        return Err(RedDBError::NotFound(format!(
+            "cluster topology missing ranges for multi-way join table '{}'",
+            stage.right.table
+        )));
+    }
+    let mut dispatches = Vec::with_capacity(right_ranges.len());
+    for range in &right_ranges {
+        let req = DistributedJoinFragmentRequest::ScanRangeSlice {
+            table: stage.right.table.clone(),
+            range_id: range.range_id,
+            ownership_epoch: range.ownership_epoch,
+            pushed_filter: stage.right.pushed_filter.clone(),
+            required_columns: stage.right.required_columns.clone(),
+            shuffle_partitions: None,
+            shuffle_key_columns: Vec::new(),
+            shuffle_preserve_nulls: false,
+            soft_row_limit: Some(max_rows),
+            soft_byte_limit: Some(max_bytes),
+            max_rows: max_output_rows,
+        };
+        dispatches.push((range.owner_id.clone(), req));
+    }
+    let replies = execute_fragments_bounded(host, dispatches).await?;
+    let (batches, exceeded, total_rows) =
+        collect_broadcast_build_batches(replies, max_rows, max_bytes)?;
+    if exceeded {
+        if stage.join_type == JoinType::Cross {
+            return Err(RedDBError::MaterializationLimitExceeded {
+                executor: "distributed_join_cross_broadcast",
+                limit: max_rows,
+                current: total_rows,
+            });
+        }
+        metrics
+            .broadcast_fallback_to_shuffle_total
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        metrics
+            .hash_shuffle_total
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        return execute_multiway_stage_hash_shuffle(
+            host,
+            left,
+            stage,
+            using_columns,
+            fallback_partitions,
+            max_output_rows,
+            metrics,
+        )
+        .await;
+    }
+    let right_batch = merge_wire_row_batches(batches, max_rows)?;
+    metrics
+        .broadcast_total
+        .fetch_add(1, AtomicOrdering::Relaxed);
+    let right_rows = right_batch.to_value_rows()?;
+    join_multiway_intermediate_local(
+        left,
+        stage,
+        &right_batch.columns,
+        &right_rows,
+        using_columns,
+        max_output_rows,
+    )
+}
+
+async fn execute_multiway_stage_hash_shuffle<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    left: MultiWayIntermediate,
+    stage: &MultiWayJoinStage,
+    using_columns: &[String],
+    num_partitions: usize,
+    max_output_rows: usize,
+    metrics: &DistributedJoinMetrics,
+) -> RedDBResult<MultiWayIntermediate> {
+    if stage.join_type == JoinType::Cross || stage.equi_keys.is_empty() {
+        return Err(RedDBError::InvalidOperation(
+            "hash-shuffle join stage requires at least one equi-join key pair".into(),
+        ));
+    }
+    let num_partitions = num_partitions.clamp(1, MAX_SHUFFLE_PARTITIONS);
+    let right_ranges = host.table_ranges(&stage.right.table);
+    if right_ranges.is_empty() {
+        return Err(RedDBError::NotFound(format!(
+            "cluster topology missing ranges for multi-way shuffle table '{}'",
+            stage.right.table
+        )));
+    }
+    let right_key_cols: Vec<String> = stage
+        .equi_keys
+        .iter()
+        .map(|k| k.right_column.clone())
+        .collect();
+    let preserve_right_nulls =
+        matches!(stage.join_type, JoinType::RightOuter | JoinType::FullOuter);
+    let mut scan_dispatches = Vec::with_capacity(right_ranges.len());
+    for range in &right_ranges {
+        let req = DistributedJoinFragmentRequest::ScanRangeSlice {
+            table: stage.right.table.clone(),
+            range_id: range.range_id,
+            ownership_epoch: range.ownership_epoch,
+            pushed_filter: stage.right.pushed_filter.clone(),
+            required_columns: stage.right.required_columns.clone(),
+            shuffle_partitions: Some(num_partitions),
+            shuffle_key_columns: right_key_cols.clone(),
+            shuffle_preserve_nulls: preserve_right_nulls,
+            soft_row_limit: None,
+            soft_byte_limit: None,
+            max_rows: max_output_rows,
+        };
+        scan_dispatches.push((range.owner_id.clone(), req));
+    }
+    let right_replies = execute_fragments_bounded(host, scan_dispatches).await?;
+    let (right_cols, right_buckets, right_shuffled) =
+        collect_shuffled_side(right_replies, num_partitions, max_output_rows)?;
+
+    let (left_buckets, left_shuffled) =
+        partition_multiway_intermediate(&left, stage, using_columns, num_partitions)?;
+    let total_shuffled =
+        u64::try_from(left_shuffled.saturating_add(right_shuffled)).unwrap_or(u64::MAX);
+    metrics
+        .rows_shuffled_total
+        .fetch_add(total_shuffled, AtomicOrdering::Relaxed);
+
+    if stage.stage_filter.is_none() && !left.columns.is_empty() && !right_cols.is_empty() {
+        if let Some(resolved_keys) = resolve_stage_keys_to_left_columns(&left, stage) {
+            return dispatch_multiway_shuffle_partitions(
+                host,
+                left,
+                stage,
+                &resolved_keys,
+                num_partitions,
+                &left_buckets,
+                &right_cols,
+                &right_buckets,
+                max_output_rows,
+            )
+            .await;
+        }
+    }
+
+    execute_multiway_shuffle_partitions_local(
+        left,
+        stage,
+        using_columns,
+        num_partitions,
+        left_buckets,
+        &right_cols,
+        right_buckets,
+        max_output_rows,
+    )
+}
+
+fn partition_multiway_intermediate(
+    left: &MultiWayIntermediate,
+    stage: &MultiWayJoinStage,
+    using_columns: &[String],
+    num_partitions: usize,
+) -> RedDBResult<(BTreeMap<usize, Vec<Vec<Value>>>, usize)> {
+    let preserve_left_nulls = matches!(stage.join_type, JoinType::LeftOuter | JoinType::FullOuter);
+    let mut buckets: BTreeMap<usize, Vec<Vec<Value>>> = BTreeMap::new();
+    let mut total_rows = 0usize;
+    let mut key_vals = Vec::with_capacity(stage.equi_keys.len());
+
+    for row in &left.rows {
+        let view = MultiWayRowView {
+            tables: &left.tables,
+            columns: &left.columns,
+            values: row,
+            using_columns,
+        };
+        key_vals.clear();
+        for key in &stage.equi_keys {
+            key_vals.push(view.resolve_field(&key.left_field)?);
+        }
+        let partition = match shuffle_partition_for_keys(&key_vals, num_partitions) {
+            Some(p) => p,
+            None if preserve_left_nulls => 0,
+            None => continue,
+        };
+        buckets.entry(partition).or_default().push(row.clone());
+        total_rows = total_rows.saturating_add(1);
+    }
+    Ok((buckets, total_rows))
+}
+
+fn resolve_stage_keys_to_left_columns(
+    left: &MultiWayIntermediate,
+    stage: &MultiWayJoinStage,
+) -> Option<Vec<JoinKeyPair>> {
+    let mut out = Vec::with_capacity(stage.equi_keys.len());
+    for key in &stage.equi_keys {
+        let col_name = if !key.left_field.table.is_empty() {
+            let tidx = resolve_table_in_scope(&left.tables, &key.left_field.table)?;
+            let qualified = format!("{}.{}", left.tables[tidx].1, key.left_field.column);
+            left.columns.iter().find(|c| **c == qualified)?.clone()
+        } else {
+            let mut matches = left.columns.iter().filter(|col| {
+                col.rsplit_once('.').map_or(col.as_str(), |(_, c)| c) == key.left_field.column
+            });
+            let first = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            first.clone()
+        };
+        out.push(JoinKeyPair {
+            left_column: col_name,
+            right_column: key.right_column.clone(),
+        });
+    }
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_multiway_shuffle_partitions<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    left: MultiWayIntermediate,
+    stage: &MultiWayJoinStage,
+    resolved_keys: &[JoinKeyPair],
+    num_partitions: usize,
+    left_buckets: &BTreeMap<usize, Vec<Vec<Value>>>,
+    right_cols: &[String],
+    right_buckets: &BTreeMap<usize, WireRowBatch>,
+    max_output_rows: usize,
+) -> RedDBResult<MultiWayIntermediate> {
+    let dispatches = build_multiway_shuffle_dispatches(
+        &sorted_worker_node_ids(host),
+        &left.columns,
+        stage,
+        resolved_keys,
+        num_partitions,
+        left_buckets,
+        right_cols,
+        right_buckets,
+        max_output_rows,
+    );
+    let mut next_tables = left.tables;
+    next_tables.push((stage.right.table.clone(), stage.right.alias.clone()));
+    if dispatches.is_empty() {
+        let mut columns = left.columns;
+        for c in right_cols {
+            columns.push(format!("{}.{c}", stage.right.alias));
+        }
+        return Ok(MultiWayIntermediate {
+            tables: next_tables,
+            columns,
+            rows: Vec::new(),
+        });
+    }
+    let replies = execute_fragments_bounded(host, dispatches).await?;
+    merge_multiway_shuffle_replies(next_tables, replies, max_output_rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_multiway_shuffle_dispatches(
+    worker_nodes: &[String],
+    left_columns: &[String],
+    stage: &MultiWayJoinStage,
+    resolved_keys: &[JoinKeyPair],
+    num_partitions: usize,
+    left_buckets: &BTreeMap<usize, Vec<Vec<Value>>>,
+    right_cols: &[String],
+    right_buckets: &BTreeMap<usize, WireRowBatch>,
+    max_output_rows: usize,
+) -> Vec<(String, DistributedJoinFragmentRequest)> {
+    let slice = JoinSliceSpec {
+        join_type: stage.join_type,
+        left_table: MULTIWAY_LEFT_SYNTH_ALIAS.to_owned(),
+        left_alias: MULTIWAY_LEFT_SYNTH_ALIAS.to_owned(),
+        right_table: stage.right.table.clone(),
+        right_alias: stage.right.alias.clone(),
+        equi_keys: resolved_keys.to_vec(),
+        using_columns: Vec::new(),
+        residual_filter: None,
+        projections: None,
+        agg: None,
+        top_n: None,
+        max_output_rows,
+    };
+    let mut dispatches = Vec::new();
+    for partition_id in 0..num_partitions {
+        let left_rows = left_buckets
+            .get(&partition_id)
+            .map_or(&[][..], Vec::as_slice);
+        let right_batch = right_buckets
+            .get(&partition_id)
+            .cloned()
+            .unwrap_or_else(|| WireRowBatch::new(right_cols.to_vec(), Vec::new()));
+        let active = match stage.join_type {
+            JoinType::Inner => !left_rows.is_empty() && !right_batch.rows.is_empty(),
+            JoinType::LeftOuter => !left_rows.is_empty(),
+            JoinType::RightOuter => !right_batch.rows.is_empty(),
+            JoinType::FullOuter => !left_rows.is_empty() || !right_batch.rows.is_empty(),
+            JoinType::Cross => false,
+        };
+        if !active {
+            continue;
+        }
+        let left_batch = WireRowBatch::from_value_rows(left_columns.to_vec(), left_rows);
+        let target_node = worker_nodes[partition_id % worker_nodes.len()].clone();
+        dispatches.push((
+            target_node,
+            DistributedJoinFragmentRequest::ExecuteShufflePartition {
+                partition_id,
+                left_batch,
+                right_batch,
+                slice: Box::new(slice.clone()),
+            },
+        ));
+    }
+    dispatches
+}
+
+fn merge_multiway_shuffle_replies(
+    next_tables: Vec<(String, String)>,
+    replies: Vec<DistributedJoinFragmentReply>,
+    max_output_rows: usize,
+) -> RedDBResult<MultiWayIntermediate> {
+    let mut batches = Vec::with_capacity(replies.len());
+    for reply in replies {
+        let DistributedJoinFragmentReply::Rows { batch, .. } = reply else {
+            return Err(RedDBError::InvalidOperation(
+                "expected Rows reply for multi-way shuffle stage".into(),
+            ));
+        };
+        batches.push(batch);
+    }
+    let merged = merge_wire_row_batches(batches, max_output_rows)?;
+    let prefix = format!("{MULTIWAY_LEFT_SYNTH_ALIAS}.");
+    let columns = merged
+        .columns
+        .iter()
+        .map(|col| col.strip_prefix(&prefix).unwrap_or(col).to_owned())
+        .collect();
+    let rows = merged.to_value_rows()?;
+    Ok(MultiWayIntermediate {
+        tables: next_tables,
+        columns,
+        rows,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_multiway_shuffle_partitions_local(
+    left: MultiWayIntermediate,
+    stage: &MultiWayJoinStage,
+    using_columns: &[String],
+    num_partitions: usize,
+    mut left_buckets: BTreeMap<usize, Vec<Vec<Value>>>,
+    right_cols: &[String],
+    mut right_buckets: BTreeMap<usize, WireRowBatch>,
+    max_output_rows: usize,
+) -> RedDBResult<MultiWayIntermediate> {
+    let mut out_cols = left.columns.clone();
+    for c in right_cols {
+        out_cols.push(format!("{}.{c}", stage.right.alias));
+    }
+    let mut out_rows = Vec::new();
+    for partition_id in 0..num_partitions {
+        let l_rows = left_buckets.remove(&partition_id).unwrap_or_default();
+        let r_rows = match right_buckets.remove(&partition_id) {
+            Some(batch) => batch.to_value_rows()?,
+            None => Vec::new(),
+        };
+        if l_rows.is_empty() && r_rows.is_empty() {
+            continue;
+        }
+        run_multiway_stage_hash_join_into(
+            &left.tables,
+            &left.columns,
+            &l_rows,
+            stage,
+            right_cols,
+            &r_rows,
+            using_columns,
+            max_output_rows,
+            &mut out_rows,
+        )?;
+    }
+    let mut next_tables = left.tables;
+    next_tables.push((stage.right.table.clone(), stage.right.alias.clone()));
+    Ok(MultiWayIntermediate {
+        tables: next_tables,
+        columns: out_cols,
+        rows: out_rows,
+    })
+}
+
+fn join_multiway_intermediate_local(
+    left: MultiWayIntermediate,
+    stage: &MultiWayJoinStage,
+    right_cols: &[String],
+    right_rows: &[Vec<Value>],
+    using_columns: &[String],
+    max_output_rows: usize,
+) -> RedDBResult<MultiWayIntermediate> {
+    let mut out_cols = left.columns.clone();
+    for c in right_cols {
+        out_cols.push(format!("{}.{c}", stage.right.alias));
+    }
+    let mut out_rows = Vec::new();
+    if stage.join_type == JoinType::Cross {
+        for l_row in &left.rows {
+            for r_row in right_rows {
+                let view = MultiWayStageRowView {
+                    left_tables: &left.tables,
+                    left_cols: &left.columns,
+                    left_vals: Some(l_row.as_slice()),
+                    right_table: &stage.right.table,
+                    right_alias: &stage.right.alias,
+                    right_cols,
+                    right_vals: Some(r_row.as_slice()),
+                    using_columns,
+                };
+                if accept_stage_filter(stage.stage_filter.as_ref(), &view)? {
+                    push_combined_multiway_row(
+                        &mut out_rows,
+                        left.columns.len(),
+                        Some(l_row.as_slice()),
+                        right_cols.len(),
+                        Some(r_row.as_slice()),
+                        max_output_rows,
+                    )?;
+                }
+            }
+        }
+    } else {
+        run_multiway_stage_hash_join_into(
+            &left.tables,
+            &left.columns,
+            &left.rows,
+            stage,
+            right_cols,
+            right_rows,
+            using_columns,
+            max_output_rows,
+            &mut out_rows,
+        )?;
+    }
+    let mut next_tables = left.tables;
+    next_tables.push((stage.right.table.clone(), stage.right.alias.clone()));
+    Ok(MultiWayIntermediate {
+        tables: next_tables,
+        columns: out_cols,
+        rows: out_rows,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_multiway_stage_hash_join_into(
+    left_tables: &[(String, String)],
+    left_cols: &[String],
+    left_rows: &[Vec<Value>],
+    stage: &MultiWayJoinStage,
+    right_cols: &[String],
+    right_rows: &[Vec<Value>],
+    using_columns: &[String],
+    max_output_rows: usize,
+    out_rows: &mut Vec<Vec<Value>>,
+) -> RedDBResult<()> {
+    let right_index = build_multiway_right_index(stage, right_cols, right_rows);
+    let track_right = matches!(stage.join_type, JoinType::RightOuter | JoinType::FullOuter);
+    let emit_left = matches!(stage.join_type, JoinType::LeftOuter | JoinType::FullOuter);
+    let mut right_matched = if track_right {
+        vec![false; right_rows.len()]
+    } else {
+        Vec::new()
+    };
+    let mut key_buf = Vec::new();
+    let mut key_vals = Vec::with_capacity(stage.equi_keys.len());
+
+    for l_row in left_rows {
+        let left_view = MultiWayRowView {
+            tables: left_tables,
+            columns: left_cols,
+            values: l_row,
+            using_columns,
+        };
+        key_vals.clear();
+        for k in &stage.equi_keys {
+            key_vals.push(left_view.resolve_field(&k.left_field)?);
+        }
+        let mut matched_any = false;
+        if encode_non_null_join_key_tuple(&key_vals, &mut key_buf) {
+            if let Some(candidates) = right_index.get(&key_buf) {
+                for &r_idx in candidates {
+                    let view = MultiWayStageRowView {
+                        left_tables,
+                        left_cols,
+                        left_vals: Some(l_row.as_slice()),
+                        right_table: &stage.right.table,
+                        right_alias: &stage.right.alias,
+                        right_cols,
+                        right_vals: Some(right_rows[r_idx].as_slice()),
+                        using_columns,
+                    };
+                    if !accept_stage_filter(stage.stage_filter.as_ref(), &view)? {
+                        continue;
+                    }
+                    matched_any = true;
+                    if track_right {
+                        right_matched[r_idx] = true;
+                    }
+                    push_combined_multiway_row(
+                        out_rows,
+                        left_cols.len(),
+                        Some(l_row.as_slice()),
+                        right_cols.len(),
+                        Some(right_rows[r_idx].as_slice()),
+                        max_output_rows,
+                    )?;
+                }
+            }
+        }
+        if !matched_any && emit_left {
+            push_combined_multiway_row(
+                out_rows,
+                left_cols.len(),
+                Some(l_row.as_slice()),
+                right_cols.len(),
+                None,
+                max_output_rows,
+            )?;
+        }
+    }
+
+    if track_right {
+        emit_unmatched_multiway_right(
+            left_cols.len(),
+            right_cols.len(),
+            right_rows,
+            &right_matched,
+            max_output_rows,
+            out_rows,
+        )?;
+    }
+    Ok(())
+}
+
+fn build_multiway_right_index(
+    stage: &MultiWayJoinStage,
+    right_cols: &[String],
+    right_rows: &[Vec<Value>],
+) -> HashMap<Vec<u8>, Vec<usize>> {
+    let right_key_idx: Vec<Option<usize>> = stage
+        .equi_keys
+        .iter()
+        .map(|k| right_cols.iter().position(|c| c == &k.right_column))
+        .collect();
+    let mut right_index: HashMap<Vec<u8>, Vec<usize>> = HashMap::with_capacity(right_rows.len());
+    let mut key_buf = Vec::new();
+    let mut key_vals = Vec::with_capacity(stage.equi_keys.len());
+    for (r_idx, r_row) in right_rows.iter().enumerate() {
+        extract_row_key_values(r_row, &right_key_idx, &mut key_vals);
+        if encode_non_null_join_key_tuple(&key_vals, &mut key_buf) {
+            right_index.entry(key_buf.clone()).or_default().push(r_idx);
+        }
+    }
+    right_index
+}
+
+fn emit_unmatched_multiway_right(
+    left_width: usize,
+    right_width: usize,
+    right_rows: &[Vec<Value>],
+    right_matched: &[bool],
+    max_output_rows: usize,
+    out_rows: &mut Vec<Vec<Value>>,
+) -> RedDBResult<()> {
+    for (r_idx, r_row) in right_rows.iter().enumerate() {
+        if !right_matched[r_idx] {
+            push_combined_multiway_row(
+                out_rows,
+                left_width,
+                None,
+                right_width,
+                Some(r_row.as_slice()),
+                max_output_rows,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn accept_stage_filter(
+    filter: Option<&JoinPredicate>,
+    view: &dyn EvalRowView,
+) -> RedDBResult<bool> {
+    match filter {
+        Some(pred) => eval_predicate_truthy(pred, view),
+        None => Ok(true),
+    }
+}
+
+fn push_combined_multiway_row(
+    out_rows: &mut Vec<Vec<Value>>,
+    left_width: usize,
+    left_vals: Option<&[Value]>,
+    right_width: usize,
+    right_vals: Option<&[Value]>,
+    max_output_rows: usize,
+) -> RedDBResult<()> {
+    if out_rows.len() >= max_output_rows {
+        return Err(RedDBError::MaterializationLimitExceeded {
+            executor: "distributed_join",
+            limit: max_output_rows,
+            current: out_rows.len().saturating_add(1),
+        });
+    }
+    let mut combined = Vec::with_capacity(left_width.saturating_add(right_width));
+    append_side_values(&mut combined, left_width, left_vals);
+    append_side_values(&mut combined, right_width, right_vals);
+    out_rows.push(combined);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_multiway_result(
+    intermediate: MultiWayIntermediate,
+    tables: &[(String, String)],
+    using_columns: &[String],
+    residual_filter: Option<&JoinPredicate>,
+    projections: Option<&[JoinProjectionCol]>,
+    agg: Option<&JoinAggPlan>,
+    top_n: Option<&JoinTopNPlan>,
+    max_output_rows: usize,
+) -> RedDBResult<UnifiedResult> {
+    let mut accepted: Vec<Vec<Value>> = Vec::with_capacity(intermediate.rows.len());
+    for row in intermediate.rows {
+        if let Some(pred) = residual_filter {
+            let view = MultiWayRowView {
+                tables,
+                columns: &intermediate.columns,
+                values: &row,
+                using_columns,
+            };
+            if !eval_predicate_truthy(pred, &view)? {
+                continue;
+            }
+        }
+        accepted.push(row);
+    }
+
+    if let Some(agg_plan) = agg {
+        return finalize_multiway_agg(
+            tables,
+            &intermediate.columns,
+            &accepted,
+            using_columns,
+            agg_plan,
+            top_n,
+            max_output_rows,
+        );
+    }
+
+    let order_items = top_n.map_or(&[][..], |tn| tn.order_by.as_slice());
+    let out_columns: Vec<String> = match projections {
+        Some(projs) => projs.iter().map(|p| p.output_name.clone()).collect(),
+        None => intermediate.columns.clone(),
+    };
+    let mut pairs: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(accepted.len());
+    for row in &accepted {
+        let view = MultiWayRowView {
+            tables,
+            columns: &intermediate.columns,
+            values: row,
+            using_columns,
+        };
+        let visible = match projections {
+            Some(projs) => {
+                let mut vals = Vec::with_capacity(projs.len());
+                for proj in projs {
+                    vals.push(eval_value_expr(&proj.expr, &view)?);
+                }
+                vals
+            }
+            None => row.clone(),
+        };
+        let mut sort_keys = Vec::with_capacity(order_items.len());
+        for item in order_items {
+            sort_keys.push(eval_value_expr(&item.expr, &view)?);
+        }
+        pairs.push((visible, sort_keys));
+    }
+    if !order_items.is_empty() {
+        pairs.sort_by(|a, b| compare_row_with_sort_keys(a, b, order_items));
+    }
+    let sliced = apply_offset_limit(pairs, top_n);
+    build_unified_result(
+        out_columns,
+        sliced.into_iter().map(|(vis, _)| vis).collect(),
+    )
+}
+
+fn finalize_multiway_agg(
+    tables: &[(String, String)],
+    columns: &[String],
+    rows: &[Vec<Value>],
+    using_columns: &[String],
+    agg_plan: &JoinAggPlan,
+    top_n: Option<&JoinTopNPlan>,
+    max_groups: usize,
+) -> RedDBResult<UnifiedResult> {
+    let mut groups: BTreeMap<Vec<u8>, (Vec<Value>, Vec<PartialAggState>)> = BTreeMap::new();
+    for row in rows {
+        let view = MultiWayRowView {
+            tables,
+            columns,
+            values: row,
+            using_columns,
+        };
+        let mut gvals = Vec::with_capacity(agg_plan.group_by.len());
+        for gf in &agg_plan.group_by {
+            gvals.push(view.resolve_field(gf)?);
+        }
+        let gkey = encode_group_key_tuple(&gvals);
+        let is_new = !groups.contains_key(&gkey);
+        if is_new && groups.len() >= max_groups {
+            return Err(RedDBError::MaterializationLimitExceeded {
+                executor: "distributed_join_agg",
+                limit: max_groups,
+                current: groups.len().saturating_add(1),
+            });
+        }
+        let (_, states) = groups.entry(gkey).or_insert_with(|| {
+            let init = agg_plan
+                .aggregates
+                .iter()
+                .map(|item| PartialAggState::initial(item.func))
+                .collect();
+            (gvals, init)
+        });
+        for (item, state) in agg_plan.aggregates.iter().zip(states.iter_mut()) {
+            let input_val = match &item.input {
+                Some(expr) => eval_value_expr(expr, &view)?,
+                None => Value::Null,
+            };
+            state.observe(item.func, &input_val)?;
+        }
+    }
+    let batch = PartialAggBatch {
+        groups: groups
+            .into_values()
+            .map(|(vals, states)| PartialAggGroup {
+                group_values: vals.iter().map(WireJoinValue::from_value).collect(),
+                states,
+            })
+            .collect(),
+    };
+    finalize_coordinator_partial_agg(
+        agg_plan,
+        top_n,
+        max_groups,
+        vec![DistributedJoinFragmentReply::PartialAgg { batch }],
+    )
+}
+
+/// Produce a deterministic top-down distributed EXPLAIN tree for a 2-way or multi-way
+/// [`MultiWayJoinPlan`] without executing any cluster RPCs.
+pub fn explain_distributed_join_plan<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    plan: &MultiWayJoinPlan,
+) -> Vec<DistributedJoinExplainNode> {
+    let mut nodes = Vec::new();
+    match plan {
+        MultiWayJoinPlan::TwoWay(inner) => {
+            emit_twoway_explain_nodes(host, inner, 0, true, &mut nodes);
+        }
+        MultiWayJoinPlan::Staged {
+            stage0,
+            stages,
+            tables,
+            residual_filter,
+            agg,
+            top_n,
+            ..
+        } => {
+            let mut depth = 0usize;
+            if let Some(tn) = top_n {
+                nodes.push(explain_topn_node(tn, depth, false));
+                depth = depth.saturating_add(1);
+            }
+            if let Some(agg_plan) = agg {
+                nodes.push(explain_agg_node(agg_plan, depth, false));
+                depth = depth.saturating_add(1);
+            }
+            if residual_filter.is_some() {
+                nodes.push(DistributedJoinExplainNode {
+                    op: "DistributedFilter".to_owned(),
+                    source: tables
+                        .iter()
+                        .map(|(_, alias)| alias.as_str())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    estimated_rows: None,
+                    estimated_cost: 10,
+                    depth,
+                    strategy: "post_join_residual_filter".to_owned(),
+                    target_ranges: Vec::new(),
+                    target_nodes: vec![host.local_node_id().to_owned()],
+                    details: "residual_where=true".to_owned(),
+                });
+                depth = depth.saturating_add(1);
+            }
+            for stage in stages.iter().rev() {
+                emit_multiway_stage_explain(host, stage, depth, &mut nodes);
+                depth = depth.saturating_add(1);
+            }
+            emit_twoway_explain_nodes(host, stage0, depth, false, &mut nodes);
+        }
+    }
+    nodes
+}
+
+fn emit_multiway_stage_explain<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    stage: &MultiWayJoinStage,
+    depth: usize,
+    out: &mut Vec<DistributedJoinExplainNode>,
+) {
+    let right_ranges = host.table_ranges(&stage.right.table);
+    let (r_ids, r_nodes, r_rows) = summarize_ranges(&right_ranges);
+    let keys_desc = stage
+        .equi_keys
+        .iter()
+        .map(|k| {
+            format!(
+                "{}={}.{}",
+                k.left_field.display_name(),
+                stage.right.alias,
+                k.right_column
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    out.push(DistributedJoinExplainNode {
+        op: "DistributedJoinStage".to_owned(),
+        source: format!(
+            "stage_{} {} {}",
+            stage.stage_index,
+            join_type_label(stage.join_type),
+            stage.right.alias
+        ),
+        estimated_rows: r_rows,
+        estimated_cost: strategy_cost_estimate(&stage.strategy, r_ids.len()),
+        depth,
+        strategy: strategy_label(&stage.strategy).to_owned(),
+        target_ranges: r_ids,
+        target_nodes: r_nodes,
+        details: format!(
+            "stage={} join={} {} keys=[{}] stage_filter={}",
+            stage.stage_index,
+            join_type_label(stage.join_type),
+            strategy_details(&stage.strategy),
+            keys_desc,
+            stage.stage_filter.is_some()
+        ),
+    });
+    out.push(explain_range_scan_node(
+        &stage.right,
+        &right_ranges,
+        depth.saturating_add(1),
+        &stage.strategy,
+        JoinSide::RightInput,
+    ));
+}
+
+fn emit_twoway_explain_nodes<H: DistributedJoinHost + ?Sized>(
+    host: &H,
+    plan: &DistributedJoinPlan,
+    mut depth: usize,
+    include_outer_ops: bool,
+    out: &mut Vec<DistributedJoinExplainNode>,
+) {
+    if include_outer_ops {
+        if let Some(tn) = &plan.top_n {
+            let pushdown = plan.agg.is_none() && tn.limit.is_some();
+            out.push(explain_topn_node(tn, depth, pushdown));
+            depth = depth.saturating_add(1);
+        }
+        if let Some(agg_plan) = &plan.agg {
+            out.push(explain_agg_node(agg_plan, depth, true));
+            depth = depth.saturating_add(1);
+        }
+    }
+    let left_ranges = host.table_ranges(&plan.left.table);
+    let right_ranges = host.table_ranges(&plan.right.table);
+    let (l_ids, l_nodes, l_rows) = summarize_ranges(&left_ranges);
+    let (r_ids, r_nodes, r_rows) = summarize_ranges(&right_ranges);
+    let mut all_ranges: BTreeSet<u64> = l_ids.into_iter().collect();
+    all_ranges.extend(r_ids);
+    let mut all_nodes: BTreeSet<String> = l_nodes.into_iter().collect();
+    all_nodes.extend(r_nodes);
+    let est_rows = match (l_rows, r_rows) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    let keys_desc = plan
+        .equi_keys
+        .iter()
+        .map(|k| {
+            format!(
+                "{}.{}={}.{}",
+                plan.left.alias, k.left_column, plan.right.alias, k.right_column
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    out.push(DistributedJoinExplainNode {
+        op: "DistributedJoinStage".to_owned(),
+        source: format!(
+            "{} {} {}",
+            plan.left.alias,
+            join_type_label(plan.join_type),
+            plan.right.alias
+        ),
+        estimated_rows: est_rows,
+        estimated_cost: strategy_cost_estimate(&plan.strategy, all_ranges.len()),
+        depth,
+        strategy: strategy_label(&plan.strategy).to_owned(),
+        target_ranges: all_ranges.into_iter().collect(),
+        target_nodes: all_nodes.into_iter().collect(),
+        details: format!(
+            "stage=0 join={} {} keys=[{}] residual_filter={}",
+            join_type_label(plan.join_type),
+            strategy_details(&plan.strategy),
+            keys_desc,
+            plan.residual_filter.is_some()
+        ),
+    });
+    let leaf_depth = depth.saturating_add(1);
+    out.push(explain_range_scan_node(
+        &plan.left,
+        &left_ranges,
+        leaf_depth,
+        &plan.strategy,
+        JoinSide::LeftInput,
+    ));
+    out.push(explain_range_scan_node(
+        &plan.right,
+        &right_ranges,
+        leaf_depth,
+        &plan.strategy,
+        JoinSide::RightInput,
+    ));
+}
+
+fn explain_range_scan_node(
+    spec: &JoinTableSpec,
+    ranges: &[JoinRangeTarget],
+    depth: usize,
+    strategy: &JoinStrategy,
+    side: JoinSide,
+) -> DistributedJoinExplainNode {
+    let (range_ids, node_ids, est_rows) = summarize_ranges(ranges);
+    let scan_strategy = match strategy {
+        JoinStrategy::Colocated { .. } => "colocated_range_scan",
+        JoinStrategy::Broadcast { build_side, .. } => {
+            if *build_side == side {
+                "broadcast_build_scan"
+            } else {
+                "broadcast_probe_scan"
+            }
+        }
+        JoinStrategy::HashShuffle { .. } => "shuffle_range_scan",
+    };
+    let pruned_desc = match &spec.required_columns {
+        Some(cols) => format!("[{}]", cols.join(",")),
+        None => "all".to_owned(),
+    };
+    let source = if spec.table == spec.alias {
+        spec.table.clone()
+    } else {
+        format!("{} AS {}", spec.table, spec.alias)
+    };
+    DistributedJoinExplainNode {
+        op: "DistributedRangeScan".to_owned(),
+        source,
+        estimated_rows: est_rows,
+        estimated_cost: u64::try_from(range_ids.len().max(1))
+            .unwrap_or(1)
+            .saturating_mul(10),
+        depth,
+        strategy: scan_strategy.to_owned(),
+        target_ranges: range_ids,
+        target_nodes: node_ids,
+        details: format!(
+            "ranges={} pushed_filter={} pruned_columns={pruned_desc}",
+            ranges.len(),
+            spec.pushed_filter.is_some()
+        ),
+    }
+}
+
+fn explain_agg_node(
+    agg: &JoinAggPlan,
+    depth: usize,
+    pushed_down: bool,
+) -> DistributedJoinExplainNode {
+    let groups = agg
+        .group_by
+        .iter()
+        .map(JoinFieldRef::display_name)
+        .collect::<Vec<_>>()
+        .join(",");
+    let aggs = agg
+        .aggregates
+        .iter()
+        .map(|a| a.output_name.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    DistributedJoinExplainNode {
+        op: if pushed_down {
+            "PartialAggregatePushdown".to_owned()
+        } else {
+            "DistributedAggregate".to_owned()
+        },
+        source: String::new(),
+        estimated_rows: None,
+        estimated_cost: 25,
+        depth,
+        strategy: if pushed_down {
+            "worker_partial_agg".to_owned()
+        } else {
+            "coordinator_agg".to_owned()
+        },
+        target_ranges: Vec::new(),
+        target_nodes: Vec::new(),
+        details: format!(
+            "group_by=[{groups}] aggregates=[{aggs}] having={}",
+            agg.having.is_some()
+        ),
+    }
+}
+
+fn explain_topn_node(
+    top_n: &JoinTopNPlan,
+    depth: usize,
+    pushed_down: bool,
+) -> DistributedJoinExplainNode {
+    DistributedJoinExplainNode {
+        op: if pushed_down {
+            "TopNPushdown".to_owned()
+        } else {
+            "DistributedTopN".to_owned()
+        },
+        source: String::new(),
+        estimated_rows: top_n.limit,
+        estimated_cost: 15,
+        depth,
+        strategy: if pushed_down {
+            "worker_topn_merge".to_owned()
+        } else {
+            "coordinator_sort_limit".to_owned()
+        },
+        target_ranges: Vec::new(),
+        target_nodes: Vec::new(),
+        details: format!(
+            "order_keys={} limit={:?} offset={}",
+            top_n.order_by.len(),
+            top_n.limit,
+            top_n.offset
+        ),
+    }
+}
+
+fn summarize_ranges(ranges: &[JoinRangeTarget]) -> (Vec<u64>, Vec<String>, Option<u64>) {
+    let mut range_ids: Vec<u64> = ranges.iter().map(|r| r.range_id).collect();
+    range_ids.sort_unstable();
+    let mut nodes: BTreeSet<String> = BTreeSet::new();
+    for r in ranges {
+        if !r.owner_id.is_empty() {
+            nodes.insert(r.owner_id.clone());
+        }
+    }
+    let est_rows = sum_optional_u64(ranges.iter().map(|r| r.estimated_rows));
+    (range_ids, nodes.into_iter().collect(), est_rows)
+}
+
+fn join_type_label(jt: JoinType) -> &'static str {
+    match jt {
+        JoinType::Inner => "INNER JOIN",
+        JoinType::LeftOuter => "LEFT OUTER JOIN",
+        JoinType::RightOuter => "RIGHT OUTER JOIN",
+        JoinType::FullOuter => "FULL OUTER JOIN",
+        JoinType::Cross => "CROSS JOIN",
+    }
+}
+
+fn strategy_label(strategy: &JoinStrategy) -> &'static str {
+    match strategy {
+        JoinStrategy::Colocated { .. } => "colocated",
+        JoinStrategy::Broadcast { .. } => "broadcast",
+        JoinStrategy::HashShuffle { .. } => "hash_shuffle",
+    }
+}
+
+fn strategy_details(strategy: &JoinStrategy) -> String {
+    match strategy {
+        JoinStrategy::Colocated {
+            pairs,
+            join_key_left,
+            join_key_right,
+            ..
+        } => format!(
+            "colocated_pairs={} shard_key={join_key_left}={join_key_right}",
+            pairs.len()
+        ),
+        JoinStrategy::Broadcast {
+            build_side,
+            max_rows,
+            ..
+        } => {
+            let side = match build_side {
+                JoinSide::LeftInput => "left",
+                JoinSide::RightInput => "right",
+            };
+            format!("build_side={side} max_rows={max_rows}")
+        }
+        JoinStrategy::HashShuffle { num_partitions } => {
+            format!("partitions={num_partitions}")
+        }
+    }
+}
+
+fn strategy_cost_estimate(strategy: &JoinStrategy, range_count: usize) -> u64 {
+    let ranges = u64::try_from(range_count.max(1)).unwrap_or(1);
+    match strategy {
+        JoinStrategy::Colocated { .. } => ranges.saturating_mul(20),
+        JoinStrategy::Broadcast { .. } => ranges.saturating_mul(50),
+        JoinStrategy::HashShuffle { num_partitions } => {
+            let parts = u64::try_from((*num_partitions).max(1)).unwrap_or(1);
+            ranges
+                .saturating_mul(80)
+                .saturating_add(parts.saturating_mul(10))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7190,6 +9604,519 @@ mod tests {
         assert_eq!(
             shuffle_partition_for_keys(&[Value::Integer(1), Value::Float(f64::NAN)], 16),
             None
+        );
+    }
+
+    fn multiway_users_rows() -> (Vec<String>, Vec<Vec<Value>>) {
+        let u_cols = vec![
+            "id".to_owned(),
+            "name".to_owned(),
+            "region".to_owned(),
+            "active".to_owned(),
+            "tier_id".to_owned(),
+        ];
+        let u_rows = vec![
+            vec![
+                Value::Integer(1),
+                Value::text("alice"),
+                Value::text("us"),
+                Value::Boolean(true),
+                Value::Integer(10),
+            ],
+            vec![
+                Value::Integer(2),
+                Value::text("bob"),
+                Value::text("eu"),
+                Value::Boolean(true),
+                Value::Integer(20),
+            ],
+            vec![
+                Value::Integer(3),
+                Value::text("carol"),
+                Value::text("us"),
+                Value::Boolean(false),
+                Value::Integer(10),
+            ],
+            vec![
+                Value::Integer(4),
+                Value::text("dave"),
+                Value::text("ap"),
+                Value::Boolean(true),
+                Value::Integer(99),
+            ],
+            vec![
+                Value::Integer(5),
+                Value::text("eve"),
+                Value::text("eu"),
+                Value::Boolean(true),
+                Value::Null,
+            ],
+        ];
+        (u_cols, u_rows)
+    }
+
+    fn multiway_orders_rows() -> (Vec<String>, Vec<Vec<Value>>) {
+        let o_cols = vec![
+            "id".to_owned(),
+            "user_id".to_owned(),
+            "amount".to_owned(),
+            "status".to_owned(),
+        ];
+        let o_rows = vec![
+            vec![
+                Value::Integer(101),
+                Value::Integer(1),
+                Value::Integer(50),
+                Value::text("paid"),
+            ],
+            vec![
+                Value::Integer(102),
+                Value::Integer(1),
+                Value::Integer(120),
+                Value::text("paid"),
+            ],
+            vec![
+                Value::Integer(103),
+                Value::Integer(2),
+                Value::Integer(70),
+                Value::text("pending"),
+            ],
+            vec![
+                Value::Integer(104),
+                Value::Integer(3),
+                Value::Integer(40),
+                Value::text("paid"),
+            ],
+            vec![
+                Value::Integer(105),
+                Value::Integer(4),
+                Value::Integer(30),
+                Value::text("paid"),
+            ],
+        ];
+        (o_cols, o_rows)
+    }
+
+    fn build_multiway_test_host(tiers_sharded: bool) -> MockShardedJoinHost {
+        let mut host = MockShardedJoinHost::new_three_node();
+        let (u_cols, u_rows) = multiway_users_rows();
+        let (o_cols, o_rows) = multiway_orders_rows();
+        let t_cols = vec!["id".to_owned(), "label".to_owned(), "discount".to_owned()];
+        let t_rows = vec![
+            vec![Value::Integer(10), Value::text("gold"), Value::Integer(15)],
+            vec![Value::Integer(20), Value::text("silver"), Value::Integer(5)],
+            vec![Value::Integer(30), Value::text("bronze"), Value::Integer(0)],
+        ];
+        let p_cols = vec!["id".to_owned(), "order_id".to_owned(), "method".to_owned()];
+        let p_rows = vec![
+            vec![
+                Value::Integer(501),
+                Value::Integer(101),
+                Value::text("card"),
+            ],
+            vec![
+                Value::Integer(502),
+                Value::Integer(102),
+                Value::text("wire"),
+            ],
+            vec![
+                Value::Integer(503),
+                Value::Integer(103),
+                Value::text("card"),
+            ],
+        ];
+
+        host.add_hash_sharded_table(
+            "users",
+            "id",
+            u_cols,
+            u_rows,
+            ["node-1", "node-2", "node-3"],
+            10,
+            None,
+        );
+        host.add_hash_sharded_table(
+            "orders",
+            "user_id",
+            o_cols,
+            o_rows,
+            ["node-1", "node-2", "node-3"],
+            20,
+            None,
+        );
+        if tiers_sharded {
+            host.add_hash_sharded_table(
+                "tiers",
+                "id",
+                t_cols,
+                t_rows,
+                ["node-2", "node-3", "node-1"],
+                30,
+                None,
+            );
+        } else {
+            host.add_single_range_table("tiers", t_cols, t_rows, "node-2", 30, Some(3));
+        }
+        host.add_hash_sharded_table(
+            "payments",
+            "order_id",
+            p_cols,
+            p_rows,
+            ["node-3", "node-1", "node-2"],
+            40,
+            None,
+        );
+        host
+    }
+
+    #[tokio::test]
+    async fn multiway_three_table_inner_join_broadcast_and_shuffle() {
+        let sql = "SELECT u.name, o.id AS order_id, o.amount, t.label \
+                   FROM users u \
+                   INNER JOIN orders o ON u.id = o.user_id \
+                   INNER JOIN tiers t ON u.tier_id = t.id \
+                   ORDER BY o.id ASC";
+        let query = parse_join_sql(sql);
+        let expected_rows = vec![
+            vec![
+                Value::text("alice"),
+                Value::Integer(101),
+                Value::Integer(50),
+                Value::text("gold"),
+            ],
+            vec![
+                Value::text("alice"),
+                Value::Integer(102),
+                Value::Integer(120),
+                Value::text("gold"),
+            ],
+            vec![
+                Value::text("bob"),
+                Value::Integer(103),
+                Value::Integer(70),
+                Value::text("silver"),
+            ],
+            vec![
+                Value::text("carol"),
+                Value::Integer(104),
+                Value::Integer(40),
+                Value::text("gold"),
+            ],
+        ];
+
+        for tiers_sharded in [false, true] {
+            let host = build_multiway_test_host(tiers_sharded);
+            let cfg = DistributedJoinConfig::default();
+            let plan =
+                plan_multiway_distributed_join(&host, &query, cfg).expect("plan 3-table inner");
+            let MultiWayJoinPlan::Staged {
+                ref stage0,
+                ref stages,
+                ..
+            } = plan
+            else {
+                panic!("3-table join must produce MultiWayJoinPlan::Staged");
+            };
+            assert!(matches!(stage0.strategy, JoinStrategy::Colocated { .. }));
+            assert_eq!(stages.len(), 1);
+            if tiers_sharded {
+                assert!(matches!(
+                    stages[0].strategy,
+                    JoinStrategy::HashShuffle { .. }
+                ));
+            } else {
+                assert!(matches!(stages[0].strategy, JoinStrategy::Broadcast { .. }));
+            }
+
+            let metrics = DistributedJoinMetrics::new();
+            let res = execute_multiway_distributed_join(&host, &plan, cfg, &metrics)
+                .await
+                .expect("execute 3-table inner");
+            assert_eq!(
+                res.columns,
+                vec!["u.name", "order_id", "o.amount", "t.label"]
+            );
+            assert_eq!(extract_rows(&res), expected_rows);
+            assert_eq!(metrics.snapshot().errors_total, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn multiway_three_table_left_outer_join_preserves_nulls() {
+        let host = build_multiway_test_host(false);
+        let cfg = DistributedJoinConfig::default();
+        let metrics = DistributedJoinMetrics::new();
+
+        let sql = "SELECT u.id, u.name, o.id AS order_id, t.label \
+                   FROM users u \
+                   LEFT OUTER JOIN orders o ON u.id = o.user_id \
+                   LEFT OUTER JOIN tiers t ON u.tier_id = t.id \
+                   ORDER BY u.id ASC, o.id ASC";
+        let query = parse_join_sql(sql);
+        let plan =
+            plan_multiway_distributed_join(&host, &query, cfg).expect("plan 3-table left outer");
+        let res = execute_multiway_distributed_join(&host, &plan, cfg, &metrics)
+            .await
+            .expect("exec 3-table left outer");
+        assert_eq!(
+            extract_rows(&res),
+            vec![
+                vec![
+                    Value::Integer(1),
+                    Value::text("alice"),
+                    Value::Integer(101),
+                    Value::text("gold"),
+                ],
+                vec![
+                    Value::Integer(1),
+                    Value::text("alice"),
+                    Value::Integer(102),
+                    Value::text("gold"),
+                ],
+                vec![
+                    Value::Integer(2),
+                    Value::text("bob"),
+                    Value::Integer(103),
+                    Value::text("silver"),
+                ],
+                vec![
+                    Value::Integer(3),
+                    Value::text("carol"),
+                    Value::Integer(104),
+                    Value::text("gold"),
+                ],
+                vec![
+                    Value::Integer(4),
+                    Value::text("dave"),
+                    Value::Integer(105),
+                    Value::Null,
+                ],
+                vec![
+                    Value::Integer(5),
+                    Value::text("eve"),
+                    Value::Null,
+                    Value::Null,
+                ],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn multiway_three_table_left_outer_anti_join_refuses_right_pushdown() {
+        let host = build_multiway_test_host(false);
+        let cfg = DistributedJoinConfig::default();
+        let metrics = DistributedJoinMetrics::new();
+        let anti_sql = "SELECT u.id, u.name \
+                        FROM users u \
+                        LEFT OUTER JOIN orders o ON u.id = o.user_id \
+                        LEFT OUTER JOIN tiers t ON u.tier_id = t.id \
+                        WHERE t.label IS NULL \
+                        ORDER BY u.id ASC";
+        let anti_q = parse_join_sql(anti_sql);
+        let anti_plan =
+            plan_multiway_distributed_join(&host, &anti_q, cfg).expect("plan anti-join");
+        let MultiWayJoinPlan::Staged {
+            ref stages,
+            ref residual_filter,
+            ..
+        } = anti_plan
+        else {
+            panic!("expected staged plan");
+        };
+        assert!(
+            stages[0].right.pushed_filter.is_none(),
+            "nullable right table filter must not push below LEFT OUTER JOIN"
+        );
+        assert!(residual_filter.is_some());
+        let anti_res = execute_multiway_distributed_join(&host, &anti_plan, cfg, &metrics)
+            .await
+            .expect("exec 3-table anti-join");
+        assert_eq!(
+            extract_rows(&anti_res),
+            vec![
+                vec![Value::Integer(4), Value::text("dave")],
+                vec![Value::Integer(5), Value::text("eve")],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn multiway_three_table_where_group_by_having_order_by_limit() {
+        let host = build_multiway_test_host(true);
+        let cfg = DistributedJoinConfig::default();
+        let metrics = DistributedJoinMetrics::new();
+
+        let sql = "SELECT u.region, t.label, COUNT(*) AS cnt, SUM(o.amount) AS total_amt \
+                   FROM users u \
+                   INNER JOIN orders o ON u.id = o.user_id \
+                   INNER JOIN tiers t ON u.tier_id = t.id \
+                   WHERE u.active = true \
+                   GROUP BY u.region, t.label \
+                   HAVING SUM(o.amount) >= 70 \
+                   ORDER BY total_amt DESC, u.region ASC \
+                   LIMIT 1 OFFSET 0";
+        let query = parse_join_sql(sql);
+        let plan =
+            plan_multiway_distributed_join(&host, &query, cfg).expect("plan grouped 3-table join");
+        let res = execute_multiway_distributed_join(&host, &plan, cfg, &metrics)
+            .await
+            .expect("exec grouped 3-table join");
+        assert_eq!(res.columns, vec!["u.region", "t.label", "cnt", "total_amt"]);
+        assert_eq!(
+            extract_rows(&res),
+            vec![vec![
+                Value::text("us"),
+                Value::text("gold"),
+                Value::Integer(2),
+                Value::Integer(170),
+            ]]
+        );
+    }
+
+    #[tokio::test]
+    async fn multiway_four_table_join_explain_and_max_table_limit() {
+        let host = build_multiway_test_host(false);
+        let cfg = DistributedJoinConfig::default();
+        let metrics = DistributedJoinMetrics::new();
+
+        let sql = "SELECT u.name, o.id AS order_id, t.label, p.method \
+                   FROM users u \
+                   INNER JOIN orders o ON u.id = o.user_id \
+                   LEFT OUTER JOIN tiers t ON u.tier_id = t.id \
+                   LEFT OUTER JOIN payments p ON o.id = p.order_id \
+                   ORDER BY o.id ASC";
+        let query = parse_join_sql(sql);
+        let plan = plan_multiway_distributed_join(&host, &query, cfg).expect("plan 4-table join");
+        let explain_nodes = explain_distributed_join_plan(&host, &plan);
+        let stage_count = explain_nodes
+            .iter()
+            .filter(|n| n.op == "DistributedJoinStage")
+            .count();
+        let scan_count = explain_nodes
+            .iter()
+            .filter(|n| n.op == "DistributedRangeScan")
+            .count();
+        assert_eq!(stage_count, 3, "4-table join has 3 join stages");
+        assert_eq!(scan_count, 4, "4-table join has 4 leaf range scans");
+
+        let res = execute_multiway_distributed_join(&host, &plan, cfg, &metrics)
+            .await
+            .expect("exec 4-table join");
+        assert_eq!(
+            extract_rows(&res),
+            vec![
+                vec![
+                    Value::text("alice"),
+                    Value::Integer(101),
+                    Value::text("gold"),
+                    Value::text("card"),
+                ],
+                vec![
+                    Value::text("alice"),
+                    Value::Integer(102),
+                    Value::text("gold"),
+                    Value::text("wire"),
+                ],
+                vec![
+                    Value::text("bob"),
+                    Value::Integer(103),
+                    Value::text("silver"),
+                    Value::text("card"),
+                ],
+                vec![
+                    Value::text("carol"),
+                    Value::Integer(104),
+                    Value::text("gold"),
+                    Value::Null,
+                ],
+                vec![
+                    Value::text("dave"),
+                    Value::Integer(105),
+                    Value::Null,
+                    Value::Null,
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn multiway_join_rejects_more_than_max_tables() {
+        let host = build_multiway_test_host(false);
+        let cfg = DistributedJoinConfig::default();
+        let mut expr = QueryExpr::Table(TableQuery::new("t0"));
+        for idx in 1..=MAX_MULTIWAY_JOIN_TABLES {
+            let mut rhs = TableQuery::new(&format!("t{idx}"));
+            let alias = format!("a{idx}");
+            rhs.alias = Some(alias.clone());
+            let prev = if idx == 1 {
+                "t0".to_owned()
+            } else {
+                format!("a{}", idx - 1)
+            };
+            expr = QueryExpr::Join(JoinQuery::new(
+                expr,
+                QueryExpr::Table(rhs),
+                JoinCondition::new(
+                    FieldRef::column(&prev, "id"),
+                    FieldRef::column(&alias, "id"),
+                ),
+            ));
+        }
+        let QueryExpr::Join(too_many) = expr else {
+            panic!("expected JoinQuery");
+        };
+        let err = plan_multiway_distributed_join(&host, &too_many, cfg)
+            .expect_err("9-table join must exceed MAX_MULTIWAY_JOIN_TABLES");
+        assert!(matches!(err, RedDBError::InvalidOperation(_)));
+    }
+
+    #[tokio::test]
+    async fn bounded_parallel_fanout_respects_limit_and_cancels_on_error() {
+        use std::sync::atomic::AtomicUsize;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let mut futs: Vec<BoxJoinFuture<'static, RedDBResult<usize>>> = Vec::new();
+        for idx in 0..24usize {
+            let cur = Arc::clone(&in_flight);
+            let peak = Arc::clone(&max_seen);
+            futs.push(Box::pin(async move {
+                let active = cur.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                peak.fetch_max(active, AtomicOrdering::SeqCst);
+                tokio::task::yield_now().await;
+                cur.fetch_sub(1, AtomicOrdering::SeqCst);
+                Ok(idx)
+            }));
+        }
+        let values = try_join_all_bounded(futs, 4)
+            .await
+            .expect("bounded fanout must succeed");
+        assert_eq!(values, (0..24usize).collect::<Vec<_>>());
+        assert!(
+            max_seen.load(AtomicOrdering::SeqCst) <= 4,
+            "concurrency exceeded cap"
+        );
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut err_futs: Vec<BoxJoinFuture<'static, RedDBResult<usize>>> = Vec::new();
+        for idx in 0..16usize {
+            let s = Arc::clone(&started);
+            err_futs.push(Box::pin(async move {
+                s.fetch_add(1, AtomicOrdering::SeqCst);
+                if idx == 1 {
+                    return Err(RedDBError::Query("boom".into()));
+                }
+                tokio::task::yield_now().await;
+                Ok(idx)
+            }));
+        }
+        let err = try_join_all_bounded(err_futs, 3)
+            .await
+            .expect_err("error must short-circuit");
+        assert!(err.to_string().contains("boom"));
+        assert!(
+            started.load(AtomicOrdering::SeqCst) <= 3,
+            "remaining queued futures must not start after early error"
         );
     }
 }

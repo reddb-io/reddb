@@ -1835,16 +1835,26 @@ fn b82_exhaustive_cluster_statement_classifier_blocks_silent_local_only_mutation
             "expected strict_peers Ddl for `{sql}`"
         );
     }
-    for sql in [
-        "SHOW CONFIG",
-        "EXPLAIN SELECT * FROM orders",
-        "SET CONFIG log.level = 'info'",
-    ] {
+    for sql in ["SHOW CONFIG", "SET CONFIG log.level = 'info'"] {
         assert!(
             matches!(classify(sql, "id"), ClusterStatement::LocalOnly),
             "expected LocalOnly for `{sql}`"
         );
     }
+    assert!(
+        matches!(
+            classify("EXPLAIN SELECT * FROM orders", "id"),
+            ClusterStatement::Explain { analyze: false, .. }
+        ),
+        "expected ClusterStatement::Explain(analyze=false) for EXPLAIN SELECT"
+    );
+    assert!(
+        matches!(
+            classify("EXPLAIN ANALYZE SELECT * FROM orders", "id"),
+            ClusterStatement::Explain { analyze: true, .. }
+        ),
+        "expected ClusterStatement::Explain(analyze=true) for EXPLAIN ANALYZE SELECT"
+    );
 }
 
 #[test]
@@ -4915,4 +4925,456 @@ fn b118b_verified_forward_identity_preserves_rls_masking_and_fails_closed_unauth
         drop(rts);
     });
     cluster_rt.shutdown_timeout(Duration::from_secs(2));
+}
+
+fn make_distributed_explain_test_coord() -> (
+    tokio::runtime::Runtime,
+    RedDBRuntime,
+    Arc<LiveClusterCoordinator>,
+    Arc<SupervisorNode>,
+) {
+    use crate::cluster::failure_domain::FAILURE_DOMAIN_KEY_REGION;
+    use crate::cluster::partitioning::{PartitionRangeMapping, PartitionSpec};
+    use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorPeer};
+
+    let rt = RedDBRuntime::in_memory().expect("in-memory rt");
+    rt.exec("CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, amount INT, status TEXT)");
+    rt.exec("CREATE TABLE users (id INT PRIMARY KEY, name TEXT, tier_id INT)");
+    rt.exec("CREATE TABLE tiers (id INT PRIMARY KEY, label TEXT)");
+    rt.exec("CREATE TABLE events (id INT PRIMARY KEY, ts INT, payload TEXT)");
+    rt.exec("CREATE TABLE local_only_tbl (id INT PRIMARY KEY, v TEXT)");
+
+    let tokio_rt = tokio::runtime::Runtime::new().expect("tokio rt");
+    let sup_cfg = SupervisorConfig::from_failover_profile(
+        "n1",
+        "http://127.0.0.1:19991",
+        vec![
+            SupervisorPeer::data("n1", "http://127.0.0.1:19991"),
+            SupervisorPeer::data("n2", "http://127.0.0.1:19992"),
+            SupervisorPeer::data("n3", "http://127.0.0.1:19993"),
+        ],
+        crate::replication::FailoverProfile::AGGRESSIVE,
+    )
+    .with_mode(SupervisorMode::ShardedCluster);
+    let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
+    let peer_with_region = |id: &str, port: u16, region: &str| {
+        ClusterPeerInfo::data(id, format!("http://127.0.0.1:{port}"), "", "").with_failure_domains(
+            BTreeMap::from([(FAILURE_DOMAIN_KEY_REGION.to_owned(), region.to_owned())]),
+        )
+    };
+    let peers = vec![
+        peer_with_region("n1", 19991, "us-east"),
+        peer_with_region("n2", 19992, "eu-west"),
+        peer_with_region("n3", 19993, "ap-south"),
+    ];
+    let coord = LiveClusterCoordinator::new(
+        ClusterConfig::new("g3-explain", "n1", "http://127.0.0.1:19991", "", "", peers),
+        Arc::clone(&sup),
+    );
+    coord
+        .attach_runtime(rt.clone(), tokio_rt.handle().clone())
+        .expect("attach runtime");
+    rt.attach_cluster_coordinator(Arc::clone(&coord));
+
+    let make_3_hash_ranges = |coll: &str, base_rid: u64| -> Vec<WireRangeOwnership> {
+        let cid = CollectionId::new(coll).expect("cid");
+        let splits: [(RangeBound, RangeBound, &str, [&str; 2]); 3] = [
+            (
+                RangeBound::Min,
+                RangeBound::Key(5_461u16.to_be_bytes().to_vec()),
+                "n1",
+                ["n2", "n3"],
+            ),
+            (
+                RangeBound::Key(5_461u16.to_be_bytes().to_vec()),
+                RangeBound::Key(10_922u16.to_be_bytes().to_vec()),
+                "n2",
+                ["n1", "n3"],
+            ),
+            (
+                RangeBound::Key(10_922u16.to_be_bytes().to_vec()),
+                RangeBound::Max,
+                "n3",
+                ["n1", "n2"],
+            ),
+        ];
+        splits
+            .into_iter()
+            .enumerate()
+            .map(|(i, (lo, hi, owner, reps))| {
+                let rid = base_rid + u64::try_from(i).expect("i fits u64");
+                WireRangeOwnership::from_range(&RangeOwnership::establish(
+                    cid.clone(),
+                    RangeId::new(rid),
+                    ShardKeyMode::Hash,
+                    RangeBounds::new(lo, hi).expect("bounds"),
+                    node_identity_for_id(owner),
+                    reps.into_iter().map(node_identity_for_id),
+                    PlacementMetadata::with_replication_factor(3),
+                ))
+            })
+            .collect()
+    };
+
+    coord.apply_catalog_event(ClusterCatalogEvent::EstablishCollection {
+        collection: "orders".into(),
+        shard_column: "user_id".into(),
+        shard_key_mode: "hash".into(),
+        ranges: make_3_hash_ranges("orders", 10),
+        time_bucket_ns: None,
+    });
+    coord.apply_catalog_event(ClusterCatalogEvent::EstablishCollection {
+        collection: "users".into(),
+        shard_column: "id".into(),
+        shard_key_mode: "hash".into(),
+        ranges: make_3_hash_ranges("users", 20),
+        time_bucket_ns: None,
+    });
+    let tiers_cid = CollectionId::new("tiers").expect("tiers cid");
+    let tiers_range = RangeOwnership::establish(
+        tiers_cid,
+        RangeId::new(30),
+        ShardKeyMode::Hash,
+        RangeBounds::new(RangeBound::Min, RangeBound::Max).expect("bounds"),
+        node_identity_for_id("n2"),
+        [node_identity_for_id("n1"), node_identity_for_id("n3")],
+        PlacementMetadata::with_replication_factor(3),
+    );
+    coord.apply_catalog_event(ClusterCatalogEvent::EstablishCollection {
+        collection: "tiers".into(),
+        shard_column: "id".into(),
+        shard_key_mode: "hash".into(),
+        ranges: vec![WireRangeOwnership::from_range(&tiers_range)],
+        time_bucket_ns: None,
+    });
+
+    let ev_mappings = vec![
+        PartitionRangeMapping::for_int_range(51, None, "n1", 1, None, Some(100)).expect("r51"),
+        PartitionRangeMapping::for_int_range(52, None, "n2", 1, Some(100), Some(200)).expect("r52"),
+        PartitionRangeMapping::for_int_range(53, None, "n3", 1, Some(200), None).expect("r53"),
+    ];
+    let ev_cid = CollectionId::new("events").expect("events cid");
+    coord
+        .shard_columns
+        .write()
+        .insert("events".into(), "ts".into());
+    {
+        let mut catalog = coord.catalog.write();
+        catalog
+            .declare_collection(ev_cid.clone(), ShardKeyMode::Ordered)
+            .expect("declare events");
+        for m in &ev_mappings {
+            let replica = if m.owner_id == "n1" { "n2" } else { "n1" };
+            let range = RangeOwnership::establish(
+                ev_cid.clone(),
+                RangeId::new(m.range_id),
+                ShardKeyMode::Ordered,
+                m.range_bounds.clone(),
+                node_identity_for_id(&m.owner_id),
+                [node_identity_for_id(replica)],
+                PlacementMetadata::with_replication_factor(2),
+            );
+            catalog.apply_update(range).expect("apply ordered range");
+        }
+    }
+    coord
+        .partition_catalog
+        .write()
+        .register_collection(
+            "events",
+            PartitionSpec::Range {
+                column: "ts".into(),
+                window_ns: None,
+                retention_cutoff_ns: None,
+                has_null_partition: false,
+            },
+            ev_mappings,
+        )
+        .expect("register events range partitions");
+
+    (tokio_rt, rt, coord, sup)
+}
+
+#[test]
+fn g3_distributed_explain_point_ops_follower_reads_and_pruned_scatter() {
+    let (_tokio_rt, rt, coord, sup) = make_distributed_explain_test_coord();
+    let expected_cols: Vec<String> = [
+        "op",
+        "source",
+        "estimated_rows",
+        "estimated_cost",
+        "depth",
+        "strategy",
+        "target_ranges",
+        "target_nodes",
+        "details",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    assert!(
+        coord
+            .intercept_query("EXPLAIN SELECT * FROM local_only_tbl", &[], None, 0, false)
+            .expect("local explain ok")
+            .is_none(),
+        "non-clustered table must fall through to local runtime EXPLAIN"
+    );
+
+    let point_read = coord
+        .intercept_query(
+            "EXPLAIN SELECT * FROM orders WHERE user_id = 42",
+            &[],
+            None,
+            0,
+            false,
+        )
+        .expect("point read explain ok")
+        .expect("intercepted");
+    assert_eq!(point_read.engine, "cluster-explain");
+    assert_eq!(point_read.statement, "explain");
+    assert_eq!(point_read.statement_type, "explain");
+    assert_eq!(point_read.result.columns, expected_cols);
+    assert_eq!(
+        point_read.result.records[0].get("op"),
+        Some(&Value::text("DistributedPointOp"))
+    );
+    assert_eq!(
+        point_read.result.records[0].get("strategy"),
+        Some(&Value::text("single_key_point_read"))
+    );
+
+    let param_read = coord
+        .intercept_query(
+            "EXPLAIN SELECT * FROM orders WHERE user_id = $1",
+            &[Value::Integer(42)],
+            None,
+            0,
+            false,
+        )
+        .expect("param point read explain ok")
+        .expect("intercepted");
+    assert_eq!(
+        param_read.result.records[0].get("target_ranges"),
+        point_read.result.records[0].get("target_ranges")
+    );
+
+    let point_write = coord
+        .intercept_query(
+            "EXPLAIN UPDATE orders SET amount = 99 WHERE user_id = 42",
+            &[],
+            None,
+            0,
+            false,
+        )
+        .expect("point write explain ok")
+        .expect("intercepted");
+    assert_eq!(
+        point_write.result.records[0].get("strategy"),
+        Some(&Value::text("single_key_point_write"))
+    );
+
+    let follower_scatter = coord
+        .intercept_query(
+            "EXPLAIN SELECT * FROM orders AS OF SYSTEM TIME '-5s'",
+            &[],
+            None,
+            0,
+            false,
+        )
+        .expect("follower scatter explain ok")
+        .expect("intercepted");
+    assert_eq!(
+        follower_scatter.result.records[0].get("op"),
+        Some(&Value::text("FollowerReadScan"))
+    );
+    assert_eq!(
+        follower_scatter.result.records[0].get("strategy"),
+        Some(&Value::text("follower_read_hlc"))
+    );
+
+    let remote_key_id = (1i64..200)
+        .find(|&id| {
+            let cid = CollectionId::new("orders").expect("cid");
+            let sk = value_to_shard_key_bytes_bucketed(&Value::Integer(id), None);
+            coord
+                .catalog
+                .read()
+                .route_shard_key(&cid, &sk)
+                .is_some_and(|r| node_id_from_identity(r.owner()) == "n2")
+        })
+        .expect("must find key owned by n2");
+    let follower_point = coord
+        .intercept_query(
+            &format!(
+                "EXPLAIN SELECT * FROM orders WHERE user_id = {remote_key_id} \
+                 AS OF SYSTEM TIME follower_read_timestamp()"
+            ),
+            &[],
+            None,
+            0,
+            false,
+        )
+        .expect("follower point explain ok")
+        .expect("intercepted");
+    assert_eq!(
+        follower_point.result.records[0].get("strategy"),
+        Some(&Value::text("follower_read_hlc"))
+    );
+    assert_eq!(
+        follower_point.result.records[0].get("target_nodes"),
+        Some(&Value::text("n1"))
+    );
+
+    let pruned = coord
+        .intercept_query(
+            "EXPLAIN SELECT * FROM events WHERE ts >= 100 AND ts < 200",
+            &[],
+            None,
+            0,
+            false,
+        )
+        .expect("pruned scatter explain ok")
+        .expect("intercepted");
+    assert_eq!(
+        pruned.result.records[0].get("strategy"),
+        Some(&Value::text("partition_pruned_scatter"))
+    );
+    assert_eq!(
+        pruned.result.records[0].get("target_ranges"),
+        Some(&Value::text("[52]"))
+    );
+    assert_eq!(
+        pruned.result.records[0].get("target_nodes"),
+        Some(&Value::text("n2"))
+    );
+    let pruned_details = pruned.result.records[0]
+        .get("details")
+        .map(Value::plain_text)
+        .unwrap_or_default();
+    assert!(
+        pruned_details.contains("partition_pruning=1/3"),
+        "expected 1/3 pruning in details, got: {pruned_details}"
+    );
+
+    let count_star = coord
+        .intercept_query("EXPLAIN SELECT COUNT(*) FROM orders", &[], None, 0, false)
+        .expect("count(*) explain ok")
+        .expect("intercepted");
+    assert_eq!(
+        count_star.result.records[0].get("op"),
+        Some(&Value::text("PartialAggregatePushdown"))
+    );
+    assert_eq!(
+        count_star.result.records[1].get("op"),
+        Some(&Value::text("DistributedScatterRead"))
+    );
+
+    let scatter_del = coord
+        .intercept_query(
+            "EXPLAIN DELETE FROM orders WHERE status = 'expired'",
+            &[],
+            None,
+            0,
+            false,
+        )
+        .expect("scatter delete explain ok")
+        .expect("intercepted");
+    assert_eq!(
+        scatter_del.result.records[0].get("op"),
+        Some(&Value::text("DistributedScatterWrite"))
+    );
+    assert_eq!(
+        scatter_del.result.records[0].get("strategy"),
+        Some(&Value::text("parallel_scatter_delete"))
+    );
+
+    rt.detach_cluster_coordinator();
+    sup.stop();
+}
+
+#[test]
+fn g3_distributed_explain_two_way_and_multiway_joins() {
+    let (_tokio_rt, rt, coord, sup) = make_distributed_explain_test_coord();
+
+    let join2 = coord
+        .intercept_query(
+            "EXPLAIN SELECT u.name, o.amount \
+             FROM users u INNER JOIN orders o ON u.id = o.user_id \
+             ORDER BY o.amount DESC LIMIT 5",
+            &[],
+            None,
+            0,
+            false,
+        )
+        .expect("2-way join explain ok")
+        .expect("intercepted");
+    let ops2: Vec<String> = join2
+        .result
+        .records
+        .iter()
+        .filter_map(|r| r.get("op").map(Value::plain_text))
+        .collect();
+    assert_eq!(
+        ops2,
+        vec![
+            "TopNPushdown",
+            "DistributedJoinStage",
+            "DistributedRangeScan",
+            "DistributedRangeScan",
+        ]
+    );
+    assert_eq!(
+        join2.result.records[1].get("strategy"),
+        Some(&Value::text("colocated"))
+    );
+
+    let join3 = coord
+        .intercept_query(
+            "EXPLAIN ANALYZE SELECT u.name, o.amount, t.label \
+             FROM users u \
+             INNER JOIN orders o ON u.id = o.user_id \
+             LEFT OUTER JOIN tiers t ON u.tier_id = t.id",
+            &[],
+            None,
+            0,
+            false,
+        )
+        .expect("3-way join EXPLAIN ANALYZE ok")
+        .expect("intercepted");
+    let ops3: Vec<String> = join3
+        .result
+        .records
+        .iter()
+        .filter_map(|r| r.get("op").map(Value::plain_text))
+        .collect();
+    assert_eq!(
+        ops3,
+        vec![
+            "DistributedJoinStage",
+            "DistributedRangeScan",
+            "DistributedJoinStage",
+            "DistributedRangeScan",
+            "DistributedRangeScan",
+        ]
+    );
+    assert_eq!(
+        join3.result.records[0].get("strategy"),
+        Some(&Value::text("broadcast"))
+    );
+    assert_eq!(
+        join3.result.records[2].get("strategy"),
+        Some(&Value::text("colocated"))
+    );
+    let join3_details = join3.result.records[0]
+        .get("details")
+        .map(Value::plain_text)
+        .unwrap_or_default();
+    assert!(
+        join3_details.contains("analyze=true"),
+        "expected analyze=true in EXPLAIN ANALYZE details, got: {join3_details}"
+    );
+
+    rt.detach_cluster_coordinator();
+    sup.stop();
 }

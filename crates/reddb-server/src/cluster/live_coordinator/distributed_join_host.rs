@@ -26,10 +26,10 @@ use super::{
 use crate::api::{RedDBError, RedDBResult};
 use crate::cluster::distributed_join::{
     decode_join_fragment_reply, decode_join_fragment_rpc, encode_join_fragment_reply,
-    encode_join_fragment_rpc, execute_distributed_join_plan, handle_local_join_fragment,
-    plan_distributed_join, BoxJoinFuture, DistributedJoinConfig, DistributedJoinFragmentReply,
-    DistributedJoinFragmentRequest, DistributedJoinHost, JoinRangeTarget, LocalRangeScanner,
-    WireJoinValue, WireRow, WireRowBatch,
+    encode_join_fragment_rpc, execute_multiway_distributed_join, handle_local_join_fragment,
+    plan_multiway_distributed_join, BoxJoinFuture, DistributedJoinConfig,
+    DistributedJoinFragmentReply, DistributedJoinFragmentRequest, DistributedJoinHost,
+    JoinRangeTarget, LocalRangeScanner, WireJoinValue, WireRow, WireRowBatch,
 };
 use crate::cluster::ownership::{CollectionId, RangeId, RangeOwnership};
 use crate::runtime::RuntimeQueryResult;
@@ -322,6 +322,52 @@ impl LiveClusterCoordinator {
     }
 }
 
+struct LiveJoinHostAdapter {
+    coord: Arc<LiveClusterCoordinator>,
+    caller_context: crate::runtime::execution_context::SnapshotBundle,
+}
+
+impl DistributedJoinHost for LiveJoinHostAdapter {
+    fn table_ranges(&self, collection: &str) -> Vec<JoinRangeTarget> {
+        self.coord.table_ranges(collection)
+    }
+
+    fn live_data_nodes(&self) -> Vec<(String, String)> {
+        self.coord.live_data_nodes()
+    }
+
+    fn local_node_id(&self) -> &str {
+        self.coord.local_node_id()
+    }
+
+    fn execute_fragment<'a>(
+        &'a self,
+        target_node_id: &'a str,
+        req: DistributedJoinFragmentRequest,
+    ) -> BoxJoinFuture<'a, RedDBResult<DistributedJoinFragmentReply>> {
+        Box::pin(async move {
+            if target_node_id == self.coord.config.node_id {
+                let coord = Arc::clone(&self.coord);
+                let caller = self.caller_context.clone();
+                return tokio::task::spawn_blocking(move || {
+                    crate::runtime::execution_context::with_snapshot_bundle(&caller, || {
+                        handle_local_join_fragment(coord.as_ref(), req)
+                    })
+                })
+                .await
+                .map_err(|err| {
+                    RedDBError::Internal(format!(
+                        "local distributed join fragment task panicked: {err}"
+                    ))
+                })?;
+            }
+            self.coord
+                .dispatch_remote_join_fragment(target_node_id, req)
+                .await
+        })
+    }
+}
+
 pub(super) fn execute_cluster_distributed_join(
     coord: &Arc<LiveClusterCoordinator>,
     sql: &str,
@@ -332,7 +378,11 @@ pub(super) fn execute_cluster_distributed_join(
         return Ok(None);
     }
     let config = DistributedJoinConfig::default();
-    let plan = match plan_distributed_join(coord.as_ref(), query, config) {
+    let host = LiveJoinHostAdapter {
+        coord: Arc::clone(coord),
+        caller_context: crate::runtime::execution_context::snapshot_bundle(),
+    };
+    let plan = match plan_multiway_distributed_join(&host, query, config) {
         Ok(plan) => plan,
         Err(plan_err) => {
             if matches!(plan_err, RedDBError::InvalidOperation(_))
@@ -351,8 +401,8 @@ pub(super) fn execute_cluster_distributed_join(
             return Err(plan_err);
         }
     };
-    let unified = coord.block_on_cluster(execute_distributed_join_plan(
-        coord.as_ref(),
+    let unified = coord.block_on_cluster(execute_multiway_distributed_join(
+        &host,
         &plan,
         config,
         coord.distributed_join_metrics.as_ref(),

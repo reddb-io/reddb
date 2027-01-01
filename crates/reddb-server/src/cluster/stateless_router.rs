@@ -2981,12 +2981,14 @@ impl StatelessRouterNode {
             )
         );
         let is_distributed_join = matches!(statement, Some(QueryExpr::Join(_)));
+        let is_explain =
+            matches!(statement, Some(QueryExpr::Explain(_))) || is_explain_analyze_sql(sql);
         let rewritten_follower_sql = resolve_router_follower_read(sql, statement.as_ref())?;
         let is_follower_read = rewritten_follower_sql.is_some();
         let effective_sql = rewritten_follower_sql.as_deref().unwrap_or(sql);
         let effective_read_preference = if is_follower_read && options.read_preference.is_none() {
             Some("mirror_bounded")
-        } else if is_distributed_join && options.read_preference.is_none() {
+        } else if (is_distributed_join || is_explain) && options.read_preference.is_none() {
             Some("owner_strong")
         } else {
             options.read_preference.as_deref()
@@ -3001,6 +3003,7 @@ impl StatelessRouterNode {
         let effective_read_only = read_only || is_follower_read;
         let effective_allow_primary_fallback = options.allow_primary_fallback
             || is_distributed_join
+            || is_explain
             || (is_follower_read && options.read_preference.is_none());
         let origin_region = options
             .origin_region
@@ -3310,6 +3313,16 @@ fn is_https_grpc_addr(addr: &str) -> bool {
 fn is_read_only_allowed_sql(sql: &str) -> bool {
     let _guard = crate::runtime::execution_context::SessionReadOnlyGuard::install(true);
     crate::runtime::query_request::check_session_read_only_sql(sql, None).is_ok()
+}
+
+fn is_explain_analyze_sql(sql: &str) -> bool {
+    let mut words = sql.split_whitespace();
+    words
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("EXPLAIN"))
+        && words
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("ANALYZE"))
 }
 
 fn parse_routing_statement(sql: &str, params_json: &[u8]) -> Option<QueryExpr> {
