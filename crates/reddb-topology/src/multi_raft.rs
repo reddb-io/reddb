@@ -288,7 +288,10 @@ impl RangeRaftOutbox {
     pub fn extend(&mut self, other: Self) {
         self.messages.extend(other.messages);
         self.committed.extend(other.committed);
-        for split in other.all_splits() {
+        if let Some(first) = other.split_spawned {
+            self.push_split(first);
+        }
+        for split in other.additional_splits {
             self.push_split(split);
         }
     }
