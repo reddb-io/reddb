@@ -697,6 +697,11 @@ impl GrowingSegment {
             .all(|e| !header_match(&FlatRowHeader::from_entity(e)) || !live(e.id) || f(e))
     }
     #[inline]
+    pub(super) fn live_flat_slice(&self) -> Option<&[UnifiedEntity]> {
+        (self.use_flat && self.entities.is_empty() && self.deleted.is_empty())
+            .then_some(self.flat_entities.as_slice())
+    }
+    #[inline]
     pub fn for_each_fast<F>(&self, mut f: F) -> bool
     where
         F: FnMut(&UnifiedEntity) -> bool,

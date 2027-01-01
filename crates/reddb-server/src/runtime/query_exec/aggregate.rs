@@ -933,6 +933,34 @@ fn aggregate_rows(
             return finish_scalar((state.count != 0).then_some(&state), None);
         }
     }
+    if declared_table
+        && declared_schema
+        && !has_group_by
+        && !scalar_count
+        && !sensitive_query
+        && !table_masked
+        && indexed.is_none()
+        && nested_fields.is_empty()
+        && count_projection_has_no_expiry
+        && runtime_plan.hidden_aggregates.is_empty()
+        && effective_table_having_filter(query).is_none()
+        && query.order_by.is_empty()
+        && !query.has_expansion()
+        && !function_budget::stored_function_active()
+        && aggregate_filters.iter().all(Option::is_none)
+        && masking::active_row_policy_for_table(table_name).is_none()
+    {
+        if let Some(state) = try_execute_fast_ungrouped_numeric_aggs(
+            db,
+            query,
+            &manager,
+            snapshot.as_ref(),
+            &effective_projections,
+            &agg_plan,
+        )? {
+            return finish_scalar((state.count != 0).then_some(&state), None);
+        }
+    }
     if scalar_count
         && indexed.is_none()
         && manager.has_backing()
@@ -3268,11 +3296,17 @@ pub(super) fn resolve_htap_morsel_plan(db: &RedDB, row_count: usize) -> MorselEx
 #[cfg(test)]
 thread_local! {
     static FAST_SINGLE_COL_NUMERIC_AGG_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FAST_UNGROUPED_NUMERIC_AGG_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 fn fast_single_col_numeric_agg_hits() -> u64 {
     FAST_SINGLE_COL_NUMERIC_AGG_HITS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn fast_ungrouped_numeric_agg_hits() -> u64 {
+    FAST_UNGROUPED_NUMERIC_AGG_HITS.with(std::cell::Cell::get)
 }
 
 #[derive(Clone, Copy)]
@@ -3601,6 +3635,468 @@ fn accumulate_fast_numeric_entity(
         }
     }
     true
+}
+
+fn try_execute_fast_ungrouped_numeric_aggs(
+    db: &RedDB,
+    query: &TableQuery,
+    manager: &SegmentManager,
+    snapshot: Option<&SnapshotContext>,
+    projections: &[Projection],
+    agg_plan: &CompiledAggPlan,
+) -> RedDBResult<Option<SlottedAggState>> {
+    let result = try_execute_fast_ungrouped_numeric_aggs_inner(
+        db,
+        query,
+        manager,
+        snapshot,
+        projections,
+        agg_plan,
+    )?;
+    #[cfg(test)]
+    if result.is_some() {
+        FAST_UNGROUPED_NUMERIC_AGG_HITS.with(|hits| hits.set(hits.get() + 1));
+    }
+    Ok(result)
+}
+
+fn try_execute_fast_ungrouped_numeric_aggs_inner(
+    db: &RedDB,
+    query: &TableQuery,
+    manager: &SegmentManager,
+    snapshot: Option<&SnapshotContext>,
+    projections: &[Projection],
+    agg_plan: &CompiledAggPlan,
+) -> RedDBResult<Option<SlottedAggState>> {
+    let numeric_slots = agg_plan
+        .proj_slots
+        .iter()
+        .filter_map(|slot| match *slot {
+            ProjSlot::SumCount(idx) => Some(idx + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    if query.as_of.is_some()
+        || snapshot
+            .is_some_and(|ctx| ctx.is_as_of || ctx.hlc_read.is_some() || ctx.branch.is_some())
+        || query.limit_param.is_some()
+        || query.offset_param.is_some()
+        || query.distinct
+        || !query.distinct_on.is_empty()
+        || !query.grouping_sets.is_empty()
+        || query.sessionize.is_some()
+        || projections.is_empty()
+        || projections.len() != agg_plan.proj_slots.len()
+        || numeric_slots == 0
+        || numeric_slots > INLINE_NUMERIC_SLOTS
+    {
+        return Ok(None);
+    }
+    let table_name = query.table.as_str();
+    if db
+        .runtime
+        .get()
+        .and_then(|weak| weak.upgrade())
+        .is_some_and(|rt| rt.is_rls_enabled(table_name))
+    {
+        return Ok(None);
+    }
+    let table_alias = query.alias.as_deref().unwrap_or(table_name);
+    let schema_cols = manager.column_schema();
+    if schema_cols.as_deref().is_some_and(|cols| {
+        cols.iter()
+            .any(|col| col == reddb_engine::storage::visibility::MODERATION_STATUS_FIELD)
+    }) {
+        return Ok(None);
+    }
+    let Some(conditions) = fast_integer_conditions(
+        db,
+        query,
+        table_name,
+        table_alias,
+        schema_cols.as_deref().map(Vec::as_slice),
+    ) else {
+        return Ok(None);
+    };
+    let mut slot_accessors: Vec<Option<FastEntityAccessor>> =
+        (0..numeric_slots).map(|_| None).collect();
+    for (projection, slot) in projections.iter().zip(&agg_plan.proj_slots) {
+        let Projection::Function(name, args) = projection else {
+            return Ok(None);
+        };
+        let func_name = base_function_name(name);
+        match *slot {
+            ProjSlot::CountStar if func_name == "COUNT" && projection_is_count_star(args) => {}
+            ProjSlot::SumCount(idx)
+                if idx < numeric_slots && matches!(func_name, "SUM" | "AVG") =>
+            {
+                let Some((field, _)) = projection_simple_field_arg(args) else {
+                    return Ok(None);
+                };
+                let Some(accessor) = build_fast_entity_accessor(
+                    &field,
+                    table_name,
+                    table_alias,
+                    schema_cols.as_deref().map(Vec::as_slice),
+                ) else {
+                    return Ok(None);
+                };
+                slot_accessors[idx] = Some(accessor);
+            }
+            ProjSlot::Shared
+                if (func_name == "COUNT" && projection_is_count_star(args))
+                    || (matches!(func_name, "SUM" | "AVG")
+                        && projection_simple_field_arg(args).is_some()) => {}
+            _ => return Ok(None),
+        }
+    }
+    let mut accessors = Vec::with_capacity(numeric_slots);
+    for accessor in slot_accessors {
+        let Some(accessor) = accessor else {
+            return Ok(None);
+        };
+        accessors.push(accessor);
+    }
+    query_budget::charge(0)?;
+    let cancel = QueryCancellationHandle::capture();
+    cancel.check()?;
+    let finish_state = |state: FastNumericGroupState| -> RedDBResult<Option<SlottedAggState>> {
+        query_budget::charge(0)?;
+        let mut slotted = SlottedAggState::new(agg_plan);
+        slotted.count = state.rows;
+        for slot in 0..numeric_slots {
+            if let Some((s, si, hf, c)) = state.slot_ref(slot) {
+                if hf {
+                    slotted.set_sum_float(slot, s, c);
+                } else {
+                    slotted.set_sum_int(slot, si, c);
+                }
+            }
+        }
+        Ok(Some(slotted))
+    };
+    if manager.has_backing() {
+        if !accessors.iter().all(|a| {
+            matches!(
+                a.fallback,
+                EntityFieldKind::RowField(_) | EntityFieldKind::RowFieldFast { .. }
+            )
+        }) {
+            return Ok(None);
+        }
+        let mut agg_col_names = [""; MAX_PROJECTED_AGG_SLOTS];
+        let mut agg_col_indices = [None; MAX_PROJECTED_AGG_SLOTS];
+        for (slot, accessor) in accessors.iter().enumerate() {
+            agg_col_names[slot] = accessor.name.as_str();
+            agg_col_indices[slot] = accessor.schema_idx.map(usize::from);
+        }
+        let mut projected_slots = numeric_slots;
+        let mut compared_slots = 0u8;
+        let mut ranges = Vec::with_capacity(conditions.len());
+        for condition in &conditions {
+            let name = condition.accessor.name.as_str();
+            let slot = match agg_col_names[..projected_slots]
+                .iter()
+                .position(|column| *column == name)
+            {
+                Some(slot) => slot,
+                None if projected_slots < agg_col_names.len() => {
+                    let slot = projected_slots;
+                    agg_col_names[slot] = name;
+                    agg_col_indices[slot] = condition.accessor.schema_idx.map(usize::from);
+                    projected_slots += 1;
+                    slot
+                }
+                None => return Ok(None),
+            };
+            compared_slots |= 1u8 << slot;
+            ranges.push(ProjectedRange {
+                slot,
+                low: condition.low,
+                high: condition.high,
+            });
+        }
+        let spec = GroupAggProjectionSpec {
+            group_col_name: agg_col_names[0],
+            group_col_idx: agg_col_indices[0],
+            agg_col_names,
+            agg_col_indices,
+            agg_slot_count: projected_slots,
+            compared_slots,
+            exact_slots: (1u8 << numeric_slots) - 1,
+        };
+        let direct_cols: Option<(&Arc<Vec<String>>, Vec<(usize, usize)>)> = if conditions.is_empty()
+        {
+            schema_cols.as_ref().and_then(|schema| {
+                let mut cols = Vec::with_capacity(numeric_slots);
+                for (slot, accessor) in accessors.iter().enumerate() {
+                    cols.push((slot, usize::from(accessor.schema_idx?)));
+                }
+                Some((schema, cols))
+            })
+        } else {
+            None
+        };
+        let mut state = FastNumericGroupState::new(numeric_slots);
+        let mut bail = false;
+        let mut abort_err: Option<RedDBError> = None;
+        let mut scanned = 0u32;
+        let scan_res =
+            manager.try_scan_projected_for_group_agg(snapshot, usize::MAX, &spec, |item| {
+                if cancel.is_active() && (scanned & 255) == 0 {
+                    if let Err(err) = cancel.check() {
+                        abort_err = Some(err);
+                        return false;
+                    }
+                }
+                scanned = scanned.wrapping_add(1);
+                match item {
+                    ProjectedGroupScanItem::Projected(row) => {
+                        if !ranges
+                            .iter()
+                            .all(|range| range.admits_projected(row.agg_values[range.slot]))
+                        {
+                            return true;
+                        }
+                        state.rows += 1;
+                        for slot in 0..numeric_slots {
+                            if let Some(num) = row.agg_values[slot] {
+                                if (row.float_slots & (1u8 << slot)) != 0 {
+                                    state.add_slot_float(slot, num);
+                                } else {
+                                    state.add_slot_int(slot, num as i128);
+                                }
+                            }
+                        }
+                        true
+                    }
+                    ProjectedGroupScanItem::Entity(entity) => {
+                        let Some(row) = entity.data.as_row() else {
+                            bail = true;
+                            return false;
+                        };
+                        if let Some((schema_arc, cols)) = &direct_cols {
+                            if row.named.is_none()
+                                && row.columns.len() == schema_arc.len()
+                                && row
+                                    .schema
+                                    .as_ref()
+                                    .is_some_and(|s| Arc::ptr_eq(s, schema_arc))
+                            {
+                                for &(slot, col_idx) in cols {
+                                    match &row.columns[col_idx] {
+                                        Value::Integer(n) | Value::BigInt(n) => {
+                                            state.add_slot_int(slot, i128::from(*n));
+                                        }
+                                        Value::UnsignedInteger(u) => {
+                                            state.add_slot_int(slot, i128::from(*u));
+                                        }
+                                        Value::Float(f) => {
+                                            state.add_slot_float(slot, *f);
+                                        }
+                                        Value::Decimal(raw) => {
+                                            state.add_slot_float(
+                                                slot,
+                                                reddb_types::types::decimal_to_f64(*raw),
+                                            );
+                                        }
+                                        Value::Boolean(b) => {
+                                            state.add_slot_int(slot, i128::from(*b));
+                                        }
+                                        Value::Null => {}
+                                        Value::Secret(_) => {
+                                            bail = true;
+                                            return false;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                state.rows += 1;
+                                return true;
+                            }
+                        }
+                        if row.named.is_none() && row.schema.is_none() {
+                            bail = true;
+                            return false;
+                        }
+                        for condition in &conditions {
+                            match condition.admits(entity) {
+                                Some(true) => {}
+                                Some(false) => return true,
+                                None => {
+                                    bail = true;
+                                    return false;
+                                }
+                            }
+                        }
+                        state.rows += 1;
+                        for (slot, accessor) in accessors.iter().enumerate() {
+                            if let Some(value) = accessor.get_value(entity) {
+                                if matches!(value.as_ref(), Value::Secret(_)) {
+                                    bail = true;
+                                    return false;
+                                }
+                                state.add_slot_value(slot, value.as_ref());
+                            }
+                        }
+                        true
+                    }
+                }
+            });
+        if let Some(err) = abort_err {
+            return Err(err);
+        }
+        scan_res.map_err(RedDBError::from)?;
+        if bail {
+            return Ok(None);
+        }
+        return finish_state(state);
+    }
+    let Some(row_schema_arc) = schema_cols.as_ref() else {
+        return Ok(None);
+    };
+    let row_schema_len = row_schema_arc.len();
+    let mut agg_cols = Vec::with_capacity(numeric_slots);
+    for (slot, accessor) in accessors.iter().enumerate() {
+        let Some(col_idx) = accessor.schema_idx else {
+            return Ok(None);
+        };
+        agg_cols.push((slot, col_idx as usize));
+    }
+    if !conditions
+        .iter()
+        .all(|condition| condition.accessor.schema_idx.is_some())
+    {
+        return Ok(None);
+    }
+    struct LocalScalarAcc {
+        state: FastNumericGroupState,
+        bail: bool,
+        scanned: u32,
+    }
+    let morsel_plan = resolve_htap_morsel_plan(db, manager.count());
+    let lease = (morsel_plan.workers > 1)
+        .then(|| super::try_scan_workers(db, morsel_plan.workers))
+        .flatten();
+    let workers = lease.as_ref().map_or(1, |w| w.workers);
+    let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
+    let cancelled_ref = &cancelled_flag;
+    let combined = manager.scan_fold_with_workers(
+        snapshot,
+        workers,
+        || LocalScalarAcc {
+            state: FastNumericGroupState::new(numeric_slots),
+            bail: false,
+            scanned: 0,
+        },
+        |local, entity| {
+            if local.bail {
+                return;
+            }
+            if cancel.is_active() {
+                local.scanned = local.scanned.wrapping_add(1);
+                if (local.scanned & 255) == 0
+                    && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
+                        || cancel.check().is_err())
+                {
+                    cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                    local.bail = true;
+                    return;
+                }
+            }
+            let Some(row) = entity.data.as_row() else {
+                local.bail = true;
+                return;
+            };
+            if row.named.is_none()
+                && row.columns.len() == row_schema_len
+                && row
+                    .schema
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, row_schema_arc))
+            {
+                for condition in &conditions {
+                    match condition.admits(entity) {
+                        Some(true) => {}
+                        Some(false) => return,
+                        None => {
+                            local.bail = true;
+                            return;
+                        }
+                    }
+                }
+                for &(slot, col_idx) in &agg_cols {
+                    match &row.columns[col_idx] {
+                        Value::Integer(n) | Value::BigInt(n) => {
+                            local.state.add_slot_int(slot, i128::from(*n));
+                        }
+                        Value::UnsignedInteger(u) => {
+                            local.state.add_slot_int(slot, i128::from(*u));
+                        }
+                        Value::Float(f) => {
+                            local.state.add_slot_float(slot, *f);
+                        }
+                        Value::Decimal(raw) => {
+                            local
+                                .state
+                                .add_slot_float(slot, reddb_types::types::decimal_to_f64(*raw));
+                        }
+                        Value::Boolean(b) => {
+                            local.state.add_slot_int(slot, i128::from(*b));
+                        }
+                        Value::Null => {}
+                        Value::Secret(_) => {
+                            local.bail = true;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                local.state.rows += 1;
+                return;
+            }
+            if row.named.is_none() && row.schema.is_none() {
+                local.bail = true;
+                return;
+            }
+            for condition in &conditions {
+                match condition.admits(entity) {
+                    Some(true) => {}
+                    Some(false) => return,
+                    None => {
+                        local.bail = true;
+                        return;
+                    }
+                }
+            }
+            for (slot, accessor) in accessors.iter().enumerate() {
+                if let Some(value) = accessor.get_value(entity) {
+                    if matches!(value.as_ref(), Value::Secret(_)) {
+                        local.bail = true;
+                        return;
+                    }
+                    local.state.add_slot_value(slot, value.as_ref());
+                }
+            }
+            local.state.rows += 1;
+        },
+        |mut a, b| {
+            a.bail |= b.bail;
+            if !a.bail {
+                a.state.merge(b.state);
+            }
+            a
+        },
+    );
+    drop(lease);
+    if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+        cancel.check()?;
+    }
+    if combined.bail || manager.has_backing() {
+        return Ok(None);
+    }
+    finish_state(combined.state)
 }
 
 fn try_execute_parallel_single_col_numeric_aggs(
@@ -11441,5 +11937,424 @@ mod publication_lock_tests {
             (row.get("c"), row.get("s")),
             (Some(&Value::Integer(200)), Some(&Value::Float(100.0)))
         );
+    }
+
+    #[test]
+    fn fast_ungrouped_numeric_agg_resident_and_backed_matches_sql_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::RedDBOptions::persistent(dir.path().join("fast_scalar_agg.rdb"))
+            .with_auto_checkpoint(0);
+        let rt = RedDBRuntime::with_options(opts).unwrap();
+        exec_all(
+            &rt,
+            &[
+                "SET CONFIG runtime.result_cache.enabled = false",
+                "CREATE TABLE orders (id INT, customer INT, state TEXT, amount INT, bonus FLOAT)",
+            ],
+        );
+
+        // Empty table returns (0, NULL, NULL) via fast path.
+        let before = fast_ungrouped_numeric_agg_hits();
+        let empty = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s, AVG(amount) AS a FROM orders");
+        assert!(fast_ungrouped_numeric_agg_hits() > before);
+        assert_eq!(empty.result.records.len(), 1);
+        assert_eq!(empty.result.records[0].get("n"), Some(&Value::Integer(0)));
+        assert_eq!(empty.result.records[0].get("s"), Some(&Value::Null));
+        assert_eq!(empty.result.records[0].get("a"), Some(&Value::Null));
+
+        // OFFSET 1 / LIMIT 0 produce empty result set.
+        assert!(rt
+            .exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM orders OFFSET 1")
+            .result
+            .records
+            .is_empty());
+        assert!(rt
+            .exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM orders LIMIT 0")
+            .result
+            .records
+            .is_empty());
+
+        // Populate multiple resident segments with NULLs, negatives, and floats.
+        batch_insert(
+            &rt,
+            "INSERT INTO orders (id, customer, state, amount, bonus) VALUES",
+            5_000,
+            250,
+            |i| {
+                if i % 10 == 0 {
+                    format!("({i}, {}, 'open', NULL, 0.5)", i % 50)
+                } else {
+                    let amt = if i % 7 == 0 { -(i as i64) } else { i as i64 };
+                    format!("({i}, {}, 'open', {amt}, 1.5)", i % 50)
+                }
+            },
+        );
+        // Add two large values (> 2^53) to verify exact i128 sum precision.
+        let big: i64 = (1i64 << 54) + 123;
+        rt.exec(&format!(
+            "INSERT INTO orders (id, customer, state, amount, bonus) VALUES \
+             (10001, 1, 'big', {big}, 0.0), (10002, 2, 'big', {big}, 0.0)"
+        ));
+
+        let mut exp_sum: i128 = i128::from(big) * 2;
+        let mut exp_non_null: i64 = 2;
+        let mut exp_bonus: f64 = 0.0;
+        let mut exp_filtered_n: i64 = 0;
+        let mut exp_filtered_sum: i128 = 0;
+        for i in 0..5_000usize {
+            if i % 10 == 0 {
+                exp_bonus += 0.5;
+            } else {
+                let amt = if i % 7 == 0 { -(i as i64) } else { i as i64 };
+                exp_sum += i128::from(amt);
+                exp_non_null += 1;
+                exp_bonus += 1.5;
+                if (100..=1_000).contains(&i) {
+                    exp_filtered_sum += i128::from(amt);
+                }
+            }
+            if (100..=1_000).contains(&i) {
+                exp_filtered_n += 1;
+            }
+        }
+
+        let check_totals = |rt: &RedDBRuntime, label: &str| {
+            let h0 = fast_ungrouped_numeric_agg_hits();
+            let res = rt.exec(
+                "SELECT COUNT(*) AS n, SUM(amount) AS s, AVG(amount) AS a, SUM(bonus) AS b FROM orders",
+            );
+            assert!(
+                fast_ungrouped_numeric_agg_hits() > h0,
+                "{label}: expected fast ungrouped numeric agg hit"
+            );
+            let row = &res.result.records[0];
+            assert_eq!(row.get("n"), Some(&Value::Integer(5_002)), "{label}: count");
+            assert_eq!(
+                row.get("s"),
+                Some(&Value::Integer(exp_sum as i64)),
+                "{label}: exact sum"
+            );
+            let Some(Value::Float(avg)) = row.get("a") else {
+                panic!("{label}: expected float avg, got {:?}", row.get("a"));
+            };
+            assert!(
+                (*avg - (exp_sum as f64 / exp_non_null as f64)).abs() < 1e-6,
+                "{label}: avg mismatch"
+            );
+            let Some(Value::Float(bsum)) = row.get("b") else {
+                panic!("{label}: expected float bonus sum, got {:?}", row.get("b"));
+            };
+            assert!((*bsum - exp_bonus).abs() < 1e-6, "{label}: bonus sum");
+
+            let h1 = fast_ungrouped_numeric_agg_hits();
+            let filt = rt.exec(
+                "SELECT COUNT(*) AS n, SUM(amount) AS s FROM orders WHERE id >= 100 AND id <= 1000",
+            );
+            assert!(
+                fast_ungrouped_numeric_agg_hits() > h1,
+                "{label}: expected fast filtered ungrouped agg hit"
+            );
+            assert_eq!(
+                filt.result.records[0].get("n"),
+                Some(&Value::Integer(exp_filtered_n)),
+                "{label}: filtered count"
+            );
+            assert_eq!(
+                filt.result.records[0].get("s"),
+                Some(&Value::Integer(exp_filtered_sum as i64)),
+                "{label}: filtered sum"
+            );
+        };
+
+        // 1) Resident path (including mixed named rows as produced by single-row replication).
+        check_totals(&rt, "resident");
+        {
+            use crate::storage::unified::entity::{EntityData, EntityKind, RowData};
+            let named_entity = UnifiedEntity::new(
+                EntityId::new(99_999),
+                EntityKind::TableRow {
+                    table: "orders".into(),
+                    row_id: 99_999,
+                },
+                EntityData::Row(RowData::with_names(
+                    vec![
+                        Value::Integer(99_999),
+                        Value::Integer(1),
+                        Value::text("open"),
+                        Value::Integer(42),
+                        Value::Float(0.0),
+                    ],
+                    vec![
+                        "id".into(),
+                        "customer".into(),
+                        "state".into(),
+                        "amount".into(),
+                        "bonus".into(),
+                    ],
+                )),
+            );
+            rt.db().store().insert("orders", named_entity).unwrap();
+            let hn = fast_ungrouped_numeric_agg_hits();
+            let mixed = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM orders");
+            assert!(
+                fast_ungrouped_numeric_agg_hits() > hn,
+                "mixed positional + named rows must stay on fast path"
+            );
+            assert_eq!(
+                mixed.result.records[0].get("n"),
+                Some(&Value::Integer(5_003))
+            );
+            assert_eq!(
+                mixed.result.records[0].get("s"),
+                Some(&Value::Integer((exp_sum + 42) as i64))
+            );
+            assert!(rt
+                .db()
+                .store()
+                .delete("orders", EntityId::new(99_999))
+                .unwrap());
+        }
+
+        // 2) MVCC: uncommitted insert/delete on another connection stays invisible.
+        rt.exec("BEGIN");
+        rt.exec("INSERT INTO orders (id, customer, state, amount, bonus) VALUES (20000, 1, 'tmp', 999999, 10.0)");
+        rt.exec("DELETE FROM orders WHERE id = 1");
+        std::thread::scope(|scope| {
+            let reader = rt.clone();
+            scope.spawn(move || {
+                crate::runtime::mvcc::set_current_connection_id(42);
+                check_totals(&reader, "resident-concurrent-uncommitted");
+                crate::runtime::mvcc::clear_current_connection_id();
+            });
+        });
+        rt.exec("ROLLBACK");
+        check_totals(&rt, "resident-after-rollback");
+
+        // 3) Checkpointed backed + resident overlay path (with active query_budget::Scope
+        // as installed by PGWire/HTTP/gRPC server handlers).
+        rt.checkpoint().unwrap();
+        {
+            let slots = std::sync::atomic::AtomicU64::new(0);
+            let limits = crate::runtime::resource_limits::ResourceLimits {
+                max_query_duration: Some(std::time::Duration::from_secs(30)),
+                ..Default::default()
+            };
+            let _budget = crate::runtime::query_budget::Scope::enter(&limits, &slots).unwrap();
+            assert!(crate::runtime::query_budget::active());
+            check_totals(&rt, "backed-with-query-budget");
+        }
+
+        // 3b) Backed table + resident overlay mutations (update, delete, and fresh inserts > max_backed_id).
+        rt.exec("UPDATE orders SET amount = amount + 100 WHERE id = 2");
+        rt.exec("DELETE FROM orders WHERE id = 3");
+        rt.exec("INSERT INTO orders (id, customer, state, amount, bonus) VALUES (30001, 7, 'new', 500, 2.0), (30002, 8, 'new', 700, 3.0)");
+        let expected_after_overlay_sum = exp_sum + 100 - 3 + 500 + 700;
+        let expected_after_overlay_cnt = 5_002 - 1 + 2;
+        let ho = fast_ungrouped_numeric_agg_hits();
+        let over = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM orders");
+        assert!(fast_ungrouped_numeric_agg_hits() > ho);
+        assert_eq!(
+            over.result.records[0].get("n"),
+            Some(&Value::Integer(expected_after_overlay_cnt))
+        );
+        assert_eq!(
+            over.result.records[0].get("s"),
+            Some(&Value::Integer(expected_after_overlay_sum as i64))
+        );
+
+        // 4) Masked column must bypass fast path and hide values.
+        rt.exec("CREATE TABLE masked_orders (id INT, amount INT MASKED WITH DEFAULT)");
+        rt.exec("INSERT INTO masked_orders (id, amount) VALUES (1, 100), (2, 200)");
+        let auth = Arc::new(crate::auth::AuthStore::new(
+            crate::auth::AuthConfig::strict(),
+        ));
+        auth.bootstrap("admin", "pw").unwrap();
+        auth.create_user("reader", "pw", crate::auth::Role::Read)
+            .unwrap();
+        rt.set_auth_store(auth);
+        let hm = fast_ungrouped_numeric_agg_hits();
+        crate::runtime::mvcc::set_current_auth_identity(
+            "reader".to_string(),
+            crate::auth::Role::Read,
+        );
+        let masked_res = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM masked_orders");
+        crate::runtime::mvcc::clear_current_auth_identity();
+        assert_eq!(
+            fast_ungrouped_numeric_agg_hits(),
+            hm,
+            "masked table must not use unmasked fast path"
+        );
+        assert_eq!(
+            masked_res.result.records[0].get("s"),
+            Some(&Value::Integer(0))
+        );
+    }
+
+    #[test]
+    fn fast_ungrouped_numeric_agg_bails_on_schemaless_rows_and_moderation() {
+        use crate::storage::unified::entity::{EntityData, EntityKind, RowData};
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::RedDBOptions::persistent(dir.path().join("fast_scalar_edge.rdb"))
+            .with_auto_checkpoint(0);
+        let rt = RedDBRuntime::with_options(opts).unwrap();
+        exec_all(
+            &rt,
+            &[
+                "SET CONFIG runtime.result_cache.enabled = false",
+                "CREATE TABLE pos_orders (id INT, amount INT)",
+                "INSERT INTO pos_orders (id, amount) VALUES (1, 100)",
+            ],
+        );
+
+        let insert_schemaless = |row_id: u64, id: i64, amount: i64| {
+            let entity = UnifiedEntity::new(
+                EntityId::new(row_id),
+                EntityKind::TableRow {
+                    table: "pos_orders".into(),
+                    row_id,
+                },
+                EntityData::Row(RowData {
+                    columns: vec![Value::Integer(id), Value::Integer(amount)],
+                    schema: None,
+                    named: None,
+                }),
+            );
+            rt.db().store().insert("pos_orders", entity).unwrap();
+        };
+
+        // 1) Resident positional row with row.schema == None must bail to generic path.
+        insert_schemaless(9001, 2, 250);
+        let h0 = fast_ungrouped_numeric_agg_hits();
+        let res = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM pos_orders");
+        assert_eq!(
+            fast_ungrouped_numeric_agg_hits(),
+            h0,
+            "resident schemaless positional row must bail out of fast path"
+        );
+        assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(2)));
+        assert_eq!(res.result.records[0].get("s"), Some(&Value::Integer(350)));
+        let filt = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM pos_orders WHERE id >= 2");
+        assert_eq!(filt.result.records[0].get("n"), Some(&Value::Integer(1)));
+        assert_eq!(filt.result.records[0].get("s"), Some(&Value::Integer(250)));
+
+        // 2) Backed table with schemaless positional row in resident overlay must also bail.
+        rt.checkpoint().unwrap();
+        insert_schemaless(9002, 3, 50);
+        let h1 = fast_ungrouped_numeric_agg_hits();
+        let res_backed = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM pos_orders");
+        assert_eq!(
+            fast_ungrouped_numeric_agg_hits(),
+            h1,
+            "backed overlay schemaless positional row must bail out of fast path"
+        );
+        assert_eq!(
+            res_backed.result.records[0].get("n"),
+            Some(&Value::Integer(3))
+        );
+        assert_eq!(
+            res_backed.result.records[0].get("s"),
+            Some(&Value::Integer(400))
+        );
+
+        // 3) Rows carrying __moderation_status ('pending' / 'rejected') must stay hidden
+        // on both resident and backed paths (including named/compact-vocab and positional).
+        rt.exec("CREATE TABLE mod_orders (id INT, amount INT)");
+        let mod_schema = Arc::new(vec![
+            "id".to_string(),
+            "amount".to_string(),
+            reddb_engine::storage::visibility::MODERATION_STATUS_FIELD.to_string(),
+        ]);
+        for (row_id, amount, status) in [
+            (1u64, 100i64, "approved"),
+            (2u64, 999i64, "pending"),
+            (3u64, 777i64, "rejected"),
+        ] {
+            let entity = UnifiedEntity::new(
+                EntityId::new(row_id),
+                EntityKind::TableRow {
+                    table: "mod_orders".into(),
+                    row_id,
+                },
+                EntityData::Row(RowData {
+                    columns: vec![
+                        Value::Integer(row_id as i64),
+                        Value::Integer(amount),
+                        Value::text(status),
+                    ],
+                    schema: Some(Arc::clone(&mod_schema)),
+                    named: None,
+                }),
+            );
+            rt.db().store().insert("mod_orders", entity).unwrap();
+        }
+        for phase in ["resident", "backed"] {
+            if phase == "backed" {
+                rt.checkpoint().unwrap();
+            }
+            let mres = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM mod_orders");
+            assert_eq!(
+                mres.result.records[0].get("n"),
+                Some(&Value::Integer(1)),
+                "{phase}: hidden moderation rows must not be counted"
+            );
+            assert_eq!(
+                mres.result.records[0].get("s"),
+                Some(&Value::Integer(100)),
+                "{phase}: hidden moderation rows must not be summed"
+            );
+        }
+
+        // 4) Collection whose column_schema includes __moderation_status (positional data_tag 0)
+        // must bypass fast path completely on both resident and backed paths.
+        rt.db()
+            .store()
+            .get_or_create_collection("mod_pos_orders")
+            .set_column_schema_if_empty((*mod_schema).clone());
+        rt.exec("CREATE TABLE IF NOT EXISTS mod_pos_orders (id INT, amount INT)");
+        for (row_id, amount, status) in [
+            (1u64, 100i64, "approved"),
+            (2u64, 999i64, "pending"),
+            (3u64, 777i64, "rejected"),
+        ] {
+            let entity = UnifiedEntity::new(
+                EntityId::new(row_id),
+                EntityKind::TableRow {
+                    table: "mod_pos_orders".into(),
+                    row_id,
+                },
+                EntityData::Row(RowData {
+                    columns: vec![
+                        Value::Integer(row_id as i64),
+                        Value::Integer(amount),
+                        Value::text(status),
+                    ],
+                    schema: Some(Arc::clone(&mod_schema)),
+                    named: None,
+                }),
+            );
+            rt.db().store().insert("mod_pos_orders", entity).unwrap();
+        }
+        for phase in ["resident", "backed"] {
+            if phase == "backed" {
+                rt.checkpoint().unwrap();
+            }
+            let hm = fast_ungrouped_numeric_agg_hits();
+            let mres = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM mod_pos_orders");
+            assert_eq!(
+                fast_ungrouped_numeric_agg_hits(),
+                hm,
+                "{phase}: positional moderation schema must bypass fast path"
+            );
+            assert_eq!(
+                mres.result.records[0].get("n"),
+                Some(&Value::Integer(1)),
+                "{phase}: positional hidden moderation rows must not be counted"
+            );
+            assert_eq!(
+                mres.result.records[0].get("s"),
+                Some(&Value::Integer(100)),
+                "{phase}: positional hidden moderation rows must not be summed"
+            );
+        }
     }
 }
