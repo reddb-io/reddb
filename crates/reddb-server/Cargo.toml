@@ -59,7 +59,7 @@ sha2 = "0.11"
 # `std` which we already rely on elsewhere; pinning to "2" tracks the
 # 2.x line that the rest of the workspace's transitive graph
 # already resolved to in Cargo.lock.
-ed25519-dalek = "3"
+ed25519-dalek = { version = "3", optional = true }
 prost = { version = "0.14", optional = true }
 snap = { version = "1", optional = true }
 # `red ui` bundle resolver (issue #1043, ADR 0050): tgz extraction for the
@@ -81,8 +81,8 @@ rayon = "1.12"
 # Pure-Rust H3 hexagonal geospatial index (no C FFI; ADR 0061
 # source-consumable). Wrapped behind `crate::geo::h3` so no other
 # module depends on h3o directly (PRD #1574 slice 1, #1575).
-h3o = { version = "0.10", features = ["geo"] }
-geo = "0.33"
+h3o = { version = "0.10", features = ["geo"], optional = true }
+geo = { version = "0.33", optional = true }
 regex = "1"
 memchr = "2"
 tempfile = "3"
@@ -157,11 +157,17 @@ tokio = { version = "1.53.3", default-features = false, features = ["sync", "tim
 default = ["server"]
 http-types = ["dep:http"]
 http-client = ["dep:ureq"]
+geo-h3 = ["dep:geo", "dep:h3o"]
+signed-writes = ["dep:ed25519-dalek"]
 ai = ["http-client", "http-types"]
 server = [
     "ai",
+    "geo-h3",
+    "signed-writes",
     "http-client",
     "http-types",
+    "reddb-wire/async-io",
+    "reddb-wire/url-parse",
     "dep:reddb-topology",
     "dep:reddb-grpc-proto",
     "dep:tonic",
@@ -390,6 +396,7 @@ harness = false
 # Unit tests under `--no-default-features` still exercise gzip fixtures,
 # tracing log capture, and multi-threaded tokio test runtimes.
 flate2 = "1"
+reddb-wire = { workspace = true, features = ["async-io", "url-parse"] }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "net", "io-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "env-filter",

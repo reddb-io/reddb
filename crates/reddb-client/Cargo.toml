@@ -47,7 +47,7 @@ redwire-tls = [
 # the shared gRPC stub crate, ureq, and serde_json — no engine, no reqwest, no
 # rustls. Optional features layer the heavier transports on top.
 reddb-grpc-proto = { workspace = true }
-reddb-wire = { workspace = true }
+reddb-wire = { workspace = true, features = ["async-io", "url-parse"] }
 reddb-types = { workspace = true }
 tonic = { workspace = true, features = ["channel", "tls-ring", "tls-webpki-roots"] }
 # `red_client` binary spins up a current-thread tokio runtime via

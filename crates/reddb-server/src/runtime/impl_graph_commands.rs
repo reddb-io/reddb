@@ -1415,143 +1415,153 @@ impl RedDBRuntime {
         table_alias: &str,
         filter: &reddb_rql::ast::Filter,
     ) -> Option<Vec<EntityId>> {
-        use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter};
-        fn literal_f64(expr: &Expr) -> Option<f64> {
-            match expr {
-                Expr::Literal {
-                    value: Value::Float(v),
-                    ..
-                } => Some(*v),
-                Expr::Literal {
-                    value: Value::Integer(v),
-                    ..
-                } => Some(*v as f64),
-                Expr::Literal {
-                    value: Value::UnsignedInteger(v),
-                    ..
-                } => Some(*v as f64),
-                Expr::UnaryOp {
-                    op: reddb_rql::ast::UnaryOp::Neg,
-                    operand,
-                    ..
-                } => literal_f64(operand).map(|v| -v),
-                _ => None,
-            }
+        #[cfg(not(feature = "geo-h3"))]
+        {
+            let _ = (table_name, table_alias, filter);
+            return None;
         }
-        fn flip_op(op: CompareOp) -> CompareOp {
-            match op {
-                CompareOp::Eq => CompareOp::Eq,
-                CompareOp::Ne => CompareOp::Ne,
-                CompareOp::Lt => CompareOp::Gt,
-                CompareOp::Le => CompareOp::Ge,
-                CompareOp::Gt => CompareOp::Lt,
-                CompareOp::Ge => CompareOp::Le,
+        #[cfg(feature = "geo-h3")]
+        {
+            use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter};
+            fn literal_f64(expr: &Expr) -> Option<f64> {
+                match expr {
+                    Expr::Literal {
+                        value: Value::Float(v),
+                        ..
+                    } => Some(*v),
+                    Expr::Literal {
+                        value: Value::Integer(v),
+                        ..
+                    } => Some(*v as f64),
+                    Expr::Literal {
+                        value: Value::UnsignedInteger(v),
+                        ..
+                    } => Some(*v as f64),
+                    Expr::UnaryOp {
+                        op: reddb_rql::ast::UnaryOp::Neg,
+                        operand,
+                        ..
+                    } => literal_f64(operand).map(|v| -v),
+                    _ => None,
+                }
             }
-        }
-        fn compare_candidates(
-            rt: &RedDBRuntime,
-            lhs: &Expr,
-            op: CompareOp,
-            rhs: &Expr,
-            table_name: &str,
-            table_alias: &str,
-        ) -> Option<Vec<EntityId>> {
-            let (column, cells): (&str, Vec<u64>) = if let Some(pred) =
-                reddb_rql::ast::geo_predicate::geo_within_truth_test(lhs, op, rhs)
-            {
-                let col_table = match lhs {
-                    Expr::FunctionCall { args, .. } => match args.first() {
-                        Some(Expr::Column {
-                            field: FieldRef::TableColumn { table, .. },
-                            ..
-                        }) => table.as_str(),
-                        _ => return None,
-                    },
-                    _ => return None,
-                };
-                if !col_table.is_empty() && col_table != table_name && col_table != table_alias {
-                    return None;
+            fn flip_op(op: CompareOp) -> CompareOp {
+                match op {
+                    CompareOp::Eq => CompareOp::Eq,
+                    CompareOp::Ne => CompareOp::Ne,
+                    CompareOp::Lt => CompareOp::Gt,
+                    CompareOp::Le => CompareOp::Ge,
+                    CompareOp::Gt => CompareOp::Lt,
+                    CompareOp::Ge => CompareOp::Le,
                 }
-                let resolution = rt.h3_index_resolution(table_name, pred.column)?;
-                let cells = crate::geo::h3::polygon_to_cover_cells(
-                    &pred.vertices,
-                    resolution,
-                    crate::geo::h3::MAX_POLYGON_COVER_CELLS,
-                )?;
-                (pred.column, cells)
-            } else {
-                if !matches!(op, CompareOp::Lt | CompareOp::Le) {
-                    return None;
-                }
-                let radius_km = literal_f64(rhs)?;
-                if radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-                    return None;
-                }
-                let Expr::FunctionCall { name, args, .. } = lhs else {
-                    return None;
-                };
-                if !(name.eq_ignore_ascii_case("GEO_DISTANCE")
-                    || name.eq_ignore_ascii_case("HAVERSINE"))
+            }
+            fn compare_candidates(
+                rt: &RedDBRuntime,
+                lhs: &Expr,
+                op: CompareOp,
+                rhs: &Expr,
+                table_name: &str,
+                table_alias: &str,
+            ) -> Option<Vec<EntityId>> {
+                let (column, cells): (&str, Vec<u64>) = if let Some(pred) =
+                    reddb_rql::ast::geo_predicate::geo_within_truth_test(lhs, op, rhs)
                 {
-                    return None;
-                }
-                let [Expr::Column { field, .. }, lat_expr, lon_expr] = args.as_slice() else {
-                    return None;
-                };
-                let FieldRef::TableColumn { table, column } = field else {
-                    return None;
-                };
-                if !table.is_empty() && table != table_name && table != table_alias {
-                    return None;
-                }
-                let resolution = rt.h3_index_resolution(table_name, column)?;
-                let cells = crate::geo::h3::radius_cover_cells(
-                    literal_f64(lat_expr)?,
-                    literal_f64(lon_expr)?,
-                    radius_km,
-                    resolution,
-                )?;
-                (column.as_str(), cells)
-            };
-            let mut ids = rt.h3_postings(table_name, column, &cells)?;
-            ids.sort_unstable();
-            ids.dedup();
-            Some(ids)
-        }
-        match filter {
-            Filter::CompareExpr { lhs, op, rhs } => {
-                compare_candidates(self, lhs, *op, rhs, table_name, table_alias).or_else(|| {
-                    compare_candidates(self, rhs, flip_op(*op), lhs, table_name, table_alias)
-                })
-            }
-            Filter::And(left, right) => {
-                let l = self.existing_h3_filter_candidate_ids(table_name, table_alias, left);
-                let r = self.existing_h3_filter_candidate_ids(table_name, table_alias, right);
-                match (l, r) {
-                    (Some(mut a), Some(b)) => {
-                        let set: std::collections::HashSet<EntityId> = b.into_iter().collect();
-                        a.retain(|id| set.contains(id));
-                        Some(a)
+                    let col_table = match lhs {
+                        Expr::FunctionCall { args, .. } => match args.first() {
+                            Some(Expr::Column {
+                                field: FieldRef::TableColumn { table, .. },
+                                ..
+                            }) => table.as_str(),
+                            _ => return None,
+                        },
+                        _ => return None,
+                    };
+                    if !col_table.is_empty() && col_table != table_name && col_table != table_alias
+                    {
+                        return None;
                     }
-                    (Some(ids), None) | (None, Some(ids)) => Some(ids),
-                    (None, None) => None,
-                }
-            }
-            Filter::Or(left, right) => {
-                let mut ids =
-                    self.existing_h3_filter_candidate_ids(table_name, table_alias, left)?;
-                ids.extend(self.existing_h3_filter_candidate_ids(
-                    table_name,
-                    table_alias,
-                    right,
-                )?);
+                    let resolution = rt.h3_index_resolution(table_name, pred.column)?;
+                    let cells = crate::geo::h3::polygon_to_cover_cells(
+                        &pred.vertices,
+                        resolution,
+                        crate::geo::h3::MAX_POLYGON_COVER_CELLS,
+                    )?;
+                    (pred.column, cells)
+                } else {
+                    if !matches!(op, CompareOp::Lt | CompareOp::Le) {
+                        return None;
+                    }
+                    let radius_km = literal_f64(rhs)?;
+                    if radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                        return None;
+                    }
+                    let Expr::FunctionCall { name, args, .. } = lhs else {
+                        return None;
+                    };
+                    if !(name.eq_ignore_ascii_case("GEO_DISTANCE")
+                        || name.eq_ignore_ascii_case("HAVERSINE"))
+                    {
+                        return None;
+                    }
+                    let [Expr::Column { field, .. }, lat_expr, lon_expr] = args.as_slice() else {
+                        return None;
+                    };
+                    let FieldRef::TableColumn { table, column } = field else {
+                        return None;
+                    };
+                    if !table.is_empty() && table != table_name && table != table_alias {
+                        return None;
+                    }
+                    let resolution = rt.h3_index_resolution(table_name, column)?;
+                    let cells = crate::geo::h3::radius_cover_cells(
+                        literal_f64(lat_expr)?,
+                        literal_f64(lon_expr)?,
+                        radius_km,
+                        resolution,
+                    )?;
+                    (column.as_str(), cells)
+                };
+                let mut ids = rt.h3_postings(table_name, column, &cells)?;
                 ids.sort_unstable();
                 ids.dedup();
                 Some(ids)
             }
-            _ => None,
+            match filter {
+                Filter::CompareExpr { lhs, op, rhs } => {
+                    compare_candidates(self, lhs, *op, rhs, table_name, table_alias).or_else(|| {
+                        compare_candidates(self, rhs, flip_op(*op), lhs, table_name, table_alias)
+                    })
+                }
+                Filter::And(left, right) => {
+                    let l = self.existing_h3_filter_candidate_ids(table_name, table_alias, left);
+                    let r = self.existing_h3_filter_candidate_ids(table_name, table_alias, right);
+                    match (l, r) {
+                        (Some(mut a), Some(b)) => {
+                            let set: std::collections::HashSet<EntityId> = b.into_iter().collect();
+                            a.retain(|id| set.contains(id));
+                            Some(a)
+                        }
+                        (Some(ids), None) | (None, Some(ids)) => Some(ids),
+                        (None, None) => None,
+                    }
+                }
+                Filter::Or(left, right) => {
+                    let mut ids =
+                        self.existing_h3_filter_candidate_ids(table_name, table_alias, left)?;
+                    ids.extend(self.existing_h3_filter_candidate_ids(
+                        table_name,
+                        table_alias,
+                        right,
+                    )?);
+                    ids.sort_unstable();
+                    ids.dedup();
+                    Some(ids)
+                }
+                _ => None,
+            }
         }
     }
+    #[cfg(feature = "geo-h3")]
     fn h3_postings(&self, collection: &str, column: &str, cells: &[u64]) -> Option<Vec<EntityId>> {
         let indexes = &self.inner.index_store;
         let generation = indexes.indexed_mutation_generation_for(collection);
@@ -1579,6 +1589,7 @@ impl RedDBRuntime {
         }
         Some(ids)
     }
+    #[cfg(feature = "geo-h3")]
     fn h3_cell_candidate_ids(
         &self,
         collection: &str,
@@ -1596,10 +1607,18 @@ impl RedDBRuntime {
         center_lon: f64,
         radius_km: f64,
     ) -> Option<HashSet<u64>> {
-        let resolution = self.h3_index_resolution(collection, column)?;
-        let cells =
-            crate::geo::h3::radius_cover_cells(center_lat, center_lon, radius_km, resolution)?;
-        self.h3_cell_candidate_ids(collection, column, &cells)
+        #[cfg(feature = "geo-h3")]
+        {
+            let resolution = self.h3_index_resolution(collection, column)?;
+            let cells =
+                crate::geo::h3::radius_cover_cells(center_lat, center_lon, radius_km, resolution)?;
+            self.h3_cell_candidate_ids(collection, column, &cells)
+        }
+        #[cfg(not(feature = "geo-h3"))]
+        {
+            let _ = (collection, column, center_lat, center_lon, radius_km);
+            None
+        }
     }
     fn h3_bbox_candidate_ids(
         &self,
@@ -1610,10 +1629,18 @@ impl RedDBRuntime {
         max_lat: f64,
         max_lon: f64,
     ) -> Option<HashSet<u64>> {
-        let resolution = self.h3_index_resolution(collection, column)?;
-        let bbox = [min_lat, min_lon, max_lat, max_lon];
-        let cells = crate::geo::h3::bbox_cover_cells(bbox, resolution)?;
-        self.h3_cell_candidate_ids(collection, column, &cells)
+        #[cfg(feature = "geo-h3")]
+        {
+            let resolution = self.h3_index_resolution(collection, column)?;
+            let bbox = [min_lat, min_lon, max_lat, max_lon];
+            let cells = crate::geo::h3::bbox_cover_cells(bbox, resolution)?;
+            self.h3_cell_candidate_ids(collection, column, &cells)
+        }
+        #[cfg(not(feature = "geo-h3"))]
+        {
+            let _ = (collection, column, min_lat, min_lon, max_lat, max_lon);
+            None
+        }
     }
     fn h3_polygon_candidate_ids(
         &self,
@@ -1621,13 +1648,21 @@ impl RedDBRuntime {
         column: &str,
         vertices: &[(f64, f64)],
     ) -> Option<HashSet<u64>> {
-        let resolution = self.h3_index_resolution(collection, column)?;
-        let cells = crate::geo::h3::polygon_to_cover_cells(
-            vertices,
-            resolution,
-            crate::geo::h3::MAX_POLYGON_COVER_CELLS,
-        )?;
-        self.h3_cell_candidate_ids(collection, column, &cells)
+        #[cfg(feature = "geo-h3")]
+        {
+            let resolution = self.h3_index_resolution(collection, column)?;
+            let cells = crate::geo::h3::polygon_to_cover_cells(
+                vertices,
+                resolution,
+                crate::geo::h3::MAX_POLYGON_COVER_CELLS,
+            )?;
+            self.h3_cell_candidate_ids(collection, column, &cells)
+        }
+        #[cfg(not(feature = "geo-h3"))]
+        {
+            let _ = (collection, column, vertices);
+            None
+        }
     }
     fn h3_nearest_hits(
         &self,
@@ -1638,65 +1673,73 @@ impl RedDBRuntime {
         lon: f64,
         k: usize,
     ) -> Option<Vec<(u64, f64)>> {
-        let resolution = self.h3_index_resolution(collection, column)?;
-        let center = crate::geo::h3::lat_lng_to_cell(lat, lon, resolution);
-        if k == 0 || center == 0 {
+        #[cfg(not(feature = "geo-h3"))]
+        {
+            let _ = (read, collection, column, lat, lon, k);
             return None;
         }
-        let manager = self
-            .inner
-            .db
-            .snapshot()
-            .store()
-            .get_collection(collection)?;
-        let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-        let mut cells_read = HashSet::new();
-        let mut rows_read = HashSet::new();
-        let mut hits = Vec::new();
-        let mut read_cells = |mut cells: Vec<u64>, hits: &mut Vec<(u64, f64)>| -> Option<()> {
-            cells.retain(|cell| cells_read.insert(*cell));
-            if cells.is_empty() {
-                return Some(());
-            }
-            let mut ids = self.h3_postings(collection, column, &cells)?;
-            ids.retain(|id| rows_read.insert(*id));
-            ids.sort_unstable();
-            let mut to_test = Vec::new();
-            manager
-                .try_for_each_sorted_id(&ids, usize::MAX, |_, entity| {
-                    if SegmentManager::scan_entity_visible(snapshot.as_ref(), entity) {
-                        if read.is_limited() {
-                            to_test.push(entity.clone());
-                        } else {
-                            hits.extend(read.hit(entity, lat, lon));
-                        }
-                    }
-                    true
-                })
-                .ok()?;
-            read.retain_allowed(&mut to_test);
-            hits.extend(
-                to_test
-                    .iter()
-                    .filter_map(|entity| read.hit(entity, lat, lon)),
-            );
-            Some(())
-        };
-        const MAX_RING: u32 = 64;
-        let mut ring = 0;
-        while hits.len() < k {
-            if ring > MAX_RING {
+        #[cfg(feature = "geo-h3")]
+        {
+            let resolution = self.h3_index_resolution(collection, column)?;
+            let center = crate::geo::h3::lat_lng_to_cell(lat, lon, resolution);
+            if k == 0 || center == 0 {
                 return None;
             }
-            read_cells(crate::geo::h3::grid_disk(center, ring), &mut hits)?;
-            ring += 1;
+            let manager = self
+                .inner
+                .db
+                .snapshot()
+                .store()
+                .get_collection(collection)?;
+            let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+            let mut cells_read = HashSet::new();
+            let mut rows_read = HashSet::new();
+            let mut hits = Vec::new();
+            let mut read_cells = |mut cells: Vec<u64>, hits: &mut Vec<(u64, f64)>| -> Option<()> {
+                cells.retain(|cell| cells_read.insert(*cell));
+                if cells.is_empty() {
+                    return Some(());
+                }
+                let mut ids = self.h3_postings(collection, column, &cells)?;
+                ids.retain(|id| rows_read.insert(*id));
+                ids.sort_unstable();
+                let mut to_test = Vec::new();
+                manager
+                    .try_for_each_sorted_id(&ids, usize::MAX, |_, entity| {
+                        if SegmentManager::scan_entity_visible(snapshot.as_ref(), entity) {
+                            if read.is_limited() {
+                                to_test.push(entity.clone());
+                            } else {
+                                hits.extend(read.hit(entity, lat, lon));
+                            }
+                        }
+                        true
+                    })
+                    .ok()?;
+                read.retain_allowed(&mut to_test);
+                hits.extend(
+                    to_test
+                        .iter()
+                        .filter_map(|entity| read.hit(entity, lat, lon)),
+                );
+                Some(())
+            };
+            const MAX_RING: u32 = 64;
+            let mut ring = 0;
+            while hits.len() < k {
+                if ring > MAX_RING {
+                    return None;
+                }
+                read_cells(crate::geo::h3::grid_disk(center, ring), &mut hits)?;
+                ring += 1;
+            }
+            let mut distances: Vec<f64> = hits.iter().map(|hit| hit.1).collect();
+            let (_, farthest, _) =
+                distances.select_nth_unstable_by(k - 1, |a, b| compare_distance_km(*a, *b));
+            let cover = crate::geo::h3::radius_cover_cells(lat, lon, *farthest, resolution)?;
+            read_cells(cover, &mut hits)?;
+            Some(hits)
         }
-        let mut distances: Vec<f64> = hits.iter().map(|hit| hit.1).collect();
-        let (_, farthest, _) =
-            distances.select_nth_unstable_by(k - 1, |a, b| compare_distance_km(*a, *b));
-        let cover = crate::geo::h3::radius_cover_cells(lat, lon, *farthest, resolution)?;
-        read_cells(cover, &mut hits)?;
-        Some(hits)
     }
 }
 

@@ -26,13 +26,27 @@ impl RedDBRuntime {
             .unwrap_or(0)
     }
     pub fn replication_reconnects_count(&self) -> u64 {
-        self.inner.replica_link_metrics.reconnects_total()
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+        {
+            self.inner.replica_link_metrics.reconnects_total()
+        }
+        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+        {
+            0
+        }
     }
     pub fn replication_replica_id(&self) -> String {
         self.config_string("replication.replica_id", "")
     }
     pub fn observe_replica_link_state(&self, state: &str) {
-        self.inner.replica_link_metrics.observe_state(state);
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+        {
+            self.inner.replica_link_metrics.observe_state(state);
+        }
+        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+        {
+            let _ = state;
+        }
     }
     pub fn enforce_primary_replica_retention_limits(
         &self,

@@ -3682,8 +3682,16 @@ impl IndexStore {
                 Ok(count)
             }
             IndexMethodKind::H3 { resolution } => {
-                let cell_entities = derive_h3_cell_entities(entities, col, resolution);
-                Ok(self.sorted.build_index(collection, col, &cell_entities))
+                #[cfg(feature = "geo-h3")]
+                {
+                    let cell_entities = derive_h3_cell_entities(entities, col, resolution);
+                    Ok(self.sorted.build_index(collection, col, &cell_entities))
+                }
+                #[cfg(not(feature = "geo-h3"))]
+                {
+                    let _ = resolution;
+                    Err("H3 spatial indexes require the `geo-h3` feature".to_string())
+                }
             }
             IndexMethodKind::BTree => {
                 let pocket = format!("{name}_hash");
@@ -6217,12 +6225,20 @@ pub(crate) fn index_fields_snapshot(entity: &UnifiedEntity) -> Vec<(String, Valu
 }
 
 fn h3_cell_value(value: &Value, resolution: u8) -> Option<Value> {
-    let (lat, lon) = crate::geo::recognize_geo_value(value)?;
-    let cell = crate::geo::h3::lat_lng_to_cell(lat, lon, resolution);
-    if cell == 0 {
-        return None;
+    #[cfg(feature = "geo-h3")]
+    {
+        let (lat, lon) = crate::geo::recognize_geo_value(value)?;
+        let cell = crate::geo::h3::lat_lng_to_cell(lat, lon, resolution);
+        if cell == 0 {
+            return None;
+        }
+        Some(Value::UnsignedInteger(cell))
     }
-    Some(Value::UnsignedInteger(cell))
+    #[cfg(not(feature = "geo-h3"))]
+    {
+        let _ = (value, resolution);
+        None
+    }
 }
 
 fn derive_h3_cell_entities(

@@ -8,7 +8,9 @@ pub mod commit_waiter;
 pub mod control_plane;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod dst;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod election;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod failover;
 pub mod fence;
 pub mod flow_control;
@@ -20,6 +22,7 @@ pub(crate) mod metadata;
 pub mod mirror_shipper;
 pub mod primary;
 pub mod quorum;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod reconnect;
 pub mod replica;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
@@ -32,9 +35,12 @@ pub mod signal_plane;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod supervisor;
 pub mod swap_db;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod topology_advertiser;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod witness;
+
+pub const DEFAULT_REPLICA_TIMEOUT_MS: u128 = 5_000;
 
 pub use bookmark::{BookmarkDecodeError, CausalBookmark};
 pub use cascade::{
@@ -48,12 +54,14 @@ pub use control_plane::{
     ControlPlaneConsensus, ControlPlaneEntry, ControlPlaneEntryKind, ControlPlaneLogIndex,
     ControlPlanePayload, ControlPlaneRole, DurableControlPlane, MemberId, ProposeRefusal,
 };
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use election::{
     quorum_threshold, randomized_election_timeout, ElectionCoordinator, ElectionOutcome,
     ElectionRequest, ElectionTransport, FileLastVoteStore, LastVote, LastVoteError, LastVoteStore,
     Member, MemberKind, MemoryLastVoteStore, RefusalReason, VoteDecision, VoteRequest, Voter,
     VotingState,
 };
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use failover::{
     FailoverCoordinator, FailoverError, FailoverMode, FailoverNode, FailoverOutcome,
     FailoverRequest, FailoverTransport, NodeRole, RoleAssignment,
@@ -81,9 +89,9 @@ pub use signal_plane::{
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use supervisor::{parse_supervisor_peers, SupervisorConfig, SupervisorNode, SupervisorPeer};
 pub use swap_db::{RebootstrapInProgress, SwapDb};
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use topology_advertiser::{
-    LagConfig, TopologyAdvertiser, TopologyAuthGate, DEFAULT_REPLICA_TIMEOUT_MS,
-    TOPOLOGY_READ_CAPABILITY,
+    LagConfig, TopologyAdvertiser, TopologyAuthGate, TOPOLOGY_READ_CAPABILITY,
 };
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use witness::{RuntimeProfile, WitnessSupervisor};

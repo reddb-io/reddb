@@ -6,6 +6,7 @@ pub mod codec;
 pub mod cursor;
 pub mod frame;
 pub mod handshake;
+#[cfg(feature = "async-io")]
 pub mod io;
 pub mod operations;
 pub mod prepared;
@@ -60,6 +61,7 @@ pub use handshake::{
     expect_auth_response_payload, AuthFail, AuthOk, AuthResponseKindError, Hello, HelloAck,
     FEATURE_READ_ONLY, SUPPORTED_METHODS,
 };
+#[cfg(feature = "async-io")]
 pub use io::{
     drain_next_frame, frame_to_bytes, read_frame_async, write_frame_async, RedWireIoError,
 };

@@ -289,7 +289,10 @@ impl RedDBRuntime {
         self.inner.write_gate.set_role(ReplicationRole::Primary);
         #[cfg(all(feature = "server", not(target_family = "wasm")))]
         self.start_ec_worker_if_needed(&_cutover);
-        *self.inner.routing_primary_endpoints.write() = Default::default();
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+        {
+            *self.inner.routing_primary_endpoints.write() = Default::default();
+        }
         primary.bump_topology_epoch();
         self.publish_replica_watermark(None);
         tracing::info!(

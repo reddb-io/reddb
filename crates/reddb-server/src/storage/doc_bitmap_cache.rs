@@ -168,12 +168,20 @@ fn value_as_exact_i64(value: &Value) -> Option<i64> {
 }
 
 fn value_as_valid_h3_cell(value: &Value) -> Option<u64> {
-    let raw = match value {
-        Value::UnsignedInteger(v) => *v,
-        Value::Integer(v) | Value::BigInt(v) if *v > 0 => *v as u64,
-        _ => return None,
-    };
-    crate::geo::h3::is_valid_cell(raw).then_some(raw)
+    #[cfg(feature = "geo-h3")]
+    {
+        let raw = match value {
+            Value::UnsignedInteger(v) => *v,
+            Value::Integer(v) | Value::BigInt(v) if *v > 0 => *v as u64,
+            _ => return None,
+        };
+        crate::geo::h3::is_valid_cell(raw).then_some(raw)
+    }
+    #[cfg(not(feature = "geo-h3"))]
+    {
+        let _ = value;
+        None
+    }
 }
 
 pub(crate) fn literal_expr_f64(expr: &Expr) -> Option<f64> {

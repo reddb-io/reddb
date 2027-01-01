@@ -2114,7 +2114,7 @@ fn value_i64(value: &Value) -> Option<i64> {
 }
 
 fn validate_h3_resolution_value(function_name: &str, resolution: i64) -> RedDBResult<()> {
-    if crate::geo::h3::valid_resolution(resolution).is_some() {
+    if (0..=15).contains(&resolution) {
         return Ok(());
     }
     Err(crate::err!(Query, "{function_name} H3 resolution {resolution} is invalid; expected H3 resolution in range 0..=15"))
