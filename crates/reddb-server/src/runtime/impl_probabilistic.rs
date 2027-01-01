@@ -483,6 +483,40 @@ impl RedDBRuntime {
         out.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
         out
     }
+    pub(crate) fn collection_needs_row_aux_sync(&self, collection: &str) -> bool {
+        if collection == "red.config"
+            || collection == SKETCHES_STATE_COLLECTION
+            || collection == super::queue_storage_index::META_COLLECTION
+        {
+            return true;
+        }
+        let db = self.inner.db.snapshot();
+        let Some(contract) = db.collection_contract_arc(collection) else {
+            return true;
+        };
+        if contract.declared_model != crate::catalog::CollectionModel::TABLE {
+            return true;
+        }
+        let Some(manager) = db.store().get_collection(collection) else {
+            return true;
+        };
+        let Some(schema) = manager.column_schema() else {
+            return true;
+        };
+        if schema.iter().any(|col| col == PROB_STATE_KIND_FIELD) {
+            return true;
+        }
+        let has_config_shape = [
+            "key",
+            "version",
+            "value_type",
+            "tombstone",
+            "schema_version",
+        ]
+        .iter()
+        .all(|required| schema.iter().any(|col| col == required));
+        has_config_shape
+    }
     pub(crate) fn sync_replicated_aux_state(
         &self,
         collection: &str,
@@ -506,70 +540,113 @@ impl RedDBRuntime {
             self.ensure_replicated_queue_contract(collection);
             return operation == crate::replication::cdc::ChangeOperation::Insert;
         }
+        enum AuxAction {
+            QueueMessage,
+            InstallProb {
+                kind: String,
+                name: String,
+                bytes: Option<Vec<u8>>,
+            },
+            EnsureConfig,
+            None,
+        }
+        let inspect = |entity: &UnifiedEntity| -> AuxAction {
+            if matches!(&entity.data, EntityData::QueueMessage(_)) {
+                return AuxAction::QueueMessage;
+            }
+            let EntityData::Row(row) = &entity.data else {
+                return AuxAction::None;
+            };
+            if collection == "red.config" {
+                let Some(Value::Text(key)) = row.get_field("key") else {
+                    return AuxAction::None;
+                };
+                let (kind, encoded_name) =
+                    if let Some(rest) = key.strip_prefix(PROB_HLL_STATE_PREFIX) {
+                        ("hll", rest)
+                    } else if let Some(rest) = key.strip_prefix(PROB_SKETCH_STATE_PREFIX) {
+                        ("sketch", rest)
+                    } else if let Some(rest) = key.strip_prefix(PROB_FILTER_STATE_PREFIX) {
+                        ("filter", rest)
+                    } else {
+                        return AuxAction::None;
+                    };
+                let Some(name) = hex::decode(encoded_name)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                else {
+                    return AuxAction::None;
+                };
+                return match row.get_field("value") {
+                    Some(Value::Blob(bytes)) => AuxAction::InstallProb {
+                        kind: kind.to_string(),
+                        name,
+                        bytes: Some(bytes.clone()),
+                    },
+                    Some(Value::Null) => AuxAction::InstallProb {
+                        kind: kind.to_string(),
+                        name,
+                        bytes: None,
+                    },
+                    _ => AuxAction::None,
+                };
+            }
+            if let Some(Value::Text(kind)) = row.get_field(PROB_STATE_KIND_FIELD) {
+                let sketch_name = match row.get_field("key") {
+                    Some(Value::Text(key)) => key.to_string(),
+                    _ => collection.to_string(),
+                };
+                return match row.get_field("value") {
+                    Some(Value::Blob(bytes)) => AuxAction::InstallProb {
+                        kind: kind.to_string(),
+                        name: sketch_name,
+                        bytes: Some(bytes.clone()),
+                    },
+                    Some(Value::Null) => AuxAction::InstallProb {
+                        kind: kind.to_string(),
+                        name: sketch_name,
+                        bytes: None,
+                    },
+                    _ => AuxAction::None,
+                };
+            }
+            if row.get_field("key").is_some()
+                && row.get_field("version").is_some()
+                && row.get_field("value_type").is_some()
+                && row.get_field("tombstone").is_some()
+                && row.get_field("schema_version").is_some()
+            {
+                return AuxAction::EnsureConfig;
+            }
+            AuxAction::None
+        };
         let store = self.inner.db.snapshot().store();
-        let Some(entity) = store.get(collection, EntityId::new(entity_id)) else {
-            return false;
-        };
-        if matches!(&entity.data, EntityData::QueueMessage(_)) {
-            self.ensure_replicated_queue_contract(collection);
-            return operation == crate::replication::cdc::ChangeOperation::Insert;
-        }
-        let EntityData::Row(row) = &entity.data else {
-            return false;
-        };
-        if collection == "red.config" {
-            let Some(Value::Text(key)) = row.get_field("key") else {
-                return false;
-            };
-            let (kind, encoded_name) = if let Some(rest) = key.strip_prefix(PROB_HLL_STATE_PREFIX) {
-                ("hll", rest)
-            } else if let Some(rest) = key.strip_prefix(PROB_SKETCH_STATE_PREFIX) {
-                ("sketch", rest)
-            } else if let Some(rest) = key.strip_prefix(PROB_FILTER_STATE_PREFIX) {
-                ("filter", rest)
-            } else {
-                return false;
-            };
-            let Some(name) = hex::decode(encoded_name)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-            else {
-                return false;
-            };
-            match row.get_field("value") {
-                Some(Value::Blob(bytes)) => {
-                    self.install_probabilistic_state(kind, &name, Some(bytes))
-                }
-                Some(Value::Null) => self.install_probabilistic_state(kind, &name, None),
-                _ => {}
-            }
-            return false;
-        }
-        if let Some(Value::Text(kind)) = row.get_field(PROB_STATE_KIND_FIELD) {
-            let sketch_name = match row.get_field("key") {
-                Some(Value::Text(key)) => key.as_ref(),
-                _ => collection,
-            };
-            match row.get_field("value") {
-                Some(Value::Blob(bytes)) => {
-                    self.install_probabilistic_state(kind, sketch_name, Some(bytes));
-                }
-                Some(Value::Null) => {
-                    self.install_probabilistic_state(kind, sketch_name, None);
-                }
-                _ => {}
-            }
-            return false;
-        }
-        if row.get_field("key").is_some()
-            && row.get_field("version").is_some()
-            && row.get_field("value_type").is_some()
-            && row.get_field("tombstone").is_some()
-            && row.get_field("schema_version").is_some()
+        let eid = EntityId::new(entity_id);
+        let action = match store
+            .get_collection(collection)
+            .and_then(|manager| manager.get_with(eid, inspect))
         {
-            let _ = self.ensure_config_collection(collection);
+            Some(action) => action,
+            None => match store.get(collection, eid) {
+                Some(entity) => inspect(&entity),
+                None => return false,
+            },
+        };
+        match action {
+            AuxAction::QueueMessage => {
+                self.ensure_replicated_queue_contract(collection);
+                operation == crate::replication::cdc::ChangeOperation::Insert
+            }
+            AuxAction::InstallProb { kind, name, bytes } => {
+                self.install_probabilistic_state(&kind, &name, bytes.as_deref());
+                false
+            }
+            AuxAction::EnsureConfig => {
+                let _ = self.ensure_config_collection(collection);
+                false
+            }
+            AuxAction::None => false,
         }
-        false
     }
     fn probabilistic_state_entries_from_snapshot(
         boot_config: &crate::storage::unified::store::BootConfigSnapshot,
@@ -2912,5 +2989,31 @@ mod b148_tests {
         ] {
             runtime.exec(statement);
         }
+    }
+
+    #[test]
+    fn collection_needs_row_aux_sync_skips_plain_tables_only() {
+        let rt = RedDBRuntime::mem();
+        rt.exec("CREATE TABLE orders (id INT, amount INT, note TEXT)");
+        rt.exec("INSERT INTO orders (id, amount, note) VALUES (1, 10, 'a')");
+        assert!(!rt.collection_needs_row_aux_sync("orders"));
+        assert!(rt.collection_needs_row_aux_sync("red.config"));
+        assert!(rt.collection_needs_row_aux_sync(super::SKETCHES_STATE_COLLECTION));
+        assert!(
+            rt.collection_needs_row_aux_sync(super::super::queue_storage_index::META_COLLECTION)
+        );
+        assert!(rt.collection_needs_row_aux_sync("undeclared_collection"));
+
+        rt.exec("CREATE TABLE prob_like (id INT, prob_kind TEXT, value BLOB)");
+        rt.exec("INSERT INTO prob_like (id, prob_kind) VALUES (1, 'hll')");
+        assert!(rt.collection_needs_row_aux_sync("prob_like"));
+
+        rt.exec(
+            "CREATE TABLE cfg_like (\"key\" TEXT, version INT, value_type TEXT, tombstone BOOL, schema_version INT)",
+        );
+        rt.exec(
+            "INSERT INTO cfg_like (\"key\", version, value_type, tombstone, schema_version) VALUES ('k', 1, 'text', false, 1)",
+        );
+        assert!(rt.collection_needs_row_aux_sync("cfg_like"));
     }
 }

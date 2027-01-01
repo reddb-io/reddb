@@ -393,15 +393,21 @@ pub(super) struct LoggedRecords {
     outboxes: Vec<LoggedOutbox>,
     retired_deletes: Vec<StoreWalAction>,
     pending_wal: Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>,
+    wal_coords: Option<(usize, u64, u64)>,
 }
 
 pub(crate) struct StatementRecords<'a> {
     runtime: &'a RedDBRuntime,
     changes: u64,
     pub(super) last_lsn: u64,
+    wal_coords: Option<(usize, u64, u64)>,
 }
 
 impl StatementRecords<'_> {
+    pub(crate) fn record_logged(&mut self, logged: (u64, Option<(usize, u64, u64)>)) {
+        self.last_lsn = logged.0;
+        self.wal_coords = logged.1;
+    }
     pub(crate) fn announce_update(
         self,
         collection: &str,
@@ -420,8 +426,10 @@ impl StatementRecords<'_> {
         Ok(lsn)
     }
     pub(super) fn send(mut self) -> RedDBResult<()> {
-        self.runtime
-            .send_logged_records(std::mem::take(&mut self.last_lsn))
+        self.runtime.send_logged_records_with_coords(
+            std::mem::take(&mut self.last_lsn),
+            self.wal_coords.take(),
+        )
     }
 }
 
@@ -431,7 +439,9 @@ impl Drop for StatementRecords<'_> {
             .inner
             .changes_to_announce
             .fetch_sub(self.changes, Ordering::AcqRel);
-        let _ = self.runtime.send_logged_records(self.last_lsn);
+        let _ = self
+            .runtime
+            .send_logged_records_with_coords(self.last_lsn, self.wal_coords.take());
     }
 }
 
@@ -1186,7 +1196,9 @@ impl RedDBRuntime {
         let mut last_lsns = last_lsns.into_iter().peekable();
         let lsn = last_lsns.peek().copied().unwrap_or_default();
         self.forget_pending_outboxes(last_lsns);
-        let _ = self.publish_ready_outboxes_fast();
+        if !super::lock_order::any_topology_held_by_this_thread() {
+            let _ = self.publish_ready_outboxes_fast();
+        }
         if store.failed_wave_may_replay() {
             tracing::error!(%error, lsn, "could not discard a failed WAL batch");
             return RedDBError::CommitUncertain {
@@ -1280,7 +1292,7 @@ impl RedDBRuntime {
         kind: &str,
         bytes_batch: Vec<Vec<u8>>,
         row_action: Option<StoreWalAction>,
-    ) -> RedDBResult<(Vec<u64>, StagedPrimaryOutbox)> {
+    ) -> RedDBResult<StagedPrimaryOutbox> {
         let count = ids.len();
         crate::bail_if!(
             count == 0 || count != bytes_batch.len(),
@@ -1293,15 +1305,6 @@ impl RedDBRuntime {
         };
         crate::bail_if!(count > MAX_PENDING_RECORDS, limit_err());
         let (term, timestamp) = self.now_term();
-        let cdc_lsns: Vec<_> = ids
-            .iter()
-            .map(|&e| {
-                self.inner
-                    .cdc
-                    .emit(ChangeOperation::Insert, col, e.raw(), kind)
-            })
-            .collect();
-        let last_cdc = *cdc_lsns.last().expect("non-empty batch");
         self.invalidate_result_cache_for_table(col);
         let mut probe = ChangeRecord {
             term,
@@ -1318,25 +1321,21 @@ impl RedDBRuntime {
         let (first_lsn, _) = self.alloc_lsn_range(count as u64)?;
         let (mut recs, mut total) = (Vec::with_capacity(count), 0usize);
         for (i, (&eid, bytes)) in ids.iter().zip(bytes_batch).enumerate() {
-            let rec = ChangeRecord {
-                lsn: first_lsn + i as u64,
-                entity_id: eid.raw(),
-                entity_bytes: Some(bytes),
-                ..probe.clone()
-            };
-            let d = DurableLogicalRecord::from_record(&rec);
+            probe.lsn = first_lsn + i as u64;
+            probe.entity_id = eid.raw();
+            probe.entity_bytes = Some(bytes);
+            let d = DurableLogicalRecord::from_record(&probe);
             total = total.saturating_add(d.bytes.len());
             crate::bail_if!(total > MAX_PENDING_BYTES, limit_err());
             recs.push(d);
         }
-        let staged = self.enqueue_staged_primary_outbox(
+        self.enqueue_staged_primary_outbox(
             &store,
-            last_cdc,
+            0,
             recs,
             row_action.into_iter().collect(),
             kind == "row" && self.can_pipeline_strict_insert(col),
-        )?;
-        Ok((cdc_lsns, staged))
+        )
     }
     pub(crate) fn finalize_staged_primary_outbox(
         &self,
@@ -1445,6 +1444,47 @@ impl RedDBRuntime {
             let _ = self.finalize_staged_primary_outbox(outbox, Err(err));
         }
     }
+    pub(crate) fn complete_staged_primary_outbox_wal_only(
+        &self,
+        staged: StagedPrimaryOutbox,
+        on_fsync_err: impl FnOnce(bool),
+    ) -> RedDBResult<(u64, Option<(usize, u64, u64)>)> {
+        match staged {
+            StagedPrimaryOutbox::PendingFsync {
+                mut wal_pending,
+                wal_actions,
+                outbox,
+            } => {
+                let store = self.inner.db.snapshot().store();
+                let last_lsn = outbox.logged.last_lsn;
+                let fsync_res = store.complete_grouped_actions_with_resident(
+                    &mut wal_pending,
+                    &wal_actions,
+                    true,
+                );
+                drop(wal_pending);
+                if let Err(error) = fsync_res {
+                    on_fsync_err(store.failed_wave_may_replay());
+                    return Err(self.handle_failed_fsync(
+                        &store,
+                        [outbox.logged.removal()],
+                        [last_lsn],
+                        error,
+                    ));
+                }
+                self.apply_retired_under_fence(&store, &outbox.retired_deletes);
+                {
+                    let mut tracker = self.inner.outbox_tracker.lock();
+                    tracker.inflight_wal_coords.remove(&last_lsn);
+                    tracker.record_ready(0, outbox.logged);
+                }
+                self.forget_pending_outboxes([last_lsn]);
+                replication_crash_point("after_wal");
+                Ok((last_lsn, outbox.wal_coords))
+            }
+            StagedPrimaryOutbox::AlreadyDurable { last_lsn, .. } => Ok((last_lsn, None)),
+        }
+    }
     pub(crate) fn complete_staged_primary_outbox_with_rollback(
         &self,
         staged: StagedPrimaryOutbox,
@@ -1532,7 +1572,7 @@ impl RedDBRuntime {
         outer: Option<PublicationFenceGuard<'_>>,
         change: impl FnOnce() -> RedDBResult<T>,
         records: impl FnOnce(&T) -> RedDBResult<Vec<ChangeRecord>>,
-    ) -> RedDBResult<(T, RedDBResult<u64>)> {
+    ) -> RedDBResult<(T, RedDBResult<(u64, Option<(usize, u64, u64)>)>)> {
         let store = self.inner.db.snapshot().store();
         let storage = store.vault_publication_lock.lock();
         let capture = StoreWalCaptureGuard::begin(None);
@@ -1540,7 +1580,7 @@ impl RedDBRuntime {
         let actions = capture.finish();
         let changed = changed?;
         let logged = records(&changed)
-            .and_then(|records| self.log_changed_rows(actions, records, 0, xid == 0))
+            .and_then(|records| self.log_changed_rows(actions, records, 0, true))
             .inspect(|_| {
                 if xid != 0 {
                     self.snapshot_manager().note_logged(xid);
@@ -1548,7 +1588,8 @@ impl RedDBRuntime {
             });
         drop(storage);
         drop(outer);
-        let last_lsn = logged.and_then(|logged| self.finish_logged_records(logged));
+        let last_lsn =
+            logged.and_then(|logged| self.finish_logged_records_with_coords(logged, xid));
         Ok((changed, last_lsn))
     }
     fn prepare_durable_outbox_records(
@@ -1607,10 +1648,13 @@ impl RedDBRuntime {
             Self::append_wal(&store, actions)?;
             return Ok(LoggedRecords::default());
         }
-        let pipeline_strict_insert = autocommit_rows
+        let pipeline_strict = autocommit_rows
+            && outbox_xid == 0
             && records.iter().all(|record| {
-                record.operation == ChangeOperation::Insert
-                    && record.entity_kind == "row"
+                matches!(
+                    record.operation,
+                    ChangeOperation::Insert | ChangeOperation::Update
+                ) && record.entity_kind == "row"
                     && record.collection == records[0].collection
             })
             && self.can_pipeline_strict_insert(&records[0].collection);
@@ -1620,18 +1664,23 @@ impl RedDBRuntime {
             .into_iter()
             .map(|r| LoggedOutbox::new(store.next_entity_id(), r))
             .collect();
-        let (retired_deletes, pending_wal) = self.enqueue_outboxes_to_wal(
-            &store,
-            &outboxes,
-            outbox_xid,
-            actions,
-            pipeline_strict_insert,
-        )?;
+        let (retired_deletes, pending_wal) =
+            self.enqueue_outboxes_to_wal(&store, &outboxes, outbox_xid, actions, pipeline_strict)?;
+        let wal_coords = pending_wal
+            .as_ref()
+            .and_then(|(pending, _)| pending.paged_wal_coords());
+        if let Some(coords) = wal_coords {
+            let mut tracker = self.inner.outbox_tracker.lock();
+            for outbox in &outboxes {
+                tracker.inflight_wal_coords.insert(outbox.last_lsn, coords);
+            }
+        }
         let mut logged = LoggedRecords {
             last_lsn,
             outboxes,
             retired_deletes,
             pending_wal,
+            wal_coords,
         };
         if logged.pending_wal.is_none() {
             apply_retired_deletes(&store, &logged.retired_deletes);
@@ -1648,14 +1697,26 @@ impl RedDBRuntime {
             }
         });
     }
-    pub(super) fn finish_logged_records(&self, mut logged: LoggedRecords) -> RedDBResult<u64> {
+    pub(super) fn finish_logged_records(&self, logged: LoggedRecords) -> RedDBResult<u64> {
+        self.finish_logged_records_with_coords(logged, 0)
+            .map(|(last, _)| last)
+    }
+    fn finish_logged_records_with_coords(
+        &self,
+        mut logged: LoggedRecords,
+        xid: u64,
+    ) -> RedDBResult<(u64, Option<(usize, u64, u64)>)> {
         let last = logged.last_lsn;
         if last == 0 {
-            return Ok(0);
+            return Ok((0, None));
         }
+        let wal_coords = logged.wal_coords.take();
         if let Some((mut pending, fallback_actions)) = logged.pending_wal.take() {
             let store = self.inner.db.snapshot().store();
             if let Err(error) = store.complete_grouped_actions(&mut pending, &fallback_actions) {
+                if xid != 0 && !store.failed_wave_may_replay() {
+                    self.snapshot_manager().note_undoing(xid);
+                }
                 return Err(self.handle_failed_fsync(
                     &store,
                     logged.outboxes.iter().map(LoggedOutbox::removal),
@@ -1667,7 +1728,7 @@ impl RedDBRuntime {
             self.note_durable_records(&mut logged);
         }
         replication_crash_point("after_wal");
-        Ok(last)
+        Ok((last, wal_coords))
     }
     fn note_durable_records(&self, logged: &mut LoggedRecords) {
         let outboxes = std::mem::take(&mut logged.outboxes);
@@ -1675,6 +1736,7 @@ impl RedDBRuntime {
         {
             let mut tracker = self.inner.outbox_tracker.lock();
             for outbox in outboxes {
+                tracker.inflight_wal_coords.remove(&outbox.last_lsn);
                 tracker.record_ready(0, outbox);
             }
         }
@@ -1689,8 +1751,21 @@ impl RedDBRuntime {
         self.inner.pending_outbox_cv.notify_all();
     }
     pub(super) fn send_logged_records(&self, last_lsn: u64) -> RedDBResult<()> {
+        self.send_logged_records_with_coords(last_lsn, None)
+    }
+    fn send_logged_records_with_coords(
+        &self,
+        last_lsn: u64,
+        wal_coords: Option<(usize, u64, u64)>,
+    ) -> RedDBResult<()> {
         if last_lsn == 0 {
             return Ok(());
+        }
+        if let Some((lane, gen, _)) = wal_coords {
+            let store = self.inner.db.snapshot().store();
+            if let Some(durable_lsn) = store.paged_wal_durable_lsn(lane, gen) {
+                self.wait_for_same_wave_siblings(lane, gen, durable_lsn);
+            }
         }
         self.wait_for_prior_outboxes_durable(last_lsn);
         self.publish_ready_outboxes_fast()
@@ -1712,6 +1787,7 @@ impl RedDBRuntime {
             runtime: self,
             changes,
             last_lsn: 0,
+            wal_coords: None,
         })
     }
     fn take_retired_outboxes(&self, store: &UnifiedStore) -> Vec<StoreWalAction> {
@@ -1964,7 +2040,7 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-    pub(super) fn publish_ready_outboxes_fast(&self) -> RedDBResult<()> {
+    pub(crate) fn publish_ready_outboxes_fast(&self) -> RedDBResult<()> {
         let Some(p) = self.primary_replication() else {
             return Ok(());
         };
@@ -3811,5 +3887,181 @@ mod receipt_tests {
         t.checkpoint();
         t.reopen();
         t.kv(&rem, &["t1", "t2"]);
+    }
+    #[test]
+    fn strict_primary_updates_share_flush_and_reopen_without_a_gap() {
+        let (dir, rt) = strict_primary();
+        rt.exec("CREATE TABLE orders (id INT, customer INT, state TEXT, amount INT, note TEXT)");
+        rt.exec("CREATE INDEX orders_id ON orders USING HASH (id)");
+        let seed_values = (1..=64)
+            .map(|i| format!("({i}, {i}, 'open', 100, 'row-{i}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.exec(&format!(
+            "INSERT INTO orders (id, customer, state, amount, note) VALUES {seed_values}"
+        ));
+        let store = rt.db().store();
+        let base = rt.lsn();
+        let before_fsyncs = rt.fsyncs();
+        // Verify two autocommit row updates on an unconstrained table pipeline into one strict WAL flush.
+        let stage_update = |id: i64, amount: i64| -> LoggedRecords {
+            let _pub = store.vault_publication_lock.lock();
+            let row_id = store.next_entity_id();
+            let row = UnifiedEntity::table_row(
+                row_id,
+                "orders",
+                row_id.raw(),
+                vec![vi(id), vi(id), vt("open"), vi(amount), vt("staged")],
+            );
+            let record = ChangeRecord {
+                operation: Op::Update,
+                collection: "orders".into(),
+                entity_kind: "row".into(),
+                entity_id: row_id.raw(),
+                entity_bytes: Some(UnifiedStore::serialize_entity(&row, store.format_version())),
+                ..Default::default()
+            };
+            let capture = StoreWalCaptureGuard::begin(None);
+            store.insert("orders", row).unwrap();
+            rt.log_changed_rows(capture.finish(), vec![record], 0, true)
+                .unwrap()
+        };
+        let u1 = stage_update(1001, 1);
+        let u2 = stage_update(1002, 2);
+        assert!(u1.pending_wal.is_some() && u2.pending_wal.is_some());
+        assert_eq!(rt.fsyncs(), before_fsyncs);
+        let (last, coords) = rt.finish_logged_records_with_coords(u2, 0).unwrap();
+        assert!(coords.is_some());
+        rt.finish_logged_records(u1).unwrap();
+        rt.send_logged_records_with_coords(last, coords).unwrap();
+        assert_eq!(rt.fsyncs(), before_fsyncs + 1);
+        assert_eq!(rt.lsn(), base + 2);
+        assert!(!rt.has_inflight_primary_outboxes());
+        // Clean up the two synthetic staged rows before concurrent SQL fast-update test.
+        rt.exec("DELETE FROM orders WHERE id >= 1001");
+        let sql_base = rt.lsn();
+        let before_hits = rt.inner.short_ways.updates.load(Ordering::Relaxed);
+        let primary = rt.primary_replication().unwrap();
+        let stream = primary.register_active_wal_stream();
+        run_workers(8, |worker| {
+            for round in 0..4 {
+                for offset in 0..8 {
+                    let id = (worker * 8 + offset + 1) as i64;
+                    let _ = round;
+                    rt.exec(&format!(
+                        "UPDATE orders SET amount = amount + 1 WHERE id = {id}"
+                    ));
+                }
+            }
+        });
+        assert!(!rt.has_inflight_primary_outboxes());
+        assert_eq!(
+            rt.inner.short_ways.updates.load(Ordering::Relaxed) - before_hits,
+            256
+        );
+        assert_eq!(rt.lsn(), sql_base + 256);
+        assert_eq!(
+            spool_since(&rt, sql_base, 512)
+                .into_iter()
+                .map(|(lsn, _)| lsn)
+                .collect::<Vec<_>>(),
+            (sql_base + 1..=sql_base + 256).collect::<Vec<_>>()
+        );
+        drop(stream);
+        drop(primary);
+        drop(store);
+        drop(rt);
+        let reopened = b91_open_primary(&dir.path().join("strict.rdb"));
+        let rows = reopened.rows("SELECT id, amount FROM orders");
+        assert_eq!(rows.len(), 64);
+        for id in 1..=64_i64 {
+            let found = reopened.rows(&format!("SELECT amount FROM orders WHERE id = {id}"));
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].get("amount"), Some(&vi(104)));
+        }
+    }
+    #[test]
+    fn strict_primary_update_wal_failure_rolls_back_and_keeps_prior_version() {
+        let (dir, rt) = strict_primary();
+        rt.exec("CREATE TABLE orders (id INT, amount INT, note TEXT)");
+        rt.exec("CREATE INDEX orders_id ON orders USING HASH (id)");
+        rt.exec("INSERT INTO orders (id, amount, note) VALUES (1, 10, 'init')");
+        let base = rt.lsn();
+        rt.db()
+            .store()
+            .test_fail_deferred_wal_append
+            .store(true, Ordering::Release);
+        assert!(rt
+            .execute_query("UPDATE orders SET amount = amount + 1 WHERE id = 1")
+            .is_err());
+        assert_eq!(rt.lsn(), base);
+        assert!(!rt.has_inflight_primary_outboxes());
+        let rows = rt.rows("SELECT amount FROM orders WHERE id = 1");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("amount"), Some(&vi(10)));
+        rt.exec("UPDATE orders SET amount = amount + 2 WHERE id = 1");
+        assert_eq!(rt.lsn(), base + 1);
+        let after_ok = rt.lsn();
+        rt.db().store().test_fail_wal_flush_after(1);
+        assert!(rt
+            .execute_query("UPDATE orders SET amount = amount + 99 WHERE id = 1")
+            .is_err());
+        assert_eq!(rt.lsn(), after_ok);
+        assert!(!rt.has_inflight_primary_outboxes());
+        let rows = rt.rows("SELECT amount FROM orders WHERE id = 1");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("amount"), Some(&vi(12)));
+        drop(rt);
+        let reopened = b91_open_primary(&dir.path().join("strict.rdb"));
+        let rows = reopened.rows("SELECT amount FROM orders WHERE id = 1");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("amount"), Some(&vi(12)));
+        reopened.exec("UPDATE orders SET amount = amount + 3 WHERE id = 1");
+        let rows = reopened.rows("SELECT amount FROM orders WHERE id = 1");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("amount"), Some(&vi(15)));
+    }
+    #[test]
+    fn strict_primary_unconstrained_parallel_bulk_insert_replicates_and_rolls_back_on_wal_failure()
+    {
+        let (dir, rt) = strict_primary();
+        rt.exec("CREATE TABLE orders (id INT, customer INT, state TEXT, amount INT, note TEXT)");
+        rt.exec("CREATE INDEX orders_id ON orders USING HASH (id)");
+        let base = rt.lsn();
+        let ok_vals = (1..=12)
+            .map(|i| format!("({i}, {i}, 'open', {}, 'ok-{i}')", i * 10))
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.exec(&format!(
+            "INSERT INTO orders (id, customer, state, amount, note) VALUES {ok_vals}"
+        ));
+        assert_eq!(rt.lsn(), base + 12);
+        assert!(!rt.has_inflight_primary_outboxes());
+        let after_ok = rt.lsn();
+        rt.db().store().test_fail_wal_flush_after(1);
+        let bad_vals = (101..=112)
+            .map(|i| format!("({i}, {i}, 'open', {}, 'bad-{i}')", i * 10))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(rt
+            .execute_query(&format!(
+                "INSERT INTO orders (id, customer, state, amount, note) VALUES {bad_vals}"
+            ))
+            .is_err());
+        assert_eq!(rt.lsn(), after_ok);
+        assert!(!rt.has_inflight_primary_outboxes());
+        assert_eq!(rt.rows("SELECT id FROM orders").len(), 12);
+        assert!(rt.rows("SELECT id FROM orders WHERE id = 105").is_empty());
+        drop(rt);
+        let reopened = b91_open_primary(&dir.path().join("strict.rdb"));
+        assert_eq!(reopened.rows("SELECT id FROM orders").len(), 12);
+        for i in 1..=12_i64 {
+            let found = reopened.rows(&format!("SELECT amount FROM orders WHERE id = {i}"));
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].get("amount"), Some(&vi(i * 10)));
+        }
+        assert!(reopened
+            .rows("SELECT id FROM orders WHERE id = 105")
+            .is_empty());
     }
 }

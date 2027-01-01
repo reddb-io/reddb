@@ -165,6 +165,7 @@ pub(crate) struct FastParamUpdatePlan {
     runtime_id: u64,
     table: String,
     ddl_epoch: u64,
+    lookup_is_unique: bool,
     pk_col_idx: usize,
     pk_col_type: Option<DataType>,
     pk_param_idx: usize,
@@ -4546,6 +4547,9 @@ impl RedDBRuntime {
             return None;
         }
         let db = self.inner.db.snapshot();
+        if super::blockchain_kind::try_is_chain_for_db(&db, &uq.table).unwrap_or(true) {
+            return None;
+        }
         let contract = db.collection_contract_arc(&uq.table)?;
         if contract.declared_model != CollectionModel::TABLE
             || !contract.subscriptions.is_empty()
@@ -4555,7 +4559,7 @@ impl RedDBRuntime {
             return None;
         }
         let table_def = contract.table_def.as_ref()?;
-        if table_def.primary_key.len() != 1
+        if table_def.primary_key.len() > 1
             || contract.timestamps_enabled
             || contract.is_ledger()
             || table_def.constraints.iter().any(|c| {
@@ -4574,21 +4578,39 @@ impl RedDBRuntime {
         {
             return None;
         }
-        let pk_col = &table_def.primary_key[0];
+        let matches_table = |q: &str| q.is_empty() || q.eq_ignore_ascii_case(&uq.table);
+        let (t, c, pk_param_idx) = extract_eq_col_param(uq.where_expr.as_ref()?)?;
+        if !matches_table(t) || c.contains('.') {
+            return None;
+        }
+        let idx_store = self.index_store_ref();
+        let unique_rules = reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
+        let (pk_col, lookup_is_unique) = match table_def.primary_key.as_slice() {
+            [pk] => {
+                if c != pk {
+                    return None;
+                }
+                (pk.as_str(), true)
+            }
+            [] => {
+                if !unique_rules.is_empty()
+                    || idx_store.has_unique_index(&uq.table)
+                    || !contract.declared_columns.iter().any(|col| col.name == c)
+                {
+                    return None;
+                }
+                (c, false)
+            }
+            _ => return None,
+        };
         let Some(manager) = db.store().get_collection(&uq.table) else {
             return Some(Err(()));
         };
         let Some(row_schema) = manager.column_schema() else {
             return Some(Err(()));
         };
-        let pk_col_idx = row_schema.iter().position(|c| c == pk_col)?;
+        let pk_col_idx = row_schema.iter().position(|col| col == pk_col)?;
         let pk_col_type = resolve_declared_col_type(&contract, pk_col);
-        let matches_table = |q: &str| q.is_empty() || q.eq_ignore_ascii_case(&uq.table);
-        let (t, c, pk_param_idx) = extract_eq_col_param(uq.where_expr.as_ref()?)?;
-        if !matches_table(t) || c != pk_col {
-            return None;
-        }
-        let idx_store = self.index_store_ref();
         let pk_idx = idx_store.find_hash_index_for_column(&uq.table, pk_col)?;
         if !pk_idx.is_hash() {
             return None;
@@ -4610,7 +4632,7 @@ impl RedDBRuntime {
             if sec_col == pk_col {
                 return None;
             }
-            let sec_slot = row_schema.iter().position(|c| c == sec_col)?;
+            let sec_slot = row_schema.iter().position(|col| col == sec_col)?;
             if !unmodified_secondary_cols
                 .iter()
                 .any(|(_, s)| *s == sec_slot)
@@ -4627,7 +4649,9 @@ impl RedDBRuntime {
             return Some(Err(()));
         };
         let indexed_cols = idx_store.indexed_columns_set_with_parents(&uq.table);
-        let unique_rules = reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
+        let always_identity_cols: Vec<&str> = super::identity_columns::identity_columns(&contract)
+            .filter_map(|(c, mode)| (mode == "ALWAYS").then_some(c.name.as_str()))
+            .collect();
         let mut max_param_seen = pk_param_idx + 1;
         let mut assignments = Vec::with_capacity(uq.assignment_exprs.len());
         for (idx, (col_name, expr)) in uq.assignment_exprs.iter().enumerate() {
@@ -4641,6 +4665,7 @@ impl RedDBRuntime {
             }
             if col_name == pk_col
                 || indexed_cols.contains(col_name.as_str())
+                || always_identity_cols.contains(&col_name.as_str())
                 || unique_rules
                     .iter()
                     .any(|r| r.columns.iter().any(|c| c == col_name))
@@ -4710,6 +4735,7 @@ impl RedDBRuntime {
             runtime_id,
             table: uq.table,
             ddl_epoch,
+            lookup_is_unique,
             pk_col_idx,
             pk_col_type,
             pk_param_idx,
@@ -4746,6 +4772,7 @@ impl RedDBRuntime {
         plan: &FastParamUpdatePlan,
         params: &[Value],
     ) -> Option<RedDBResult<u64>> {
+        let mut records = self.statement_records(1);
         let _statement_lock = self.try_fast_write_lock()?;
         if plan.runtime_id != self.runtime_cache_id()
             || self.ddl_epoch() != plan.ddl_epoch
@@ -4782,10 +4809,13 @@ impl RedDBRuntime {
                 &plan.manager,
             );
         let _point_guard = constraint_lock.lock_for_point_update()?;
+        let _table_rmw_guard = (!plan.lookup_is_unique)
+            .then(|| self.inner.rmw_locks.lock_update_table_shared(&plan.table));
         let topology_lock = idx_store.collection_topology_lock(&plan.table);
         let topology_guard = topology_lock.read();
         if self.ddl_epoch() != plan.ddl_epoch
             || idx_store.hash.topology_generation() != plan.pk_hash_index_gen
+            || (!plan.lookup_is_unique && idx_store.has_unique_index(&plan.table))
         {
             return None;
         }
@@ -4827,6 +4857,12 @@ impl RedDBRuntime {
                 .ok()?;
             Some(PkCandidates::Owned(owned))
         };
+        if !plan.lookup_is_unique
+            && (idx_store.has_pending_insert_publications(&plan.table)
+                || idx_store.has_pending_update_publications(&plan.table))
+        {
+            return None;
+        }
         let pk_gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
         let pk_active_before = idx_store.indexed_mutation_active_for(&plan.table);
         let first_cands = probe_pk()?;
@@ -4837,45 +4873,100 @@ impl RedDBRuntime {
         let mut cached_cold: Option<(EntityId, UnifiedEntity, Option<Metadata>, u64)> = None;
         let snap_mgr = self.snapshot_manager();
         for &cand_id in first_cands.as_slice() {
-            let check = |e: &UnifiedEntity| {
-                if snap_mgr.try_autocommit_point_visible(e.xmin, e.xmax) == Some(true) {
-                    Some(e.logical_id())
-                } else {
-                    None
-                }
-            };
-            let found = match plan.manager.get_with(cand_id, check) {
-                Some(lid) => lid,
-                None => match plan
-                    .manager
-                    .try_get_cold_with_metadata(cand_id, usize::MAX)
-                    .ok()
-                    .flatten()
-                {
-                    Some((entity, meta, rev)) => {
-                        let lid = check(&entity);
-                        if lid.is_some() {
-                            cached_cold = Some((cand_id, entity, meta, rev));
-                        }
-                        lid
+            if plan.lookup_is_unique {
+                let check = |e: &UnifiedEntity| {
+                    if snap_mgr.try_autocommit_point_visible(e.xmin, e.xmax) == Some(true) {
+                        Some(e.logical_id())
+                    } else {
+                        None
                     }
-                    None => None,
-                },
-            };
-            if let Some(lid) = found {
-                target_logical = Some(lid);
-                break;
+                };
+                let found = match plan.manager.get_with(cand_id, check) {
+                    Some(lid) => lid,
+                    None => match plan
+                        .manager
+                        .try_get_cold_with_metadata(cand_id, usize::MAX)
+                        .ok()
+                        .flatten()
+                    {
+                        Some((entity, meta, rev)) => {
+                            let lid = check(&entity);
+                            if lid.is_some() {
+                                cached_cold = Some((cand_id, entity, meta, rev));
+                            }
+                            lid
+                        }
+                        None => None,
+                    },
+                };
+                if let Some(lid) = found {
+                    target_logical = Some(lid);
+                    break;
+                }
+            } else {
+                enum NonUniqueVisibility {
+                    Visible(EntityId),
+                    Hidden,
+                    Ambiguous,
+                }
+                let check = |e: &UnifiedEntity| {
+                    if e.branch_version().is_some()
+                        || (e.xmin != 0 && snap_mgr.is_active(e.xmin))
+                        || (e.xmax != 0 && snap_mgr.is_active(e.xmax))
+                    {
+                        return NonUniqueVisibility::Ambiguous;
+                    }
+                    match snap_mgr.try_autocommit_point_visible(e.xmin, e.xmax) {
+                        Some(true) => NonUniqueVisibility::Visible(e.logical_id()),
+                        Some(false) => NonUniqueVisibility::Hidden,
+                        None => NonUniqueVisibility::Ambiguous,
+                    }
+                };
+                let state = match plan.manager.get_with(cand_id, check) {
+                    Some(state) => state,
+                    None => match plan.manager.try_get_cold_with_metadata(cand_id, usize::MAX) {
+                        Ok(Some((entity, meta, rev))) => {
+                            let state = check(&entity);
+                            if matches!(state, NonUniqueVisibility::Visible(_)) {
+                                cached_cold = Some((cand_id, entity, meta, rev));
+                            }
+                            state
+                        }
+                        Ok(None) => NonUniqueVisibility::Hidden,
+                        Err(_) => return None,
+                    },
+                };
+                match state {
+                    NonUniqueVisibility::Visible(lid) => {
+                        if target_logical.is_some_and(|prev| prev != lid) {
+                            return None;
+                        }
+                        target_logical = Some(lid);
+                    }
+                    NonUniqueVisibility::Hidden => {}
+                    NonUniqueVisibility::Ambiguous => return None,
+                }
             }
         }
         let logical_id = target_logical?;
-        let _row_reservation =
+        let _row_reservation = if plan.lookup_is_unique {
             match self.reserve_table_rows(&plan.table, vec![logical_id], false, false) {
                 Ok(rows) => rows,
                 Err(error) => return Some(Err(error)),
-            };
+            }
+        } else {
+            self.try_reserve_table_row(&plan.table, logical_id)?
+        };
         let rmw_lock = self.inner.rmw_locks.lock_row(&plan.table, logical_id);
         let _rmw_guard = rmw_lock.lock();
-        let live_cands = if !pk_active_before
+        if !plan.lookup_is_unique
+            && (idx_store.has_pending_insert_publications(&plan.table)
+                || idx_store.has_pending_update_publications(&plan.table))
+        {
+            return None;
+        }
+        let live_cands = if plan.lookup_is_unique
+            && !pk_active_before
             && !idx_store.indexed_mutation_active_for(&plan.table)
             && idx_store.indexed_mutation_generation_for(&plan.table) == pk_gen_before
         {
@@ -4888,56 +4979,141 @@ impl RedDBRuntime {
         }
         let mut live_id = None;
         for &id in live_cands.as_slice() {
-            let is_live = |e: &UnifiedEntity| {
-                e.logical_id() == logical_id && e.xmax == 0 && e.branch_version().is_none()
-            };
-            let matched = match plan.manager.get_with(id, is_live) {
-                Some(ok) => {
-                    if ok {
-                        cached_cold = None;
-                    }
-                    ok
-                }
-                None => {
-                    let hit = match cached_cold {
-                        Some((cid, ref ent, _, crev))
-                            if cid == id && plan.manager.is_cold_unchanged(id, crev) =>
-                        {
-                            Some(is_live(ent))
-                        }
-                        _ => {
+            if plan.lookup_is_unique {
+                let is_live = |e: &UnifiedEntity| {
+                    e.logical_id() == logical_id
+                        && e.xmax == 0
+                        && e.branch_version().is_none()
+                        && (e.xmin == 0 || !snap_mgr.is_active(e.xmin))
+                        && snap_mgr.try_autocommit_point_visible(e.xmin, 0) == Some(true)
+                };
+                let matched = match plan.manager.get_with(id, is_live) {
+                    Some(ok) => {
+                        if ok {
                             cached_cold = None;
-                            None
                         }
-                    };
-                    hit.unwrap_or_else(|| {
-                        match plan
-                            .manager
-                            .try_get_cold_with_metadata(id, usize::MAX)
-                            .ok()
-                            .flatten()
-                        {
-                            Some((entity, meta, rev)) => {
-                                let ok = is_live(&entity);
-                                if ok {
-                                    cached_cold = Some((id, entity, meta, rev));
-                                }
-                                ok
+                        ok
+                    }
+                    None => {
+                        let hit = match cached_cold {
+                            Some((cid, ref ent, _, crev))
+                                if cid == id && plan.manager.is_cold_unchanged(id, crev) =>
+                            {
+                                Some(is_live(ent))
                             }
-                            None => false,
-                        }
-                    })
+                            _ => {
+                                cached_cold = None;
+                                None
+                            }
+                        };
+                        hit.unwrap_or_else(|| {
+                            match plan
+                                .manager
+                                .try_get_cold_with_metadata(id, usize::MAX)
+                                .ok()
+                                .flatten()
+                            {
+                                Some((entity, meta, rev)) => {
+                                    let ok = is_live(&entity);
+                                    if ok {
+                                        cached_cold = Some((id, entity, meta, rev));
+                                    }
+                                    ok
+                                }
+                                None => false,
+                            }
+                        })
+                    }
+                };
+                if matched {
+                    live_id = Some(id);
+                    break;
                 }
-            };
-            if matched {
-                live_id = Some(id);
-                break;
+            } else {
+                enum LiveCheck {
+                    TargetLive,
+                    Ignore,
+                    Fallback,
+                }
+                let classify = |e: &UnifiedEntity| {
+                    if e.branch_version().is_some()
+                        || (e.xmin != 0 && snap_mgr.is_active(e.xmin))
+                        || (e.xmax != 0 && snap_mgr.is_active(e.xmax))
+                    {
+                        return LiveCheck::Fallback;
+                    }
+                    if e.logical_id() == logical_id {
+                        if e.xmax == 0 {
+                            match snap_mgr.try_autocommit_point_visible(e.xmin, 0) {
+                                Some(true) => LiveCheck::TargetLive,
+                                Some(false) => LiveCheck::Ignore,
+                                None => LiveCheck::Fallback,
+                            }
+                        } else if snap_mgr.try_autocommit_point_visible(e.xmin, e.xmax)
+                            == Some(false)
+                        {
+                            LiveCheck::Ignore
+                        } else {
+                            LiveCheck::Fallback
+                        }
+                    } else if snap_mgr.try_autocommit_point_visible(e.xmin, e.xmax) == Some(false) {
+                        LiveCheck::Ignore
+                    } else {
+                        LiveCheck::Fallback
+                    }
+                };
+                let verdict = match plan.manager.get_with(id, classify) {
+                    Some(verdict) => {
+                        if matches!(verdict, LiveCheck::TargetLive) {
+                            cached_cold = None;
+                        }
+                        verdict
+                    }
+                    None => {
+                        let cached = match cached_cold {
+                            Some((cid, ref ent, _, crev))
+                                if cid == id && plan.manager.is_cold_unchanged(id, crev) =>
+                            {
+                                Some(classify(ent))
+                            }
+                            _ => None,
+                        };
+                        match cached {
+                            Some(verdict) => verdict,
+                            None => match plan.manager.try_get_cold_with_metadata(id, usize::MAX) {
+                                Ok(Some((entity, meta, rev))) => {
+                                    let verdict = classify(&entity);
+                                    if matches!(verdict, LiveCheck::TargetLive) {
+                                        cached_cold = Some((id, entity, meta, rev));
+                                    }
+                                    verdict
+                                }
+                                Ok(None) => LiveCheck::Ignore,
+                                Err(_) => return None,
+                            },
+                        }
+                    }
+                };
+                match verdict {
+                    LiveCheck::TargetLive => {
+                        if live_id.is_some_and(|prev| prev != id) {
+                            return None;
+                        }
+                        live_id = Some(id);
+                    }
+                    LiveCheck::Ignore => {}
+                    LiveCheck::Fallback => return None,
+                }
             }
         }
         let old_id = live_id?;
         let store = self.inner.db.snapshot().store();
         let build_next = |entity: &UnifiedEntity| -> Option<UnifiedEntity> {
-            if entity.xmax != 0 || entity.branch_version().is_some() {
+            if entity.xmax != 0
+                || entity.branch_version().is_some()
+                || (entity.xmin != 0 && snap_mgr.is_active(entity.xmin))
+                || snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax) != Some(true)
+            {
                 return None;
             }
             let row = entity.data.as_row()?;
@@ -5085,7 +5261,6 @@ impl RedDBRuntime {
         if let Some(pause) = FAST_UPDATE_READ.take() {
             pause();
         }
-        let mut records = self.statement_records(1);
         let persist_res = if let Some(records) = &mut records {
             let logged = self.log_point_update_with_record(
                 plan,
@@ -5099,7 +5274,7 @@ impl RedDBRuntime {
                 snap_mgr.rollback(xid);
                 return None;
             };
-            logged.map(|last_lsn| records.last_lsn = last_lsn)
+            logged.map(|logged| records.record_logged(logged))
         } else {
             let publication = store.lock_publication_for_collection(&plan.table);
             if !plan.is_still_current(old_id, &cold_old_hint) {
@@ -5129,15 +5304,24 @@ impl RedDBRuntime {
             .map_err(RedDBError::internal)
         };
         if let Err(error) = persist_res {
-            let _ = self.revive_versioned_update(
-                &plan.table,
-                old_id,
-                new_id,
-                xid,
-                0,
-                topology_lock.read(),
-            );
-            snap_mgr.rollback(xid);
+            if !matches!(error, RedDBError::CommitUncertain { .. }) {
+                let _ = self.revive_versioned_update(
+                    &plan.table,
+                    old_id,
+                    new_id,
+                    xid,
+                    0,
+                    topology_lock.read(),
+                );
+                snap_mgr.rollback(xid);
+            }
+            drop(topology_guard);
+            drop(_rmw_guard);
+            drop(_row_reservation);
+            drop(_table_rmw_guard);
+            drop(_point_guard);
+            drop(_statement_lock);
+            let _ = self.publish_ready_outboxes_fast();
             return Some(Err(error));
         }
         #[cfg(test)]
@@ -5170,6 +5354,11 @@ impl RedDBRuntime {
             }
         }
         drop(topology_guard);
+        drop(_rmw_guard);
+        drop(_row_reservation);
+        drop(_table_rmw_guard);
+        drop(_point_guard);
+        drop(_statement_lock);
         self.inner.cdc.emit_with_columns(
             ChangeOperation::Update,
             &plan.table,
@@ -5200,7 +5389,7 @@ impl RedDBRuntime {
         cold_old_hint: Option<(Option<Metadata>, u64)>,
         key: &Value,
         xid: u64,
-    ) -> Option<RedDBResult<u64>> {
+    ) -> Option<RedDBResult<(u64, Option<(usize, u64, u64)>)>> {
         let store = self.inner.db.snapshot().store();
         let (old_id, new_id) = (old_version.id, new_version.id);
         let mut replaced = false;
@@ -9237,5 +9426,120 @@ mod tests {
         writer
             .join()
             .expect("invariant: writer thread must not panic");
+    }
+
+    #[test]
+    fn non_unique_hash_index_fast_point_update_hits_unique_row_and_falls_back_on_duplicates_or_misses(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(
+            dir.path().join("non_unique_update.rdb"),
+        ))
+        .expect("runtime");
+        rt.exec("CREATE TABLE orders (id INT, amount INT, note TEXT)");
+        rt.exec("CREATE INDEX orders_id ON orders USING HASH (id)");
+        rt.exec(
+            "INSERT INTO orders (id, amount, note) VALUES \
+             (1, 10, 'a'), (2, 20, 'b'), (2, 30, 'c')",
+        );
+        let hits = || FAST_PARAM_UPDATE_HITS.with(|h| h.get());
+
+        // Single matching row via literal point update hits fast path.
+        let before = hits();
+        let res = rt.exec("UPDATE orders SET amount = amount + 5 WHERE id = 1");
+        assert_eq!(res.affected_rows, 1);
+        assert_eq!(hits(), before + 1);
+        let row = rt.exec("SELECT amount FROM orders WHERE id = 1");
+        assert_eq!(row.result.records.len(), 1);
+        assert_eq!(row.result.records[0].get("amount"), Some(&vi(15)));
+
+        // Single matching row via parameterized point update hits fast path.
+        let before = hits();
+        let res = rt.exec_params(
+            "UPDATE orders SET amount = amount + $2 WHERE id = $1",
+            &[vi(1), vi(3)],
+        );
+        assert_eq!(res.affected_rows, 1);
+        assert_eq!(hits(), before + 1);
+        let row = rt.exec("SELECT amount FROM orders WHERE id = 1");
+        assert_eq!(row.result.records[0].get("amount"), Some(&vi(18)));
+
+        // Duplicate key (2 live rows with id = 2) must fall back and update both rows.
+        let before = hits();
+        let res = rt.exec("UPDATE orders SET amount = amount + 1 WHERE id = 2");
+        assert_eq!(res.affected_rows, 2);
+        assert_eq!(hits(), before);
+        let mut amounts: Vec<i64> = rt
+            .exec("SELECT amount FROM orders WHERE id = 2")
+            .result
+            .records
+            .iter()
+            .filter_map(|r| match r.get("amount") {
+                Some(Value::Integer(v) | Value::BigInt(v)) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        amounts.sort_unstable();
+        assert_eq!(amounts, vec![21, 31]);
+
+        // Missing key falls back cleanly with 0 affected rows.
+        let before = hits();
+        let res = rt.exec("UPDATE orders SET amount = amount + 1 WHERE id = 999");
+        assert_eq!(res.affected_rows, 0);
+        assert_eq!(hits(), before);
+
+        // Updating the indexed column itself must fall back and keep index consistent.
+        let before = hits();
+        let res = rt.exec("UPDATE orders SET id = 10 WHERE id = 1");
+        assert_eq!(res.affected_rows, 1);
+        assert_eq!(hits(), before);
+        assert!(rt
+            .exec("SELECT amount FROM orders WHERE id = 1")
+            .result
+            .records
+            .is_empty());
+        let moved = rt.exec("SELECT amount FROM orders WHERE id = 10");
+        assert_eq!(moved.result.records.len(), 1);
+        assert_eq!(moved.result.records[0].get("amount"), Some(&vi(18)));
+    }
+
+    #[test]
+    fn fast_point_update_falls_back_on_open_explicit_tx_without_dirty_write() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(
+            dir.path().join("open_tx_update.rdb"),
+        ))
+        .expect("runtime");
+        rt.exec("CREATE TABLE orders (id INT, amount INT, note TEXT)");
+        rt.exec("CREATE INDEX orders_id ON orders USING HASH (id)");
+        rt.exec("INSERT INTO orders (id, amount, note) VALUES (1, 10, 'init')");
+
+        // Conn A opens an explicit transaction and updates id = 1 without committing.
+        set_current_connection_id(99_001);
+        rt.exec("BEGIN");
+        rt.exec("UPDATE orders SET amount = 99 WHERE id = 1");
+
+        // Conn B runs an autocommit point update on id = 1; it must NOT hit the fast path
+        // and must NOT read Conn A's uncommitted amount = 99 or duplicate the row.
+        set_current_connection_id(99_002);
+        let hits_before = FAST_PARAM_UPDATE_HITS.with(|h| h.get());
+        let conn_b_res = rt.execute_query("UPDATE orders SET amount = amount + 5 WHERE id = 1");
+        assert_eq!(FAST_PARAM_UPDATE_HITS.with(|h| h.get()), hits_before);
+
+        // Conn A rolls back. Regardless of whether Conn B conflicted or waited/updated v1,
+        // there must be exactly ONE visible row and its value must never reflect 99 (no dirty write).
+        set_current_connection_id(99_001);
+        rt.exec("ROLLBACK");
+        clear_current_connection_id();
+
+        let rows = rt.exec("SELECT amount FROM orders WHERE id = 1");
+        assert_eq!(rows.result.records.len(), 1);
+        let amount = rows.result.records[0].get("amount");
+        if conn_b_res.is_ok() {
+            assert_eq!(amount, Some(&vi(15)));
+        } else {
+            assert_eq!(amount, Some(&vi(10)));
+        }
     }
 }

@@ -959,7 +959,7 @@ pub(crate) struct DueLogCleanup {
     _turn: BackgroundPruneGuard,
 }
 
-const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 2_048;
+const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 8_192;
 const WAITING_PROJECTION_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 fn primary_wal_prune_keep_tail() -> u64 {
