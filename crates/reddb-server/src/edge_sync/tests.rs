@@ -609,8 +609,17 @@ fn assert_gateway_quorum_loss_and_cloud_drain(
         })
     ));
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 4);
+    let single =
+        EdgeReceiver::new(InMemoryEdgeStore::new(), make_cloud_authority(41), 1).expect("");
+    assert!(matches!(
+        gateway.drain_to_cloud("tenant-a", stream, &single, 2, 39_000),
+        Err(EdgeUploadError::Custody(EdgeCustodyError::Wire(
+            EdgeSyncError::InvalidReplicaCount { .. }
+        )))
+    ));
+    assert_eq!(gateway.cloud_acked_seq(stream), 0);
     let rogue_cloud =
-        EdgeReceiver::new(InMemoryEdgeStore::new(), make_cloud_authority(99), 1).expect("");
+        EdgeReceiver::new(InMemoryEdgeStore::new(), make_cloud_authority(99), 2).expect("");
     assert!(matches!(
         gateway.drain_to_cloud("tenant-a", stream, &rogue_cloud, 2, 40_000),
         Err(EdgeUploadError::Custody(

@@ -167,9 +167,11 @@ impl RedDBServer {
             Err(err) => return map_edge_coordinator_error(&err),
         };
         let now_ms = crate::utils::now_unix_millis();
+        let compact = req.query.get("receipt").is_some_and(|v| v == "required");
         match service {
             EdgeSyncService::Cloud(receiver) => {
                 match receiver.ingest_batch(&caller_tenant, &batch, now_ms) {
+                    Ok(outcome) if compact => compact_receipt(&outcome.receipt),
                     Ok(outcome) => encode_ingest_response(&batch.stream, &outcome, None),
                     Err(err) => map_edge_receiver_error(&err),
                 }
@@ -177,7 +179,18 @@ impl RedDBServer {
             EdgeSyncService::Gateway(gateway) => {
                 let caller_auth = extract_auth_header(req.headers);
                 match gateway.ingest_batch(&caller_tenant, &batch, caller_auth, now_ms) {
+                    Ok(outcome) if compact => compact_receipt(&outcome.receipt),
                     Ok(outcome) => encode_gateway_ingest_response(&batch.stream, &outcome, None),
+                    Err(err) => map_edge_coordinator_error(&err),
+                }
+            }
+            EdgeSyncService::PeerRelay(relay) if compact => {
+                match relay.forward_for_receipt(
+                    &caller_tenant,
+                    batch,
+                    extract_auth_header(req.headers),
+                ) {
+                    Ok(receipt) => compact_receipt(&receipt),
                     Err(err) => map_edge_coordinator_error(&err),
                 }
             }
@@ -273,7 +286,7 @@ impl RedDBServer {
         };
         let now_ms = crate::utils::now_unix_millis();
         match gateway.commit_internal_replica(&caller_tenant, &batch, now_ms) {
-            Ok(commit) => encode_internal_commit_response(&commit),
+            Ok(commit) => encode_internal_commit_response(&commit, gateway.authority()),
             Err(err) => map_edge_coordinator_error(&err),
         }
     }
@@ -308,7 +321,7 @@ impl RedDBServer {
             Err(err) => return map_edge_coordinator_error(&err),
         };
         match status.to_json_value() {
-            Ok(value) => serde_json_response(200, value),
+            Ok(value) => internal_replica_response(value, gateway.authority()),
             Err(err) => json_error(500, format!("failed to encode stream status: {err}")),
         }
     }
@@ -363,6 +376,13 @@ impl RedDBServer {
             "EDGE_STREAM_READ_ONLY",
             "device streams are read-only from the cloud",
         )
+    }
+}
+
+fn compact_receipt(receipt: &reddb_wire::edge_sync::CustodyReceipt) -> HttpResponse {
+    match receipt.to_json_value() {
+        Ok(value) => serde_json_response(200, value),
+        Err(err) => map_edge_wire_error(&err),
     }
 }
 
@@ -700,7 +720,16 @@ fn encode_gateway_ingest_response(
     serde_json_response(200, SerdeValue::Object(body))
 }
 
-fn encode_internal_commit_response(commit: &CommitBatchOutcome) -> HttpResponse {
+fn internal_replica_response(mut value: SerdeValue, authority: &CustodyAuthority) -> HttpResponse {
+    value["replica_key"] = SerdeValue::String(hex::encode(authority.verifying_key().to_bytes()));
+    value["custody_tier"] = SerdeValue::String(authority.custody_tier().as_wire_str().into());
+    serde_json_response(200, value)
+}
+
+fn encode_internal_commit_response(
+    commit: &CommitBatchOutcome,
+    authority: &CustodyAuthority,
+) -> HttpResponse {
     let mut gaps_json = Vec::with_capacity(commit.known_gaps.len());
     for gap in &commit.known_gaps {
         match gap.to_json_value() {
@@ -726,7 +755,7 @@ fn encode_internal_commit_response(commit: &CommitBatchOutcome) -> HttpResponse 
         SerdeValue::Number(commit.last_contact_ms.into()),
     );
     body.insert("known_gaps".to_string(), SerdeValue::Array(gaps_json));
-    serde_json_response(200, SerdeValue::Object(body))
+    internal_replica_response(SerdeValue::Object(body), authority)
 }
 
 fn encode_gateway_drain_response(outcome: &LiveGatewayDrainOutcome) -> HttpResponse {

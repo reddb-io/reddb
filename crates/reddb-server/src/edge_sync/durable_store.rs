@@ -291,6 +291,13 @@ impl EdgeStreamStore for RedDbEdgeStore {
         )
         .map_err(store_unavailable)?;
         transaction.commit().map_err(store_unavailable)?;
+        self.runtime
+            .db()
+            .store()
+            .sync_custody_wal()
+            .map_err(|err| EdgeReceiverError::StoreUnavailable {
+                reason: err.to_string(),
+            })?;
         Ok(CommitBatchOutcome {
             accepted_records,
             deduplicated_records,

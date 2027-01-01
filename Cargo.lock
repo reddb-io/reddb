@@ -2999,10 +2999,13 @@ dependencies = [
 name = "reddb-io-mcu"
 version = "1.65.0"
 dependencies = [
+ "ed25519-dalek",
  "reddb-io-engine",
  "reddb-io-file",
  "reddb-io-types",
+ "reddb-io-wire",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]

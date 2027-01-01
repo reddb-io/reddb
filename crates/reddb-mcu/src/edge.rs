@@ -1,0 +1,229 @@
+use ed25519_dalek::{Signature, VerifyingKey};
+use reddb_file::edge_journal::{
+    EdgeJournal, EdgeJournalConfig, EdgeJournalError, EdgeJournalStats, ReclaimOutcome,
+};
+use reddb_file::VfsFile;
+use reddb_wire::edge_sync::{
+    decode_custody_receipt_json, encode_sync_batch_json, CustodyTier, SampleRecord, SyncBatch,
+};
+
+pub use reddb_wire::edge_sync::StreamIdentity;
+
+pub const MAX_BATCH_BYTES: usize = 1024;
+pub const MAX_BATCH_RECORDS: usize = 4;
+pub const MAX_REPLY_BYTES: usize = 2048;
+const MAX_RETRY_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    Standalone,
+    ReplicatedCloud,
+    RedundantGateway,
+}
+
+impl Destination {
+    fn accepts(self, tier: CustodyTier, copies: u16) -> bool {
+        match self {
+            Self::Standalone => tier == CustodyTier::Cloud && copies >= 1,
+            Self::ReplicatedCloud => tier == CustodyTier::Cloud && copies >= 2,
+            Self::RedundantGateway => tier == CustodyTier::RedundantGateway && copies >= 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryReason {
+    Transport,
+    Http(u16),
+    InvalidReceipt,
+    InsufficientCustody,
+    Gap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    Offline,
+    Idle,
+    Waiting,
+    Retry { reason: RetryReason, after_ms: u64 },
+    Confirmed(ReclaimOutcome),
+}
+
+pub struct Leaf<F: VfsFile> {
+    journal: EdgeJournal<F>,
+    stream: StreamIdentity,
+    destination: Destination,
+    key: VerifyingKey,
+    path: String,
+    next_attempt_ms: u64,
+    retry_ms: u64,
+}
+
+impl<F: VfsFile> Leaf<F> {
+    pub fn open(
+        file: F,
+        capacity_bytes: u64,
+        stream: StreamIdentity,
+        destination: Destination,
+        pinned_key: [u8; 32],
+    ) -> Result<Self, EdgeJournalError> {
+        let valid_segment = |s: &str| {
+            !matches!(s, "." | "..")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+        };
+        if stream.validate().is_err()
+            || !valid_segment(&stream.device)
+            || !valid_segment(&stream.stream)
+        {
+            return Err(EdgeJournalError::InvalidConfig {
+                reason: "invalid leaf stream or path segment",
+            });
+        }
+        let key =
+            VerifyingKey::from_bytes(&pinned_key).map_err(|_| EdgeJournalError::InvalidConfig {
+                reason: "invalid custody key",
+            })?;
+        let config = EdgeJournalConfig {
+            segment_size_bytes: 4096,
+            ..EdgeJournalConfig::new(capacity_bytes)
+        };
+        let journal = EdgeJournal::create_or_open(file, config, stream.generation)?;
+        let generation = journal.stats().generation;
+        if generation != stream.generation {
+            return Err(EdgeJournalError::StaleGeneration {
+                expected: generation,
+                received: stream.generation,
+            });
+        }
+        let path = format!(
+            "/v1/edge/streams/{}/{}/batches?receipt=required",
+            stream.device, stream.stream
+        );
+        Ok(Self {
+            journal,
+            stream,
+            destination,
+            key,
+            path,
+            next_attempt_ms: 0,
+            retry_ms: 500,
+        })
+    }
+
+    pub fn append(&mut self, time_ns: i64, payload: &[u8]) -> Result<u64, EdgeJournalError> {
+        if payload.len() > MAX_BATCH_BYTES {
+            return Err(EdgeJournalError::RecordTooLarge {
+                payload_bytes: payload.len(),
+                max_payload_bytes: MAX_BATCH_BYTES,
+            });
+        }
+        self.journal.append_durable(time_ns, payload)
+    }
+
+    pub fn stats(&self) -> EdgeJournalStats {
+        self.journal.stats()
+    }
+
+    fn retry(&mut self, now: u64, reason: RetryReason) -> Progress {
+        let after_ms = self.retry_ms;
+        self.next_attempt_ms = now.saturating_add(after_ms);
+        self.retry_ms = (after_ms * 2).min(MAX_RETRY_MS);
+        Progress::Retry { reason, after_ms }
+    }
+
+    pub fn tick(
+        &mut self,
+        now_ms: u64,
+        connected: bool,
+        reply: &mut [u8; MAX_REPLY_BYTES],
+        post: impl FnOnce(&str, &[u8], &mut [u8]) -> std::io::Result<(u16, usize)>,
+    ) -> Result<Progress, EdgeJournalError> {
+        if !connected {
+            self.next_attempt_ms = 0;
+            self.retry_ms = 500;
+            return Ok(Progress::Offline);
+        }
+        if now_ms < self.next_attempt_ms {
+            return Ok(Progress::Waiting);
+        }
+        let stats = self.stats();
+        if stats.unacked_sample_count == 0 {
+            if stats.active_segments > 0 {
+                return self
+                    .journal
+                    .apply_custody_receipt_with_tier(
+                        stats.receipt_generation,
+                        stats.durable_receipt_seq,
+                        stats.receipt_custody_is_gateway,
+                        true,
+                    )
+                    .map(Progress::Confirmed);
+            }
+            return Ok(Progress::Idle);
+        }
+        let records = self.journal.read_batch(
+            stats.durable_receipt_seq,
+            MAX_BATCH_RECORDS,
+            MAX_BATCH_BYTES,
+        )?;
+        let last = records
+            .last()
+            .ok_or(EdgeJournalError::InvalidConfig {
+                reason: "pending batch is missing",
+            })?
+            .sequence;
+        let invalid = |_| EdgeJournalError::InvalidConfig {
+            reason: "invalid leaf batch",
+        };
+        let rows = records
+            .into_iter()
+            .map(|r| SampleRecord::new(r.sequence, r.event_time_ns, r.payload))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(invalid)?;
+        let batch = SyncBatch::new(self.stream.clone(), rows).map_err(invalid)?;
+        let body = encode_sync_batch_json(&batch).map_err(invalid)?;
+        drop(batch);
+        let Ok((status, size)) = post(&self.path, &body, reply) else {
+            return Ok(self.retry(now_ms, RetryReason::Transport));
+        };
+        drop(body);
+        if status != 200 {
+            return Ok(self.retry(now_ms, RetryReason::Http(status)));
+        }
+        let Some(receipt) = reply
+            .get(..size)
+            .and_then(|bytes| decode_custody_receipt_json(bytes).ok())
+        else {
+            return Ok(self.retry(now_ms, RetryReason::InvalidReceipt));
+        };
+        let payload = &receipt.payload;
+        let valid = payload.stream == self.stream
+            && Signature::try_from(receipt.signature.as_slice()).is_ok_and(|sig| {
+                payload
+                    .canonical_signing_bytes()
+                    .is_ok_and(|msg| self.key.verify_strict(&msg, &sig).is_ok())
+            });
+        if !valid {
+            return Ok(self.retry(now_ms, RetryReason::InvalidReceipt));
+        }
+        if !self
+            .destination
+            .accepts(payload.custody_tier, payload.durable_replica_count)
+        {
+            return Ok(self.retry(now_ms, RetryReason::InsufficientCustody));
+        }
+        if payload.contiguous_seq <= stats.durable_receipt_seq {
+            return Ok(self.retry(now_ms, RetryReason::Gap));
+        }
+        let reclaimed = self.journal.apply_custody_receipt_with_tier(
+            self.stream.generation,
+            payload.contiguous_seq.min(last),
+            payload.custody_tier == CustodyTier::RedundantGateway,
+            true,
+        )?;
+        self.retry_ms = 500;
+        self.next_attempt_ms = 0;
+        Ok(Progress::Confirmed(reclaimed))
+    }
+}
