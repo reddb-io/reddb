@@ -287,7 +287,7 @@ async fn interrupted_snapshot_stays_fenced_after_restart() {
         let run = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "cluster::live_coordinator::tests::interrupted_snapshot_stays_fenced_after_restart",
+                "cluster::live_coordinator::mirror_and_snapshot_tests::interrupted_snapshot_stays_fenced_after_restart",
                 "--nocapture",
             ])
             .env(CHILD_DB, &path)
