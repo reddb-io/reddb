@@ -6504,7 +6504,7 @@ fn compute_multiway_pruned_columns(
 
     if let Some(pred) = stage0_residual {
         visit_predicate_fields(pred, &mut |f| {
-            record_multiway_field_col(&mut cols, &mut ambiguous, tables, &all_using, f, 2);
+            record_multiway_field_col(&mut cols, &mut ambiguous, tables, all_using, f, 2);
         });
     }
     for raw in raw_stages {
@@ -6514,7 +6514,7 @@ fn compute_multiway_pruned_columns(
                 &mut cols,
                 &mut ambiguous,
                 tables,
-                &all_using,
+                all_using,
                 &key.left_field,
                 tidx,
             );
@@ -6526,7 +6526,7 @@ fn compute_multiway_pruned_columns(
                     &mut cols,
                     &mut ambiguous,
                     tables,
-                    &all_using,
+                    all_using,
                     f,
                     tidx.saturating_add(1),
                 );
@@ -6535,11 +6535,11 @@ fn compute_multiway_pruned_columns(
     }
     if let Some(pred) = outer_residual {
         visit_predicate_fields(pred, &mut |f| {
-            record_multiway_field_col(&mut cols, &mut ambiguous, tables, &all_using, f, num_tables);
+            record_multiway_field_col(&mut cols, &mut ambiguous, tables, all_using, f, num_tables);
         });
     }
     record_outer_clause_fields(projections, agg, top_n, &mut |f| {
-        record_multiway_field_col(&mut cols, &mut ambiguous, tables, &all_using, f, num_tables);
+        record_multiway_field_col(&mut cols, &mut ambiguous, tables, all_using, f, num_tables);
     });
 
     if ambiguous {
@@ -6553,8 +6553,8 @@ fn compute_multiway_pruned_columns(
 fn record_multiway_field_col(
     cols: &mut [BTreeSet<String>],
     ambiguous: &mut bool,
-    tables: &[JoinTableSpec],
-    all_using: &BTreeSet<String>,
+    tables: &[(String, String)],
+    all_using: &[String],
     field: &JoinFieldRef,
     scope_len: usize,
 ) {
