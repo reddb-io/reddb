@@ -2378,6 +2378,191 @@ pub enum ClusterCatalogEvent {
     },
 }
 
+fn establish_ranges(
+    catalog: &mut ShardOwnershipCatalog,
+    collection: &str,
+    shard_key_mode: &str,
+    ranges: Vec<WireRangeOwnership>,
+    range_metadata: Vec<WireRangePartitionMeta>,
+) {
+    let meta_by_id: BTreeMap<u64, WireRangePartitionMeta> = range_metadata
+        .into_iter()
+        .map(|m| (m.range_id, m))
+        .collect();
+    let is_ordered = shard_key_mode.eq_ignore_ascii_case("ordered");
+    if let Ok(coll_id) = CollectionId::new(collection) {
+        let mode = if is_ordered {
+            ShardKeyMode::Ordered
+        } else {
+            ShardKeyMode::Hash
+        };
+        let _ = catalog.declare_collection(coll_id, mode);
+    }
+    for wire_range in ranges {
+        let meta = meta_by_id.get(&wire_range.range_id);
+        let explicit_bounds = is_ordered
+            .then(|| meta.and_then(|m| m.range_bounds.clone()))
+            .flatten();
+        let range_bounds = meta.and_then(|m| m.range_bounds.clone());
+        let logical_partition_id = meta.and_then(|m| m.logical_partition_id.clone());
+        if let Ok(range) = wire_range.to_range_ownership_with_metadata(
+            explicit_bounds,
+            range_bounds,
+            logical_partition_id,
+        ) {
+            let _ = catalog.apply_update(range);
+        }
+    }
+}
+
+fn merge_ranges(
+    catalog: &mut ShardOwnershipCatalog,
+    surviving: WireRangeOwnership,
+    absorbed_range_id: u64,
+) {
+    let surviving_entry = if let Ok(coll_id) = CollectionId::new(&surviving.collection) {
+        let existing_surv = catalog
+            .range(&coll_id, RangeId::new(surviving.range_id))
+            .cloned();
+        let existing_abs = catalog
+            .range(&coll_id, RangeId::new(absorbed_range_id))
+            .cloned();
+        let explicit_bounds = existing_surv
+            .as_ref()
+            .zip(existing_abs.as_ref())
+            .filter(|(s, _)| s.shard_key_mode() == ShardKeyMode::Ordered)
+            .and_then(|(s, a)| s.bounds().merge_adjacent(a.bounds()).ok());
+        let range_bounds = existing_surv
+            .as_ref()
+            .and_then(|s| s.range_bounds())
+            .zip(existing_abs.as_ref().and_then(|a| a.range_bounds()))
+            .and_then(|(lb, rb)| lb.merge_adjacent(rb).ok());
+        let logical_partition_id = existing_surv
+            .as_ref()
+            .and_then(|s| s.logical_partition_id().map(ToOwned::to_owned));
+        surviving.to_range_ownership_with_metadata(
+            explicit_bounds,
+            range_bounds,
+            logical_partition_id,
+        )
+    } else {
+        surviving.to_range_ownership()
+    };
+    if let Ok(entry) = surviving_entry {
+        let _ = catalog.apply_merge(entry, RangeId::new(absorbed_range_id));
+    }
+}
+
+impl WireRangeOwnership {
+    fn updated_entry(&self, prior: Option<&RangeOwnership>) -> Result<RangeOwnership, String> {
+        let explicit_bounds = prior
+            .filter(|old| old.shard_key_mode() == ShardKeyMode::Ordered)
+            .map(|old| old.bounds().clone());
+        let range_bounds = prior.and_then(|old| old.range_bounds().cloned());
+        let logical_partition_id =
+            prior.and_then(|old| old.logical_partition_id().map(ToOwned::to_owned));
+        self.to_range_ownership_with_metadata(explicit_bounds, range_bounds, logical_partition_id)
+    }
+}
+
+pub(crate) fn initial_catalog_safe(
+    node_id: &str,
+    entries: &[reddb_grpc_proto::supervisor::SupervisorControlPlaneEntry],
+    commit_index: u64,
+    synchronized_term: Option<u64>,
+) -> bool {
+    use ClusterCatalogEvent::*;
+
+    let mut catalog = ShardOwnershipCatalog::new();
+    for entry in entries {
+        if entry.kind != u32::from(DurableControlPlaneKind::OwnershipTransition.as_u8()) {
+            continue;
+        }
+        if entry.index > commit_index {
+            if Some(entry.term) != synchronized_term {
+                return false;
+            }
+            continue;
+        }
+        let mut update = |range: WireRangeOwnership| {
+            let prior = CollectionId::new(&range.collection)
+                .ok()
+                .and_then(|cid| catalog.range(&cid, RangeId::new(range.range_id)));
+            if let Ok(entry) = range.updated_entry(prior) {
+                let _ = catalog.apply_update(entry);
+            }
+        };
+        let Ok(event) = serde_json::from_slice::<ClusterCatalogEvent>(&entry.payload) else {
+            return false;
+        };
+        match event {
+            EstablishCollection {
+                collection,
+                shard_key_mode,
+                ranges,
+                ..
+            } => {
+                establish_ranges(&mut catalog, &collection, &shard_key_mode, ranges, vec![]);
+            }
+            EstablishPartitionedCollection {
+                collection,
+                shard_key_mode,
+                ranges,
+                range_metadata,
+                ..
+            } => {
+                establish_ranges(
+                    &mut catalog,
+                    &collection,
+                    &shard_key_mode,
+                    ranges,
+                    range_metadata,
+                );
+            }
+            FailoverRanges { ranges } => ranges.into_iter().for_each(update),
+            UpdateRange { range } => update(range),
+            SplitRange { retained, moved } => {
+                for range in [retained, moved] {
+                    if let Ok(entry) = range.to_range_ownership() {
+                        let _ = catalog.apply_update(entry);
+                    }
+                }
+            }
+            MergeRanges {
+                surviving,
+                absorbed_range_id,
+            } => {
+                merge_ranges(&mut catalog, surviving, absorbed_range_id);
+            }
+            ForceRemoveMember {
+                promoted_ranges,
+                replica_drops,
+                ..
+            } => {
+                promoted_ranges
+                    .into_iter()
+                    .chain(replica_drops)
+                    .for_each(update);
+            }
+            RegisterPeers { .. }
+            | JoinMember { .. }
+            | RegisterArchive { .. }
+            | RemoveArchive { .. }
+            | SetTieringPolicy { .. }
+            | RecordDdl { .. }
+            | DropDdl { .. }
+            | BeginDrainMember { .. }
+            | RemoveMember { .. }
+            | OnlineSchemaChange { .. }
+            | Changefeed { .. }
+            | AdvertiseProtocolVersion { .. } => {}
+        }
+    }
+    let local = node_identity_for_id(node_id);
+    let owns_ranges = catalog.entries().any(|range| range.owner() == &local);
+    !owns_ranges
+}
+
 type Evictions = BTreeMap<(String, u64), (WireRangeOwnership, bool)>;
 type RangeMirrors = Mutex<HashMap<(String, u64), Arc<RangeMirror>>>;
 
@@ -3309,6 +3494,14 @@ impl LiveClusterCoordinator {
         self.read_coalescer
             .set_local_coalescing_override(Some(enabled));
     }
+    fn local_mirror_ranges(&self) -> Vec<WireRangeOwnership> {
+        self.catalog
+            .read()
+            .entries()
+            .filter(|range| range.role_of(&self.local_identity) == RangeRole::Replica)
+            .map(WireRangeOwnership::from_range)
+            .collect()
+    }
     pub fn attach_runtime(
         self: &Arc<Self>,
         runtime: RedDBRuntime,
@@ -3347,14 +3540,7 @@ impl LiveClusterCoordinator {
             && self.applied_cp_index.load(Ordering::Acquire) != 0
         {
             self.recover_persisted_owner_cursors(&runtime);
-            let mirrors: Vec<_> = self
-                .catalog
-                .read()
-                .entries()
-                .filter(|range| range.role_of(&self.local_identity) == RangeRole::Replica)
-                .map(WireRangeOwnership::from_range)
-                .collect();
-            for wire in mirrors {
+            for wire in self.local_mirror_ranges() {
                 if !self.range_install_incomplete(&wire.collection, wire.range_id) {
                     let mirror = self.range_mirror_state(&wire.collection, wire.range_id);
                     mirror.state.lock().resume_epoch = Some(wire.ownership_epoch);
@@ -5445,6 +5631,19 @@ impl LiveClusterCoordinator {
         if saw_membership_change {
             self.supervisor.sync_voter_config_from_log();
         }
+        if already == 0
+            && self.supervisor.inventory_id().is_some()
+            && self
+                .runtime
+                .get()
+                .is_some_and(RedDBRuntime::has_cluster_coordinator)
+        {
+            for wire in self.local_mirror_ranges() {
+                self.snapshot_installs
+                    .begin(None, &wire.collection, wire.range_id, wire.slot_end)
+                    .expect("in-memory snapshot fence cannot fail");
+            }
+        }
         self.schedule_evictions(evictions);
         self.applied_cp_index.store(max_applied, Ordering::Release);
         if max_applied > already {
@@ -5494,21 +5693,13 @@ impl LiveClusterCoordinator {
                 } else {
                     self.hypertable_time_buckets.write().remove(&collection);
                 }
-                let mut catalog = self.catalog.write();
-                if let Ok(coll_id) = CollectionId::new(&collection) {
-                    let mode = if shard_key_mode.eq_ignore_ascii_case("ordered") {
-                        ShardKeyMode::Ordered
-                    } else {
-                        ShardKeyMode::Hash
-                    };
-                    let _ = catalog.declare_collection(coll_id, mode);
-                }
-                for wire_range in ranges {
-                    if let Ok(range) = wire_range.to_range_ownership() {
-                        let _ = catalog.apply_update(range);
-                    }
-                }
-                drop(catalog);
+                establish_ranges(
+                    &mut self.catalog.write(),
+                    &collection,
+                    &shard_key_mode,
+                    ranges,
+                    vec![],
+                );
                 self.invalidate_bloom_collection(&collection);
                 self.sync_catalog_ranges_to_multi_raft();
             }
@@ -5533,36 +5724,13 @@ impl LiveClusterCoordinator {
                 } else {
                     self.hypertable_time_buckets.write().remove(&collection);
                 }
-                let meta_by_id: BTreeMap<u64, WireRangePartitionMeta> = range_metadata
-                    .into_iter()
-                    .map(|m| (m.range_id, m))
-                    .collect();
-                let is_ordered = shard_key_mode.eq_ignore_ascii_case("ordered");
-                let mut catalog = self.catalog.write();
-                if let Ok(coll_id) = CollectionId::new(&collection) {
-                    let mode = if is_ordered {
-                        ShardKeyMode::Ordered
-                    } else {
-                        ShardKeyMode::Hash
-                    };
-                    let _ = catalog.declare_collection(coll_id, mode);
-                }
-                for wire_range in ranges {
-                    let meta = meta_by_id.get(&wire_range.range_id);
-                    let explicit_bounds = is_ordered
-                        .then(|| meta.and_then(|m| m.range_bounds.clone()))
-                        .flatten();
-                    let range_bounds = meta.and_then(|m| m.range_bounds.clone());
-                    let logical_partition_id = meta.and_then(|m| m.logical_partition_id.clone());
-                    if let Ok(range) = wire_range.to_range_ownership_with_metadata(
-                        explicit_bounds,
-                        range_bounds,
-                        logical_partition_id,
-                    ) {
-                        let _ = catalog.apply_update(range);
-                    }
-                }
-                drop(catalog);
+                establish_ranges(
+                    &mut self.catalog.write(),
+                    &collection,
+                    &shard_key_mode,
+                    ranges,
+                    range_metadata,
+                );
                 if let Some(spec) = partition_spec {
                     if let crate::cluster::partitioning::PartitionSpec::Composite {
                         ref scheme,
@@ -5796,39 +5964,7 @@ impl LiveClusterCoordinator {
                 let collection = surviving.collection.clone();
                 let surviving_id = surviving.range_id;
                 let new_epoch = surviving.ownership_epoch;
-                {
-                    let mut catalog = self.catalog.write();
-                    let surviving_entry = if let Ok(coll_id) = CollectionId::new(&collection) {
-                        let existing_surv =
-                            catalog.range(&coll_id, RangeId::new(surviving_id)).cloned();
-                        let existing_abs = catalog
-                            .range(&coll_id, RangeId::new(absorbed_range_id))
-                            .cloned();
-                        let explicit_bounds = existing_surv
-                            .as_ref()
-                            .zip(existing_abs.as_ref())
-                            .filter(|(s, _)| s.shard_key_mode() == ShardKeyMode::Ordered)
-                            .and_then(|(s, a)| s.bounds().merge_adjacent(a.bounds()).ok());
-                        let range_bounds = existing_surv
-                            .as_ref()
-                            .and_then(|s| s.range_bounds())
-                            .zip(existing_abs.as_ref().and_then(|a| a.range_bounds()))
-                            .and_then(|(lb, rb)| lb.merge_adjacent(rb).ok());
-                        let logical_partition_id = existing_surv
-                            .as_ref()
-                            .and_then(|s| s.logical_partition_id().map(ToOwned::to_owned));
-                        surviving.to_range_ownership_with_metadata(
-                            explicit_bounds,
-                            range_bounds,
-                            logical_partition_id,
-                        )
-                    } else {
-                        surviving.to_range_ownership()
-                    };
-                    if let Ok(entry) = surviving_entry {
-                        let _ = catalog.apply_merge(entry, RangeId::new(absorbed_range_id));
-                    }
-                }
+                merge_ranges(&mut self.catalog.write(), surviving, absorbed_range_id);
                 self.invalidate_bloom_collection(&collection);
                 self.changefeeds.observe_range_merge_local(
                     &collection,
@@ -5869,19 +6005,7 @@ impl LiveClusterCoordinator {
                 let prior = CollectionId::new(&range.collection)
                     .ok()
                     .and_then(|cid| catalog.range(&cid, RangeId::new(range.range_id)).cloned());
-                let explicit_bounds = prior
-                    .as_ref()
-                    .filter(|old| old.shard_key_mode() == ShardKeyMode::Ordered)
-                    .map(|old| old.bounds().clone());
-                let range_bounds = prior.as_ref().and_then(|old| old.range_bounds().cloned());
-                let logical_partition_id = prior
-                    .as_ref()
-                    .and_then(|old| old.logical_partition_id().map(ToOwned::to_owned));
-                if let Ok(entry) = range.to_range_ownership_with_metadata(
-                    explicit_bounds,
-                    range_bounds,
-                    logical_partition_id,
-                ) {
+                if let Ok(entry) = range.updated_entry(prior.as_ref()) {
                     let previous = prior
                         .as_ref()
                         .map_or(RangeRole::NoCopy, |r| r.role_of(&self.local_identity));
