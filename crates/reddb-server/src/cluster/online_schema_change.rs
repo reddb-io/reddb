@@ -1136,7 +1136,6 @@ fn is_unique_violation_error(message: &str) -> bool {
 mod tests {
     use std::collections::{BTreeSet, HashSet};
 
-    use parking_lot::Mutex;
     use reddb_topology::online_schema::verify_f1_two_version_invariant;
 
     use super::*;
@@ -1964,12 +1963,13 @@ mod tests {
             &["n1", "n2", "n3"],
             SchemaElementState::Absent,
         ));
+        host.set_range_rows(1, vec![(1, "a"), (2, "b"), (3, "c")]);
+        host.set_range_rows(2, vec![(4, "d"), (5, "e"), (6, "f")]);
 
         let manager = Arc::new(OnlineSchemaChangeManager::with_backfill_chunk_size(1));
         for round in 0..8 {
             let collection = format!("orders_{round}");
-            host.add_range(&collection, 1, "n1", 1, &[(1, "a"), (2, "b"), (3, "c")]);
-            host.add_range(&collection, 2, "n2", 1, &[(4, "d"), (5, "e"), (6, "f")]);
+            host.set_ranges(&collection, vec![(1, "n1", 1), (2, "n2", 1)]);
             let job = manager
                 .submit_job(
                     host.as_ref(),
