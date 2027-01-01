@@ -460,13 +460,13 @@ Validate the deployment mode and fail-closed security contracts.
 {{- $trimmed := trim $entry -}}
 {{- if $trimmed -}}
 {{- $eqParts := splitn "=" 2 $trimmed -}}
-{{- if hasKey $eqParts "_1" -}}
+{{- if eq (len $eqParts) 2 -}}
 {{- $spec := trim $eqParts._1 -}}
 {{- if contains "=" $spec -}}
 {{- $pairs := ternary (splitList "," $spec) (splitList ":" $spec) (contains "," $spec) -}}
 {{- range $pair := $pairs -}}
 {{- $kv := splitn "=" 2 (trim $pair) -}}
-{{- if and (hasKey $kv "_1") (eq (trim $kv._0) $spreadKey) (ne (trim $kv._1) "") -}}
+{{- if and (eq (len $kv) 2) (eq (trim $kv._0) $spreadKey) (ne (trim $kv._1) "") -}}
 {{- $distinctVals = append $distinctVals (trim $kv._1) -}}
 {{- end -}}
 {{- end -}}
@@ -477,7 +477,7 @@ Validate the deployment mode and fail-closed security contracts.
 {{- end -}}
 {{- else if eq $spreadKey "disk" -}}
 {{- $hd := splitn "/" 2 $spec -}}
-{{- if and (hasKey $hd "_1") (ne (trim $hd._1) "") -}}
+{{- if and (eq (len $hd) 2) (ne (trim $hd._1) "") -}}
 {{- $distinctVals = append $distinctVals (trim $hd._1) -}}
 {{- end -}}
 {{- end -}}

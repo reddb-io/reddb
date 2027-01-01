@@ -85,19 +85,18 @@ test("explicit compiler, job and incremental choices remain available", (t) => {
 test("fast lane reuses its target, includes engine unit tests and builds the smoke client", (t) => {
   const f = fixture(t);
   const calls = run(f, "test-fast.sh");
-  assert.equal(calls.length, 26);
+  const [unit, wire, client, ...grouped] = calls;
+  assert.equal(grouped.length, 24);
   assert(calls.every((call) => call.target === f.env.CARGO_TARGET_DIR));
-  assert(calls[0].args.includes("--workspace"));
-  assert(calls[0].args.includes("--lib"));
-  assert(calls[0].args.includes("--bins"));
-  assert.deepEqual(calls[0].args.slice(-4), ["--test", "legacy_row", "--test", "primitive_wire_compat"]);
-  assert.deepEqual(calls[1].args, ["build", "--quiet", "--locked", "-p", "reddb-io-client", "--no-default-features", "--bin", "red_client"]);
-  for (const call of calls.slice(2)) {
+  assert.deepEqual(unit.args, ["test", "--quiet", "--locked", "--workspace", "--lib", "--bins", "--test", "legacy_row"]);
+  assert.deepEqual(wire.args, ["test", "--quiet", "--locked", "-p", "reddb-io-server", "--test", "server_wire_http_grpc", "primitive_wire_compat::"]);
+  assert.deepEqual(client.args, ["build", "--quiet", "--locked", "-p", "reddb-io-client", "--no-default-features", "--bin", "red_client"]);
+  for (const call of grouped) {
     const index = call.args.indexOf("--test");
     assert.match(call.args[index + 1], /^grouped_/);
     assert(call.args[index + 2]);
   }
-  assert.deepEqual(calls.slice(-9).map((call) => call.args.at(-1)), [
+  assert.deepEqual(grouped.slice(-9).map((call) => call.args.at(-1)), [
     "e2e_index_replay::persistent_reopen_restores_indexed_query_results",
     "e2e_statement_execution_contract::table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop",
     "e2e_rls_universal::policy_on_messages_of_queue_gates_consumers",
@@ -117,7 +116,7 @@ test("explicit fast target and legacy target-only selection are preserved", (t) 
     REDDB_FAST_TESTS: "grouped_sql_core",
   });
   assert(calls.every((call) => call.target === target));
-  assert.deepEqual(calls[2].args, ["test", "--quiet", "--locked", "--test", "grouped_sql_core"]);
+  assert.deepEqual(calls.slice(3).map((call) => call.args), [["test", "--quiet", "--locked", "--test", "grouped_sql_core"]]);
 });
 test("an isolated fast target remains opt-in", (t) => {
   const f = fixture(t);

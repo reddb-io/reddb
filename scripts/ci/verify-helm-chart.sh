@@ -270,6 +270,20 @@ assert_template_fails 'requires at least 3 distinct cluster.zones' \
   --set cluster.replicationFactor=3 \
   --set cluster.spreadKey=zone \
   --set 'cluster.zones={us-east-1a,us-east-1a,us-east-1b}'
+for key in zone disk; do
+  case "$key" in
+    zone) domains='smoke-reddb-cluster-0=zone=z1;smoke-reddb-cluster-1=zone=z2;smoke-reddb-cluster-2=zone=z3' ;;
+    disk) domains='smoke-reddb-cluster-0=h1/d1;smoke-reddb-cluster-1=h2/d2;smoke-reddb-cluster-2=h3/d3' ;;
+  esac
+  helm template smoke "${CHART}" --namespace reddb-test \
+    -f "${CHART}/ci/cluster-values.yaml" --set cluster.replicationFactor=3 \
+    --set "cluster.spreadKey=$key" --set-string "cluster.failureDomains=$domains" >"${TMP}/spread-$key.yaml"
+  assert_grep "$domains" "${TMP}/spread-$key.yaml"
+done
+assert_template_fails 'requires at least 3 distinct domains in cluster.failureDomains' \
+  -f "${CHART}/ci/cluster-values.yaml" --set cluster.replicationFactor=3 \
+  --set cluster.spreadKey=disk \
+  --set-string 'cluster.failureDomains=smoke-reddb-cluster-0=h1/d1;smoke-reddb-cluster-1=h2/d2;smoke-reddb-cluster-2=h3'
 assert_template_fails 'requires at least 3 distinct domains in cluster.failureDomains' \
   -f "${CHART}/ci/cluster-values.yaml" \
   --set cluster.replicaCount=3 \
