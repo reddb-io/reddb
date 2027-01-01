@@ -1626,6 +1626,61 @@ impl UnifiedStore {
         }
         Ok(ids)
     }
+    pub(crate) fn bulk_insert_preserialized_for_replica(
+        &self,
+        collection: &str,
+        entities: Vec<UnifiedEntity>,
+        pre_serialized: Vec<Vec<u8>>,
+    ) -> Result<Vec<EntityId>, StoreError> {
+        let collection = Self::canonical_collection(collection);
+        if entities.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::bail_if!(
+            !Self::deferred_store_wal_capture_active(),
+            StoreError::Internal(
+                "bulk_insert_preserialized_for_replica requires active deferred WAL capture".into()
+            )
+        );
+        crate::bail_if!(
+            !self.vault_publication_lock.is_owned_by_current_thread(),
+            StoreError::Internal(
+                "bulk_insert_preserialized_for_replica requires vault_publication_lock".into()
+            )
+        );
+        crate::bail_if!(
+            entities.len() != pre_serialized.len(),
+            StoreError::Internal("bulk_insert_preserialized_for_replica count mismatch".into())
+        );
+        let mut max_row_id = 0u64;
+        let mut max_seq = 0u64;
+        for entity in &entities {
+            self.ensure_entity_format_supported(entity)?;
+            super::secret_guard::ensure_protected(collection, entity)?;
+            if let EntityKind::TableRow { row_id, .. } = entity.kind {
+                max_row_id = max_row_id.max(row_id);
+            }
+            max_seq = max_seq.max(entity.sequence_id);
+        }
+        let manager = self.get_or_create_collection(collection);
+        if max_row_id > 0 {
+            manager.register_row_id(max_row_id);
+        }
+        manager.restore_sequence_id_next(max_seq.saturating_add(1));
+        let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        super::commit::note_deferred_insert(collection, &ids);
+        self.announced_rows_arrived(collection, ids.len());
+        self.register_entity_ids(&ids);
+        let immutable_base = self.immutable_paged_base()?;
+        if self.pager.is_some() || self.config.embedded_wal_path.is_some() {
+            let actions = vec![StoreWalAction::BulkUpsertEntityRecords {
+                collection: collection.to_string(),
+                records: pre_serialized,
+            }];
+            self.finish_paged_write_for_projection(actions, immutable_base)?;
+        }
+        Ok(ids)
+    }
     pub(crate) fn bulk_insert_preserialized_staged(
         &self,
         collection: &str,

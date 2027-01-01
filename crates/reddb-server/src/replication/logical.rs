@@ -1318,14 +1318,16 @@ impl LogicalChangeApplier {
         schema: &Arc<Vec<String>>,
         format_version: u32,
         budget: usize,
-    ) -> Option<(Vec<UnifiedEntity>, usize)> {
-        let mut decode = reddb_engine::storage::entity_codec::table_row_batch_decoder(
-            &records.first()?.collection,
-            Arc::clone(schema),
-            format_version,
-        );
+    ) -> Option<(Vec<UnifiedEntity>, Vec<Option<usize>>, usize)> {
+        let mut decode =
+            reddb_engine::storage::entity_codec::table_row_batch_decoder_with_xmin_offset(
+                &records.first()?.collection,
+                Arc::clone(schema),
+                format_version,
+            );
         let name_bytes = schema.iter().map(String::len).sum::<usize>();
         let mut rows = Vec::with_capacity(records.len());
+        let mut xmin_offsets = Vec::with_capacity(records.len());
         let mut payload_bytes = 0usize;
         let mut resident_bytes = 0usize;
         let mut types = Vec::with_capacity(schema.len());
@@ -1335,7 +1337,7 @@ impl LogicalChangeApplier {
             if payload_bytes > budget {
                 return None;
             }
-            let row = decode(bytes).ok()?;
+            let (row, xmin_offset) = decode(bytes).ok()?;
             let EntityKind::TableRow { table, row_id } = &row.kind else {
                 return None;
             };
@@ -1375,14 +1377,16 @@ impl LogicalChangeApplier {
             if resident_bytes > budget {
                 return None;
             }
+            let patchable = xmin_offset.filter(|_| row.has_explicit_logical_id());
             rows.push(row);
+            xmin_offsets.push(patchable);
         }
-        Some((rows, payload_bytes))
+        Some((rows, xmin_offsets, payload_bytes))
     }
     fn fresh_replica_inserts(
         db: &RedDB,
         records: &[&ChangeRecord],
-    ) -> RedDBResult<Option<(Vec<UnifiedEntity>, usize)>> {
+    ) -> RedDBResult<Option<(Vec<UnifiedEntity>, Vec<Option<usize>>, usize)>> {
         use reddb_engine::storage::segment::UnifiedSegment;
         const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
         let [first, _, ..] = records else {
@@ -1469,7 +1473,9 @@ impl LogicalChangeApplier {
         let Some(snapshots) = store.snapshot_manager.get() else {
             return Ok(false);
         };
-        let Some((mut rows, payload_bytes)) = Self::fresh_replica_inserts(db, records)? else {
+        let Some((mut rows, xmin_offsets, payload_bytes)) =
+            Self::fresh_replica_inserts(db, records)?
+        else {
             return Ok(false);
         };
         let collection = records[0].collection.as_str();
@@ -1518,7 +1524,32 @@ impl LogicalChangeApplier {
                 }
             }
         });
-        let ids = store.bulk_insert(collection, rows)?;
+        let fv = store.format_version();
+        let ids = if store.is_paged() || store.config().embedded_wal_path.is_some() {
+            let mut scratch = Vec::with_capacity(256);
+            let mut pre_serialized = Vec::with_capacity(rows.len());
+            for ((row, record), xmin_off) in rows.iter_mut().zip(records).zip(xmin_offsets) {
+                if let (Some(off), Some(raw)) = (xmin_off, record.entity_bytes.as_deref()) {
+                    scratch.clear();
+                    scratch.reserve(off + 12);
+                    scratch.extend_from_slice(&raw[..off]);
+                    reddb_file::native_store::write_native_varu64(&mut scratch, xid);
+                    scratch.push(0); // xmax == 0
+                    if fv >= reddb_file::native_store::STORE_VERSION_V14 {
+                        scratch.push(0); // aux_flags == 0
+                    }
+                    pre_serialized.push(reddb_file::encode_native_entity_record_frame(
+                        &scratch, None,
+                    ));
+                } else {
+                    row.ensure_table_logical_id();
+                    pre_serialized.push(UnifiedStore::serialize_entity_record(row, None, fv));
+                }
+            }
+            store.bulk_insert_preserialized_for_replica(collection, rows, pre_serialized)?
+        } else {
+            store.bulk_insert(collection, rows)?
+        };
         if let Some((schema, values)) = indexed {
             let batch = IndexedInsertBatch {
                 collection: collection.to_owned(),
@@ -3598,7 +3629,7 @@ mod tests {
                 4096,
             )
         };
-        let (rows, _) = decode(record(2, "note")).unwrap();
+        let (rows, _, _) = decode(record(2, "note")).unwrap();
         for (i, row) in rows.iter().enumerate() {
             let data = row.data.as_row().unwrap();
             assert!(data.named.is_none());
@@ -3640,7 +3671,7 @@ mod tests {
                 LogicalChangeApplier::decode_replica_inserts(&[r], &schema, version, 65536)
             };
             let good = record(&fields);
-            let (rows, _) = decode(&good).unwrap();
+            let (rows, _, _) = decode(&good).unwrap();
             let data = rows[0].data.as_row().unwrap();
             assert!(Arc::ptr_eq(data.schema.as_ref().unwrap(), &schema));
             for (i, value) in data.columns.iter().enumerate() {
@@ -3930,5 +3961,114 @@ mod tests {
                 .len(),
             1
         );
+    }
+    #[test]
+    fn replica_preserialized_xmin_patch_matches_serialize_entity_record_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replica_patch.rdb");
+        let receiver = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        receiver
+            .exec("CREATE TABLE orders (id INT, customer INT, state TEXT, amount INT, note TEXT)");
+        receiver.exec("CREATE INDEX orders_id ON orders USING HASH (id)");
+        let db = receiver.db();
+        let store = db.store();
+        let fv = store.format_version();
+        let schema = store
+            .get_collection("orders")
+            .unwrap()
+            .column_schema()
+            .unwrap();
+        let mut wave = Vec::new();
+        for idx in 1..=8u64 {
+            let mut row = UnifiedEntity::table_row(
+                EntityId::new(10_000 + idx),
+                "orders",
+                idx,
+                vec![
+                    Value::Integer(idx as i64),
+                    Value::Integer((idx * 2) as i64),
+                    Value::text("open"),
+                    Value::Integer((idx * 17) as i64),
+                    Value::text(format!("note-{idx}")),
+                ],
+            );
+            if let EntityData::Row(r) = &mut row.data {
+                r.schema = Some(Arc::clone(&schema));
+            }
+            row.ensure_table_logical_id();
+            row.sequence_id = 500 + idx;
+            row.set_xmin(777);
+            let mut raw = Vec::new();
+            reddb_engine::storage::entity_codec::write_entity_binary(&mut raw, &row, fv);
+            // Verify patched RER1 matches full serialize_entity_record byte-for-byte.
+            let mut dec =
+                reddb_engine::storage::entity_codec::table_row_batch_decoder_with_xmin_offset(
+                    "orders",
+                    Arc::clone(&schema),
+                    fv,
+                );
+            let (mut decoded, xmin_off) = dec(&raw).unwrap();
+            let off = xmin_off.expect("xmin offset recorded for standard table row");
+            let new_xid = 9_999u64;
+            decoded.set_xmin(new_xid);
+            let mut patched = Vec::new();
+            patched.extend_from_slice(&raw[..off]);
+            reddb_file::native_store::write_native_varu64(&mut patched, new_xid);
+            patched.push(0);
+            if fv >= reddb_file::native_store::STORE_VERSION_V14 {
+                patched.push(0);
+            }
+            let patched_frame = reddb_file::encode_native_entity_record_frame(&patched, None);
+            let expected_rer1 =
+                reddb_engine::storage::metadata_codec::serialize_entity_record(&decoded, None, fv);
+            assert_eq!(patched_frame, expected_rer1);
+            let (roundtripped, meta) =
+                UnifiedStore::deserialize_entity_record(&patched_frame, fv).unwrap();
+            assert!(meta.is_none());
+            assert_eq!(roundtripped.id, decoded.id);
+            assert_eq!(roundtripped.xmin, new_xid);
+            assert_eq!(roundtripped.xmax, 0);
+            assert_eq!(roundtripped.sequence_id, decoded.sequence_id);
+            assert_eq!(
+                roundtripped.data.as_row().unwrap().get_field("amount"),
+                Some(&Value::Integer((idx * 17) as i64))
+            );
+            wave.push(ChangeRecord {
+                term: 1,
+                lsn: idx,
+                timestamp: 1,
+                operation: Op::Insert,
+                collection: "orders".into(),
+                entity_id: row.id.raw(),
+                entity_kind: "row".into(),
+                entity_bytes: Some(raw),
+                ..Default::default()
+            });
+        }
+        let applier = LogicalChangeApplier::new(0);
+        let mut publish = |actions| {
+            store
+                .publish_replica_control_with_wal(
+                    &[],
+                    &crate::json!({"last_applied_lsn": 8}),
+                    actions,
+                )
+                .map_err(RedDBError::from)
+        };
+        assert_eq!(
+            applier
+                .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
+                .unwrap(),
+            8
+        );
+        assert_eq!(applier.metrics.bulk_insert_waves.load(Ordering::Relaxed), 1);
+        drop((db, store, receiver));
+        let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        assert_eq!(reopened.rows("SELECT id FROM orders").len(), 8);
+        for idx in 1..=8i64 {
+            let found = reopened.rows(&format!("SELECT amount FROM orders WHERE id = {idx}"));
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].get("amount"), Some(&Value::Integer(idx * 17)));
+        }
     }
 }

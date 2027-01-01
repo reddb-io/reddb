@@ -414,6 +414,96 @@ impl ChangeRecord {
         self.encode_binary_into(&mut buf);
         buf
     }
+    pub const BINARY_TERM_OFFSET: usize = 4 + 2 + 1;
+    pub const BINARY_LSN_OFFSET: usize = Self::BINARY_TERM_OFFSET + 8;
+    pub fn encode_compact_row_insert_into(
+        out: &mut Vec<u8>,
+        term: u64,
+        lsn: u64,
+        timestamp: u64,
+        entity_id: u64,
+        collection: &str,
+        write_entity: impl FnOnce(&mut Vec<u8>),
+    ) -> usize {
+        debug_assert!(
+            collection != OP_DEDUP_SYSTEM_COLLECTION
+                && collection != DIST_TXN_RECORD_SYSTEM_COLLECTION
+                && collection != DIST_TXN_INTENT_SYSTEM_COLLECTION
+        );
+        let start = out.len();
+        out.extend_from_slice(&CHANGE_RECORD_BINARY_MAGIC);
+        out.extend_from_slice(&BIN_FLAG_ENTITY_BYTES.to_le_bytes());
+        out.push(ChangeOperation::Insert.to_wire_byte());
+        debug_assert_eq!(out.len() - start, Self::BINARY_TERM_OFFSET);
+        out.extend_from_slice(&term.to_le_bytes());
+        debug_assert_eq!(out.len() - start, Self::BINARY_LSN_OFFSET);
+        out.extend_from_slice(&lsn.to_le_bytes());
+        out.extend_from_slice(&timestamp.to_le_bytes());
+        out.extend_from_slice(&entity_id.to_le_bytes());
+        put_len_bytes(out, collection.as_bytes());
+        let len_pos = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let entity_start = out.len();
+        write_entity(out);
+        let entity_len = u32::try_from(out.len() - entity_start)
+            .expect("encoded replicated entity length fits in u32");
+        out[len_pos..len_pos + 4].copy_from_slice(&entity_len.to_le_bytes());
+        entity_start
+    }
+    #[inline]
+    pub fn patch_binary_lsn(buf: &mut [u8], lsn: u64) {
+        debug_assert!(buf.starts_with(&CHANGE_RECORD_BINARY_MAGIC));
+        debug_assert!(buf.len() >= Self::BINARY_LSN_OFFSET + 8);
+        buf[Self::BINARY_LSN_OFFSET..Self::BINARY_LSN_OFFSET + 8]
+            .copy_from_slice(&lsn.to_le_bytes());
+    }
+    #[inline]
+    pub fn patch_binary_term_and_lsn(buf: &mut [u8], term: u64, lsn: u64) {
+        debug_assert!(buf.starts_with(&CHANGE_RECORD_BINARY_MAGIC));
+        debug_assert!(buf.len() >= Self::BINARY_LSN_OFFSET + 8);
+        buf[Self::BINARY_TERM_OFFSET..Self::BINARY_TERM_OFFSET + 8]
+            .copy_from_slice(&term.to_le_bytes());
+        buf[Self::BINARY_LSN_OFFSET..Self::BINARY_LSN_OFFSET + 8]
+            .copy_from_slice(&lsn.to_le_bytes());
+    }
+    /// Reads `(term, ownership_epoch)` from the binary `RCB1` header prefix without decoding
+    /// trailing fields or validating UTF-8; intended for CRC-verified internal replication frames.
+    pub fn peek_binary_authority(bytes: &[u8]) -> Option<(u64, Option<u64>)> {
+        let rest = bytes.strip_prefix(&CHANGE_RECORD_BINARY_MAGIC)?;
+        if rest.len() < 39 {
+            return None;
+        }
+        let flags = u16::from_le_bytes([rest[0], rest[1]]);
+        if (flags & !BIN_FLAG_KNOWN_MASK) != 0 {
+            return None;
+        }
+        ChangeOperation::from_wire_byte(rest[2])?;
+        let term = u64::from_le_bytes(rest[3..11].try_into().ok()?);
+        let coll_len = u32::from_le_bytes(rest[35..39].try_into().ok()?) as usize;
+        let mut cursor = 39usize.checked_add(coll_len)?;
+        if cursor > rest.len() {
+            return None;
+        }
+        if (flags & BIN_FLAG_OWNERSHIP_EPOCH) == 0 {
+            return Some((term, None));
+        }
+        if (flags & BIN_FLAG_CUSTOM_KIND) != 0 {
+            let kind_len =
+                u32::from_le_bytes(rest.get(cursor..cursor + 4)?.try_into().ok()?) as usize;
+            cursor = cursor.checked_add(4)?.checked_add(kind_len)?;
+            if cursor > rest.len() {
+                return None;
+            }
+        }
+        if (flags & BIN_FLAG_RANGE_ID) != 0 {
+            cursor = cursor.checked_add(8)?;
+            if cursor > rest.len() {
+                return None;
+            }
+        }
+        let epoch = u64::from_le_bytes(rest.get(cursor..cursor + 8)?.try_into().ok()?);
+        Some((term, Some(epoch)))
+    }
     pub fn lacks_row(bytes: &[u8]) -> bool {
         const KEY: &[u8] = b"\"entity_bytes_hex\"";
         if let Some(rest) = bytes.strip_prefix(&CHANGE_RECORD_BINARY_MAGIC) {
@@ -987,6 +1077,56 @@ fn hex_decode_string(field: &'static str, value: &str) -> Result<Vec<u8>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn peek_binary_authority_and_compact_row_insert_match_encode_compact() {
+        let mut buf = Vec::new();
+        let entity_start = ChangeRecord::encode_compact_row_insert_into(
+            &mut buf,
+            7,
+            0,
+            1_700_000_000_123,
+            42,
+            "orders",
+            |out| out.extend_from_slice(b"entity-payload-bytes"),
+        );
+        assert_eq!(&buf[entity_start..], b"entity-payload-bytes");
+        ChangeRecord::patch_binary_lsn(&mut buf, 999);
+        let expected = ChangeRecord {
+            term: 7,
+            lsn: 999,
+            timestamp: 1_700_000_000_123,
+            operation: ChangeOperation::Insert,
+            collection: "orders".into(),
+            entity_id: 42,
+            entity_kind: "row".into(),
+            entity_bytes: Some(b"entity-payload-bytes".to_vec()),
+            ..Default::default()
+        }
+        .encode_compact();
+        assert_eq!(buf, expected);
+        assert_eq!(ChangeRecord::peek_binary_authority(&buf), Some((7, None)));
+
+        let with_auth = ChangeRecord {
+            term: 11,
+            lsn: 123,
+            timestamp: 55,
+            operation: ChangeOperation::Update,
+            collection: "orders".into(),
+            entity_id: 9,
+            entity_kind: "custom_kind".into(),
+            entity_bytes: Some(vec![1, 2, 3]),
+            range_id: Some(77),
+            ownership_epoch: Some(88),
+            ..Default::default()
+        }
+        .encode_compact();
+        assert_eq!(
+            ChangeRecord::peek_binary_authority(&with_auth),
+            Some((11, Some(88)))
+        );
+        assert_eq!(ChangeRecord::peek_binary_authority(b"{\"term\":3}"), None);
+        assert_eq!(ChangeRecord::peek_binary_authority(&with_auth[..10]), None);
+    }
     #[test]
     fn change_record_round_trips_json_wire_payload() {
         let record = ChangeRecord {

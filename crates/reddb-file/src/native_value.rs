@@ -862,6 +862,21 @@ fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value>
     })
 }
 
+/// Encodes a [`Value`] in native binary format without per-value ZSTD
+/// compression on top-level `Value::Blob` payloads (e.g. payloads that are
+/// already LZ4-compressed). Emits the standard uncompressed blob tag (`6`),
+/// readable by every native decoder.
+pub fn write_native_value_uncompressed(buf: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Blob(bytes) => {
+            buf.push(6);
+            write_varu32(buf, bytes.len() as u32);
+            buf.extend_from_slice(bytes);
+        }
+        other => write_native_value(buf, other),
+    }
+}
+
 pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
     use std::net::IpAddr;
     match value {

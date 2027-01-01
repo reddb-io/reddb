@@ -2796,69 +2796,81 @@ impl RedDBRuntime {
         }
         let ddl_epoch = self.ddl_epoch();
         let hash_gen = idx_store.hash.topology_generation();
-        let Some((manager, mode, schema_epoch, target_schema, places, all_idx)) = (|| {
-            let contract = (!store.context_index().is_collection_enabled(col))
-                .then(|| db.collection_contract_arc(col))
-                .flatten()
-                .filter(|c| {
-                    c.declared_model == CollectionModel::TABLE && c.default_ttl_ms.is_none()
-                })?;
-            let manager = store.get_collection(col)?;
-            if idx_store.needs_auto_id_index_for_schema(col, column_names, auto_id) {
-                return None;
-            }
-            let rules = reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
-            let uniq = idx_store.unique_indexes(col);
-            let all_idx = idx_store.list_indices(col);
-            let mode = if rules.len() == 1 && rules[0].columns.len() == 1 {
-                let pk_rule = rules.into_iter().next()?;
-                let pk_col = &pk_rule.columns[0];
-                let pk_slot = column_names.iter().rposition(|c| c == pk_col)?;
-                if uniq.len() != 1
-                    || uniq[0].columns.len() != 1
-                    || !uniq[0].columns[0].eq_ignore_ascii_case(pk_col)
-                {
+        let Some((manager, mode, schema_epoch, target_schema, places, all_idx, has_pg_pubs)) =
+            (|| {
+                let contract = (!store.context_index().is_collection_enabled(col))
+                    .then(|| db.collection_contract_arc(col))
+                    .flatten()
+                    .filter(|c| {
+                        c.declared_model == CollectionModel::TABLE && c.default_ttl_ms.is_none()
+                    })?;
+                let has_pg_pubs = !contract.pg_publications.is_empty();
+                let manager = store.get_collection(col)?;
+                if idx_store.needs_auto_id_index_for_schema(col, column_names, auto_id) {
                     return None;
                 }
-                let pk_hash_index = idx_store
-                    .hash
-                    .index_handle(col, &uniq[0].hash_lookup_name())?;
-                let pk_only = all_idx.len() == 1 && all_idx[0].is_hash();
-                ParallelBatchMode::SinglePk {
-                    pk_rule,
-                    pk_slot,
-                    pk_hash_index,
-                    pk_only,
+                let rules =
+                    reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
+                let uniq = idx_store.unique_indexes(col);
+                let all_idx = idx_store.list_indices(col);
+                let mode = if rules.len() == 1 && rules[0].columns.len() == 1 {
+                    let pk_rule = rules.into_iter().next()?;
+                    let pk_col = &pk_rule.columns[0];
+                    let pk_slot = column_names.iter().rposition(|c| c == pk_col)?;
+                    if uniq.len() != 1
+                        || uniq[0].columns.len() != 1
+                        || !uniq[0].columns[0].eq_ignore_ascii_case(pk_col)
+                    {
+                        return None;
+                    }
+                    let pk_hash_index = idx_store
+                        .hash
+                        .index_handle(col, &uniq[0].hash_lookup_name())?;
+                    let pk_only = all_idx.len() == 1 && all_idx[0].is_hash();
+                    ParallelBatchMode::SinglePk {
+                        pk_rule,
+                        pk_slot,
+                        pk_hash_index,
+                        pk_only,
+                    }
+                } else if rows.len() > 1
+                    && rules.is_empty()
+                    && uniq.is_empty()
+                    && !idx_store.has_unique_index(col)
+                    && !idx_store.has_uuid_columns(col)
+                {
+                    ParallelBatchMode::Unconstrained {
+                        has_any_index: !all_idx.is_empty(),
+                    }
+                } else {
+                    return None;
+                };
+                if manager.column_schema().is_none() {
+                    manager.set_column_schema_if_empty(column_names.as_ref().clone());
                 }
-            } else if rows.len() > 1
-                && rules.is_empty()
-                && uniq.is_empty()
-                && !idx_store.has_unique_index(col)
-                && !idx_store.has_uuid_columns(col)
-            {
-                ParallelBatchMode::Unconstrained {
-                    has_any_index: !all_idx.is_empty(),
-                }
-            } else {
-                return None;
-            };
-            if manager.column_schema().is_none() {
-                manager.set_column_schema_if_empty(column_names.as_ref().clone());
-            }
-            let schema_epoch = manager.column_schema_epoch();
-            let shared = manager.column_schema()?;
-            let places = places_in_shared_columns(&shared, column_names, left_out);
-            let (target_schema, places) = if shared.as_slice() == column_names.as_slice() {
-                (shared, None)
-            } else if places.is_some() && shared.len() == column_names.len() {
-                return None;
-            } else if places.is_some() {
-                (shared, places)
-            } else {
-                (Arc::clone(column_names), None)
-            };
-            Some((manager, mode, schema_epoch, target_schema, places, all_idx))
-        })() else {
+                let schema_epoch = manager.column_schema_epoch();
+                let shared = manager.column_schema()?;
+                let places = places_in_shared_columns(&shared, column_names, left_out);
+                let (target_schema, places) = if shared.as_slice() == column_names.as_slice() {
+                    (shared, None)
+                } else if places.is_some() && shared.len() == column_names.len() {
+                    return None;
+                } else if places.is_some() {
+                    (shared, places)
+                } else {
+                    (Arc::clone(column_names), None)
+                };
+                Some((
+                    manager,
+                    mode,
+                    schema_epoch,
+                    target_schema,
+                    places,
+                    all_idx,
+                    has_pg_pubs,
+                ))
+            })()
+        else {
             return Ok(PRes::Fallback(rows));
         };
         let enforcer = self.contract(&db, col);
@@ -3011,25 +3023,51 @@ impl RedDBRuntime {
             entities.push(e);
         }
         let fv = store.format_version();
-        let (pre_ser, pre_wal) = if !needs_wal {
-            (None, None)
+        let (pre_ser, pre_wal, primary_preencoded, primary_bytes) = if !needs_wal {
+            let pb = is_primary.then(|| {
+                entities
+                    .iter()
+                    .map(|e| UnifiedStore::serialize_entity(e, fv))
+                    .collect::<Vec<_>>()
+            });
+            (None, None, None, pb)
+        } else if is_primary && !has_pg_pubs {
+            let term = self.current_replication_term();
+            let timestamp = crate::utils::now_unix_millis();
+            let mut ser = Vec::with_capacity(entities.len());
+            let mut rcb1 = Vec::with_capacity(entities.len());
+            for e in &entities {
+                let mut buf = Vec::with_capacity(64 + col.len() + 192);
+                let entity_start =
+                    crate::replication::cdc::ChangeRecord::encode_compact_row_insert_into(
+                        &mut buf,
+                        term,
+                        0,
+                        timestamp,
+                        e.id.raw(),
+                        col,
+                        |out| reddb_engine::storage::entity_codec::write_entity_binary(out, e, fv),
+                    );
+                ser.push(reddb_file::encode_native_entity_record_frame(
+                    &buf[entity_start..],
+                    None,
+                ));
+                rcb1.push((buf, entity_start));
+            }
+            (Some(ser), None, Some((term, rcb1)), None)
         } else if is_primary {
-            (
-                Some(UnifiedStore::serialize_entity_records_batch(&entities, fv)),
-                None,
-            )
+            let ser = UnifiedStore::serialize_entity_records_batch(&entities, fv);
+            let pb = entities
+                .iter()
+                .map(|e| UnifiedStore::serialize_entity(e, fv))
+                .collect::<Vec<_>>();
+            (Some(ser), None, None, Some(pb))
         } else {
             let canon = UnifiedStore::canonical_collection(col);
             let prep = PreparedBulkWalAction::build(canon, &entities, fv)
                 .map_err(|e| err!(Internal, "preframe bulk WAL: {e}"))?;
-            (None, Some(prep))
+            (None, Some(prep), None, None)
         };
-        let primary_bytes = is_primary.then(|| {
-            entities
-                .iter()
-                .map(|e| UnifiedStore::serialize_entity(e, fv))
-                .collect::<Vec<_>>()
-        });
         let pk_precheck = match (&mode, &pk_packed) {
             (ParallelBatchMode::SinglePk { pk_hash_index, .. }, Some((pk_buf, pk_ranges, _))) => {
                 Some(pk_hash_index.precheck_published_packed(pk_buf, pk_ranges))
@@ -3145,10 +3183,17 @@ impl RedDBRuntime {
                 let (ids, row_action) = store
                     .bulk_insert_preserialized_staged(col, &manager, entities, pre_ser)
                     .map_err(entity_write_error)?;
-                let pb = primary_bytes.expect("primary bytes pre-serialized");
-                match self.enqueue_autocommit_primary_batch_outbox_with_actions(
-                    col, &ids, "row", pb, row_action,
-                ) {
+                let staged_res = if let Some((pre_term, preencoded)) = primary_preencoded {
+                    self.enqueue_autocommit_primary_preencoded_batch_outbox_with_actions(
+                        col, &ids, pre_term, preencoded, row_action,
+                    )
+                } else {
+                    let pb = primary_bytes.expect("primary bytes pre-serialized");
+                    self.enqueue_autocommit_primary_batch_outbox_with_actions(
+                        col, &ids, "row", pb, row_action,
+                    )
+                };
+                match staged_res {
                     Ok(staged) => {
                         if defer_commit_xid {
                             snap_mgr.note_logged(writer_xid);
