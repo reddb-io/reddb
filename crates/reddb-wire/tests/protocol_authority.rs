@@ -706,19 +706,19 @@ fn server_redwire_tests_build_fixtures_through_reddb_wire() {
     }
     for (file, required) in [
         (
-            "crates/reddb-server/tests/queue_read_wait_redwire_smoke.rs",
+            "crates/reddb-server/tests/grouped/queues_streams/queue_read_wait_redwire_smoke.rs",
             "build_queue_wait_open_frame",
         ),
         (
-            "crates/reddb-server/tests/queue_read_wait_redwire_smoke.rs",
+            "crates/reddb-server/tests/grouped/queues_streams/queue_read_wait_redwire_smoke.rs",
             "read_frame_async",
         ),
         (
-            "crates/reddb-server/tests/e2e_issue_936_browser_credential_layer.rs",
+            "crates/reddb-server/tests/grouped/auth_vault/e2e_issue_936_browser_credential_layer.rs",
             "build_open_stream_frame",
         ),
         (
-            "crates/reddb-server/tests/e2e_issue_936_browser_credential_layer.rs",
+            "crates/reddb-server/tests/grouped/auth_vault/e2e_issue_936_browser_credential_layer.rs",
             "write_frame_async",
         ),
     ] {

@@ -13,7 +13,7 @@ Quick checks run this command on changes to these tests, the lockfile and the co
 - `compat.rs` compares bytes, malformed inputs, partial writes, numeric output and Unicode distances to the original libraries.
 - `limits.rs` tests fixed contracts independently of upstream changes. It covers all Unicode scalar values via JSON UTF-16 escapes, lone surrogates, invalid UTF-8, storage of raw UTF-16 bytes, typed integer boundaries and nesting limits.
 - [Upstream regression tests](upstream/README.md) exercise the production routines with fixed expectations from the releases we replaced. Their cases remain fixed even when Dependabot updates the reference crates.
-- `make test-fast` also runs two database targets. Run `cargo test --locked -p reddb-io-types --test legacy_row` for byte compatibility with a 63-column row written by the pre-change codec. Run `cargo test --locked -p reddb-io-server --test primitive_wire_compat` for PostgreSQL, RedWire, replication, a database from 1.46.0 and checkpoint/reopen tests.
+- `make test-fast` also runs two database targets. Run `cargo test --locked -p reddb-io-types --test legacy_row` for byte compatibility with a 63-column row written by the pre-change codec. Run `cargo test --locked -p reddb-io-server --test server_wire_http_grpc primitive_wire_compat::` for PostgreSQL, RedWire, replication, a database from 1.46.0 and checkpoint/reopen tests.
 
 ## RedDB JSON v1
 
@@ -91,7 +91,7 @@ For each fix, first reproduce the failure with a fixed expected result, then kee
 | Invalid Base64 in query parameters | primitive_wire_compat.rs distinguishes strict typed parameters from the legacy document fallback. |
 | Metadata references losing digits and tiny fractions becoming integers | application/entity.rs checks the patch representation and both storage conversions. |
 | Repeated validation of the remaining UTF-8 input | limits.rs parses a 336 KiB mixed string and checks both exact output and a coarse timeout for quadratic growth. |
-| Missing gzip negotiation after the runtime upgrade | crates/reddb-server/tests/grpc_compression_smoke.rs checks identity, gzip and zstd. |
+| Missing gzip negotiation after the runtime upgrade | crates/reddb-server/tests/grouped/wire_http_grpc/grpc_compression_smoke.rs checks identity, gzip and zstd. |
 
 ## Historical bytes
 

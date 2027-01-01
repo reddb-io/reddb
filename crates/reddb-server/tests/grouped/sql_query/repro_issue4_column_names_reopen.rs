@@ -1,0 +1,63 @@
+use crate::runtime_ext;
+use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
+
+const ROWS: usize = 2500;
+const CHUNK: usize = 300;
+
+fn insert_chunks(rt: &RedDBRuntime) {
+    let mut inserted = 0usize;
+    while inserted < ROWS {
+        let end = (inserted + CHUNK).min(ROWS);
+        let values: Vec<String> = (inserted..end)
+            .map(|i| {
+                let word = if i == 7 { "ring" } else { "other" };
+                format!("('chapter{}', '{}', {})", i % 10, word, i as i64)
+            })
+            .collect();
+        let sql = format!(
+            "INSERT INTO chapter_words (chapter, word, freq) VALUES {}",
+            values.join(", ")
+        );
+        rt.execute_query(&sql)
+            .unwrap_or_else(|e| panic!("{inserted} {end} {e}"));
+        inserted = end;
+    }
+}
+
+#[test]
+fn issue4_typed_column_names_survive_persistent_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("chapter_words.rdb");
+    {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
+        rt.exec("CREATE TABLE chapter_words (chapter TEXT, word TEXT, freq INTEGER)");
+        insert_chunks(&rt);
+        let same = rt.exec("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'");
+        assert_eq!(
+            same.result.columns,
+            vec!["chapter".to_string(), "freq".to_string()]
+        );
+        assert_eq!(same.result.records.len(), 1);
+        drop(rt);
+    }
+    let rt2 = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
+    let reopened = rt2.exec("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'");
+    let star = rt2.exec("SELECT * FROM chapter_words");
+    eprintln!("REOPEN projection columns = {:?}", reopened.result.columns);
+    eprintln!(
+        "REOPEN projection rows     = {}",
+        reopened.result.records.len()
+    );
+    eprintln!("REOPEN select-* columns    = {:?}", star.result.columns);
+    assert_eq!(
+        reopened.result.columns,
+        vec!["chapter".to_string(), "freq".to_string()]
+    );
+    assert_eq!(reopened.result.records.len(), 1);
+    assert!(
+        star.result.columns.contains(&"chapter".to_string())
+            && star.result.columns.contains(&"word".to_string())
+            && star.result.columns.contains(&"freq".to_string())
+    );
+}

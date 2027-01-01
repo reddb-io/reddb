@@ -18,8 +18,9 @@
 ## Test placement in `reddb-server`
 
 - **Private unit tests**: place `#[cfg(test)] mod tests` beside the code in `crates/reddb-server/src/` and run with `cargo test --locked -p reddb-io-server --lib <filter>`.
-- **General integration tests**: place cross-feature SQL, runtime, CLI, auth, replication, or HTTP/gRPC tests under the matching domain in root `tests/grouped/` (see `../../tests/README.md`) so they share a compiled harness binary.
-- **`crates/reddb-server/tests/`**: reserve for tests that need `reddb-server`-only `dev-dependencies` (`insta`, `proptest`, `tokio-tungstenite`) or `crates/reddb-server/tests/support/` (parser hardening snapshots, multi-node cluster E2E, `primary_replica_file`). Search existing files in both `crates/reddb-server/tests/` and `tests/grouped/` before creating a new standalone test file.
+- **General integration tests**: place cross-feature SQL, runtime, CLI, auth, replication, or HTTP/gRPC tests under the matching domain in root `tests/grouped/` (see `../../tests/README.md`).
+- **Server-specific grouped harnesses (`crates/reddb-server/tests/grouped/`)**: `Cargo.toml` sets `autotests = false` and groups server integration suites into 10 domain harnesses (`server_auth_vault`, `server_cluster`, `server_parsers`, `server_queues_streams`, `server_replication`, `server_sql_query`, `server_storage_wal`, `server_timeseries_vector_graph`, `server_views_indexes_tx`, `server_wire_http_grpc`). Run one module with `cargo test --locked -p reddb-io-server --test server_<domain> <mod>::`.
+- **Standalone targets in `crates/reddb-server/tests/`**: reserved strictly for `insta` snapshot suites (`*_snapshots.rs`), `tracked_alloc` (`#[global_allocator]`) suites, feature-gated suites (`turbo-crash-inject`, `backend-s3`), and `vault_existing_baseline.rs`. Never leave unregistered `.rs` test files under `crates/reddb-server/tests/`.
 
 ## Parser coverage
 

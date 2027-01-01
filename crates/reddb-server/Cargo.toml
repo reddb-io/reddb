@@ -2,6 +2,9 @@
 name = "reddb-io-server"
 version = "1.65.0"
 edition.workspace = true
+# Register integration targets explicitly so domain cases share one binary.
+# See tests/README.md and crates/reddb-server/AGENTS.md.
+autotests = false
 authors.workspace = true
 description = "RedDB server-side engine: storage, runtime, replication, MCP, AI, and the gRPC/HTTP/RedWire/PG-wire dispatchers. Re-exported by the umbrella `reddb` crate."
 license.workspace = true
@@ -182,9 +185,133 @@ turbo-crash-inject = []
 otel = []
 
 [[test]]
+name = "server_auth_vault"
+path = "tests/grouped/auth_vault.rs"
+
+[[test]]
+name = "server_cluster"
+path = "tests/grouped/cluster.rs"
+
+[[test]]
+name = "server_parsers"
+path = "tests/grouped/parsers.rs"
+
+[[test]]
+name = "server_queues_streams"
+path = "tests/grouped/queues_streams.rs"
+
+[[test]]
+name = "server_replication"
+path = "tests/grouped/replication.rs"
+
+[[test]]
+name = "server_sql_query"
+path = "tests/grouped/sql_query.rs"
+
+[[test]]
+name = "server_storage_wal"
+path = "tests/grouped/storage_wal.rs"
+
+[[test]]
+name = "server_timeseries_vector_graph"
+path = "tests/grouped/timeseries_vector_graph.rs"
+
+[[test]]
+name = "server_views_indexes_tx"
+path = "tests/grouped/views_indexes_tx.rs"
+
+[[test]]
+name = "server_wire_http_grpc"
+path = "tests/grouped/wire_http_grpc.rs"
+
+[[test]]
+name = "ask_snapshots"
+path = "tests/ask_snapshots.rs"
+
+[[test]]
+name = "checkpoint_after_physical_delete"
+path = "tests/checkpoint_after_physical_delete.rs"
+
+[[test]]
+name = "collection_scan_memory"
+path = "tests/collection_scan_memory.rs"
+
+[[test]]
+name = "geo_parser_snapshots"
+path = "tests/geo_parser_snapshots.rs"
+
+[[test]]
+name = "graph_dsl_snapshots"
+path = "tests/graph_dsl_snapshots.rs"
+
+[[test]]
 name = "integration_turbo_crash_inject"
 path = "tests/integration_turbo_crash_inject.rs"
 required-features = ["turbo-crash-inject"]
+
+[[test]]
+name = "limited_offset_memory"
+path = "tests/limited_offset_memory.rs"
+
+[[test]]
+name = "migration_parser_snapshots"
+path = "tests/migration_parser_snapshots.rs"
+
+[[test]]
+name = "operational_offline_r2_live"
+path = "tests/operational_offline_r2_live.rs"
+
+[[test]]
+name = "pager_flush_memory"
+path = "tests/pager_flush_memory.rs"
+
+[[test]]
+name = "parser_snapshots"
+path = "tests/parser_snapshots.rs"
+
+[[test]]
+name = "probabilistic_parser_snapshots"
+path = "tests/probabilistic_parser_snapshots.rs"
+
+[[test]]
+name = "queue_parser_snapshots"
+path = "tests/queue_parser_snapshots.rs"
+
+[[test]]
+name = "s3_conditional_writes_live"
+path = "tests/s3_conditional_writes_live.rs"
+
+[[test]]
+name = "s3_rotating_credentials_live"
+path = "tests/s3_rotating_credentials_live.rs"
+
+[[test]]
+name = "schema_vocabulary_snapshots"
+path = "tests/schema_vocabulary_snapshots.rs"
+
+[[test]]
+name = "serverless_archive_r2_live"
+path = "tests/serverless_archive_r2_live.rs"
+
+[[test]]
+name = "subquery_snapshots"
+path = "tests/subquery_snapshots.rs"
+
+[[test]]
+name = "timeseries_parser_snapshots"
+path = "tests/timeseries_parser_snapshots.rs"
+
+[[test]]
+name = "vacuum_memory"
+path = "tests/vacuum_memory.rs"
+
+[[test]]
+name = "vault_existing_baseline"
+path = "tests/vault_existing_baseline.rs"
+
+[[test]]
+name = "vector_search_snapshots"
+path = "tests/vector_search_snapshots.rs"
 
 [[bench]]
 name = "blob_cache_bench"

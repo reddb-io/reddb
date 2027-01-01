@@ -5,12 +5,14 @@
 )]
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 use reddb_engine::hlc::HlcTimestamp;
 use reddb_rql::ast::{
     AlterOperation, AlterTableQuery, PartitionKind, PartitionSpec as AstPartitionSpec,
-    PlacementOptionsSpec,
+    PlacementOptionsSpec, SystemTimeExpr,
 };
+use reddb_wire::replication::change_record::ChangeRecord;
 use reddb_wire::replication::range_bookmark::{
     collection_bookmark_hash, BookmarkHlc, RangeBookmarkEntry, RangeCausalBookmark,
     RANGE_BOOKMARK_ENTRIES_MAX,
@@ -18,6 +20,14 @@ use reddb_wire::replication::range_bookmark::{
 
 use super::{LiveClusterCoordinator, MergedFrame, MirrorShipItem};
 use crate::api::{RedDBError, RedDBResult};
+use crate::cluster::follower_read::{
+    evaluate_mirror_follower_read, resolve_system_time_hlc, FollowerReadEligibility,
+    DEFAULT_FOLLOWER_READ_RETENTION_MS,
+};
+use crate::cluster::gossip_loop::{
+    GossipAdvisoryState, GossipHost, GossipPeerTarget, LocalGossipSnapshot,
+};
+use crate::cluster::ownership::{CollectionId, RangeOwnership, RangeRole};
 use crate::cluster::partitioning::CompositePartitionScheme;
 use crate::cluster::placement_ddl::{
     apply_set_placement_to_store, compile_partition_definitions,
@@ -27,12 +37,19 @@ use crate::cluster::placement_ddl::{
 use crate::cluster::placement_policy::PlacementPolicyStore;
 use crate::cluster::slot::PRODUCTION_HASH_SLOT_COUNT;
 use crate::replication::mirror_shipper::MirrorShipperConfig;
+use crate::replication::signal_plane::{LoadBucket, TopologyHint};
+use crate::replication::supervisor::SupervisorNode;
 
 const DEFAULT_POLICY_DATABASE: &str = "default";
 const DRAIN_PASS_RECORD_BUDGET_MULTIPLIER: u32 = 4;
+pub(super) const FOLLOWER_READ_SAFE_TIME_WAIT_MS: u64 = 250;
+pub(super) const FOLLOWER_READ_CLOSED_TIMESTAMP_SLACK_MS: u64 = 50;
+pub(super) const FOLLOWER_READ_FALLBACK_PREFIX: &str = "FOLLOWER_READ_OWNER_FALLBACK";
 
 const _: () = assert!(RANGE_BOOKMARK_ENTRIES_MAX == 64);
 const _: () = assert!(DRAIN_PASS_RECORD_BUDGET_MULTIPLIER >= 1);
+const _: () = assert!(FOLLOWER_READ_SAFE_TIME_WAIT_MS > 0);
+const _: () = assert!(FOLLOWER_READ_CLOSED_TIMESTAMP_SLACK_MS > 0);
 
 /// Snapshot captured before applying `CREATE TABLE` declarative DDL so a subsequent
 /// placement failure against live cluster topology rolls back without partial state.
@@ -554,6 +571,177 @@ pub(super) fn drain_and_merge_mirror_items_with_limits(
         "invariant: every drained MirrorShipItem must appear in exactly one merged frame"
     );
     merged
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LocalMirrorFollowerDecision {
+    ServeLocalMirror,
+    FallbackToOwner,
+}
+
+pub(super) fn validate_follower_read_system_time(
+    coord: &LiveClusterCoordinator,
+    system_time: &SystemTimeExpr,
+) -> RedDBResult<HlcTimestamp> {
+    let now_ms = super::now_epoch_ms();
+    match resolve_system_time_hlc(system_time, now_ms, DEFAULT_FOLLOWER_READ_RETENTION_MS) {
+        Ok(hlc) => Ok(hlc),
+        Err(err) => {
+            coord
+                .follower_read_metrics
+                .record_rejected_stale_or_future();
+            Err(RedDBError::Query(err.to_string()))
+        }
+    }
+}
+
+pub(super) fn effective_mirror_safe_hlc(
+    coord: &LiveClusterCoordinator,
+    collection: &str,
+    range_id: u64,
+    local_state: &reddb_grpc_proto::supervisor::ClusterTopologyMirror,
+    install_complete: bool,
+    now_ms: u64,
+) -> Option<HlcTimestamp> {
+    let tracked = coord.hlc_safe_time.range_safe_hlc(collection, range_id);
+    if local_state.healthy && install_complete && local_state.lag_ms == 0 {
+        let closed = HlcTimestamp::new(
+            now_ms.saturating_sub(FOLLOWER_READ_CLOSED_TIMESTAMP_SLACK_MS),
+            0,
+        );
+        return Some(tracked.map_or(closed, |t| t.max(closed)));
+    }
+    tracked
+}
+
+pub(super) fn evaluate_local_mirror_follower_read(
+    coord: &LiveClusterCoordinator,
+    coll_id: &CollectionId,
+    range: &RangeOwnership,
+    local_state: &reddb_grpc_proto::supervisor::ClusterTopologyMirror,
+    system_time: &SystemTimeExpr,
+) -> RedDBResult<LocalMirrorFollowerDecision> {
+    let target_hlc = validate_follower_read_system_time(coord, system_time)?;
+    let now_ms = super::now_epoch_ms();
+    let range_id = range.range_id().value();
+    let is_replica = range.role_of(&coord.local_identity) == RangeRole::Replica;
+    let install_complete = !coord.range_install_incomplete(coll_id.as_str(), range_id);
+    let safe_hlc = effective_mirror_safe_hlc(
+        coord,
+        coll_id.as_str(),
+        range_id,
+        local_state,
+        install_complete,
+        now_ms,
+    );
+    match evaluate_mirror_follower_read(is_replica, install_complete, safe_hlc, target_hlc) {
+        FollowerReadEligibility::ServeLocalMirror { .. } => {
+            Ok(LocalMirrorFollowerDecision::ServeLocalMirror)
+        }
+        FollowerReadEligibility::WaitForSafeTime { .. } => {
+            coord.follower_read_metrics.record_safe_time_wait();
+            let waited = coord.block_on_cluster(coord.hlc_safe_time.wait_for_min_hlc(
+                coll_id.as_str(),
+                range_id,
+                target_hlc,
+                Duration::from_millis(FOLLOWER_READ_SAFE_TIME_WAIT_MS),
+            ));
+            match waited {
+                Ok(Ok(_)) => Ok(LocalMirrorFollowerDecision::ServeLocalMirror),
+                _ => Ok(LocalMirrorFollowerDecision::FallbackToOwner),
+            }
+        }
+        FollowerReadEligibility::FallbackToOwner { .. } => {
+            Ok(LocalMirrorFollowerDecision::FallbackToOwner)
+        }
+    }
+}
+
+pub(super) fn advance_range_hlc_from_records(
+    coord: &LiveClusterCoordinator,
+    collection: &str,
+    range_id: u64,
+    records: &[ChangeRecord],
+) {
+    let max_ms = records.iter().map(|rec| rec.timestamp).max().unwrap_or(0);
+    if max_ms == 0 {
+        return;
+    }
+    let rec_hlc = HlcTimestamp::new(max_ms, 0);
+    let _ = coord.hlc.observe(rec_hlc);
+    coord
+        .hlc_safe_time
+        .advance_range_hlc(collection, range_id, rec_hlc);
+}
+
+pub(super) fn is_follower_read_fallback_error(err: &RedDBError) -> bool {
+    matches!(err, RedDBError::Query(msg) if msg.starts_with(FOLLOWER_READ_FALLBACK_PREFIX))
+}
+
+impl GossipHost for LiveClusterCoordinator {
+    fn supervisor(&self) -> &std::sync::Arc<SupervisorNode> {
+        &self.supervisor
+    }
+
+    fn gossip_state(&self) -> &std::sync::Arc<GossipAdvisoryState> {
+        &self.gossip_state
+    }
+
+    fn local_gossip_snapshot(&self) -> LocalGossipSnapshot {
+        let catalog_version = self.catalog.read().topology_snapshot().version().value();
+        let (local_region, local_failure_domain) = {
+            let domains = self.failure_domains.read();
+            let region = domains
+                .domain_value(&self.config.node_id, "region")
+                .unwrap_or_default()
+                .to_string();
+            let labels = domains.labels_for(&self.config.node_id);
+            let formatted = labels
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(":");
+            (region, formatted)
+        };
+        let peers = self
+            .peers
+            .read()
+            .values()
+            .map(|peer| GossipPeerTarget {
+                node_id: peer.node_id.clone(),
+                grpc_addr: peer.grpc_addr.clone(),
+                is_witness: peer.is_witness,
+            })
+            .collect();
+        let disk_pressure = if self.disk_pressured_peers().contains(&self.config.node_id) {
+            LoadBucket::High
+        } else {
+            LoadBucket::Low
+        };
+        let lease_valid = self.supervisor.has_valid_cluster_lease();
+        LocalGossipSnapshot {
+            local_node_id: self.config.node_id.clone(),
+            local_grpc_addr: self.config.grpc_advertise_addr.clone(),
+            local_region,
+            local_failure_domain,
+            catalog_version,
+            topology_generation: catalog_version,
+            placement_generation: catalog_version,
+            disk_pressure,
+            read_only: !lease_valid,
+            self_fenced: !lease_valid,
+            peers,
+        }
+    }
+
+    fn on_newer_catalog_hint(&self, _hinted_version: u64) {
+        self.sync_from_supervisor_log();
+        self.publish_topology_snapshot();
+    }
+
+    fn on_topology_hint_change(&self, _hint: &TopologyHint) {
+        self.publish_topology_snapshot();
+    }
 }
 
 #[cfg(test)]
@@ -1209,5 +1397,459 @@ mod tests {
             .collection_partition_schemes
             .read()
             .contains_key("impossible_geo"));
+    }
+
+    struct TwoNodeWaveDCluster {
+        node_a: String,
+        node_b: String,
+        runtimes: Vec<crate::runtime::RedDBRuntime>,
+        sups: Vec<std::sync::Arc<SupervisorNode>>,
+        coords: Vec<std::sync::Arc<LiveClusterCoordinator>>,
+        router: std::sync::Arc<crate::cluster::StatelessRouterNode>,
+        watcher: tokio::task::JoinHandle<()>,
+        servers: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    fn spawn_wave_d_data_node(
+        node_id: &str,
+        url: &str,
+        addr: String,
+        listener: std::net::TcpListener,
+        node_a: &str,
+        node_b: &str,
+        urls: &[String],
+        secret: &str,
+        domain_spec: &str,
+    ) -> (
+        crate::runtime::RedDBRuntime,
+        std::sync::Arc<SupervisorNode>,
+        std::sync::Arc<LiveClusterCoordinator>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::cluster::failure_domain::FailureDomainMap;
+        use crate::cluster::{ClusterConfig, ClusterPeerInfo};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorPeer};
+        use crate::replication::{CommitPolicy, FailoverProfile};
+        use crate::runtime::RedDBRuntime;
+
+        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let mut sup_cfg = SupervisorConfig::from_failover_profile(
+            node_id,
+            url,
+            vec![
+                SupervisorPeer::data(node_a, &urls[0]),
+                SupervisorPeer::data(node_b, &urls[1]),
+            ],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster)
+        .with_shared_secret(secret);
+        sup_cfg.lease_window_ms = 30_000;
+        sup_cfg.lease_safety_margin_ms = 30_000;
+        sup_cfg.heartbeat_interval_ms = 3_600_000;
+        sup_cfg.election_timeout_base_ms = 3_600_000;
+        let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let domains =
+            FailureDomainMap::parse_cluster_env(domain_spec).expect("parse failure domains");
+        let peers = vec![
+            ClusterPeerInfo::data(node_a, &urls[0], "", ""),
+            ClusterPeerInfo::data(node_b, &urls[1], "", ""),
+        ];
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new("wave-d-cluster", node_id, url, "", "", peers)
+                .with_failure_domains(domains)
+                .with_replication_factor(2)
+                .with_default_commit_policy(CommitPolicy::Quorum)
+                .with_failover_unreachable_ms(30_000),
+            std::sync::Arc::clone(&sup),
+        );
+        coord
+            .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+            .expect("attach test runtime");
+        let server = RedDBGrpcServer::with_options(
+            rt.clone(),
+            GrpcServerOptions {
+                bind_addr: addr,
+                tls: None,
+            },
+            std::sync::Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+                require_auth: false,
+                ..crate::auth::AuthConfig::default()
+            })),
+        )
+        .with_supervisor(std::sync::Arc::clone(&sup));
+        let handle = tokio::spawn(async move {
+            let _ = server.serve_on(listener).await;
+        });
+        (rt, sup, coord, handle)
+    }
+
+    async fn boot_two_node_wave_d_cluster() -> TwoNodeWaveDCluster {
+        use crate::cluster::{ClusterPeerInfo, StatelessRouterConfig};
+
+        let secret = "wave-d-e2e-secret";
+        let node_a = "waved-a-us".to_string();
+        let node_b = "waved-b-eu".to_string();
+        let node_ids = [node_a.clone(), node_b.clone()];
+        let listeners: Vec<std::net::TcpListener> = (0..2)
+            .map(|_| {
+                std::net::TcpListener::bind("127.0.0.1:0")
+                    .expect("bind ephemeral loopback listener")
+            })
+            .collect();
+        let addrs: Vec<String> = listeners
+            .iter()
+            .map(|l| l.local_addr().expect("listener local_addr").to_string())
+            .collect();
+        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+        let domain_spec =
+            format!("{node_a}=region=us-east:host=h1;{node_b}=region=eu-west:host=h2");
+
+        let mut runtimes = Vec::with_capacity(2);
+        let mut sups = Vec::with_capacity(2);
+        let mut coords = Vec::with_capacity(2);
+        let mut servers = Vec::with_capacity(2);
+        for (idx, listener) in listeners.into_iter().enumerate() {
+            let (rt, sup, coord, handle) = spawn_wave_d_data_node(
+                &node_ids[idx],
+                &urls[idx],
+                addrs[idx].clone(),
+                listener,
+                &node_a,
+                &node_b,
+                &urls,
+                secret,
+                &domain_spec,
+            );
+            runtimes.push(rt);
+            sups.push(sup);
+            coords.push(coord);
+            servers.push(handle);
+        }
+
+        tokio::task::yield_now().await;
+        let _ = sups[0].run_election_round().await;
+        assert!(sups[0].is_control_leader());
+        for _ in 0..3 {
+            sups[0].broadcast_heartbeat_once().await;
+        }
+
+        let router = crate::cluster::StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-wave-d-us".into(),
+            seed_peers: vec![
+                ClusterPeerInfo::data(&node_a, &urls[0], "", ""),
+                ClusterPeerInfo::data(&node_b, &urls[1], "", ""),
+            ],
+            shared_secret: Some(secret.to_string()),
+            inventory_id: None,
+            region: Some("us-east".to_string()),
+            http_bind_addr: "127.0.0.1:0".into(),
+            wire_bind_addr: "127.0.0.1:0".into(),
+            pg_bind_addr: None,
+            topology_poll_interval: Duration::from_millis(100),
+            rpc_timeout: Duration::from_secs(5),
+        })
+        .expect("construct router");
+        let watcher = router.spawn_topology_watcher();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !router.is_ready()
+                || router
+                    .topology_snapshot()
+                    .is_none_or(|snap| snap.peers.len() < 2)
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("router must learn cluster topology");
+
+        TwoNodeWaveDCluster {
+            node_a,
+            node_b,
+            runtimes,
+            sups,
+            coords,
+            router,
+            watcher,
+            servers,
+        }
+    }
+
+    async fn setup_wave_d_orders_table(cluster: &TwoNodeWaveDCluster) -> u64 {
+        use crate::cluster::stateless_router::Caller;
+
+        let caller = Caller::default();
+        let ddl = cluster
+            .router
+            .forward_sql_structured(
+                &caller,
+                "CREATE TABLE wave_d_orders (id INT PRIMARY KEY, region TEXT, amount INT) \
+                 PARTITION BY LIST (region) ( \
+                   PARTITION us VALUES ('us-east') WITH (PRIMARY_REGION = 'us-east', REGIONS = ('us-east', 'eu-west'), MIN_REPLICAS = 2), \
+                   PARTITION eu VALUES ('eu-west') WITH (PRIMARY_REGION = 'eu-west', REGIONS = ('eu-west', 'us-east'), MIN_REPLICAS = 2) \
+                 )",
+                Vec::new(),
+                None,
+                false,
+            )
+            .await
+            .expect("CREATE TABLE wave_d_orders must succeed");
+        assert_eq!(ddl.statement_type, "create");
+        cluster.sups[0].broadcast_heartbeat_once().await;
+
+        let coll_id = CollectionId::new("wave_d_orders").expect("valid collection id");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                cluster.coords[1].sync_from_supervisor_log();
+                let b_synced = cluster.coords[1]
+                    .catalog_snapshot()
+                    .ranges_for(&coll_id)
+                    .count()
+                    == 2;
+                let eu_range = cluster
+                    .router
+                    .route_range_for_key("wave_d_orders", b"eu-west");
+                if b_synced
+                    && cluster
+                        .router
+                        .resolve_list_partition("wave_d_orders", "eu-west")
+                        == Some("eu".to_string())
+                    && eu_range
+                        .as_ref()
+                        .is_some_and(|r| r.owner_id == cluster.node_b)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("router and peers must sync LIST partitions");
+
+        cluster
+            .router
+            .route_range_for_key("wave_d_orders", b"eu-west")
+            .expect("eu range")
+            .range_id
+    }
+
+    async fn wait_for_us_mirror_lsn(cluster: &TwoNodeWaveDCluster, eu_range_id: u64, min_lsn: u64) {
+        let res = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let applied =
+                    cluster.coords[0].local_range_applied_lsn("wave_d_orders", eu_range_id);
+                let _ = cluster.router.refresh_topology().await;
+                let healthy_mirror = cluster
+                    .router
+                    .topology_snapshot()
+                    .and_then(|snap| {
+                        snap.ranges
+                            .into_iter()
+                            .find(|r| r.collection == "wave_d_orders" && r.range_id == eu_range_id)
+                    })
+                    .is_some_and(|r| {
+                        r.hot_mirror_states
+                            .iter()
+                            .any(|m| m.node_id == cluster.node_a && m.healthy)
+                    });
+                if applied >= min_lsn && healthy_mirror {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        if res.is_err() {
+            let applied_us =
+                cluster.coords[0].local_range_applied_lsn("wave_d_orders", eu_range_id);
+            let applied_eu =
+                cluster.coords[1].local_range_applied_lsn("wave_d_orders", eu_range_id);
+            let snap_range = cluster.router.topology_snapshot().and_then(|snap| {
+                snap.ranges
+                    .into_iter()
+                    .find(|r| r.collection == "wave_d_orders" && r.range_id == eu_range_id)
+            });
+            panic!(
+                "us-east hot mirror did not reach lsn >= {min_lsn} for eu_range_id={eu_range_id}: \
+                 applied_us={applied_us}, applied_eu={applied_eu}, snap_range={snap_range:?}"
+            );
+        }
+    }
+
+    async fn verify_wave_d_follower_reads(cluster: &TwoNodeWaveDCluster) {
+        use crate::cluster::stateless_router::Caller;
+
+        let caller = Caller::default();
+        let eu_range_id = setup_wave_d_orders_table(cluster).await;
+
+        cluster
+            .router
+            .forward_sql_structured(
+                &caller,
+                "INSERT INTO wave_d_orders (id, region, amount) VALUES (1, 'eu-west', 100)",
+                Vec::new(),
+                None,
+                false,
+            )
+            .await
+            .expect("insert v1 must succeed");
+        wait_for_us_mirror_lsn(cluster, eu_range_id, 1).await;
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let t_v1_ms = crate::cluster::live_coordinator::now_epoch_ms();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        cluster
+            .router
+            .forward_sql_structured(
+                &caller,
+                "UPDATE wave_d_orders SET amount = 250 WHERE region = 'eu-west'",
+                Vec::new(),
+                None,
+                false,
+            )
+            .await
+            .expect("update v2 must succeed");
+        wait_for_us_mirror_lsn(cluster, eu_range_id, 2).await;
+
+        let owner_fwd_before = cluster.coords[1].forwarded_requests_total();
+        let mirror_reads_before = cluster.coords[0]
+            .follower_read_metrics()
+            .snapshot()
+            .local_mirror_reads_total;
+
+        let hist_sql = format!(
+            "SELECT id, amount FROM wave_d_orders WHERE region = 'eu-west' AS OF SYSTEM TIME {t_v1_ms}"
+        );
+        let hist = cluster
+            .router
+            .forward_sql_structured(&caller, &hist_sql, Vec::new(), None, false)
+            .await
+            .expect("AS OF SYSTEM TIME follower read must succeed on local hot mirror");
+        assert_eq!(hist.rows.len(), 1, "expected 1 historical row: {hist:?}");
+        assert_eq!(hist.rows[0].get("amount"), Some(&serde_json::json!(100)));
+        assert!(
+            cluster.coords[0]
+                .follower_read_metrics()
+                .snapshot()
+                .local_mirror_reads_total
+                > mirror_reads_before,
+            "us-east hot mirror must serve AS OF SYSTEM TIME locally"
+        );
+        assert_eq!(
+            cluster.coords[1].forwarded_requests_total(),
+            owner_fwd_before,
+            "eu-west owner must not forward follower read served by us-east mirror"
+        );
+        assert!(
+            cluster
+                .router
+                .render_prometheus_metrics()
+                .contains("reddb_router_local_region_mirror_reads_total 1\n"),
+            "router must record local-region mirror routing for AS OF SYSTEM TIME"
+        );
+
+        cluster
+            .router
+            .forward_sql_structured(
+                &caller,
+                "DELETE FROM wave_d_orders WHERE region = 'eu-west'",
+                Vec::new(),
+                None,
+                false,
+            )
+            .await
+            .expect("delete must succeed");
+        wait_for_us_mirror_lsn(cluster, eu_range_id, 3).await;
+
+        let after_delete_hist = cluster
+            .router
+            .forward_sql_structured(&caller, &hist_sql, Vec::new(), None, false)
+            .await
+            .expect("AS OF SYSTEM TIME read after DELETE must still recover v1");
+        assert_eq!(after_delete_hist.rows.len(), 1);
+        assert_eq!(
+            after_delete_hist.rows[0].get("amount"),
+            Some(&serde_json::json!(100))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave_d_live_router_follower_read_gossip_and_prometheus_metrics_e2e() {
+        use crate::cluster::gossip_loop::{run_gossip_round, GossipRpcClient};
+
+        let cluster = boot_two_node_wave_d_cluster().await;
+        verify_wave_d_follower_reads(&cluster).await;
+
+        // Verify live GossipHost over real gRPC ExchangeSignals + gossip_status_json().
+        let client_a = GossipRpcClient::from_supervisor(&cluster.sups[0]);
+        let client_b = GossipRpcClient::from_supervisor(&cluster.sups[1]);
+        let now_ms = crate::cluster::live_coordinator::now_epoch_ms();
+        let out_a = run_gossip_round(cluster.coords[0].as_ref(), &client_a, 0, now_ms).await;
+        assert_eq!(
+            out_a.frames_sent, 1,
+            "node_a must send gossip frame to node_b"
+        );
+        let out_b = run_gossip_round(cluster.coords[1].as_ref(), &client_b, 0, now_ms + 10).await;
+        assert!(
+            out_b.signals_received >= 1,
+            "node_b must receive node_a signals"
+        );
+        assert_eq!(
+            out_b.frames_sent, 1,
+            "node_b must send gossip frame to node_a"
+        );
+        let out_a2 = run_gossip_round(cluster.coords[0].as_ref(), &client_a, 1, now_ms + 20).await;
+        assert!(
+            out_a2.signals_received >= 1,
+            "node_a must receive node_b signals"
+        );
+
+        let gossip_json = cluster.coords[0].gossip_status_json();
+        assert_eq!(gossip_json["ok"], true);
+        assert_eq!(gossip_json["advisory_only"], true);
+        assert!(
+            gossip_json["telemetry"]["rounds_total"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 2
+                && gossip_json["telemetry"]["frames_sent_total"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    >= 2
+                && gossip_json["telemetry"]["signals_received_total"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    >= 1,
+            "unexpected gossip status JSON: {gossip_json}"
+        );
+
+        // Verify all 8 new Prometheus metrics are emitted by RedDBServer::handle_metrics().
+        let server = crate::server::RedDBServer::new(cluster.runtimes[0].clone());
+        let metrics_body = String::from_utf8(server.handle_metrics().body.to_vec())
+            .expect("valid UTF-8 Prometheus metrics body");
+        for metric_name in [
+            "reddb_cluster_follower_reads_local_total",
+            "reddb_cluster_follower_reads_fallback_total",
+            "reddb_cluster_gossip_rounds_total",
+            "reddb_cluster_gossip_frames_sent_total",
+            "reddb_cluster_gossip_signals_received_total",
+            "reddb_cluster_gossip_catalog_sync_triggers_total",
+            "reddb_cluster_backups_total",
+            "reddb_cluster_restores_total",
+        ] {
+            assert!(
+                metrics_body.contains(metric_name),
+                "missing expected Prometheus metric {metric_name}"
+            );
+        }
+
+        cluster.watcher.abort();
+        let _ = cluster.watcher.await;
+        for srv in cluster.servers {
+            srv.abort();
+            let _ = srv.await;
+        }
     }
 }

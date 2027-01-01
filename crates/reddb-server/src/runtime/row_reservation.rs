@@ -439,6 +439,32 @@ impl RedDBRuntime {
         let locks = super::delete_publication::lock_delete_rows(self, collection, &[id])?;
         Ok(HeldRow { locks, reservation })
     }
+    pub(super) fn try_reserve_table_row(
+        &self,
+        table: &str,
+        id: EntityId,
+    ) -> Option<StatementRows<'_>> {
+        let owner = self.row_owner();
+        let table = Arc::<str>::from(table);
+        let key = (table, id);
+        let locks = &self.inner.row_reservations;
+        let mut state = locks.state.lock();
+        if state.row_is_busy(owner, &key, false) {
+            return None;
+        }
+        state.reserve(owner, &key, false);
+        drop(state);
+        Some(StatementRows {
+            locks,
+            owner,
+            transient: if matches!(owner, Owner::Statement(_)) {
+                vec![key]
+            } else {
+                vec![]
+            },
+            transient_tables: Vec::new(),
+        })
+    }
     pub(super) fn reserve_table_rows(
         &self,
         table: &str,

@@ -3,7 +3,7 @@
 Run the functional fault scenarios locally:
 
 ```sh
-cargo test -p reddb-io-server --test index_integrity_recovery
+cargo test -p reddb-io-server --test server_storage_wal index_integrity_recovery::
 ```
 
 The suite injects checksum damage and removes a real persisted posting while

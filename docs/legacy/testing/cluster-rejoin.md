@@ -44,18 +44,19 @@ cargo test --locked -p reddb-io-server --lib -- \
   --test-threads=2
 cargo test --locked -p reddb-io-server --lib -- --ignored \
   replication::dst::tests::dst_seed_sweep --test-threads=1
-cargo test --locked -p reddb-io-server --test cold_append_checkpoint
-cargo test --locked -p reddb-io-server --test sql_table_projection -- --test-threads=1
-cargo test --locked -p reddb-io-server --test cluster_sharded_multi_writer_e2e -- --test-threads=1
+cargo test --locked -p reddb-io-server --test server_storage_wal cold_append_checkpoint::
+cargo test --locked -p reddb-io-server --test server_sql_query sql_table_projection:: -- --test-threads=1
+cargo test --locked -p reddb-io-server --test server_cluster cluster_sharded_multi_writer_e2e:: -- --test-threads=1
 ```
 
 For a short repetition pass, run the following three times. Range promotion
 time in this test is different from time to the first successful client write.
 
 ```sh
-cargo test --locked -p reddb-io-server --test cluster_sharded_multi_writer_e2e -- \
-  restored_rf3_ three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fencing \
-  chaos_kill_write_while_down_restart_and_auto_rejoin_catchup --test-threads=1 --nocapture
+cargo test --locked -p reddb-io-server --test server_cluster -- \
+  cluster_sharded_multi_writer_e2e::restored_rf3_ \
+  cluster_sharded_multi_writer_e2e::three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fencing \
+  cluster_sharded_multi_writer_e2e::chaos_kill_write_while_down_restart_and_auto_rejoin_catchup --test-threads=1 --nocapture
 ```
 
 | Failure | Regression test name or filter |

@@ -1,0 +1,258 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use reddb_server::storage::wal::WalReader;
+use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_types::Value;
+
+const CHILD_PATH: &str = "REDDB_QUEUE_FAILED_DELIVERY_PATH";
+const MAX_ATTEMPTS: usize = 4;
+const LOCK_MS: u64 = 200;
+
+#[derive(Clone, Copy)]
+struct Case {
+    mode: &'static str,
+    delivered: usize,
+    last: Last,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Last {
+    Nack,
+    DelayedNack,
+    Expiry,
+}
+
+fn open(path: &Path) -> RedDBRuntime {
+    RedDBRuntime::with_options(RedDBOptions::persistent(path).with_auto_checkpoint(0)).expect("")
+}
+
+fn exec(rt: &RedDBRuntime, sql: &str) -> reddb_server::runtime::RuntimeQueryResult {
+    rt.execute_query(sql)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+fn read(rt: &RedDBRuntime, group: &str) -> Option<String> {
+    let answer = exec(
+        rt,
+        &format!("QUEUE READ jobs GROUP {group} CONSUMER c COUNT 1"),
+    );
+    answer
+        .result
+        .records
+        .first()
+        .map(|record| match record.get("delivery_id") {
+            Some(Value::Text(id)) => id.to_string(),
+            other => panic!("{other:?}"),
+        })
+}
+
+fn nack(rt: &RedDBRuntime, delivery: &str, delay: &str) {
+    exec(
+        rt,
+        &format!("QUEUE NACK jobs WITH delivery_id = '{delivery}' {delay}"),
+    );
+}
+
+fn wal(path: &Path) -> PathBuf {
+    reddb_file::layout::unified_wal_path(path)
+}
+
+fn record_starts(path: &Path) -> Vec<u64> {
+    let mut records = WalReader::open(wal(path)).expect("").iter();
+    let mut starts = Vec::new();
+    for record in records.by_ref() {
+        starts.push(record.expect("").0);
+    }
+    starts.push(records.next_record_lsn());
+    starts
+}
+
+fn child(path: &Path, case: Case) -> ! {
+    let rt = open(path);
+    exec(&rt, "SET CONFIG runtime.mvcc.autovacuum.enabled = false");
+    exec(&rt, "CREATE QUEUE dead");
+    exec(
+        &rt,
+        &format!(
+            "CREATE QUEUE jobs {} MAX_ATTEMPTS {MAX_ATTEMPTS} LOCK_DEADLINE_MS {LOCK_MS} WITH DLQ dead",
+            case.mode
+        ),
+    );
+    for group in ["workers", "observers"] {
+        exec(&rt, &format!("QUEUE GROUP CREATE jobs {group}"));
+    }
+    exec(&rt, "QUEUE PUSH jobs 'job'");
+    rt.checkpoint().expect("");
+    let mut delivery = read(&rt, "workers").expect("");
+    for number in 2..=case.delivered {
+        nack(&rt, &delivery, "");
+        delivery = read(&rt, "workers").unwrap_or_else(|| panic!("{number}"));
+    }
+    if case.last == Last::Expiry {
+        std::thread::sleep(Duration::from_millis(LOCK_MS + 50));
+    }
+    let before = *record_starts(path).last().expect("");
+    match case.last {
+        Last::Nack => nack(&rt, &delivery, ""),
+        Last::DelayedNack => nack(&rt, &delivery, "WITH DELAY 100ms"),
+        Last::Expiry => {
+            read(&rt, "observers").expect("");
+        }
+    }
+    let ready = path.with_extension("ready");
+    let unfinished = path.with_extension("unfinished");
+    std::fs::write(&unfinished, before.to_string()).expect("");
+    std::fs::rename(unfinished, ready).expect("");
+    loop {
+        std::thread::park();
+    }
+}
+
+fn run_and_kill(test: &str, path: &Path) -> u64 {
+    let ready = path.with_extension("ready");
+    let mut process = Command::new(std::env::current_exe().expect(""))
+        .args([
+            "--exact",
+            &format!("queue_failed_delivery_crash::{test}"),
+            "--nocapture",
+        ])
+        .env(CHILD_PATH, path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready.exists() {
+        assert!(process.try_wait().expect("").is_none());
+        if Instant::now() >= deadline {
+            process.kill().expect("");
+            panic!();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    process.kill().expect("");
+    assert!(!process.wait().expect("").success());
+    let before = std::fs::read_to_string(&ready).expect("");
+    std::fs::remove_file(ready).expect("");
+    before.parse().expect("")
+}
+
+fn copy_directory(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("");
+    for entry in std::fs::read_dir(from).expect("") {
+        let entry = entry.expect("");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("").is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("");
+        }
+    }
+}
+
+fn remaining_deliveries(rt: &RedDBRuntime) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut deliveries = 0;
+    loop {
+        let dead = exec(rt, "QUEUE LEN dead");
+        match dead.result.records[0].get("len") {
+            Some(Value::UnsignedInteger(0)) => {}
+            Some(Value::UnsignedInteger(1)) => return deliveries,
+            other => panic!("{other:?}"),
+        }
+        assert!(Instant::now() < deadline);
+        match read(rt, "workers") {
+            Some(delivery) => {
+                deliveries += 1;
+                nack(rt, &delivery, "");
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+fn counts_every_delivery_once(test: &str, case: Case) {
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        child(Path::new(&path), case);
+    }
+    let directory = tempfile::tempdir().expect("");
+    let original = directory.path().join("original");
+    std::fs::create_dir(&original).expect("");
+    let path = original.join("queues.rdb");
+    let before = run_and_kill(test, &path);
+    let cuts: Vec<_> = record_starts(&path)
+        .into_iter()
+        .filter(|start| *start >= before)
+        .collect();
+    assert!(cuts.len() > 1);
+    let mut wrong = Vec::new();
+    for (written, cut) in cuts.iter().enumerate() {
+        let copy = directory.path().join(format!("cut-{written}"));
+        copy_directory(&original, &copy);
+        let path = copy.join("queues.rdb");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(wal(&path))
+            .and_then(|log| log.set_len(*cut))
+            .expect("");
+        let rt = open(&path);
+        let total = case.delivered + remaining_deliveries(&rt);
+        if total != MAX_ATTEMPTS {
+            wrong.push(format!(
+                "killed after {written} of {} records: {total} deliveries",
+                cuts.len() - 1
+            ));
+        }
+    }
+    assert!(wrong.is_empty());
+}
+
+#[test]
+fn a_kill_during_a_fanout_nack_counts_the_delivery_once() {
+    counts_every_delivery_once(
+        "a_kill_during_a_fanout_nack_counts_the_delivery_once",
+        Case {
+            mode: "FANOUT",
+            delivered: 2,
+            last: Last::Nack,
+        },
+    );
+}
+
+#[test]
+fn a_kill_while_a_fanout_delivery_expires_counts_it_once() {
+    counts_every_delivery_once(
+        "a_kill_while_a_fanout_delivery_expires_counts_it_once",
+        Case {
+            mode: "FANOUT",
+            delivered: 2,
+            last: Last::Expiry,
+        },
+    );
+}
+
+#[test]
+fn a_kill_during_a_delayed_nack_keeps_the_count() {
+    counts_every_delivery_once(
+        "a_kill_during_a_delayed_nack_keeps_the_count",
+        Case {
+            mode: "WORK",
+            delivered: 1,
+            last: Last::DelayedNack,
+        },
+    );
+}
+
+#[test]
+fn a_kill_during_a_work_nack_keeps_the_count() {
+    counts_every_delivery_once(
+        "a_kill_during_a_work_nack_keeps_the_count",
+        Case {
+            mode: "WORK",
+            delivered: 2,
+            last: Last::Nack,
+        },
+    );
+}

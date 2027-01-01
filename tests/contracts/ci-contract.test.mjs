@@ -261,7 +261,9 @@ test("curated modules exist and test files have one harness owner", () => {
 });
 test("AGENTS.md and tests/README.md stay aligned with workspace crates and grouped harnesses", () => {
   const manifest = read("Cargo.toml");
+  const serverManifest = read("crates/reddb-server/Cargo.toml");
   const agents = read("AGENTS.md");
+  const serverAgents = read("crates/reddb-server/AGENTS.md");
   const testGuide = read("tests/README.md");
   const membersBlock = manifest.match(/\[workspace\]\s*members\s*=\s*\[([\s\S]*?)\]/)?.[1];
   assert.ok(membersBlock, "Cargo.toml must declare [workspace] members");
@@ -277,5 +279,58 @@ test("AGENTS.md and tests/README.md stay aligned with workspace crates and group
   for (const target of groupedTargets) {
     assert.ok(testGuide.includes(`\`${target}\``),
       `tests/README.md must list grouped test target ${target}`);
+  }
+  const serverTargets = [...serverManifest.matchAll(/\[\[test\]\]\s*name\s*=\s*"(server_[^"]+)"/g)]
+    .map((m) => m[1]);
+  assert.ok(serverTargets.length > 0, "crates/reddb-server/Cargo.toml must declare server_* test targets");
+  for (const target of serverTargets) {
+    assert.ok(testGuide.includes(`\`${target}\``),
+      `tests/README.md must list server test target ${target}`);
+    assert.ok(serverAgents.includes(`\`${target}\``),
+      `crates/reddb-server/AGENTS.md must list server test target ${target}`);
+  }
+});
+test("reddb-server test files have one declared harness owner", () => {
+  const crateDir = path.join(repoRoot, "crates/reddb-server");
+  const manifest = read("crates/reddb-server/Cargo.toml");
+  assert.match(manifest, /^autotests\s*=\s*false$/m,
+    "crates/reddb-server/Cargo.toml must set autotests = false");
+  const targets = new Map([...manifest.matchAll(/\[\[test\]\]\s*name\s*=\s*"([^"]+)"\s*path\s*=\s*"([^"]+)"/g)]
+    .map((hit) => [hit[1], path.join(crateDir, hit[2])]));
+  assert.ok(targets.size > 0);
+  const owners = new Map();
+  const visit = (file, owner, seen) => {
+    if (seen.has(file) || !fs.existsSync(file)) return;
+    seen.add(file);
+    const source = fs.readFileSync(file, "utf8");
+    if (/#\[(?:tokio::)?test(?:\s*\(|\s*\])/.test(source)
+      && file.startsWith(path.join(crateDir, "tests"))
+      && !file.startsWith(path.join(crateDir, "tests/support"))) {
+      const previous = owners.get(file);
+      assert(!previous || previous === owner, `${file} included by ${previous} and ${owner}`);
+      owners.set(file, owner);
+    }
+    for (const hit of source.matchAll(/#\[path\s*=\s*"([^"]+)"\]\s*(?:pub\s+)?mod\s+(\w+);/g)) {
+      const child = path.resolve(path.dirname(file), hit[1]);
+      visit(child, owner, seen);
+    }
+  };
+  for (const [owner, file] of targets) {
+    visit(file, owner, new Set());
+  }
+  const pending = [path.join(crateDir, "tests")];
+  while (pending.length > 0) {
+    const entry = pending.pop();
+    for (const dirent of fs.readdirSync(entry, { withFileTypes: true })) {
+      const file = path.join(entry, dirent.name);
+      if (dirent.isDirectory()) {
+        if (file !== path.join(crateDir, "tests/support")) pending.push(file);
+      } else if (file.endsWith(".rs")) {
+        const source = fs.readFileSync(file, "utf8");
+        if (/#\[(?:tokio::)?test(?:\s*\(|\s*\])/.test(source)) {
+          assert(owners.has(file), `${file} is not included by a declared reddb-server test harness`);
+        }
+      }
+    }
   }
 });

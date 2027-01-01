@@ -94,24 +94,28 @@ Strong success criteria enable independent execution. Weak requests like "make i
 | `crates/reddb-ffi` | Stable C ABI (`include/reddb.h`) for embedding the single-file engine. |
 | `crates/reddb-wasm` | WebAssembly browser bindings for local `.rdb` artifacts, SQL, and transactions. |
 | `crates/reddb-mcu` | Experimental bounded embedded storage host package. |
-| `crates/reddb-cluster-sim` | Single-threaded deterministic simulation testing (DST) crate for distributed primitives. |
-| `crates/unreliable-libc` | `LD_PRELOAD` libc fault-injection shim and WAL recovery-invariant oracle for DST. |
+| `crates/reddb-cluster-sim` | Single-threaded deterministic simulation testing (DST) crate for distributed primitives (`publish = false`). |
+| `crates/unreliable-libc` | `LD_PRELOAD` libc fault-injection shim and WAL recovery-invariant oracle for DST (`publish = false`). |
+
+### Crate naming and publishing rules
+
+- **Published crates** (anything on the runtime dependency chain of `reddb-io` or `reddb-io-client`): must use `name = "reddb-io"` or `name = "reddb-io-<suffix>"` on crates.io, with `[lib] name = "reddb_<suffix>"` for internal Rust imports. Enforced by `scripts/release/check-registry-names.mjs`.
+- **Internal-only crates** (test/DST helpers, FFI/Wasm bindings, shims not published to crates.io): must set `publish = false` so release tooling skips them.
 
 ### Test layout and placement rules
 
-**Search before creating a new test file.** For server or SQL behavior, check existing tests in `tests/grouped/<domain>/`, `crates/<crate>/tests/`, and `crates/<crate>/src/` first, and extend the matching test module instead of creating a parallel suite in a different directory.
+**Search before creating a new test file.** For server or SQL behavior, check existing tests in `tests/grouped/<domain>/`, `crates/reddb-server/tests/grouped/<domain>/`, `crates/<crate>/tests/`, and `crates/<crate>/src/` first, and extend the matching test module instead of creating a parallel suite in a different directory.
 
 | What you are testing | Where it belongs | How to run it |
 | --- | --- | --- |
 | Private module internals | `#[cfg(test)] mod tests` inside the owning file in `crates/<crate>/src/` or `src/` | `cargo test --locked -p <pkg> --lib <filter>` |
 | Public API of one focused crate (`types`, `crypto`, `rql`, `wire`, `file`, `engine`, `client`, `mcu`, `unreliable-libc`) | `crates/<crate>/tests/` | `cargo test --locked -p <pkg> --test <target>` |
 | Cross-crate, SQL, runtime, CLI, auth, replication, HTTP/gRPC/RedWire, persistence, or chaos integration | `tests/grouped/<domain>/` registered via `#[path = "..."] mod ...;` in its `tests/grouped/<harness>.rs` (reuse `tests/support/` and `tests/common/`) | `cargo test --locked --test grouped_<harness> <mod>::` |
-| Server integration needing `reddb-server`-only dev-dependencies (`insta`, `proptest`, `tokio-tungstenite`) or `crates/reddb-server/tests/support/` (parser hardening, snapshots, multi-node cluster E2E, `primary_replica_file`) | `crates/reddb-server/tests/` (extend an existing flow file before creating a new binary) | `cargo test --locked -p reddb-io-server --test <name>` |
+| Server integration needing `reddb-server`-only dev-dependencies (`insta`, `proptest`, `tokio-tungstenite`) or `crates/reddb-server/tests/support/` | `crates/reddb-server/tests/grouped/<domain>/` registered in its `grouped/<domain>.rs` harness (`server_<domain>`). Standalone targets in `crates/reddb-server/tests/` are reserved for `insta` snapshots, `tracked_alloc` (`#[global_allocator]`), and feature-gated suites. | `cargo test --locked -p reddb-io-server --test server_<domain> <mod>::` |
 | CI, docs, release, or script contracts | `tests/contracts/*.test.mjs` (Node) or `tests/tooling/test_*.py` (Python) | `node --test tests/contracts/<file>` or `python3 -m unittest discover -s tests/tooling` |
 | Language drivers, JS/TS packages, Docker/Compose, PGWire, or shared fixtures | `drivers/<lang>/`, `packages/<pkg>/`, `tests/compose/`, `tests/pgwire_clients/`, `tests/system/`, `tests/cluster-chaos/` (share inputs via `tests/fixtures/conformance/`) | Native runner per directory (see [test guide](tests/README.md)) |
 
-- **Never leave loose `.rs` files under `tests/`.** Root `Cargo.toml` sets `autotests = false`, and `tests/contracts/ci-contract.test.mjs` fails if any Rust test file under `tests/` is not owned by a declared harness.
-- **Avoid adding new standalone files to `crates/reddb-server/tests/`** when the case fits an existing domain in `tests/grouped/`; each top-level file there compiles and links as a separate binary.
+- **Never leave loose `.rs` files under `tests/` or `crates/reddb-server/tests/`.** Both manifests set `autotests = false`, and `tests/contracts/ci-contract.test.mjs` fails if any Rust test file in either directory is not owned by a declared harness.
 - See the [test guide](tests/README.md) for the complete list of grouped harnesses, shared helpers, and manual/Docker suites.
 
 Run `cargo check` after non-trivial changes. Prefer `make test-fast` for the default Rust checks and run the suite that covers your change. Use `make fmt` and `make lint` for formatting and Clippy. See [development checks](.github/workflows/README.md) for CI and release policy.

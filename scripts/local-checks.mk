@@ -46,18 +46,18 @@ fuzz-parsers:
 test-grpc:
 	bash scripts/release/check-versions.sh
 	node --test tests/contracts/release_tooling_contract.test.mjs
-	cargo test --locked -p reddb-io-server --test grpc_compression_smoke
+	cargo test --locked -p reddb-io-server --test server_wire_http_grpc grpc_compression_smoke::
 
 test-park:
 	cargo test --locked --test grouped_sql_core park_migration_
 	cargo test --locked --test docs_spatial_guide
-	cargo test --locked -p reddb-io-server --test native_state_recovery
+	cargo test --locked -p reddb-io-server --test server_storage_wal native_state_recovery::
 	cargo test --locked --test grouped_documents_kv_queues test_queue_persistent_reopen_retains_messages_and_pending_ownership
 	cargo build --locked --bin red
 	REDDB_TEST_BINARY=target/debug/red python3 tests/system/test-park-migration-regressions.py
 
 test-native-recovery:
-	cargo test --locked -p reddb-io-server --test single_file_collection_model_recovery -- --test-threads=1
+	cargo test --locked -p reddb-io-server --test server_storage_wal single_file_collection_model_recovery:: -- --test-threads=1
 	cargo build --locked --bin red
 	out=$$(mktemp -d target/recovery.XXXXXX) && \
 	REDDB_TEST_BINARY=target/debug/red$(if $(filter Windows_NT,$(OS)),.exe) \
@@ -78,7 +78,7 @@ test-pgwire-compare: test-pgwire
 	cargo test --locked --test grouped_general_multimodel e2e_reserved_system_fields
 	cargo test --locked --test grouped_sql_core e2e_table_foreign_keys
 	cargo test --locked --test grouped_sql_core e2e_returning
-	cargo test --locked -p reddb-io-server --test sql_result_parity
+	cargo test --locked -p reddb-io-server --test server_sql_query sql_result_parity::
 	cargo test --locked -p reddb-io-server --lib concurrent_btree_backfill_admits_sql_writes_and_survives_reopen
 
 test-browser-native:
@@ -88,7 +88,9 @@ test-browser-native:
 	cargo test --locked -p reddb-io-types --lib duration::tests
 	cargo metadata --locked --manifest-path drivers/node/Cargo.toml --format-version 1 > /dev/null
 	cargo metadata --locked --manifest-path drivers/python/Cargo.toml --format-version 1 > /dev/null
-	cargo test --locked -p reddb-io-server --test portable_query_engine --test runtime_query_behavior --test dead_storage_modules --test vault_import_corruption
+	cargo test --locked -p reddb-io-server --test server_sql_query -- portable_query_engine:: runtime_query_behavior::
+	cargo test --locked -p reddb-io-server --test server_storage_wal dead_storage_modules::
+	cargo test --locked -p reddb-io-server --test server_auth_vault vault_import_corruption::
 	cargo test --locked -p reddb-io-server --lib -- \
 	  storage::query::unified \
 	  storage::unified::manager \
@@ -97,12 +99,13 @@ test-browser-native:
 	  storage::engine::pager \
 	  storage::engine::btree \
 	  storage::engine::overflow
-	cargo test --locked -p reddb-io-server --test pager_allocation_recovery --test pager_freelist_flush_recovery --test pager_flush_transaction --test paged_checkpoint_rebuild --test btree_delete_stack --test btree_mixed_width_split --test issue_704_btree_rebuild_spills_oversized
+	cargo test --locked -p reddb-io-server --test server_storage_wal -- pager_allocation_recovery:: pager_freelist_flush_recovery:: pager_flush_transaction:: paged_checkpoint_rebuild:: btree_delete_stack:: btree_mixed_width_split:: issue_704_btree_rebuild_spills_oversized::
 	cargo test --locked -p reddb-io-server --lib -- \
 	  runtime::transaction_state \
 	  runtime::table_row_mvcc_resolver
 	cargo test --locked -p reddb-io --test grouped_mvcc_transactions
-	cargo test --locked -p reddb-io-server --test vault_transactions --test vacuum_snapshot_horizon --test checkpoint_open_transaction --test checkpoint_concurrent_transaction --test checkpoint_gc_provenance --test checkpoint_sparse_update
+	cargo test --locked -p reddb-io-server --test server_auth_vault vault_transactions::
+	cargo test --locked -p reddb-io-server --test server_storage_wal -- vacuum_snapshot_horizon:: checkpoint_open_transaction:: checkpoint_concurrent_transaction:: checkpoint_gc_provenance:: checkpoint_sparse_update::
 	cargo test --locked -p reddb-io-server --lib -- \
 	  physical::json_codec \
 	  storage::unified::devx::reddb::contract_cache \
@@ -119,7 +122,7 @@ test-browser-native:
 	  runtime::query_exec::aggregate \
 	  runtime::window_phase \
 	  auth::vault::tests::portable_vault_preserves_native_auth_payload_and_passphrase_contract
-	cargo test --locked -p reddb-io-server --test vault_contract
+	cargo test --locked -p reddb-io-server --test server_auth_vault vault_contract::
 	cargo check --locked --workspace --all-targets
 
 test-browser:

@@ -348,7 +348,8 @@ fn tiered_layout_matrix_lives_in_reddb_file_tests() {
 fn embedded_rdb_artifact_contract_tests_live_in_reddb_file() {
     let root = repo_root();
     let file_test = read(root.join("crates/reddb-file/tests/embedded_rdb_artifact.rs"));
-    let server_test = read(root.join("crates/reddb-server/tests/embedded_rdb_skeleton.rs"));
+    let server_test =
+        read(root.join("crates/reddb-server/tests/grouped/storage_wal/embedded_rdb_skeleton.rs"));
     for required in [
         "open_falls_back_to_older_superblock_when_newer_copy_is_invalid",
         "manifest_bit_rot_fails_the_open_didactically_instead_of_falling_back",
