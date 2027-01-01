@@ -22,8 +22,8 @@ const OUTBOX_COMPRESS_MIN_RECORDS: usize = 4;
 const OUTBOX_COMPRESS_MIN_BYTES: usize = 1_024;
 const MAX_OUTBOX_DECOMPRESSED_BYTES: usize = MAX_PENDING_BYTES * 2;
 const WAL_BATCH_LIMIT: usize = PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT;
-pub(super) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const MAX_PENDING_RECORDS: usize = 65_536;
+pub(crate) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_PENDING_RECORDS: usize = 65_536;
 
 #[derive(Default)]
 pub(super) struct PrimaryOutboxTracker {
@@ -266,7 +266,7 @@ thread_local! {
     static COMMIT_RECEIPTS: std::cell::RefCell<Vec<(usize, Option<u64>, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     #[cfg(all(test, debug_assertions))]
-    pub(super) static TEST_REPLICATION_CRASH_AT: std::cell::RefCell<Option<String>> =
+    pub(crate) static TEST_REPLICATION_CRASH_AT: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -445,7 +445,7 @@ fn split_outbox(records: Vec<DurableLogicalRecord>) -> Vec<Vec<DurableLogicalRec
 
 #[derive(Default)]
 #[must_use = "the batch may not be on disk yet"]
-pub(super) struct LoggedRecords {
+pub(crate) struct LoggedRecords {
     last_lsn: u64,
     outboxes: Vec<LoggedOutbox>,
     retired_deletes: Vec<StoreWalAction>,
@@ -850,9 +850,9 @@ impl RedDBRuntime {
         self.stage_logical_records(vec![record], self.sends_records_later())
     }
     #[cfg(target_family = "wasm")]
-    pub(super) fn capture_publication(&self, _record: &mut ChangeRecord) {}
+    pub(crate) fn capture_publication(&self, _record: &mut ChangeRecord) {}
     #[cfg(not(target_family = "wasm"))]
-    pub(super) fn capture_publication(&self, record: &mut ChangeRecord) {
+    pub(crate) fn capture_publication(&self, record: &mut ChangeRecord) {
         if self.primary_replication().is_none() || record.collection.is_empty() {
             return;
         }
@@ -1754,7 +1754,7 @@ impl RedDBRuntime {
         );
         Ok((recs.last().expect("nonempty outbox").lsn, recs))
     }
-    pub(super) fn log_rows_and_records(
+    pub(crate) fn log_rows_and_records(
         &self,
         actions: DeferredStoreWalActions,
         records: Vec<ChangeRecord>,
@@ -1827,7 +1827,7 @@ impl RedDBRuntime {
             }
         });
     }
-    pub(super) fn finish_logged_records(&self, logged: LoggedRecords) -> RedDBResult<u64> {
+    pub(crate) fn finish_logged_records(&self, logged: LoggedRecords) -> RedDBResult<u64> {
         self.finish_logged_records_with_coords(logged, 0)
             .map(|(last, _)| last)
     }
@@ -1880,7 +1880,7 @@ impl RedDBRuntime {
         drop(pending);
         self.inner.pending_outbox_cv.notify_all();
     }
-    pub(super) fn send_logged_records(&self, last_lsn: u64) -> RedDBResult<()> {
+    pub(crate) fn send_logged_records(&self, last_lsn: u64) -> RedDBResult<()> {
         self.send_logged_records_with_coords(last_lsn, None)
     }
     fn send_logged_records_with_coords(

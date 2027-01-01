@@ -1,7 +1,7 @@
-use super::RedDBRuntime;
 use crate::grpc::proto::{red_db_client::RedDbClient, ReplicaVolume, ReplicaVolumes};
 use crate::json::Value;
 use crate::replication::{request_auth::ReplicaRequestAuth, ReplicationRole};
+use crate::runtime::RedDBRuntime;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tonic::{transport::Channel, Status};
@@ -9,7 +9,7 @@ use tonic::{transport::Channel, Status};
 const EXPIRE_MS: u64 = 8_000;
 
 #[derive(Default)]
-pub(super) struct Observations {
+pub(crate) struct Observations {
     reports: BTreeMap<String, (Instant, ReplicaVolume)>,
     upstream: Option<(String, Instant, ReplicaVolumes)>,
 }
@@ -48,7 +48,7 @@ impl RedDBRuntime {
             .primary_replication()
             .ok_or_else(|| Status::failed_precondition("not a primary"))?;
         let replicas = primary.replicas.read().unwrap_or_else(|e| e.into_inner());
-        let mut cache = self.inner.volume_observations.lock();
+        let mut cache = self.volume_observations().lock();
         if let Some(node) = report {
             if !replicas.iter().any(|r| r.id == node.node_id) {
                 return Err(Status::permission_denied("replica not registered"));
@@ -107,7 +107,7 @@ impl RedDBRuntime {
         nodes.push(self.local_report(primary_id.clone(), self.local_volume_bytes()));
         Ok(ReplicaVolumes { primary_id, nodes })
     }
-    pub(super) async fn observe_volumes(
+    pub(crate) async fn observe_volumes(
         self,
         mut client_rx: tokio::sync::watch::Receiver<RedDbClient<Channel>>,
         auth: ReplicaRequestAuth,
@@ -142,7 +142,7 @@ impl RedDBRuntime {
             let at = Instant::now();
             match client.exchange_replica_volumes(request).await {
                 Ok(reply) => {
-                    self.inner.volume_observations.lock().upstream =
+                    self.volume_observations().lock().upstream =
                         Some((endpoint.clone(), at, reply.into_inner()));
                 }
                 Err(status) if status.code() == tonic::Code::Unimplemented => return,
@@ -150,7 +150,7 @@ impl RedDBRuntime {
                     if client_rx.has_changed().unwrap_or(false) {
                         client = client_rx.borrow_and_update().clone();
                     } else if let Ok(fresh) =
-                        super::impl_replica_loop::connect_replica_client(&endpoint).await
+                        crate::runtime::impl_replica_loop::connect_replica_client(&endpoint).await
                     {
                         client = fresh;
                     }
@@ -169,7 +169,7 @@ impl RedDBRuntime {
                 ("replicated", "primary", Some(id.clone()))
             }
             ReplicationRole::Replica { primary_addr } => {
-                let cache = self.inner.volume_observations.lock();
+                let cache = self.volume_observations().lock();
                 let mut group = None;
                 if let Some((addr, at, reply)) = &cache.upstream {
                     if *addr == primary_addr || *addr == format!("http://{primary_addr}") {
@@ -251,7 +251,7 @@ mod tests {
                 .with_replication(ReplicationConfig::replica("http://host:5000")),
         )
         .unwrap();
-        replica.inner.volume_observations.lock().upstream =
+        replica.volume_observations().lock().upstream =
             Some(("http://host:5000".into(), Instant::now(), reply));
         let topology = replica.volume_topology("west".into(), Some((100, 0)));
         let nodes = topology.get("nodes").unwrap().as_array().unwrap();

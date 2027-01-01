@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
-use super::*;
 use crate::api::{RedDBError, RedDBResult};
 use crate::cluster::op_dedup::{
     decode_record, encode_record, OpDedupError, OpDedupRecord, RangeOpDedupTable,
 };
+use crate::storage::unified::store::{RangeCursor, StoreWalAction, UnifiedStore};
+use crate::storage::unified::{DeferredStoreWalActions, EntityData, EntityId, EntityKind};
 
 pub(crate) const OP_DEDUP_COLLECTION: &str =
     reddb_wire::replication::change_record::OP_DEDUP_SYSTEM_COLLECTION;
@@ -387,6 +388,11 @@ impl UnifiedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::DurabilityMode;
+    use crate::storage::unified::entity::RowData;
+    use crate::storage::unified::store::{StoreWalCaptureGuard, UnifiedStoreConfig};
+    use crate::storage::unified::UnifiedEntity;
+    use std::sync::Arc;
     use crate::cluster::op_dedup::{
         compute_request_fingerprint, OpDedupLookup, OpOutcomeSummary, OperationId,
     };

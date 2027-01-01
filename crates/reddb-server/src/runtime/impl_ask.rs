@@ -2,8 +2,6 @@ use super::*;
 use crate::catalog::CollectionModel;
 use crate::json;
 use crate::physical::CollectionContract;
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-use crate::replication::request_auth::ReplicaRequestAuth;
 use crate::runtime::agent_tools::{RedToolCall, RedToolExecutor, ToolExecutionProfile};
 use crate::runtime::ai::answer_cache_key::{self, Scope, TtlParseError};
 use crate::runtime::ai::ask_planner::{
@@ -1926,49 +1924,16 @@ impl RedDBRuntime {
             }
         }
     }
-    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
-    fn forward_ask_side_effects_to_primary(&self, _payload: json::Value) -> RedDBResult<()> {
-        Err(RedDBError::invalid_config(
-            "ASK forwarding requires a server transport",
-        ))
-    }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn forward_ask_side_effects_to_primary(&self, payload: json::Value) -> RedDBResult<()> {
         let endpoint = self.ask_primary_sync_endpoint().ok_or_else(|| {
             RedDBError::internal("ASK primary-sync requested outside replica role")
         })?;
         let payload_json = json::to_string(&payload).map_err(RedDBError::internal)?;
-        let auth = ReplicaRequestAuth::from_env().map_err(RedDBError::invalid_config)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(RedDBError::internal)?;
-        let send = async move {
-            use crate::grpc::proto::red_db_client::RedDbClient;
-            use crate::grpc::proto::JsonPayloadRequest;
-            let mut client = RedDbClient::connect(endpoint.clone())
-                .await
-                .map_err(|err| {
-                    crate::err!(
-                        Query,
-                        "ask_primary_sync_unavailable: connect {endpoint}: {err}"
-                    )
-                })?;
-            client
-                .submit_ask_side_effects(auth.request(JsonPayloadRequest { payload_json }))
-                .await
-                .map_err(ask_primary_refusal)?;
-            Ok::<(), RedDBError>(())
-        };
-        runtime.block_on(async move {
-            tokio::time::timeout(std::time::Duration::from_secs(5), send)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(RedDBError::query(
-                        "ask_primary_sync_unavailable: no answer within 5 seconds",
-                    ))
-                })
-        })
+        super::ports::submit_ask_side_effects_to_primary(
+            endpoint,
+            payload_json,
+            LimitKind::DailyCostCap.field_name(),
+        )
     }
     fn purge_ask_audit_retention(&self, now_nanos: i64) -> RedDBResult<()> {
         let retention_nanos = (self.ask_audit_retention_days() as i128)
@@ -2509,18 +2474,6 @@ fn storage_value_i128(value: &Value) -> Option<i128> {
         Value::Float(v) if v.is_finite() => Some(*v as i128),
         _ => None,
     }
-}
-
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-fn ask_primary_refusal(status: tonic::Status) -> RedDBError {
-    if status.code() == tonic::Code::ResourceExhausted
-        && status
-            .message()
-            .contains(LimitKind::DailyCostCap.field_name())
-    {
-        return RedDBError::QuotaExceeded(status.message().to_string());
-    }
-    crate::err!(Query, "ask_primary_sync_unavailable: {status}")
 }
 
 pub(super) fn cost_guard_rejection_to_error(limit: LimitKind, detail: String) -> RedDBError {
@@ -3843,20 +3796,6 @@ mod citation_wedge_tests {
     }
     #[test]
     fn replica_answers_when_the_primary_takes_no_side_effects() {
-        assert!(matches!(
-            ask_primary_refusal(tonic::Status::permission_denied("no")),
-            RedDBError::Query(_)
-        ));
-        assert!(matches!(
-            ask_primary_refusal(tonic::Status::resource_exhausted("execution_queue_full")),
-            RedDBError::Query(_)
-        ));
-        assert!(matches!(
-            ask_primary_refusal(tonic::Status::resource_exhausted(
-                "quota_exceeded:rate:daily_cost_cap_usd:x"
-            )),
-            RedDBError::QuotaExceeded(_)
-        ));
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory().with_replication(
             crate::replication::ReplicationConfig::replica("http://127.0.0.1:1"),
         ))

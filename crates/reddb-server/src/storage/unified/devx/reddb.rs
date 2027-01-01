@@ -54,7 +54,7 @@ use crate::storage::unified::store::{
 use reddb_types::Value;
 
 pub struct RedDB {
-    store: Arc<UnifiedStore>,
+    pub(crate) store: Arc<UnifiedStore>,
     pub(crate) runtime: std::sync::OnceLock<crate::runtime::WeakRuntime>,
     preprocessors: SharedPreprocessors,
     index_config: IndexConfig,
@@ -72,8 +72,7 @@ pub struct RedDB {
     pub(crate) remote_key: Option<String>,
     pub(crate) replication: Option<Arc<PrimaryReplication>>,
     pub(crate) quorum: Option<Arc<QuorumCoordinator>>,
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    pub(crate) ec_registry: Arc<crate::ec::config::EcRegistry>,
+    pub(crate) ec_registry_slot: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
     pub(crate) ml_runtime: std::sync::OnceLock<crate::storage::ml::MlRuntime>,
     pub(crate) semantic_cache: std::sync::OnceLock<Arc<crate::storage::ml::SemanticCache>>,
     pub(crate) hypertables: std::sync::OnceLock<Arc<HypertableRegistry>>,
@@ -301,8 +300,6 @@ mod contract_cache;
 mod impl_access;
 mod impl_core_a;
 mod impl_core_b;
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-mod impl_ec;
 mod impl_metadata;
 mod impl_registry;
 mod index_view;

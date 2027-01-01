@@ -315,6 +315,55 @@ pub(crate) fn create_replica_link_metrics() -> Option<Arc<dyn ReplicaLinkMetrics
     REPLICA_LINK_METRICS_FACTORY.get().map(|factory| factory())
 }
 
+pub(crate) struct FetchedReplicaCopy {
+    pub(crate) snapshot_lsn: Option<u64>,
+    pub(crate) metadata_binary: Option<Vec<u8>>,
+    pub(crate) metadata_json: Option<Vec<u8>>,
+}
+
+pub(crate) trait ReplicaBootstrapPort: Send + Sync {
+    fn validate_env(&self) -> Result<Option<String>, Box<dyn std::error::Error>>;
+    fn fetch_first_copy(
+        &self,
+        endpoint: &str,
+        replica_id: &str,
+        dest: &mut std::fs::File,
+    ) -> Result<Option<FetchedReplicaCopy>, Box<dyn std::error::Error>>;
+}
+
+static REPLICA_BOOTSTRAP_PORT: OnceLock<&'static dyn ReplicaBootstrapPort> = OnceLock::new();
+
+pub(crate) fn register_replica_bootstrap_port(port: &'static dyn ReplicaBootstrapPort) {
+    let _ = REPLICA_BOOTSTRAP_PORT.set(port);
+}
+
+#[inline]
+pub(crate) fn replica_bootstrap_port() -> Option<&'static dyn ReplicaBootstrapPort> {
+    REPLICA_BOOTSTRAP_PORT.get().copied()
+}
+
+pub(crate) type AskSideEffectsForwardFn =
+    fn(endpoint: String, payload_json: String, daily_cost_cap_field: &'static str) -> RedDBResult<()>;
+
+static ASK_SIDE_EFFECTS_FORWARDER: OnceLock<AskSideEffectsForwardFn> = OnceLock::new();
+
+pub(crate) fn register_ask_side_effects_forwarder(forwarder: AskSideEffectsForwardFn) {
+    let _ = ASK_SIDE_EFFECTS_FORWARDER.set(forwarder);
+}
+
+pub(crate) fn submit_ask_side_effects_to_primary(
+    endpoint: String,
+    payload_json: String,
+    daily_cost_cap_field: &'static str,
+) -> RedDBResult<()> {
+    let forwarder = ASK_SIDE_EFFECTS_FORWARDER.get().ok_or_else(|| {
+        RedDBError::query(
+            "ask_primary_sync_unavailable: requires RedDB built with the `server` feature",
+        )
+    })?;
+    forwarder(endpoint, payload_json, daily_cost_cap_field)
+}
+
 #[cfg(test)]
 mod boundary_audit_tests {
     use std::collections::BTreeSet;
@@ -358,21 +407,13 @@ mod boundary_audit_tests {
 
     /// Strict shrinking allowlist of files under `runtime/` and `storage/` that still hold
     /// direct non-test references to server-only modules or crates.
-    /// Core SQL/DML/DDL/index/query/MVCC/KV/queue/authz/lifecycle/failover/fast-path files
-    /// must depend exclusively on `crate::runtime::ports` instead.
+    /// `storage/` has zero allowlisted entries; core runtime modules depend exclusively on
+    /// `crate::runtime::ports` instead.
     const UPWARD_SERVER_REF_ALLOWLIST: &[&str] = &[
         "runtime.rs",
-        "runtime/impl_ask.rs",
-        "runtime/impl_ec.rs",
         "runtime/impl_lifecycle.rs",
-        "runtime/impl_primary_replica_file.rs",
         "runtime/impl_replica_loop.rs",
-        "runtime/impl_volume_topology.rs",
         "runtime/write_gate.rs",
-        "storage/unified/devx/reddb.rs",
-        "storage/unified/devx/reddb/impl_core_a.rs",
-        "storage/unified/devx/reddb/impl_ec.rs",
-        "storage/unified/store/op_dedup_store.rs",
     ];
 
     const TEST_ONLY_MODULES: &[&str] = &["runtime/cold_keyed_models.rs"];

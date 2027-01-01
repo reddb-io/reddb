@@ -470,8 +470,6 @@ impl BootConfigSnapshot {
 mod impl_vault_import;
 mod key_index;
 mod keyed_write;
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-mod op_dedup_store;
 pub(crate) const OP_DEDUP_COLLECTION: &str =
     reddb_wire::replication::change_record::OP_DEDUP_SYSTEM_COLLECTION;
 pub(crate) mod publication_fence;

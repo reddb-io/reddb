@@ -34,6 +34,8 @@ pub use reddb_topology::online_schema;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod online_schema_change;
 pub mod op_dedup;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub(crate) mod op_dedup_store;
 pub use reddb_topology::ownership;
 pub mod ownership_force;
 pub mod ownership_lease;

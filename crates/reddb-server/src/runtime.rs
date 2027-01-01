@@ -1464,8 +1464,6 @@ struct RuntimeInner {
     row_reservations: row_reservation::RowReservations,
     planner_dirty_tables: parking_lot::RwLock<HashSet<String>>,
     ec_port: Option<Arc<dyn ports::EcPort>>,
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    ec_pending_sizes: parking_lot::Mutex<HashMap<String, impl_ec::PendingSizes>>,
     config_registry: Arc<crate::auth::registry::ConfigRegistry>,
     auth_store: parking_lot::RwLock<Option<Arc<crate::auth::store::AuthStore>>>,
     auth_store_present: std::sync::atomic::AtomicBool,
@@ -1560,8 +1558,7 @@ struct RuntimeInner {
     replica_relay_materialization: parking_lot::ReentrantMutex<()>,
     #[cfg(all(feature = "server", not(target_family = "wasm")))]
     routing_primary_endpoints: parking_lot::RwLock<reddb_wire::routing::RoutingEndpoints>,
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    volume_observations: parking_lot::Mutex<impl_volume_topology::Observations>,
+    volume_observations_slot: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
     replica_link_metrics: Option<Arc<dyn ports::ReplicaLinkMetricsPort>>,
     replica_watermark_signal:
         std::sync::LazyLock<Arc<crate::replication::lsn_wait::LsnWaitRegistry>>,
@@ -1848,6 +1845,24 @@ impl RedDBRuntime {
     pub(crate) fn ec_port(&self) -> Option<&Arc<dyn ports::EcPort>> {
         self.inner.ec_port.as_ref()
     }
+    #[inline]
+    pub(crate) fn swap_cutover_lock(&self) -> &parking_lot::RwLock<()> {
+        &self.inner.replication_state.swap_cutover_lock
+    }
+    #[inline]
+    pub(crate) fn cdc_buffer(&self) -> &crate::replication::cdc::CdcBuffer {
+        &self.inner.cdc
+    }
+    #[inline]
+    pub(crate) fn weak_runtime(&self) -> WeakRuntime {
+        WeakRuntime(Arc::downgrade(&self.inner))
+    }
+    #[inline]
+    pub(crate) fn volume_observations_slot(
+        &self,
+    ) -> &std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>> {
+        &self.inner.volume_observations_slot
+    }
 }
 
 pub struct RuntimeConnection {
@@ -2052,8 +2067,6 @@ mod impl_dml_tenant;
 mod impl_dml_ttl;
 mod impl_dml_update_analysis;
 mod impl_dml_update_target;
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-mod impl_ec;
 pub mod impl_ephemeral;
 mod impl_events;
 mod impl_failover;
@@ -2071,14 +2084,14 @@ mod impl_materialized_view;
 mod impl_migrations;
 mod impl_native;
 mod impl_physical;
-mod impl_primary_replica_file;
+pub(crate) mod impl_primary_replica_file;
 mod impl_probabilistic;
 pub(crate) use impl_probabilistic::{sketch_of_state_row, SKETCHES_STATE_COLLECTION};
 #[cfg(test)]
 mod definitions_order_tests;
 pub mod impl_queue;
 mod impl_ranking;
-mod impl_replica_loop;
+pub(crate) mod impl_replica_loop;
 mod impl_replication_commit;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 mod impl_routing_topology;
@@ -2087,8 +2100,6 @@ mod impl_sql_joined_dml;
 pub mod impl_stream;
 mod impl_telemetry_accessors;
 mod impl_tenant_registry;
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-mod impl_volume_topology;
 mod store_forks;
 pub(crate) mod stream_coordinator;
 pub(crate) mod stream_storage_index;
@@ -2292,7 +2303,7 @@ mod queue_policies;
 mod queue_pop_tests;
 #[cfg(test)]
 mod queue_progress_tests;
-mod queue_records;
+pub(crate) mod queue_records;
 mod queue_storage_index;
 pub(crate) mod queue_striped_volatile;
 pub(crate) mod queue_telemetry;

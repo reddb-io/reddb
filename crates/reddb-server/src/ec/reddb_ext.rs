@@ -1,10 +1,18 @@
-use super::*;
+use std::sync::Arc;
 
-use crate::ec::config::{EcFieldConfig, EcMode};
+use crate::ec::config::{EcFieldConfig, EcMode, EcRegistry};
 use crate::ec::consolidation::{self, ConsolidationResult, EcStatus};
 use crate::ec::transactions::{self, EcOperation};
+use crate::storage::unified::devx::RedDB;
+use crate::storage::unified::EntityId;
 
 impl RedDB {
+    fn ec_registry(&self) -> &Arc<EcRegistry> {
+        self.ec_registry_slot
+            .get_or_init(|| Box::new(Arc::new(EcRegistry::new())))
+            .downcast_ref::<Arc<EcRegistry>>()
+            .expect("RedDB ec_registry_slot holds Arc<EcRegistry>")
+    }
     fn counter_runtime(&self) -> Result<Option<crate::RedDBRuntime>, Box<dyn std::error::Error>> {
         self.runtime
             .get()
@@ -101,7 +109,7 @@ impl RedDB {
             return Ok(runtime.ec_consolidate_all()?);
         }
         Ok(consolidation::consolidate_all_with(
-            self.ec_registry.all_configs(),
+            self.ec_registry().all_configs(),
             |config| consolidation::consolidate(&self.store, config, None),
         )?)
     }
@@ -118,11 +126,11 @@ impl RedDB {
                 runtime.ec_register_field(config);
             }
         } else {
-            self.ec_registry.register(config);
+            self.ec_registry().register(config);
         }
     }
     fn ec_config_or_default(&self, collection: &str, field: &str) -> EcFieldConfig {
-        self.ec_registry
+        self.ec_registry()
             .get(collection, field)
             .unwrap_or_else(|| EcFieldConfig::new(collection, field))
     }
