@@ -88,6 +88,9 @@ pub mod wire;
 #[doc = "Protocol authority re-export for connection strings, audit-safe sanitizers, RedWire frames/codecs, payloads, topology, and replication wire messages."]
 pub use reddb_wire as wire_proto;
 
+pub const HAS_GEO_H3: bool = cfg!(feature = "geo-h3");
+pub const HAS_SIGNED_WRITES: bool = cfg!(feature = "signed-writes");
+
 pub use reddb_types::json;
 
 #[macro_export]
