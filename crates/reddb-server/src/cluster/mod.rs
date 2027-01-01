@@ -6,7 +6,7 @@ pub mod changefeed;
 pub use reddb_topology::changefeed;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod cluster_backup;
-pub mod commit_resolution;
+pub use crate::replication::commit_resolution;
 pub mod control_plane;
 pub use reddb_topology::cross_range;
 pub use reddb_topology::demand_telemetry;

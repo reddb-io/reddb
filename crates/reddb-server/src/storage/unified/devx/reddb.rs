@@ -72,6 +72,7 @@ pub struct RedDB {
     pub(crate) remote_key: Option<String>,
     pub(crate) replication: Option<Arc<PrimaryReplication>>,
     pub(crate) quorum: Option<Arc<QuorumCoordinator>>,
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub(crate) ec_registry: Arc<crate::ec::config::EcRegistry>,
     pub(crate) ml_runtime: std::sync::OnceLock<crate::storage::ml::MlRuntime>,
     pub(crate) semantic_cache: std::sync::OnceLock<Arc<crate::storage::ml::SemanticCache>>,
@@ -300,6 +301,7 @@ mod contract_cache;
 mod impl_access;
 mod impl_core_a;
 mod impl_core_b;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 mod impl_ec;
 mod impl_metadata;
 mod impl_registry;

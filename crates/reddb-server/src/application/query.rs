@@ -1,3 +1,4 @@
+#[cfg(feature = "ai")]
 use crate::runtime::ai::transport::{AiTransport, AiTransportConfig};
 use crate::runtime::{
     ContextSearchResult, RedDBRuntime, RuntimeFilter, RuntimeGraphPattern, RuntimeIvfSearchResult,
@@ -128,52 +129,63 @@ impl RedDBRuntime {
     ) -> RedDBResult<Vec<SimilarResult>> {
         if let Some(text) = input.text.take() {
             if input.vector.is_empty() {
-                let provider = match input.provider.as_deref() {
-                    Some(p) => crate::ai::parse_provider(p)?,
-                    None => {
-                        let name = std::env::var("REDDB_AI_PROVIDER")
-                            .ok()
-                            .unwrap_or_else(|| "openai".to_string());
-                        crate::ai::parse_provider(&name)?
+                #[cfg(feature = "ai")]
+                {
+                    let provider = match input.provider.as_deref() {
+                        Some(p) => crate::ai::parse_provider(p)?,
+                        None => {
+                            let name = std::env::var("REDDB_AI_PROVIDER")
+                                .ok()
+                                .unwrap_or_else(|| "openai".to_string());
+                            crate::ai::parse_provider(&name)?
+                        }
+                    };
+                    crate::runtime::ai::provider_gate::enforce(self, &provider)?;
+                    if matches!(provider, crate::ai::AiProvider::Local) {
+                        return Err(crate::ai::local_embeddings_unavailable_error());
                     }
-                };
-                crate::runtime::ai::provider_gate::enforce(self, &provider)?;
-                if matches!(provider, crate::ai::AiProvider::Local) {
-                    return Err(crate::ai::local_embeddings_unavailable_error());
+                    if !provider.is_openai_compatible() {
+                        return Err(crate::RedDBError::Query(format!(
+                            "SEARCH SIMILAR: embeddings are not yet available for provider '{}'. \
+                             Use an OpenAI-compatible provider (openai, ollama, openrouter, \
+                             together, venice, red-router, or a custom base URL).",
+                            provider.token()
+                        )));
+                    }
+                    let crate::ai::AiConnection { api_key, api_base } =
+                        crate::ai::resolve_connection_from_runtime(&provider, None, self)?;
+                    let model = std::env::var(format!(
+                        "REDDB_{}_EMBEDDING_MODEL",
+                        provider.token().replace('-', "_").to_ascii_uppercase()
+                    ))
+                    .ok()
+                    .or_else(|| std::env::var("REDDB_OPENAI_EMBEDDING_MODEL").ok())
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| provider.default_embedding_model().to_string());
+                    let transport = AiTransport::new(AiTransportConfig::default());
+                    let request = crate::ai::OpenAiEmbeddingRequest {
+                        api_key,
+                        model,
+                        inputs: vec![text],
+                        dimensions: None,
+                        api_base,
+                    };
+                    let response = crate::runtime::ai::block_on_ai(async move {
+                        crate::ai::openai_embeddings_async(&transport, request).await
+                    })
+                    .and_then(|result| result)?;
+                    input.vector = response.embeddings.into_iter().next().ok_or_else(|| {
+                        crate::RedDBError::Query("embedding API returned no vectors".into())
+                    })?;
                 }
-                if !provider.is_openai_compatible() {
-                    return Err(crate::RedDBError::Query(format!(
-                        "SEARCH SIMILAR: embeddings are not yet available for provider '{}'. \
-                         Use an OpenAI-compatible provider (openai, ollama, openrouter, \
-                         together, venice, red-router, or a custom base URL).",
-                        provider.token()
-                    )));
+                #[cfg(not(feature = "ai"))]
+                {
+                    let _ = text;
+                    return Err(crate::RedDBError::Query(
+                        "SEARCH SIMILAR text embeddings require RedDB built with the `ai` feature"
+                            .into(),
+                    ));
                 }
-                let crate::ai::AiConnection { api_key, api_base } =
-                    crate::ai::resolve_connection_from_runtime(&provider, None, self)?;
-                let model = std::env::var(format!(
-                    "REDDB_{}_EMBEDDING_MODEL",
-                    provider.token().replace('-', "_").to_ascii_uppercase()
-                ))
-                .ok()
-                .or_else(|| std::env::var("REDDB_OPENAI_EMBEDDING_MODEL").ok())
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| provider.default_embedding_model().to_string());
-                let transport = AiTransport::new(AiTransportConfig::default());
-                let request = crate::ai::OpenAiEmbeddingRequest {
-                    api_key,
-                    model,
-                    inputs: vec![text],
-                    dimensions: None,
-                    api_base,
-                };
-                let response = crate::runtime::ai::block_on_ai(async move {
-                    crate::ai::openai_embeddings_async(&transport, request).await
-                })
-                .and_then(|result| result)?;
-                input.vector = response.embeddings.into_iter().next().ok_or_else(|| {
-                    crate::RedDBError::Query("embedding API returned no vectors".into())
-                })?;
             }
         }
         self.search_similar(&input.collection, &input.vector, input.k, input.min_score)

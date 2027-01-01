@@ -651,6 +651,7 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ),
     ("runtime/control_events.rs", "emit"),
     ("runtime/function_catalog.rs", "persist"),
+    ("runtime/impl_ask.rs", "insert_ask_audit_json_row"),
     ("runtime/impl_ddl.rs", "install_blockchain_kind"),
     ("runtime/impl_migrations.rs", "insert_meta_row"),
     ("runtime/metrics_sums.rs", "refresh"),
@@ -664,7 +665,6 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
         "runtime/impl_runtime_index_registry.rs",
         "persist_runtime_index_drop",
     ),
-    ("runtime/impl_search.rs", "insert_ask_audit_json_row"),
     (
         "runtime/impl_serverless.rs",
         "serverless_collection_snapshot_bytes",

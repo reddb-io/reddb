@@ -204,42 +204,58 @@ fn spawn_webhook_worker(
     thread::Builder::new()
         .name(format!("reddb-webhook-{name}"))
         .spawn(move || {
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .timeout_connect(Some(Duration::from_secs(3)))
-                .timeout_send_request(Some(Duration::from_secs(5)))
-                .timeout_recv_response(Some(Duration::from_secs(5)))
-                .http_status_as_error(false)
-                .build()
-                .into();
-            loop {
-                let payload = queue.pop_blocking();
-                let body = payload.to_json_body();
-                let bearer = format!("Bearer {auth_token}");
-                let mut success = false;
-                for attempt in 1u32..=3 {
-                    let result = agent
-                        .post(&url)
-                        .header("content-type", "application/json")
-                        .header("authorization", &bearer)
-                        .send(body.as_bytes());
-                    match result {
-                        Ok(_) => {
-                            queue.sent.fetch_add(1, Ordering::Relaxed);
-                            success = true;
-                            break;
+            #[cfg(feature = "http-client")]
+            {
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .timeout_connect(Some(Duration::from_secs(3)))
+                    .timeout_send_request(Some(Duration::from_secs(5)))
+                    .timeout_recv_response(Some(Duration::from_secs(5)))
+                    .http_status_as_error(false)
+                    .build()
+                    .into();
+                loop {
+                    let payload = queue.pop_blocking();
+                    let body = payload.to_json_body();
+                    let bearer = format!("Bearer {auth_token}");
+                    let mut success = false;
+                    for attempt in 1u32..=3 {
+                        let result = agent
+                            .post(&url)
+                            .header("content-type", "application/json")
+                            .header("authorization", &bearer)
+                            .send(body.as_bytes());
+                        match result {
+                            Ok(_) => {
+                                queue.sent.fetch_add(1, Ordering::Relaxed);
+                                success = true;
+                                break;
+                            }
+                            Err(_) if attempt < 3 => {
+                                thread::sleep(Duration::from_millis(100 * (1u64 << attempt)));
+                            }
+                            Err(_) => {}
                         }
-                        Err(_) if attempt < 3 => {
-                            thread::sleep(Duration::from_millis(100 * (1u64 << attempt)));
-                        }
-                        Err(_) => {}
+                    }
+                    if !success {
+                        queue.dropped_max_retries.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            target: "reddb::operator_router",
+                            handler = %name,
+                            "webhook delivery failed after 3 attempts; event dropped"
+                        );
                     }
                 }
-                if !success {
+            }
+            #[cfg(not(feature = "http-client"))]
+            {
+                let _ = (url, auth_token);
+                loop {
+                    let _payload = queue.pop_blocking();
                     queue.dropped_max_retries.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         target: "reddb::operator_router",
                         handler = %name,
-                        "webhook delivery failed after 3 attempts; event dropped"
+                        "webhook delivery unavailable without the `http-client` feature; event dropped"
                     );
                 }
             }

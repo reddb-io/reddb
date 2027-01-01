@@ -198,7 +198,6 @@ syncCargoLock(path.join(root, 'drivers', 'node', 'Cargo.lock'), [
   'reddb-io-rql',
   'reddb-io-engine',
   'reddb-io-wire',
-  'reddb-io-topology',
   'reddb-io-server',
   'reddb-io-node',
 ])

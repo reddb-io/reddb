@@ -422,12 +422,16 @@ impl RedDBRuntime {
         self.inner
             .result_cache_populated
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut ask = self.inner.ask_answer_cache_entries.write();
-        ask.0.clear();
-        ask.1.clear();
+        #[cfg(feature = "ai")]
+        {
+            let mut ask = self.inner.ask_answer_cache_entries.write();
+            ask.0.clear();
+            ask.1.clear();
+        }
         self.inner
             .result_blob_cache
             .invalidate_namespace_in_memory(RESULT_CACHE_BLOB_NAMESPACE);
+        #[cfg(feature = "ai")]
         self.inner
             .result_blob_cache
             .invalidate_namespace_in_memory(super::ASK_ANSWER_CACHE_NAMESPACE);
@@ -965,28 +969,31 @@ impl RedDBRuntime {
         self.inner
             .result_cache_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
-            let mut ask_entries = self.inner.ask_answer_cache_entries.write();
-            ask_entries.0.clear();
-            ask_entries.1.clear();
-        }
-        if self
-            .inner
-            .result_blob_cache
-            .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
-        {
-            self.inner
-                .result_blob_cache
-                .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
-        }
-        if blob_entries.0.is_empty()
-            && !blob_entries.2
-            && self.inner.ask_answer_cache_entries.read().0.is_empty()
-            && !self
+        #[cfg(feature = "ai")]
+        let ask_empty = {
+            if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
+                let mut ask_entries = self.inner.ask_answer_cache_entries.write();
+                ask_entries.0.clear();
+                ask_entries.1.clear();
+            }
+            if self
                 .inner
                 .result_blob_cache
                 .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
-        {
+            {
+                self.inner
+                    .result_blob_cache
+                    .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+            }
+            self.inner.ask_answer_cache_entries.read().0.is_empty()
+                && !self
+                    .inner
+                    .result_blob_cache
+                    .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
+        };
+        #[cfg(not(feature = "ai"))]
+        let ask_empty = true;
+        if blob_entries.0.is_empty() && !blob_entries.2 && ask_empty {
             self.inner
                 .result_cache_populated
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -1103,27 +1110,31 @@ impl RedDBRuntime {
             }
             blob_entries.0.is_empty() && !blob_entries.2
         };
-        if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
-            let mut ask_entries = self.inner.ask_answer_cache_entries.write();
-            ask_entries.0.clear();
-            ask_entries.1.clear();
-        }
-        if self
-            .inner
-            .result_blob_cache
-            .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
-        {
-            self.inner
-                .result_blob_cache
-                .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
-        }
-        if cache_now_empty
-            && self.inner.ask_answer_cache_entries.read().0.is_empty()
-            && !self
+        #[cfg(feature = "ai")]
+        let ask_empty = {
+            if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
+                let mut ask_entries = self.inner.ask_answer_cache_entries.write();
+                ask_entries.0.clear();
+                ask_entries.1.clear();
+            }
+            if self
                 .inner
                 .result_blob_cache
                 .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
-        {
+            {
+                self.inner
+                    .result_blob_cache
+                    .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+            }
+            self.inner.ask_answer_cache_entries.read().0.is_empty()
+                && !self
+                    .inner
+                    .result_blob_cache
+                    .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
+        };
+        #[cfg(not(feature = "ai"))]
+        let ask_empty = true;
+        if cache_now_empty && ask_empty {
             self.inner
                 .result_cache_populated
                 .store(false, std::sync::atomic::Ordering::Release);

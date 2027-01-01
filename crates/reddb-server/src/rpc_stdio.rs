@@ -4,6 +4,7 @@ mod sync;
 use std::io::{BufRead, BufReader, Stdin, Write};
 use std::panic::AssertUnwindSafe;
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::application::bulk_graph;
@@ -522,7 +523,7 @@ fn dispatch_method(
     params: &Value,
 ) -> Result<Value, (&'static str, String)> {
     match method {
-        #[cfg(target_os = "wasi")]
+        #[cfg(all(target_os = "wasi", feature = "http-types"))]
         "rest.request" => Ok(crate::browser_rest::request(runtime, params)),
         method if method.starts_with("cache.") => {
             cache::dispatch(runtime.result_blob_cache(), method, params)

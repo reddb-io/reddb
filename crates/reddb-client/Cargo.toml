@@ -89,6 +89,10 @@ rustls-pemfile = { version = "2", optional = true }
 webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
+# Integration tests (`grpc_causal_bookmarks`, `redwire_cancellation_contract`)
+# boot in-process listeners from `reddb_server::wire`; cargo unions this with
+# the optional slim dependency only when compiling tests.
+reddb-server = { workspace = true, features = ["server"] }
 url = "2"
 tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "time", "sync"] }
 # OAuth-JWT smoke (`tests/redwire_oauth_smoke.rs`). Mints + decodes

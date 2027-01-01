@@ -1093,12 +1093,9 @@ impl RedDBRuntime {
                     u64::try_from(reddb_engine::query::runtime::temporal::current_unix_ms())
                         .unwrap_or(0);
                 let retention_ms = self.follower_read_query_retention_ms();
-                let target_hlc = crate::cluster::follower_read::resolve_system_time_hlc(
-                    &expr,
-                    now_ms,
-                    retention_ms,
-                )
-                .map_err(|err| RedDBError::invalid_op(err.to_string()))?;
+                let target_hlc =
+                    super::system_time::resolve_system_time_hlc(&expr, now_ms, retention_ms)
+                        .map_err(|err| RedDBError::invalid_op(err.to_string()))?;
                 let (snapshot, retention) = self.snapshot_manager().fresh_retained_snapshot();
                 let hlc_snap =
                     reddb_engine::transaction::snapshot::HlcReadSnapshot::closed(target_hlc);
@@ -1354,6 +1351,7 @@ mod tests {
         clear_current_connection_id();
         reset_thread_locals();
     }
+    #[cfg(feature = "ai")]
     #[test]
     fn work_for_another_tenant_puts_the_tenants_back() {
         use crate::runtime::ask_pipeline::AskScopeGuard;

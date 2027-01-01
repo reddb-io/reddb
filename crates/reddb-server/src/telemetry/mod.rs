@@ -2,8 +2,11 @@ use std::path::PathBuf;
 
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use tracing_subscriber::fmt::writer::MakeWriterExt;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use tracing_subscriber::prelude::*;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use tracing_subscriber::{fmt, EnvFilter, Registry};
 
 const DEFAULT_LOG_BUFFER_LINES: usize = 8_192;

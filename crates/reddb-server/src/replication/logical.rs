@@ -1,5 +1,6 @@
 use crate::api::{RedDBError, RedDBResult};
 use crate::application::entity::metadata_from_json;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::cluster::op_dedup::OpDedupRecord;
 use crate::physical::CollectionContract;
 use crate::replication::cdc::{
@@ -59,6 +60,7 @@ fn log_delete_miss(lsn: u64, c: &str, entity_id: u64, msg: &str) {
     tracing::warn!(target: "reddb::replication::apply", lsn, collection = %c, entity_id, "{msg}");
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 fn decode_and_verify_op_dedup_record<'a>(
     rec: &'a ChangeRecord,
     fence: Option<&RangeAuthority>,
@@ -1083,9 +1085,21 @@ impl LogicalChangeApplier {
                 all_plain = false;
                 None
             } else if r.collection == OP_DEDUP_SYSTEM_COLLECTION {
-                decode_and_verify_op_dedup_record(r, fence).map_err(|s| apply_err(r.lsn, s))?;
-                has_dedup = true;
-                None
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
+                {
+                    decode_and_verify_op_dedup_record(r, fence).map_err(|s| apply_err(r.lsn, s))?;
+                    has_dedup = true;
+                    None
+                }
+                #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+                {
+                    return Err(apply_err(
+                        r.lsn,
+                        err_op(
+                            "op-dedup replication records require RedDB built with the `server` feature",
+                        ),
+                    ));
+                }
             } else if r.operation == Op::Transaction {
                 let dec = Self::decode_transaction_members(&st, r, fence);
                 match dec.map_err(|s| apply_err(r.lsn, s))? {
@@ -1605,21 +1619,30 @@ impl LogicalChangeApplier {
         let (st, c, solo) = (db.store(), &rec.collection, batch_ctx.is_none());
         let fv = st.format_version();
         if c == OP_DEDUP_SYSTEM_COLLECTION {
-            let (target, rid, dec) = decode_and_verify_op_dedup_record(rec, None)?;
-            let n = rec
-                .entity_bytes
-                .as_ref()
-                .map_or(0, |b| u64::try_from(b.len()).expect("usize fits u64"));
-            let _sp = solo.then(|| st.vault_publication_lock.lock());
-            if let Some(pub_fn) = progress {
-                let cap = StoreWalCaptureGuard::begin(None);
-                st.stage_op_dedup_record(target, rid, &dec)?;
-                pub_fn(cap.finish())?;
-            } else {
-                st.stage_op_dedup_record(target, rid, &dec)?;
+            #[cfg(all(feature = "server", not(target_family = "wasm")))]
+            {
+                let (target, rid, dec) = decode_and_verify_op_dedup_record(rec, None)?;
+                let n = rec
+                    .entity_bytes
+                    .as_ref()
+                    .map_or(0, |b| u64::try_from(b.len()).expect("usize fits u64"));
+                let _sp = solo.then(|| st.vault_publication_lock.lock());
+                if let Some(pub_fn) = progress {
+                    let cap = StoreWalCaptureGuard::begin(None);
+                    st.stage_op_dedup_record(target, rid, &dec)?;
+                    pub_fn(cap.finish())?;
+                } else {
+                    st.stage_op_dedup_record(target, rid, &dec)?;
+                }
+                metrics.record_applied(n);
+                return Ok(());
             }
-            metrics.record_applied(n);
-            return Ok(());
+            #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+            {
+                return Err(err_op(
+                    "op-dedup replication records require RedDB built with the `server` feature",
+                ));
+            }
         }
         let payload_bytes: u64 = match rec.operation {
             Op::Insert | Op::Update => rec.entity_bytes.as_ref().map_or(0, |b| b.len() as u64),
@@ -2019,8 +2042,18 @@ impl LogicalChangeApplier {
         let fv = st.format_version();
         for m in &ms {
             if m.collection == OP_DEDUP_SYSTEM_COLLECTION {
-                let _ = decode_and_verify_op_dedup_record(m, fence)?;
-                continue;
+                #[cfg(all(feature = "server", not(target_family = "wasm")))]
+                {
+                    let _ = decode_and_verify_op_dedup_record(m, fence)?;
+                    continue;
+                }
+                #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+                {
+                    let _ = fence;
+                    return Err(err_op(
+                        "op-dedup replication records require RedDB built with the `server` feature",
+                    ));
+                }
             }
             if !matches!(m.operation, Op::Insert | Op::Update | Op::Delete) {
                 return Err(err_op("unsupported replication transaction member"));
@@ -2154,6 +2187,7 @@ fn hex_digest(bytes: &[u8; 32]) -> String {
 mod tests {
     use super::*;
     use crate::application::entity::metadata_to_json;
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     use crate::ec::{config::EcFieldConfig, consolidation};
     use crate::replication::cdc::{change_record_from_entity, ChangeOperation as Op};
     use crate::replication::ReplicationConfig;
@@ -2386,16 +2420,19 @@ mod tests {
         let mut p = publish_lsn(&st, rs.last().unwrap().lsn);
         a.apply_replica_batch_with_progress(&db, rs, None, Some(&mut p))
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn seed_wallet(rt: &RedDBRuntime) -> EntityId {
         rt.db()
             .row("wallets", vec![("balance", Value::Float(10.0))])
             .save()
             .unwrap()
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn ec_pair(rt: &RedDBRuntime, id: EntityId) -> (f64, u64) {
         let s = rt.ec_status("wallets", "balance", id.raw());
         (s.consolidated, s.pending_transactions)
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn consolidate_updates(
         st: &UnifiedStore,
         cfg: &EcFieldConfig,
@@ -2705,6 +2742,7 @@ mod tests {
         drop(rx);
         RedDBRuntime::with_options(opts.clone()).unwrap()
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn failed_same_id_counter_replay_restores_rows_and_progress_after_restart() {
         for (batch, prog) in [(false, false), (true, false), (true, true)] {
@@ -2835,14 +2873,17 @@ mod tests {
         assert_eq!(head.id.raw(), if mixed { 3 } else { 2 });
         assert_eq!(head.xmax, 0);
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn failed_mixed_counter_replay_removes_new_marker_before_restart_and_retry() {
         check_counter_replay_after_refused_progress(2);
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn failed_plain_counter_replay_removes_new_marker_before_restart_and_retry() {
         check_counter_replay_after_refused_progress(1);
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn check_counter_replay_after_refused_progress(batch_len: usize) {
         use crate::ec::transactions::{set_applied, transaction_row, EcOperation};
         use crate::storage::unified::store::RowPublication;
@@ -2911,6 +2952,7 @@ mod tests {
         assert_eq!(rx.current_durable_logical_lsn(), 3);
         check(&rx, 17.0, 0, Some(true));
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn replay_of_existing_counter_markers_walks_versions_once_per_collection() {
         let dir = tempfile::tempdir().unwrap();
@@ -3499,6 +3541,7 @@ mod tests {
         assert_eq!(kv("beta"), Some(Value::text("b0")));
         assert_eq!(rows_n(&rep, "SELECT key, value FROM cache"), 2);
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn range_batch_atomically_applies_op_dedup_records_and_rejects_tampered_payloads() {
         use crate::cluster::op_dedup::{

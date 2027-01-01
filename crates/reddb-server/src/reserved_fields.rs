@@ -5,7 +5,7 @@ pub(crate) const RESERVED_PUBLIC_ITEM_FIELDS: &[&str] = &[
     "rtenant",
     "rcreated_at",
     "rupdated_at",
-    crate::runtime::ai::moderation::MODERATION_STATUS_FIELD,
+    reddb_engine::storage::visibility::MODERATION_STATUS_FIELD,
 ];
 
 const RESERVED_PUBLIC_ENVELOPE_FIELDS_MESSAGE: &str =
@@ -73,7 +73,7 @@ pub(crate) fn ensure_no_moderation_mark_set<'a>(
 }
 
 pub(crate) fn is_moderation_mark(name: &str) -> bool {
-    name.eq_ignore_ascii_case(crate::runtime::ai::moderation::MODERATION_STATUS_FIELD)
+    name.eq_ignore_ascii_case(reddb_engine::storage::visibility::MODERATION_STATUS_FIELD)
 }
 
 pub(crate) fn validate_physical_metadata_contracts(

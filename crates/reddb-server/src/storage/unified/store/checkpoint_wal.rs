@@ -973,7 +973,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     mod m18_b33a {
         use super::*;
         use crate::cluster::live_coordinator::deterministic_sim::{

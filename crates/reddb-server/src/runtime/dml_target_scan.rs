@@ -832,7 +832,7 @@ impl<'a> DmlTargetScan<'a> {
         Ok(ids)
     }
     fn visible_candidate(&self, entity: &UnifiedEntity) -> bool {
-        if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
+        if reddb_engine::storage::visibility::entity_moderation_hidden(entity) {
             return false;
         }
         if matches!(entity.kind, EntityKind::TableRow { .. }) {
@@ -848,7 +848,7 @@ impl<'a> DmlTargetScan<'a> {
         snapshot: Option<&SnapshotContext>,
         entity: &UnifiedEntity,
     ) -> bool {
-        if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
+        if reddb_engine::storage::visibility::entity_moderation_hidden(entity) {
             return false;
         }
         if self.live_table_rows && matches!(entity.kind, EntityKind::TableRow { .. }) {

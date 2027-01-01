@@ -1,5 +1,5 @@
 use super::*;
-use crate::cluster::{CommitPolicyResolution, CommitPolicyViolation};
+use crate::replication::commit_resolution::{self, CommitPolicyResolution, CommitPolicyViolation};
 use crate::replication::logical::ApplyErrorKind;
 use crate::replication::primary::ReplicaState;
 use crate::replication::AwaitOutcome;
@@ -68,14 +68,14 @@ impl RedDBRuntime {
     }
     pub fn resolve_commit_policy(
         &self,
-        model: crate::cluster::CollectionDataModel,
+        model: commit_resolution::CollectionDataModel,
         collection_override: Option<crate::replication::CommitPolicy>,
     ) -> Result<CommitPolicyResolution, CommitPolicyViolation> {
-        crate::cluster::resolve_commit_policy(
+        commit_resolution::resolve_commit_policy(
             self.commit_policy(),
             collection_override,
             model,
-            crate::cluster::HaIntent::from_env(),
+            commit_resolution::HaIntent::from_env(),
         )
     }
     pub fn resolve_request_commit_policy(
@@ -84,10 +84,10 @@ impl RedDBRuntime {
     ) -> Result<CommitPolicyResolution, CommitPolicyViolation> {
         let floor = CommitPolicyResolution {
             effective: self.commit_policy(),
-            source: crate::cluster::ResolutionSource::ClusterDefault,
-            guardrail: crate::cluster::GuardrailDisposition::NotApplicable,
+            source: commit_resolution::ResolutionSource::ClusterDefault,
+            guardrail: commit_resolution::GuardrailDisposition::NotApplicable,
         };
-        crate::cluster::resolve_request_commit_policy(floor, request_override)
+        commit_resolution::resolve_request_commit_policy(floor, request_override)
     }
     pub fn primary_replica_durability(&self) -> reddb_file::ReplicationDurability {
         Self::primary_replica_durability_for_policy(self.commit_policy())
@@ -325,10 +325,10 @@ impl RedDBRuntime {
         }
         let floor = CommitPolicyResolution {
             effective: configured,
-            source: crate::cluster::ResolutionSource::ClusterDefault,
-            guardrail: crate::cluster::GuardrailDisposition::NotApplicable,
+            source: commit_resolution::ResolutionSource::ClusterDefault,
+            guardrail: commit_resolution::GuardrailDisposition::NotApplicable,
         };
-        let effective = crate::cluster::resolve_request_commit_policy(floor, request)
+        let effective = commit_resolution::resolve_request_commit_policy(floor, request)
             .map_err(commit_policy_violation_error)?
             .effective;
         self.validate_commit_policy(effective)?;
@@ -337,7 +337,7 @@ impl RedDBRuntime {
 }
 
 pub(crate) fn commit_policy_violation_error(
-    violation: crate::cluster::CommitPolicyViolation,
+    violation: commit_resolution::CommitPolicyViolation,
 ) -> RedDBError {
     let code = violation.code();
     let detail = violation.message();

@@ -1335,7 +1335,7 @@ impl Drop for CurrentSnapshotGuard {
 
 #[inline]
 pub fn entity_visible_under_current_snapshot(entity: &UnifiedEntity) -> bool {
-    if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
+    if reddb_engine::storage::visibility::entity_moderation_hidden(entity) {
         return false;
     }
     if !HAS_SNAPSHOT.with(|c| c.get()) {

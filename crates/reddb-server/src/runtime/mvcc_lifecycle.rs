@@ -2061,7 +2061,7 @@ impl RedDBRuntime {
     }
     pub(crate) fn follower_read_query_retention_ms(&self) -> u64 {
         self.configured_follower_read_retention_ms()
-            .unwrap_or(crate::cluster::follower_read::DEFAULT_FOLLOWER_READ_RETENTION_MS)
+            .unwrap_or(super::system_time::DEFAULT_FOLLOWER_READ_RETENTION_MS)
     }
     pub(crate) fn mvcc_follower_read_retention_ms(&self) -> u64 {
         if let Some(configured) = self.configured_follower_read_retention_ms() {
@@ -2071,7 +2071,7 @@ impl RedDBRuntime {
             != crate::replication::ReplicationRole::Standalone
             || self.inner.db.snapshot().store().hlc_stamping_enabled();
         if is_replicated_or_hlc {
-            crate::cluster::follower_read::DEFAULT_FOLLOWER_READ_RETENTION_MS
+            super::system_time::DEFAULT_FOLLOWER_READ_RETENTION_MS
         } else {
             0
         }

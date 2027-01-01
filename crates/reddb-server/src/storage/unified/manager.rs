@@ -62,6 +62,7 @@ mod tests {
         let primary_queue = include_str!("../../runtime/primary_queue_store.rs");
         let record_search = include_str!("../../runtime/record_search.rs");
         let search = include_str!("../../runtime/impl_search.rs");
+        let ask_exec = include_str!("../../runtime/impl_ask.rs");
         let vector = include_str!("../../runtime/query_exec/vector.rs");
         assert!(!aggregate_pushdown.contains("TableRowMvccReadResolver"));
         assert!(!aggregate_pushdown.contains(".for_each_entity("));
@@ -82,6 +83,7 @@ mod tests {
         assert!(!primary_queue.contains("entity_visible_with_context(snap_ctx.as_ref(), entity)"));
         assert!(!record_search.contains("TableRowMvccReadResolver"));
         assert!(!search.contains("for entity in manager.query_all(|_| true)"));
+        assert!(!ask_exec.contains("for entity in manager.query_all(|_| true)"));
         assert!(!vector.contains("manager.query_all("));
     }
     fn production_source(src: &str) -> String {
@@ -292,6 +294,12 @@ mod tests {
             (
                 "runtime/impl_search.rs",
                 include_str!("../../runtime/impl_search.rs"),
+                0,
+                "ask-audit retention sweep moved to runtime/impl_ask.rs",
+            ),
+            (
+                "runtime/impl_ask.rs",
+                include_str!("../../runtime/impl_ask.rs"),
                 1,
                 "maintenance: ask-audit retention sweep must see every physical row",
             ),

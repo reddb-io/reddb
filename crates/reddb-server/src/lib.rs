@@ -15,22 +15,27 @@
 
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod acp;
+#[cfg(feature = "ai")]
 pub mod ai;
 pub mod api;
 pub mod application;
 pub mod auth;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod backup_bootstrap;
-#[cfg(target_os = "wasi")]
+#[cfg(all(target_os = "wasi", feature = "http-types"))]
 #[path = "server/browser.rs"]
 mod browser_rest;
 pub mod catalog;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod cli;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod cluster;
 pub mod crypto;
 pub mod document_body;
 pub mod document_migration;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod ec;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod edge_sync;
 pub mod engine;
 pub(crate) mod entity_render;

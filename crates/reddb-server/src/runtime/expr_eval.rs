@@ -3,6 +3,7 @@ use super::function_access::{
     check_function_access, is_checked, readable_names, sweepable_hypertables,
 };
 use super::join_filter::resolve_runtime_field;
+#[cfg(feature = "ai")]
 use crate::runtime::ai::transport::{AiTransport, AiTransportConfig};
 use crate::runtime::query_budget::QueryCancellationHandle;
 use crate::storage::ml::classifier::{LogisticRegression, MultinomialNaiveBayes};
@@ -950,34 +951,44 @@ pub(super) fn embed_text(text: &Value, provider: Option<&Value>) -> crate::RedDB
     };
     let runtime = super::execution_context::statement_runtime()
         .ok_or_else(|| crate::RedDBError::query("EMBED requires an active statement"))?;
-    let provider = crate::ai::resolve_embeddings_provider_from_runtime(&runtime, provider)?;
-    super::ai::provider_gate::enforce(&runtime, &provider)?;
-    crate::bail_if!(
-        !provider.is_openai_compatible(),
-        Query,
-        "EMBED doesn't support the provider '{}'; use WITH AUTO EMBED",
-        provider.token()
-    );
-    let crate::ai::AiConnection { api_key, api_base } =
-        crate::ai::resolve_connection_from_runtime(&provider, None, &runtime)?;
-    let request = crate::ai::OpenAiEmbeddingRequest {
-        api_key,
-        model: crate::ai::resolve_embeddings_model_from_runtime(&runtime, &provider, None),
-        inputs: vec![text],
-        dimensions: None,
-        api_base,
-    };
-    let transport = AiTransport::new(AiTransportConfig::default());
-    let response = crate::runtime::ai::block_on_ai(async move {
-        crate::ai::openai_embeddings_async(&transport, request).await
-    })
-    .and_then(|result| result)?;
-    response
-        .embeddings
-        .into_iter()
-        .next()
-        .map(Value::Vector)
-        .ok_or_else(|| crate::RedDBError::query("EMBED: the provider sent no embedding"))
+    #[cfg(feature = "ai")]
+    {
+        let provider = crate::ai::resolve_embeddings_provider_from_runtime(&runtime, provider)?;
+        super::ai::provider_gate::enforce(&runtime, &provider)?;
+        crate::bail_if!(
+            !provider.is_openai_compatible(),
+            Query,
+            "EMBED doesn't support the provider '{}'; use WITH AUTO EMBED",
+            provider.token()
+        );
+        let crate::ai::AiConnection { api_key, api_base } =
+            crate::ai::resolve_connection_from_runtime(&provider, None, &runtime)?;
+        let request = crate::ai::OpenAiEmbeddingRequest {
+            api_key,
+            model: crate::ai::resolve_embeddings_model_from_runtime(&runtime, &provider, None),
+            inputs: vec![text],
+            dimensions: None,
+            api_base,
+        };
+        let transport = AiTransport::new(AiTransportConfig::default());
+        let response = crate::runtime::ai::block_on_ai(async move {
+            crate::ai::openai_embeddings_async(&transport, request).await
+        })
+        .and_then(|result| result)?;
+        response
+            .embeddings
+            .into_iter()
+            .next()
+            .map(Value::Vector)
+            .ok_or_else(|| crate::RedDBError::query("EMBED: the provider sent no embedding"))
+    }
+    #[cfg(not(feature = "ai"))]
+    {
+        let _ = (runtime, provider, text);
+        Err(crate::RedDBError::query(
+            "EMBED requires RedDB built with the `ai` feature",
+        ))
+    }
 }
 
 pub(super) fn dispatch_model_function_public(

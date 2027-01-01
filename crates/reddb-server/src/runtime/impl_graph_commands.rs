@@ -1,6 +1,7 @@
-use super::ask_pipeline::partial_top_k;
 use super::spatial_read::SpatialRead;
+use super::top_k::partial_top_k;
 use super::*;
+#[cfg(feature = "ai")]
 use crate::runtime::ai::transport::AiTransport;
 use crate::runtime::authorized_search::AuthorizedSearch;
 use crate::storage::doc_bitmap_cache::DocBitmapScanOutcome;
@@ -459,46 +460,55 @@ impl RedDBRuntime {
                         "SEARCH SIMILAR TEXT $N parameter was not bound before execution"
                     )
                 );
-                let search_vector = if let Some(query_text) = text {
-                    use crate::application::ports::RuntimeEntityPort;
-                    let kv_getter = |key: &str| -> RedDBResult<Option<String>> {
-                        match self.red_config_entry(key)? {
-                            Some((Value::Text(s), _)) => Ok(Some(s.to_string())),
-                            _ => Ok(None),
+                let search_vector =
+                    if let Some(query_text) = text {
+                        #[cfg(feature = "ai")]
+                        {
+                            use crate::application::ports::RuntimeEntityPort;
+                            let kv_getter = |key: &str| -> RedDBResult<Option<String>> {
+                                match self.red_config_entry(key)? {
+                                    Some((Value::Text(s), _)) => Ok(Some(s.to_string())),
+                                    _ => Ok(None),
+                                }
+                            };
+                            let provider = match provider.as_deref() {
+                                Some(p) => {
+                                    let provider = crate::ai::parse_provider(p)?;
+                                    crate::ai::ensure_provider_supports_embeddings(&provider)?;
+                                    provider
+                                }
+                                None => crate::ai::resolve_embeddings_provider(&kv_getter)?,
+                            };
+                            crate::runtime::ai::provider_gate::enforce(self, &provider)?;
+                            let crate::ai::AiConnection { api_key, api_base } =
+                                crate::ai::resolve_connection_from_runtime(&provider, None, self)?;
+                            let model = crate::ai::resolve_embeddings_model(&provider, &kv_getter);
+                            let transport = AiTransport::from_runtime(self);
+                            let request = crate::ai::OpenAiEmbeddingRequest {
+                                api_key,
+                                model,
+                                inputs: vec![query_text.clone()],
+                                dimensions: None,
+                                api_base,
+                            };
+                            let response = crate::runtime::ai::block_on_ai(async move {
+                                crate::ai::openai_embeddings_async(&transport, request).await
+                            })
+                            .and_then(|result| result)?;
+                            response.embeddings.into_iter().next().ok_or_else(|| {
+                                RedDBError::query("embedding API returned no vectors")
+                            })?
                         }
-                    };
-                    let provider = match provider.as_deref() {
-                        Some(p) => {
-                            let provider = crate::ai::parse_provider(p)?;
-                            crate::ai::ensure_provider_supports_embeddings(&provider)?;
-                            provider
+                        #[cfg(not(feature = "ai"))]
+                        {
+                            let _ = (query_text, provider);
+                            return Err(RedDBError::query(
+                            "text-based SEARCH SIMILAR requires RedDB built with the `ai` feature",
+                        ));
                         }
-                        None => crate::ai::resolve_embeddings_provider(&kv_getter)?,
+                    } else {
+                        vector.clone()
                     };
-                    crate::runtime::ai::provider_gate::enforce(self, &provider)?;
-                    let crate::ai::AiConnection { api_key, api_base } =
-                        crate::ai::resolve_connection_from_runtime(&provider, None, self)?;
-                    let model = crate::ai::resolve_embeddings_model(&provider, &kv_getter);
-                    let transport = AiTransport::from_runtime(self);
-                    let request = crate::ai::OpenAiEmbeddingRequest {
-                        api_key,
-                        model,
-                        inputs: vec![query_text.clone()],
-                        dimensions: None,
-                        api_base,
-                    };
-                    let response = crate::runtime::ai::block_on_ai(async move {
-                        crate::ai::openai_embeddings_async(&transport, request).await
-                    })
-                    .and_then(|result| result)?;
-                    response
-                        .embeddings
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| RedDBError::query("embedding API returned no vectors"))?
-                } else {
-                    vector.clone()
-                };
                 let scope = self.ai_scope();
                 let results =
                     if super::statement_frame::ReadFrame::visible_collections(&scope).is_some() {

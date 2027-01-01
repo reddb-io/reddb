@@ -1470,8 +1470,16 @@ impl RedDBRuntime {
                     {
                         crate::bail!(Query, "table '{name}' cannot specify COLOCATE_WITH itself");
                     }
+                    #[cfg(all(feature = "server", not(target_family = "wasm")))]
                     crate::cluster::placement_ddl::compile_table_placement_policy(options)
                         .map_err(RedDBError::query)?;
+                    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+                    if !options.is_empty() {
+                        crate::bail!(
+                            Query,
+                            "table placement policies require RedDB built with the `server` feature"
+                        );
+                    }
                     match partition {
                         Some(part) => {
                             format!("placement policy updated for partition '{part}' on '{name}'")
@@ -2682,23 +2690,35 @@ fn entity_index_fields(data: &EntityData) -> Vec<(String, Value)> {
 }
 
 fn validate_ai_policy_modalities(policy: &crate::catalog::AiPolicy) -> RedDBResult<()> {
-    use crate::runtime::ai::provider_capabilities::{Modality, Registry};
-    let registry = Registry::new();
-    let check = |p: &str, m: &str, mod_: Modality| {
-        registry
-            .validate_policy_modality(p, m, mod_)
-            .map_err(RedDBError::query)
-    };
-    if let Some(e) = &policy.embed {
-        check(&e.provider, &e.model, Modality::Embed)?;
+    #[cfg(feature = "ai")]
+    {
+        use crate::runtime::ai::provider_capabilities::{Modality, Registry};
+        let registry = Registry::new();
+        let check = |p: &str, m: &str, mod_: Modality| {
+            registry
+                .validate_policy_modality(p, m, mod_)
+                .map_err(RedDBError::query)
+        };
+        if let Some(e) = &policy.embed {
+            check(&e.provider, &e.model, Modality::Embed)?;
+        }
+        if let Some(m) = &policy.moderate {
+            check(&m.provider, &m.model, Modality::Moderate)?;
+        }
+        if let Some(v) = &policy.vision {
+            check(&v.provider, &v.model, Modality::Vision)?;
+        }
+        Ok(())
     }
-    if let Some(m) = &policy.moderate {
-        check(&m.provider, &m.model, Modality::Moderate)?;
+    #[cfg(not(feature = "ai"))]
+    {
+        if policy.embed.is_some() || policy.moderate.is_some() || policy.vision.is_some() {
+            return Err(RedDBError::query(
+                "AI collection policies require RedDB built with the `ai` feature",
+            ));
+        }
+        Ok(())
     }
-    if let Some(v) = &policy.vision {
-        check(&v.provider, &v.model, Modality::Vision)?;
-    }
-    Ok(())
 }
 
 fn collection_contract_from_create_table(
@@ -3077,9 +3097,18 @@ fn validate_create_table_placement(query: &CreateTableQuery) -> RedDBResult<()> 
                 query.name
             );
         }
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         crate::cluster::placement_ddl::compile_table_placement_policy(placement)
             .map_err(RedDBError::query)?;
+        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+        if !placement.is_empty() {
+            crate::bail!(
+                Query,
+                "table placement policies require RedDB built with the `server` feature"
+            );
+        }
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     if let Some(partition_spec) = query.partition_by.as_ref() {
         let compiled = crate::cluster::placement_ddl::compile_partition_definitions(partition_spec)
             .map_err(RedDBError::query)?;
@@ -3113,6 +3142,19 @@ fn validate_create_table_placement(query: &CreateTableQuery) -> RedDBResult<()> 
                     .map_err(RedDBError::query)?;
                 }
             }
+        }
+    }
+    #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+    if let Some(partition_spec) = query.partition_by.as_ref() {
+        if partition_spec
+            .list_partitions
+            .iter()
+            .any(|def| def.placement.as_ref().is_some_and(|p| !p.is_empty()))
+        {
+            crate::bail!(
+                Query,
+                "partition placement policies require RedDB built with the `server` feature"
+            );
         }
     }
     Ok(())

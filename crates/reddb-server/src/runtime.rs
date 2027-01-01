@@ -617,13 +617,22 @@ pub const MAX_QUERY_MIN_BOOKMARK_BYTES: usize = 4_096;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryEnvelopeMetadata {
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub range_trace: Option<crate::cluster::range_trace::QueryRangeTrace>,
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub freshness: Option<crate::cluster::scatter_partial::PartialReadReport>,
 }
 
 impl QueryEnvelopeMetadata {
     pub fn is_empty(&self) -> bool {
-        self.range_trace.is_none() && self.freshness.is_none()
+        #[cfg(all(feature = "server", not(target_family = "wasm")))]
+        {
+            self.range_trace.is_none() && self.freshness.is_none()
+        }
+        #[cfg(any(not(feature = "server"), target_family = "wasm"))]
+        {
+            true
+        }
     }
 }
 
@@ -649,6 +658,7 @@ pub fn current_query_request_options() -> Option<QueryRequestOptions> {
     CURRENT_QUERY_REQUEST_OPTIONS.with(|cell| cell.borrow().clone())
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub fn record_query_range_trace(trace: crate::cluster::range_trace::QueryRangeTrace) {
     CURRENT_QUERY_ENVELOPE_METADATA.with(|cell| {
         if let Some(metadata) = cell.borrow_mut().as_mut() {
@@ -660,6 +670,7 @@ pub fn record_query_range_trace(trace: crate::cluster::range_trace::QueryRangeTr
     });
 }
 
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub fn record_query_freshness(freshness: crate::cluster::scatter_partial::PartialReadReport) {
     CURRENT_QUERY_ENVELOPE_METADATA.with(|cell| {
         if let Some(metadata) = cell.borrow_mut().as_mut() {
@@ -1435,7 +1446,9 @@ struct RuntimeInner {
         Option<std::time::Instant>,
         u64,
     )>,
+    #[cfg(feature = "ai")]
     ask_threads: ask_threads::AskThreads,
+    #[cfg(feature = "ai")]
     ask_answer_cache_entries:
         parking_lot::RwLock<(HashSet<String>, std::collections::VecDeque<String>)>,
     result_cache_hits: std::sync::atomic::AtomicU64,
@@ -1443,15 +1456,19 @@ struct RuntimeInner {
     result_cache_evictions: std::sync::atomic::AtomicU64,
     result_cache_revision: std::sync::atomic::AtomicU64,
     result_cache_populated: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "ai")]
     ask_daily_spend:
         parking_lot::RwLock<HashMap<String, crate::runtime::ai::cost_guard::DailyState>>,
     queue_message_locks: parking_lot::RwLock<HashMap<String, Arc<parking_lot::Mutex<()>>>>,
     rmw_locks: RmwLockTable,
     row_reservations: row_reservation::RowReservations,
     planner_dirty_tables: parking_lot::RwLock<HashSet<String>>,
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     ec_registry: Arc<crate::ec::config::EcRegistry>,
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     ec_pending_sizes: parking_lot::Mutex<HashMap<String, impl_ec::PendingSizes>>,
     config_registry: Arc<crate::auth::registry::ConfigRegistry>,
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     ec_worker: crate::ec::worker::EcWorker,
     auth_store: parking_lot::RwLock<Option<Arc<crate::auth::store::AuthStore>>>,
     auth_store_present: std::sync::atomic::AtomicBool,
@@ -1555,6 +1572,7 @@ struct RuntimeInner {
     replication_state: impl_failover::RuntimeReplicationState,
     quota_bucket: crate::runtime::quota_bucket::QuotaBucket,
     schema_vocabulary: parking_lot::RwLock<crate::runtime::schema_vocabulary::SchemaVocabulary>,
+    #[cfg(feature = "ai")]
     description_enrichment: parking_lot::Mutex<collection_description_enrichment::QueueState>,
     slow_query_logger: Arc<crate::telemetry::slow_query_logger::SlowQueryLogger>,
     slow_query_store: Arc<crate::telemetry::slow_query_store::SlowQueryStore>,
@@ -1571,6 +1589,7 @@ struct RuntimeInner {
     node_load_telemetry: std::sync::Arc<node_load_telemetry::NodeLoadTelemetry>,
     queue_presence: std::sync::Arc<crate::storage::queue::presence::ConsumerPresenceRegistry>,
     topology_init: parking_lot::Mutex<()>,
+    #[cfg(feature = "ai")]
     ai_transport: parking_lot::Mutex<Option<Box<ai::transport::AiTransport>>>,
     vector_introspection:
         std::sync::LazyLock<crate::storage::vector::introspection::VectorIntrospectionRegistry>,
@@ -1627,6 +1646,21 @@ impl RedDBRuntime {
     pub(crate) fn has_rls_enabled(&self, table: &str) -> bool {
         let enabled = self.inner.rls_enabled_tables.read();
         !enabled.is_empty() && enabled.contains(table)
+    }
+    #[cfg(not(feature = "ai"))]
+    pub fn collection_moderate_policy(
+        &self,
+        _collection: &str,
+    ) -> Option<crate::catalog::ModeratePolicy> {
+        None
+    }
+    #[cfg(not(feature = "ai"))]
+    pub(crate) fn apply_sync_moderation_gate(
+        &self,
+        _collection: &str,
+        _rows: &mut [mutation::MutationRow],
+    ) -> RedDBResult<()> {
+        Ok(())
     }
     #[cfg(test)]
     pub(crate) fn stop_background_tasks_for_test(&mut self) {
@@ -1913,13 +1947,18 @@ pub(crate) fn causal_select_text(mut query: &str) -> RedDBResult<Option<&str>> {
 }
 
 pub(crate) mod access_rules;
+#[cfg(feature = "ai")]
 pub(crate) mod agent_tools;
+#[cfg(feature = "ai")]
 pub mod ai;
 mod allocator_pressure;
 pub mod analytics_schema_registry;
 pub(crate) mod analytics_source_catalog;
+#[cfg(feature = "ai")]
 pub mod ask_pipeline;
+#[cfg(feature = "ai")]
 pub(crate) mod ask_progress;
+#[cfg(feature = "ai")]
 mod ask_threads;
 pub mod audit_log;
 pub mod audit_query;
@@ -1936,6 +1975,7 @@ mod change_by_id;
 pub(crate) mod chunk_list;
 pub(crate) mod closed_rows;
 mod collection_contract;
+#[cfg(feature = "ai")]
 mod collection_description_enrichment;
 mod concurrent_index;
 pub mod config_matrix;
@@ -1973,6 +2013,8 @@ mod identity_columns;
 #[cfg(test)]
 mod identity_tests;
 pub(crate) use identity_columns::note_restore;
+#[cfg(feature = "ai")]
+mod impl_ask;
 mod impl_audit_control;
 mod impl_backup;
 mod impl_catalog_accessors;
@@ -2012,6 +2054,7 @@ mod impl_dml_tenant;
 mod impl_dml_ttl;
 mod impl_dml_update_analysis;
 mod impl_dml_update_target;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 mod impl_ec;
 pub mod impl_ephemeral;
 mod impl_events;
@@ -2295,9 +2338,11 @@ mod statement_values;
 #[cfg(test)]
 mod statement_values_tests;
 pub(crate) use statement_frame::sql_transaction_timestamp_ms;
+pub(crate) mod system_time;
 mod table_definition;
 mod table_row_mvcc_resolver;
 mod text_comparison;
+pub(super) mod top_k;
 pub(crate) mod transaction_state;
 pub mod turbo_crash_inject;
 #[cfg(test)]
@@ -2370,7 +2415,7 @@ pub mod record_search_helpers {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
 mod query_envelope_metadata_tests {
     use super::*;
     use crate::cluster::range_trace::{QueryRangeTrace, RangeTouch, RangeTouchKind};

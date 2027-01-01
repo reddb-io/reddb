@@ -327,8 +327,7 @@ fn collection_of_rows(action: &StoreWalAction) -> Option<&str> {
 fn actions_touch_op_dedup(actions: &[StoreWalAction]) -> bool {
     actions.iter().any(|action| {
         collection_of_rows(action).is_some_and(|collection| {
-            UnifiedStore::canonical_collection(collection)
-                == super::op_dedup_store::OP_DEDUP_COLLECTION
+            UnifiedStore::canonical_collection(collection) == super::OP_DEDUP_COLLECTION
         })
     })
 }
@@ -1412,7 +1411,7 @@ impl StoreCommitCoordinator {
     }
     pub(crate) fn set_collection_async_window_ms(&self, collection: &str, window_ms: Option<u64>) {
         let canonical = UnifiedStore::canonical_collection(collection).to_string();
-        let window_ms = if canonical == super::op_dedup_store::OP_DEDUP_COLLECTION {
+        let window_ms = if canonical == super::OP_DEDUP_COLLECTION {
             None
         } else {
             window_ms
@@ -4610,7 +4609,7 @@ impl UnifiedStore {
     }
     pub fn set_collection_async_window_ms(&self, collection: &str, window_ms: Option<u64>) {
         let canonical = Self::canonical_collection(collection);
-        let window_ms = if canonical == super::op_dedup_store::OP_DEDUP_COLLECTION {
+        let window_ms = if canonical == super::OP_DEDUP_COLLECTION {
             None
         } else {
             window_ms
@@ -8555,6 +8554,7 @@ mod bounded_wal_replay_tests {
         }
         assert!(s.wal_fsync_count().saturating_sub(before_strict) >= 3);
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn op_dedup_collection_never_inherits_async_window() {
         use crate::cluster::op_dedup::{
@@ -8564,7 +8564,7 @@ mod bounded_wal_replay_tests {
         let rt = open_rt_grouped(&dir.path().join("op_dedup_sync_guard.rdb"));
         rt.execute_query("CREATE TABLE fast_tbl (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(1000)')").unwrap();
         let s = rt.db().store();
-        let op_col = super::super::op_dedup_store::OP_DEDUP_COLLECTION;
+        let op_col = super::super::OP_DEDUP_COLLECTION;
         s.set_collection_async_window_ms(op_col, Some(500));
         assert_eq!(s.collection_async_window_ms(op_col), None);
         let before = s.wal_fsync_count();

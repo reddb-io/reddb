@@ -1,3 +1,4 @@
+#[cfg(feature = "ai")]
 use crate::ai::{AiConnection, AiProvider};
 use crate::application::collection_contract_enforcer::{
     row_constraint_lock, CollectionContractWriteEnforcer as WriteEnforcer, RowConstraintGuard,
@@ -16,6 +17,7 @@ use crate::application::ports::{
 use crate::application::ttl_payload::has_internal_ttl_metadata;
 use crate::auth::policies::Decision;
 use crate::catalog::CollectionModel;
+#[cfg(feature = "ai")]
 use crate::runtime::ai::batch_client::AiBatchClient;
 use crate::runtime::blockchain_kind::ChainTipFull;
 use crate::runtime::collection_contract::{CollectionContractGate, MutationKind};
@@ -785,6 +787,7 @@ impl RedDBRuntime {
             metadata,
         })
     }
+    #[cfg(feature = "ai")]
     fn resolve_auto_embed<'a>(
         &self,
         query: &'a InsertQuery,
@@ -819,6 +822,7 @@ impl RedDBRuntime {
             crate::ai::resolve_embeddings_model_from_runtime(self, &provider, cfg.model.as_deref());
         Ok(Some((provider, model, conn, &cfg.fields)))
     }
+    #[cfg(feature = "ai")]
     fn run_auto_embed(
         &self,
         table: &str,
@@ -1929,7 +1933,14 @@ impl RedDBRuntime {
         let conflict_pred = self.resolve_conflict_subqueries(query)?;
         self.check_insert_column_policy(query)?;
         let _sql_insert = execution_context::SqlInsertScope::enter(t);
+        #[cfg(feature = "ai")]
         let resolved_embed = self.resolve_auto_embed(query)?;
+        #[cfg(not(feature = "ai"))]
+        if query.auto_embed.is_some() {
+            return Err(RedDBError::query(
+                "AUTO EMBED requires RedDB built with the `ai` feature",
+            ));
+        }
         let mut effective_rows = effective_insert_rows(query).map_err(RedDBError::query)?;
         bail_if!(
             select_conflict.is_some() && effective_rows.len() != 1,
@@ -2033,6 +2044,7 @@ impl RedDBRuntime {
         } else {
             self.execute_non_row_inserts(&mut ctx, &effective_rows)?;
         }
+        #[cfg(feature = "ai")]
         if let Some((provider, model, conn, fields)) = resolved_embed.as_ref() {
             self.run_auto_embed(t, &ctx.embed_ids, provider, model, conn.as_ref(), fields)?;
         }

@@ -71,7 +71,7 @@ check "drivers/node"        "$(grep -m1 '^version'  drivers/node/Cargo.toml | se
 check "drivers/node/Cargo.lock reddb-io-node" "$(lock_version drivers/node/Cargo.lock reddb-io-node)"
 check "drivers/node/Cargo.lock reddb-io-types" "$(lock_version drivers/node/Cargo.lock reddb-io-types)"
 check "drivers/node/Cargo.lock reddb-io-engine" "$(lock_version drivers/node/Cargo.lock reddb-io-engine)"
-check "drivers/node/Cargo.lock reddb-io-topology" "$(lock_version drivers/node/Cargo.lock reddb-io-topology)"
+check_optional "drivers/node/Cargo.lock reddb-io-topology" "$(lock_version drivers/node/Cargo.lock reddb-io-topology)"
 check "drivers/node/Cargo.lock reddb-io-server" "$(lock_version drivers/node/Cargo.lock reddb-io-server)"
 check "drivers/python"      "$(grep -m1 '^version'  drivers/python/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 check "drivers/python (py)" "$(grep -m1 '^version' drivers/python/pyproject.toml | sed -E 's/.*"([^"]+)".*/\1/')"
