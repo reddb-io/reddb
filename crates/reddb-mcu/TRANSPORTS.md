@@ -13,7 +13,9 @@ HTTP 202 all leave the journal intact.
 | --- | --- | --- |
 | Ethernet | Connected UDP socket on the configured IP interface | Up to 1,200 bytes |
 | Wi-Fi mesh with IP | Connected UDP socket after the network provides a route | Up to 1,200 bytes |
-| Thread | Connected IPv6 UDP socket on an attached Thread device | Choose an MTU that limits lower-layer fragmentation |
+| [ESP-WIFI-MESH](examples/esp32_wifi/README.md) | ESP-IDF binary unicast over a mesh route to a fixed peer | 20 to 1,200 bytes |
+| [ESP-NOW](examples/esp32_wifi/README.md) | Direct encrypted unicast between paired stations | 20 to 249 bytes |
+| [Thread](examples/thread/README.md) | Connected IPv6 UDP socket on an attached Thread device | Choose an MTU that limits lower-layer fragmentation |
 | [Bluetooth LE](examples/esp32_ble/README.md) | Bonded NimBLE peripheral and GATT central. Notifications up, Write Requests down | 20 to 512 bytes, capped at ATT MTU minus three |
 | [Zigbee](examples/esp32_zigbee/README.md) | ESP32-C6, paired unicast APS endpoints | 20 to 127 bytes, capped at the usable ASDU size |
 | [LoRa](examples/lora/README.md) | SX1262 with RadioLib and an application airtime policy | 20 to 255 bytes, subject to the radio settings |
@@ -22,7 +24,7 @@ Use the same fixed application MTU at both ends for the entire session.
 Board firmware owns radio initialization, commissioning, scheduling, power
 management and routing. The Rust transport needs `std`, a monotonic clock
 and a working OS random source. There is no raw Ethernet driver, Wi-Fi
-mesh management, Thread border router or LoRaWAN stack here. The C/C++
+mesh commissioning service, Thread border router or LoRaWAN stack here. The C/C++
 components and Rust bindings are optional examples. The standard Nano
 firmware does not enable them.
 
@@ -72,6 +74,50 @@ the reason. For a retry, wait at least the indicated delay and run again
 without a new sample. On rejection or a missing reclaimed prefix, fix the
 receiver before resuming. Keep the journal.
 
+## Capture at 100 Hz with multiple sensors
+
+Follow the [multi-sensor guide](examples/edge_datagram/README.md) to provision
+the gateway, one stable source address and a distinct key per sensor. Use
+one gateway port for up to 32 streams. To exercise the first entry in that
+guide, set the two sensor keys as above and run the following commands.
+Choose a fresh journal for this example.
+
+```sh
+cargo build --locked -p reddb-io-mcu --features edge-sync --example edge_capture
+target/debug/examples/edge_capture 127.0.0.1:7202 127.0.0.1:7201 \
+  512 default pump-1 telemetry 1 ./pump-1.capture cluster 1000
+```
+
+The [host example](examples/edge_capture.rs) generates 32 synthetic bytes
+every 10 ms. A bounded channel holds up to 32 readings in RAM. The sampler
+never waits for a disk flush or a packet. A full channel drops the **new**
+reading, counts it and fails the run. Power loss before the journal append
+can also lose buffered readings. Use hardware buffering or apply backpressure
+at the source if that is unacceptable. A successful append is durable.
+
+The writer uses a 1 MiB journal. A separate worker calls
+`Transport::sync_shared`, releasing the journal lock during the exchange.
+It sends up to four readings per batch with the existing binary format
+and drains the last partial batch after capture. On disconnect the sensor
+backs off and keeps sampling. It stops starting exchanges 20 seconds after
+the writer finishes. An outstanding exchange can take another 10 seconds.
+For a nonempty journal, rerun with the same arguments and a final count
+of `0` to drain without generating readings. Use 0 to 6,000 readings per run.
+Keep the same keys, identity, destination policy and journal across restarts.
+Capture can start before the network interface is available. After a
+persistence I/O error, stop and reopen the journal before appending,
+reading pending data or resuming a transfer. An interrupted flush has an
+uncertain outcome. Reconcile recovered sequences before resubmitting data.
+
+`durable_us` measures scheduled sample time through local durable append
+in microseconds, including scheduling delay and queueing. The p50, p99 and
+p999 (99.9th percentile) use nearest ranks over persisted readings only.
+`elapsed_ms` includes network drain. Compare `requested`, `persisted` and
+`dropped` for this run. `pending` and `confirmed` describe the whole
+journal, including prior runs. Cross-check sequence numbers and payloads
+at the receiver before treating a run as lossless. This is a host test,
+not a hard real-time or physical network guarantee.
+
 ## Connect a board
 
 Use one `Transport` per peer. Give `Transport::new` the connected `UdpLink`
@@ -96,7 +142,7 @@ the HTTP callback its own timeout shorter than the sender's exchange budget.
 The example uses eight seconds for HTTP and fifteen for the sensor. Size
 these for actual airtime and forwarding latency. A delayed response can
 require another upload of the same sequence. The receiver must deduplicate
-by stream, generation and sequence. This is a single-peer bridge. Additional
+by stream, generation and sequence. Each worker bridges one peer. Additional
 relay hops use the existing RedDB relay service.
 
 ## Packet and memory limits

@@ -1,0 +1,4 @@
+targets:
+  - esp32
+dependencies:
+  idf: "==5.5.4"

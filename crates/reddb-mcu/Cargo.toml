@@ -34,6 +34,10 @@ tempfile = "3"
 ureq = { version = "3.3", default-features = false, features = ["rustls"] }
 
 [[example]]
+name = "edge_capture"
+required-features = ["edge-sync"]
+
+[[example]]
 name = "edge_datagram"
 required-features = ["edge-sync"]
 

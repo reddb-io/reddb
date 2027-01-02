@@ -1,24 +1,28 @@
-use reddb_mcu::edge::{Destination, Progress, Sensor, StreamIdentity, MAX_REPLY_BYTES};
-use reddb_mcu::file::{OpenMode, StdVfs, Vfs};
+#[path = "edge_datagram/journal.rs"]
+mod journal;
+use journal::key;
+use reddb_mcu::edge::{Progress, StreamIdentity, MAX_REPLY_BYTES};
+
 use reddb_mcu::transport::{Transport, UdpLink};
 use std::io::{self, Read};
 use std::net::UdpSocket;
-use std::path::Path;
+
 use std::time::{Duration, Instant};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[path = "edge_datagram/many.rs"]
+mod many;
 
-fn key(name: &str) -> Result<[u8; 32]> {
-    let mut key = [0; 32];
-    reddb_mcu::types::encoding::hex::decode_to_slice(&std::env::var(name)?, &mut key)?;
-    Ok(key)
-}
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|role| role == "gateway-many") {
+        return many::run(&args[1..]);
+    }
     let [role, bind, peer, mtu, tenant, device, stream, generation, rest @ ..] = args.as_slice()
     else {
-        return Err("expected ROLE BIND PEER MTU TENANT DEVICE STREAM GENERATION [URL | JOURNAL DESTINATION [SAMPLE]]".into());
+        return Err("expected gateway-many BIND URL PEERS_FILE [--stop-on-stdin] or ROLE BIND PEER MTU TENANT DEVICE STREAM GENERATION [URL | JOURNAL DESTINATION [SAMPLE]]".into());
     };
     let id = StreamIdentity::new(tenant, device, stream, generation.parse()?)?;
     let socket = UdpSocket::bind(bind)?;
@@ -27,40 +31,12 @@ fn main() -> Result<()> {
         UdpLink::new(socket)?,
         key("REDDB_EDGE_LINK_KEY")?,
         mtu.parse()?,
-        Duration::from_secs(15),
+        EXCHANGE_TIMEOUT,
     )?;
     match (role.as_str(), rest) {
         ("gateway", [url]) => gateway(&mut transport, &id, url),
         ("sensor", [journal, mode, samples @ ..]) if samples.len() <= 1 => {
-            let destination = match mode.as_str() {
-                "standalone" => Destination::Standalone,
-                "cluster" => Destination::ReplicatedCloud,
-                "gateway" => Destination::RedundantGateway,
-                _ => return Err("choose standalone, cluster or gateway".into()),
-            };
-            let journal = Path::new(journal);
-            let mut lock = journal.as_os_str().to_owned();
-            lock.push(".lock");
-            let writer = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(lock)?;
-            writer.try_lock()?;
-            let file = StdVfs.open(journal, OpenMode::create_keep())?;
-            let mut sensor = Sensor::open(
-                file,
-                64 * 1024,
-                id,
-                destination,
-                key("REDDB_SENSOR_UPSTREAM_KEY")?,
-            )?;
-            let parent = journal
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            StdVfs.sync_dir(parent)?;
+            let (_writer, mut sensor) = journal::open_sensor(journal, mode, id, 64 * 1024)?;
             if let Some(sample) = samples.first() {
                 let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
                 sensor.append(time.as_nanos().try_into()?, sample.as_bytes())?;
@@ -99,55 +75,83 @@ fn main() -> Result<()> {
     }
 }
 
+struct Upstream<'a> {
+    origin: &'a str,
+    token: Option<String>,
+    agent: ureq::Agent,
+}
+
+impl<'a> Upstream<'a> {
+    fn new(url: &'a str) -> Result<Self> {
+        let uri = url.parse::<ureq::http::Uri>()?;
+        let local = matches!(uri.host(), Some("127.0.0.1" | "[::1]"));
+        if !(uri.scheme_str() == Some("https") || local && uri.scheme_str() == Some("http"))
+            || uri.host().is_none()
+            || uri.authority().is_some_and(|a| a.as_str().contains('@'))
+            || uri.query().is_some()
+            || url.contains('#')
+            || uri.path() != "/"
+        {
+            return Err("expected HTTPS origin or HTTP loopback origin".into());
+        }
+        let token = std::env::var("REDDB_EDGE_TOKEN").ok();
+        if !local && token.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Err("set REDDB_EDGE_TOKEN for the upstream".into());
+        }
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(8)))
+            .build()
+            .into();
+        Ok(Self {
+            origin: url.trim_end_matches('/'),
+            token,
+            agent,
+        })
+    }
+
+    fn post(
+        &self,
+        id: &StreamIdentity,
+        path: &str,
+        body: &[u8],
+        reply: &mut [u8],
+    ) -> io::Result<(u16, usize)> {
+        let mut req = self
+            .agent
+            .post(format!("{}{path}", self.origin))
+            .header("Content-Type", "application/json")
+            .header("X-RedDB-Tenant", id.tenant.as_str());
+        if let Some(token) = &self.token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let mut response = req.send(body).map_err(io::Error::other)?;
+        let status = response.status().as_u16();
+        if status != 200 && status != 202 {
+            return Ok((status, 0));
+        }
+        let mut reader = response.body_mut().as_reader();
+        let mut size = 0;
+        while size < reply.len() {
+            let n = reader.read(&mut reply[size..])?;
+            if n == 0 {
+                break;
+            }
+            size += n;
+        }
+        if size == reply.len() && reader.read(&mut [0])? != 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok((status, size))
+    }
+}
+
 fn gateway(transport: &mut Transport<UdpLink>, id: &StreamIdentity, url: &str) -> Result<()> {
-    let uri = url.parse::<ureq::http::Uri>()?;
-    let local = matches!(uri.host(), Some("127.0.0.1" | "[::1]"));
-    if !(uri.scheme_str() == Some("https") || local && uri.scheme_str() == Some("http"))
-        || uri.host().is_none()
-        || uri.authority().is_some_and(|a| a.as_str().contains('@'))
-        || uri.query().is_some()
-        || uri.path() != "/"
-    {
-        return Err("expected HTTPS origin or HTTP loopback origin".into());
-    }
-    let token = std::env::var("REDDB_EDGE_TOKEN").ok();
-    if !local && token.as_deref().is_none_or(|s| s.trim().is_empty()) {
-        return Err("set REDDB_EDGE_TOKEN for the upstream".into());
-    }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(8)))
-        .build()
-        .into();
+    let upstream = Upstream::new(url)?;
     loop {
-        let result = transport.serve_once(id, |path, body, reply| {
-            let mut req = agent
-                .post(format!("{}{path}", url.trim_end_matches('/')))
-                .header("Content-Type", "application/json")
-                .header("X-RedDB-Tenant", id.tenant.as_str());
-            if let Some(token) = &token {
-                req = req.header("Authorization", format!("Bearer {token}"));
-            }
-            let mut response = req.send(body).map_err(io::Error::other)?;
-            let status = response.status().as_u16();
-            if status != 200 && status != 202 {
-                return Ok((status, 0));
-            }
-            let mut reader = response.body_mut().as_reader();
-            let mut size = 0;
-            while size < reply.len() {
-                let n = reader.read(&mut reply[size..])?;
-                if n == 0 {
-                    break;
-                }
-                size += n;
-            }
-            if size == reply.len() && reader.read(&mut [0])? != 0 {
-                return Err(io::Error::from(io::ErrorKind::InvalidData));
-            }
-            Ok((status, size))
-        });
+        let result =
+            transport.serve_once(id, |path, body, reply| upstream.post(id, path, body, reply));
         if let Err(error) = result {
             if !matches!(
                 error.kind(),
