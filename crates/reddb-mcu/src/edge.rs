@@ -156,6 +156,7 @@ enum ForwardPass {
 
 pub struct Sensor<F: VfsFile> {
     journal: EdgeJournal<F>,
+    needs_reopen: bool,
     stream: StreamIdentity,
     destination: Destination,
     key: VerifyingKey,
@@ -221,6 +222,7 @@ impl<F: VfsFile> Sensor<F> {
         );
         Ok(Self {
             journal,
+            needs_reopen: false,
             stream,
             destination,
             key,
@@ -233,14 +235,35 @@ impl<F: VfsFile> Sensor<F> {
         })
     }
 
+    fn check_journal(&self) -> Result<(), EdgeJournalError> {
+        if self.needs_reopen {
+            return Err(EdgeJournalError::Io(std::io::Error::other(
+                "reopen the sensor journal after a persistence error",
+            )));
+        }
+        Ok(())
+    }
+
+    fn record_persistence_error(&mut self, error: &EdgeJournalError) {
+        if matches!(
+            error,
+            EdgeJournalError::Io(_) | EdgeJournalError::LockPoisoned
+        ) {
+            self.needs_reopen = true;
+        }
+    }
+
     pub fn append(&mut self, time_ns: i64, payload: &[u8]) -> Result<u64, EdgeJournalError> {
+        self.check_journal()?;
         if payload.len() > MAX_BATCH_BYTES {
             return Err(EdgeJournalError::RecordTooLarge {
                 payload_bytes: payload.len(),
                 max_payload_bytes: MAX_BATCH_BYTES,
             });
         }
-        self.journal.append_durable(time_ns, payload)
+        self.journal
+            .append_durable(time_ns, payload)
+            .inspect_err(|error| self.record_persistence_error(error))
     }
 
     pub fn stats(&self) -> EdgeJournalStats {
@@ -252,6 +275,7 @@ impl<F: VfsFile> Sensor<F> {
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<JournalSample>, EdgeJournalError> {
+        self.check_journal()?;
         self.journal.read_batch(
             after_seq.max(self.stats().durable_receipt_seq),
             limit.min(MAX_BATCH_RECORDS),
@@ -300,6 +324,7 @@ impl<F: VfsFile> Sensor<F> {
         connected: bool,
         encode: impl FnOnce(&SyncBatch) -> Result<Vec<u8>, reddb_wire::edge_sync::EdgeSyncError>,
     ) -> Result<Preparation, EdgeJournalError> {
+        self.check_journal()?;
         if self.in_flight.upgrade().is_some() {
             return Err(EdgeJournalError::InvalidConfig {
                 reason: "sensor upload already in progress",
@@ -364,6 +389,7 @@ impl<F: VfsFile> Sensor<F> {
         upload: Upload,
         response: std::io::Result<(u16, &[u8])>,
     ) -> Result<Progress, EdgeJournalError> {
+        self.check_journal()?;
         if !Weak::ptr_eq(&self.in_flight, &Arc::downgrade(&upload.token)) {
             return Err(EdgeJournalError::InvalidConfig {
                 reason: "upload does not match the active sensor request",
@@ -427,12 +453,15 @@ impl<F: VfsFile> Sensor<F> {
                 after_seq: confirmed,
             });
         }
-        let reclaimed = self.journal.apply_custody_receipt_with_tier(
-            self.stream.generation,
-            confirmed,
-            payload.custody_tier == CustodyTier::RedundantGateway,
-            true,
-        )?;
+        let reclaimed = self
+            .journal
+            .apply_custody_receipt_with_tier(
+                self.stream.generation,
+                confirmed,
+                payload.custody_tier == CustodyTier::RedundantGateway,
+                true,
+            )
+            .inspect_err(|error| self.record_persistence_error(error))?;
         self.retry_ms = INITIAL_RETRY_MS;
         self.next_attempt_ms = 0;
         Ok(Progress::Confirmed(reclaimed))

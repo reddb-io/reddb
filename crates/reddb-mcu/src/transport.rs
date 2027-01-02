@@ -15,6 +15,9 @@ use std::io::{self, Error, ErrorKind};
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
+mod gateway;
+pub use gateway::{UdpGateway, UdpPeer, MAX_UDP_PEERS};
+
 const DATA: u8 = 0xd1;
 const REPLY: u8 = 0xe1;
 const HEADER: usize = 9;
@@ -155,9 +158,13 @@ fn validate(batch: &SyncBatch) -> io::Result<()> {
     Ok(())
 }
 
+fn valid_link(key: &[u8; 32], mtu: usize) -> bool {
+    (20..=MAX_PACKET).contains(&mtu) && *key != [0; 32]
+}
+
 impl<L: Datagram> Transport<L> {
     pub fn new(link: L, key: [u8; 32], mtu: usize, timeout: Duration) -> io::Result<Self> {
-        if !(20..=MAX_PACKET).contains(&mtu) || timeout.is_zero() || key == [0; 32] {
+        if !valid_link(&key, mtu) || timeout.is_zero() {
             return Err(Error::from(ErrorKind::InvalidInput));
         }
         Ok(Self {
@@ -323,6 +330,28 @@ impl<L: Datagram> Transport<L> {
             .exchange(upload.body(), reply)
             .map(|(status, n)| (status, &reply[..n]));
         sensor.finish_upload(now_ms, upload, response)
+    }
+
+    pub fn sync_shared<F: VfsFile>(
+        &mut self,
+        sensor: &std::sync::Mutex<Sensor<F>>,
+        now_ms: u64,
+        connected: bool,
+        reply: &mut [u8; MAX_REPLY_BYTES],
+    ) -> Result<Progress, EdgeJournalError> {
+        let lock = || sensor.lock().map_err(|_| EdgeJournalError::LockPoisoned);
+        let start = Instant::now();
+        let prepared = lock()?.prepare_encoded(now_ms, connected, encode_sync_batch)?;
+        let upload = match prepared {
+            Preparation::Progress(progress) => return Ok(progress),
+            Preparation::Ready(upload) => upload,
+        };
+        let response = self
+            .exchange(upload.body(), reply)
+            .map(|(status, n)| (status, &reply[..n]));
+        let mut sensor = lock()?;
+        let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        sensor.finish_upload(now_ms.saturating_add(elapsed), upload, response)
     }
 
     pub fn serve_once(

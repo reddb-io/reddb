@@ -19,6 +19,15 @@ fn stream() -> StreamIdentity {
 #[path = "edge_leaf/datagrams.rs"]
 mod datagrams;
 
+#[path = "edge_leaf/capture.rs"]
+mod capture;
+
+#[path = "edge_leaf/field_recovery.rs"]
+mod field_recovery;
+
+#[path = "edge_leaf/multipeer.rs"]
+mod multipeer;
+
 #[test]
 fn refuses_to_relabel_an_existing_journal() {
     let dir = tempfile::tempdir().unwrap();

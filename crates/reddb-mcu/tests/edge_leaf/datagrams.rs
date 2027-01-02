@@ -4,100 +4,15 @@ use super::*;
 mod ble_link;
 #[path = "../../examples/lora/link.rs"]
 mod lora_link;
+#[path = "../../examples/esp32_wifi/link.rs"]
+mod wifi_link;
 #[path = "../../examples/esp32_zigbee/link.rs"]
 mod zigbee_link;
 
-mod radio_abi {
-    use super::{lora_link, zigbee_link};
-    use reddb_mcu::transport::Datagram;
-    use std::ffi::c_void;
-    use std::io::ErrorKind;
-    use std::ptr::NonNull;
-    use std::time::Duration;
-
-    #[no_mangle]
-    extern "C" fn reddb_zigbee_send(_: *const u8, n: usize, ms: u32) -> i32 {
-        if n == 20 && ms == 30 {
-            20
-        } else {
-            0
-        }
-    }
-
-    #[no_mangle]
-    extern "C" fn reddb_zigbee_receive(_: *mut u8, _: usize, ms: u32) -> i32 {
-        if ms == 1 {
-            0
-        } else {
-            -1
-        }
-    }
-
-    #[no_mangle]
-    extern "C" fn reddb_lora_enqueue(_: *mut c_void, _: *const u8, n: usize) -> i32 {
-        i32::from(n != 20)
-    }
-
-    #[no_mangle]
-    unsafe extern "C" fn reddb_lora_flush(state: *mut c_void) -> i32 {
-        unsafe { *state.cast::<u8>() = 1 };
-        5
-    }
-
-    #[no_mangle]
-    unsafe extern "C" fn reddb_lora_cancel(state: *mut c_void) -> i32 {
-        unsafe { *state.cast::<u8>() += 1 };
-        0
-    }
-
-    #[no_mangle]
-    unsafe extern "C" fn reddb_lora_receive(
-        state: *mut c_void,
-        _: *mut u8,
-        _: usize,
-        _: *mut usize,
-        ms: u16,
-    ) -> i32 {
-        unsafe { *state.cast::<u8>() = u8::try_from(ms).unwrap_or(255) };
-        -1
-    }
-
-    #[test]
-    fn zigbee_forwards_remaining_time_and_lora_cancels_deferred_packets() {
-        let budget = Duration::from_millis(30);
-        let short = Duration::from_millis(1);
-        let mut zigbee = unsafe { zigbee_link::link() };
-        zigbee.send(&[0; 20], budget).expect("bounded send");
-        assert_eq!(
-            zigbee
-                .receive(&mut [0; 21], short)
-                .expect_err("expired")
-                .kind(),
-            ErrorKind::TimedOut
-        );
-        let mut state = 0u8;
-        let radio = NonNull::new(std::ptr::addr_of_mut!(state).cast()).expect("test radio");
-        let overhead = Duration::from_millis(5);
-        let mut lora = unsafe { lora_link::link(radio, budget, overhead) };
-        assert_eq!(
-            lora.send(&[0; 20], short).expect_err("no time").kind(),
-            ErrorKind::TimedOut
-        );
-        assert_eq!(state, 0);
-        assert_eq!(
-            lora.send(&[0; 20], budget).expect_err("deferred").kind(),
-            ErrorKind::WouldBlock
-        );
-        assert_eq!(state, 2);
-        for wait in [short, overhead, overhead + short] {
-            lora.receive(&mut [0; 21], wait).expect_err("no RX budget");
-            assert_eq!(state, 2);
-        }
-        lora.receive(&mut [0; 21], budget)
-            .expect_err("radio timeout");
-        assert_eq!(state, 25);
-    }
-}
+#[path = "radio_abi.rs"]
+mod radio_abi;
+#[path = "radio_profiles.rs"]
+mod radio_profiles;
 
 use reddb_mcu::transport::{Radio, Transport, UdpLink};
 use std::collections::VecDeque;
@@ -440,8 +355,14 @@ fn connected_udp_ipv4() {
 
 #[test]
 fn connected_udp_ipv6_when_loopback_is_available() {
+    if let Some(client) = ipv6_loopback() {
+        udp_round_trip(client);
+    }
+}
+
+fn ipv6_loopback() -> Option<UdpSocket> {
     match UdpSocket::bind("[::1]:0") {
-        Ok(client) => udp_round_trip(client),
+        Ok(client) => Some(client),
         Err(e)
             if matches!(
                 e.kind(),
@@ -449,12 +370,13 @@ fn connected_udp_ipv6_when_loopback_is_available() {
             ) =>
         {
             eprintln!("IPv6 loopback unavailable on this host: {e}");
+            None
         }
         Err(e) => panic!("failed to bind IPv6 loopback: {e}"),
     }
 }
 
-fn udp_round_trip(client: UdpSocket) {
+fn udp_pair(client: UdpSocket) -> (UdpSocket, UdpSocket) {
     let server = UdpSocket::bind((client.local_addr().expect("bound UDP address").ip(), 0))
         .expect("bind gateway");
     client
@@ -463,6 +385,11 @@ fn udp_round_trip(client: UdpSocket) {
     server
         .connect(client.local_addr().expect("bound UDP address"))
         .expect("connect UDP socket");
+    (client, server)
+}
+
+fn udp_round_trip(client: UdpSocket) {
+    let (client, server) = udp_pair(client);
     let mut gateway = Transport::new(
         UdpLink::new(server).expect("connected gateway"),
         KEY,
