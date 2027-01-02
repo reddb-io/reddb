@@ -63,7 +63,7 @@ cast_possible_truncation = "warn"
 
 [package]
 name = "reddb-io"
-version = "1.65.0"
+version = "1.66.0"
 edition.workspace = true
 # Register integration targets explicitly so grouped cases share one binary per domain.
 # See tests/README.md for how to add a case to a harness.
