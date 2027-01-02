@@ -711,6 +711,7 @@ fn decode_staged_changes(
 struct ApplyWorkerLoop {
     runtime: RedDBRuntime,
     replica_id: String,
+    session_timeline: Option<reddb_file::TimelineId>,
     applier: Arc<parking_lot::Mutex<LogicalChangeApplier>>,
     replayed_wal: Arc<parking_lot::Mutex<Option<ReplicaReplayWatermark>>>,
     saves: Arc<SavesOfReplica>,
@@ -786,16 +787,19 @@ impl ApplyWorkerLoop {
                 primary_lsn,
                 oldest_available_lsn,
             )?;
-            relay_deferral = self.runtime.record_replica_stage_backed_relay_with_cursor(
-                &self.replica_id,
-                first_lsn,
-                last_lsn,
-                wave_count,
-                wave_start,
-                wave_end,
-                &cursor,
-                actions,
-            )?;
+            relay_deferral = self
+                .runtime
+                .record_replica_stage_backed_relay_with_cursor_on_timeline(
+                    &self.replica_id,
+                    self.session_timeline,
+                    first_lsn,
+                    last_lsn,
+                    wave_count,
+                    wave_start,
+                    wave_end,
+                    &cursor,
+                    actions,
+                )?;
             Ok(())
         };
         applier_guard
@@ -968,9 +972,11 @@ struct PipelinedReplicaApplier {
 
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl PipelinedReplicaApplier {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         runtime: RedDBRuntime,
         replica_id: String,
+        session_timeline: Option<reddb_file::TimelineId>,
         applier: Arc<parking_lot::Mutex<LogicalChangeApplier>>,
         replayed_wal: Arc<parking_lot::Mutex<Option<ReplicaReplayWatermark>>>,
         saves: Arc<SavesOfReplica>,
@@ -983,6 +989,7 @@ impl PipelinedReplicaApplier {
         let worker = ApplyWorkerLoop {
             runtime,
             replica_id,
+            session_timeline,
             applier,
             replayed_wal,
             saves,
@@ -1025,6 +1032,7 @@ impl PipelinedReplicaApplier {
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 struct ReplicaPipeline {
     stage_wal: Option<Arc<parking_lot::Mutex<ReplicaStageWal>>>,
+    session_timeline: Option<reddb_file::TimelineId>,
     applier: Option<PipelinedReplicaApplier>,
     stage_worker: Option<ReplicaStageWalWorker>,
     inflight: bool,
@@ -1033,16 +1041,24 @@ struct ReplicaPipeline {
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 impl ReplicaPipeline {
     fn open(runtime: &RedDBRuntime, replica_id: &str, since_lsn: u64) -> Self {
-        let stage_wal = (std::env::var(REPLICA_LOOP_CRASH_ENV).is_err())
+        let opened = (std::env::var(REPLICA_LOOP_CRASH_ENV).is_err())
             .then(|| {
                 runtime
-                    .replica_stage_wal_path(replica_id)
-                    .and_then(|path| ReplicaStageWal::open(&path, since_lsn).ok())
-                    .map(|wal| Arc::new(parking_lot::Mutex::new(wal)))
+                    .replica_stage_wal_plan(replica_id)
+                    .and_then(|(path, timeline)| {
+                        ReplicaStageWal::open(&path, since_lsn)
+                            .ok()
+                            .map(|wal| (Arc::new(parking_lot::Mutex::new(wal)), timeline))
+                    })
             })
             .flatten();
+        let (stage_wal, session_timeline) = match opened {
+            Some((wal, timeline)) => (Some(wal), Some(timeline)),
+            None => (None, None),
+        };
         Self {
             stage_wal,
+            session_timeline,
             applier: None,
             stage_worker: None,
             inflight: false,
@@ -1069,6 +1085,7 @@ impl ReplicaPipeline {
         self.applier = PipelinedReplicaApplier::start(
             runtime.clone(),
             replica_id.to_string(),
+            self.session_timeline,
             Arc::clone(shared_applier),
             Arc::clone(shared_replayed_wal),
             Arc::clone(saves),

@@ -1790,16 +1790,17 @@ jobs:
             consumer="$(mktemp -d)"
             install_cache="$(mktemp -d)"
             if npm install --prefix "$consumer" --cache "$install_cache" --prefer-online --fetch-retries=0 --fetch-timeout=60000 --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION" &&
-              [[ -f "$consumer/node_modules/$addon_package/reddb.node" ]]; then
+              [[ -f "$consumer/node_modules/$addon_package/reddb.node" ]] &&
+              [[ -f "$consumer/node_modules/$platform_package/package.json" ]]; then
               rm -rf "$install_cache"
               break
             fi
             rm -rf "$install_cache" "$consumer"
             if (( SECONDS >= 600 )); then
-              echo "Failed to install @reddb-io/sdk@$VERSION with $addon_package after $install_attempt attempts" >&2
+              echo "Failed to install @reddb-io/sdk@$VERSION with $addon_package and $platform_package after $install_attempt attempts" >&2
               exit 1
             fi
-            echo "SDK tarball or $addon_package unavailable on attempt $install_attempt; retrying in 15s"
+            echo "SDK tarball, $addon_package, or $platform_package unavailable on attempt $install_attempt; retrying in 15s"
             sleep 15
           done
           cp tests/system/test-published-sdk.mjs "$consumer/"

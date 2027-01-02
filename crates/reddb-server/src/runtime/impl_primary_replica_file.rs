@@ -787,9 +787,19 @@ impl RedDBRuntime {
         );
         Ok(manifest)
     }
-    pub(crate) fn replica_stage_wal_path(&self, replica_id: &str) -> Option<std::path::PathBuf> {
+    pub(crate) fn replica_stage_wal_plan(
+        &self,
+        replica_id: &str,
+    ) -> Option<(std::path::PathBuf, reddb_file::TimelineId)> {
         let plan = self.primary_replica_file_plan()?;
-        Some(plan.relay_dir(replica_id).join("wal_stage.bin"))
+        Some((
+            plan.relay_dir(replica_id).join("wal_stage.bin"),
+            plan.timeline,
+        ))
+    }
+    pub(crate) fn replica_stage_wal_path(&self, replica_id: &str) -> Option<std::path::PathBuf> {
+        self.replica_stage_wal_plan(replica_id)
+            .map(|(path, _)| path)
     }
     pub(crate) fn recover_replica_stage_wal(&self, replica_id: &str) -> RedDBResult<u64> {
         let _relay = self.inner.replica_relay_materialization.lock();
@@ -1060,6 +1070,22 @@ impl RedDBRuntime {
         }
         Ok(end_lsn)
     }
+    fn resolve_replica_session_timeline(
+        store: &crate::storage::unified::UnifiedStore,
+        fallback: reddb_file::TimelineId,
+    ) -> RedDBResult<reddb_file::TimelineId> {
+        if let Some(bytes) =
+            crate::replication::metadata::read(store, crate::replication::metadata::TIMELINE)
+                .map_err(RedDBError::internal)?
+        {
+            let history =
+                reddb_file::TimelineHistory::decode(&bytes).map_err(RedDBError::internal)?;
+            return Ok(history
+                .current()
+                .unwrap_or_else(reddb_file::TimelineId::initial));
+        }
+        Ok(fallback)
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_replica_stage_backed_relay_with_cursor(
         &self,
@@ -1072,19 +1098,48 @@ impl RedDBRuntime {
         cursor: &crate::serde_json::Value,
         replay_wal: crate::storage::unified::DeferredStoreWalActions,
     ) -> RedDBResult<RelayDeferral> {
+        let timeline = self
+            .primary_replica_file_plan_result()?
+            .map(|plan| plan.timeline);
+        self.record_replica_stage_backed_relay_with_cursor_on_timeline(
+            replica_id,
+            timeline,
+            wave_first_lsn,
+            wave_last_lsn,
+            wave_record_count,
+            wave_start_offset,
+            wave_end_offset,
+            cursor,
+            replay_wal,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_replica_stage_backed_relay_with_cursor_on_timeline(
+        &self,
+        replica_id: &str,
+        fallback_timeline: Option<reddb_file::TimelineId>,
+        wave_first_lsn: u64,
+        wave_last_lsn: u64,
+        wave_record_count: u64,
+        wave_start_offset: u64,
+        wave_end_offset: u64,
+        cursor: &crate::serde_json::Value,
+        replay_wal: crate::storage::unified::DeferredStoreWalActions,
+    ) -> RedDBResult<RelayDeferral> {
         let store = self.inner.db.snapshot().store();
-        let Some(plan) = self.primary_replica_file_plan_result()? else {
+        let Some(fallback_timeline) = fallback_timeline else {
             store.publish_replica_control_with_wal(&[], cursor, replay_wal)?;
             return Ok(RelayDeferral::Synced);
         };
         let pending_key = replica_relay_wal_key(replica_id);
         let force_seal = super::replica_replay::replica_loop_has_relay_crash_injection();
         let mut publication = store.vault_publication_lock.lock();
+        let mut timeline = Self::resolve_replica_session_timeline(&store, fallback_timeline)?;
         let existing_raw = crate::replication::metadata::read(&store, &pending_key)?;
         let (need_pre_seal, mut existing_bm) = match existing_raw.as_deref() {
             Some(bytes) if !bytes.is_empty() => match StageRelayBookmark::decode(bytes) {
                 Some(prev) => {
-                    let disjoint = prev.timeline != plan.timeline.0
+                    let disjoint = prev.timeline != timeline.0
                         || prev.stage_end_offset != wave_start_offset
                         || prev.end_lsn >= wave_first_lsn;
                     (disjoint, (!disjoint).then_some(prev))
@@ -1097,6 +1152,7 @@ impl RedDBRuntime {
             drop(publication);
             self.materialize_pending_replica_relay(replica_id)?;
             publication = store.vault_publication_lock.lock();
+            timeline = Self::resolve_replica_session_timeline(&store, fallback_timeline)?;
             existing_bm = crate::replication::metadata::read(&store, &pending_key)?
                 .filter(|b| !b.is_empty())
                 .and_then(|b| StageRelayBookmark::decode(&b));
@@ -1104,12 +1160,12 @@ impl RedDBRuntime {
         let _publication = publication;
         let next_bm = match existing_bm {
             Some(prev)
-                if prev.timeline == plan.timeline.0
+                if prev.timeline == timeline.0
                     && prev.stage_end_offset == wave_start_offset
                     && wave_first_lsn > prev.end_lsn =>
             {
                 StageRelayBookmark {
-                    timeline: plan.timeline.0,
+                    timeline: timeline.0,
                     start_lsn: prev.start_lsn,
                     end_lsn: wave_last_lsn,
                     stage_start_offset: prev.stage_start_offset,
@@ -1118,7 +1174,7 @@ impl RedDBRuntime {
                 }
             }
             _ => StageRelayBookmark {
-                timeline: plan.timeline.0,
+                timeline: timeline.0,
                 start_lsn: wave_first_lsn,
                 end_lsn: wave_last_lsn,
                 stage_start_offset: wave_start_offset,
@@ -3242,5 +3298,110 @@ mod tests {
         );
         let recovered = read_staged_wal_records_after(&path, 0).expect("read grown");
         assert_eq!(recovered.len(), records_to_grow as usize);
+    }
+    #[test]
+    fn stage_backed_relay_on_timeline_skips_legacy_probe_and_tracks_store_promotion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let replica_path = dir.path().join("replica.rdb");
+        let replica = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&replica_path)
+                .with_replication(crate::replication::ReplicationConfig::replica(
+                    "http://127.0.0.1:1",
+                ))
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica runtime");
+        let replica_id = replica.resolve_replica_id();
+        let (stage_path, initial_timeline) =
+            replica.replica_stage_wal_plan(&replica_id).expect("plan");
+        assert_eq!(initial_timeline, reddb_file::TimelineId::initial());
+
+        let legacy_timeline_path = replica
+            .primary_replica_timeline_history_path()
+            .expect("timeline history path");
+        std::fs::create_dir_all(legacy_timeline_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&legacy_timeline_path, b"corrupt-legacy-timeline").expect("write");
+
+        let mut stage_wal = ReplicaStageWal::open(&stage_path, 0).expect("stage wal");
+        let (_, start1, end1) = stage_wal
+            .append_batch_and_sync(&[(1, 1, b"rec-1".as_slice())])
+            .expect("append 1");
+        let cursor1 = crate::json!({ "last_applied_lsn": 1 });
+        let deferral = replica
+            .record_replica_stage_backed_relay_with_cursor_on_timeline(
+                &replica_id,
+                Some(initial_timeline),
+                1,
+                1,
+                1,
+                start1,
+                end1,
+                &cursor1,
+                crate::storage::unified::DeferredStoreWalActions::default(),
+            )
+            .expect("hot path must not re-probe legacy timeline file");
+        assert_eq!(deferral, RelayDeferral::Buffered);
+        let store = replica.inner.db.snapshot().store();
+        let pending_key = replica_relay_wal_key(&replica_id);
+        let bm1 = StageRelayBookmark::decode(
+            &crate::replication::metadata::read(&store, &pending_key)
+                .expect("read bm1")
+                .expect("bm1 present"),
+        )
+        .expect("decode bm1");
+        assert_eq!(bm1.timeline, initial_timeline.0);
+        assert_eq!(bm1.end_lsn, 1);
+
+        // Cold paths (metrics/timeline inspection) still observe the corrupt legacy file.
+        assert!(replica.primary_replica_timeline_history().is_err());
+
+        // Clear the pending bookmark and write a promoted timeline into red.storage.metadata.
+        // The hot path must immediately observe the promoted timeline from in-memory metadata.
+        crate::replication::metadata::write(&store, &pending_key, &[]).expect("clear bm");
+        let history = reddb_file::TimelineHistory::new(0);
+        let promoted_id = initial_timeline.next();
+        let candidate = reddb_file::PromotionCandidate {
+            replica_id: replica_id.clone(),
+            timeline: initial_timeline,
+            received_lsn: 1,
+            flushed_lsn: 1,
+            applied_lsn: 1,
+        };
+        let promoted = history
+            .promotion_history(&candidate, promoted_id, 1)
+            .expect("promote");
+        crate::replication::metadata::write(
+            &store,
+            crate::replication::metadata::TIMELINE,
+            &promoted.encode(),
+        )
+        .expect("write timeline");
+
+        let (_, start2, end2) = stage_wal
+            .append_batch_and_sync(&[(2, 2, b"rec-2".as_slice())])
+            .expect("append 2");
+        let cursor2 = crate::json!({ "last_applied_lsn": 2 });
+        replica
+            .record_replica_stage_backed_relay_with_cursor_on_timeline(
+                &replica_id,
+                Some(initial_timeline),
+                2,
+                2,
+                1,
+                start2,
+                end2,
+                &cursor2,
+                crate::storage::unified::DeferredStoreWalActions::default(),
+            )
+            .expect("hot path must follow promoted store timeline");
+        let bm2 = StageRelayBookmark::decode(
+            &crate::replication::metadata::read(&store, &pending_key)
+                .expect("read bm2")
+                .expect("bm2 present"),
+        )
+        .expect("decode bm2");
+        assert_eq!(bm2.timeline, promoted_id.0);
+        assert_eq!(bm2.start_lsn, 2);
+        assert_eq!(bm2.end_lsn, 2);
     }
 }

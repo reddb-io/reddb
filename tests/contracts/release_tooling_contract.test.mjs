@@ -497,6 +497,11 @@ test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-at
   assert.match(script, /--cache "\$attempt_cache"/, "each poll must use an isolated cache dir");
   assert.match(verifyJob, /timeout-minutes:\s*12/, "verify-published-sdk needs headroom for CDN propagation");
   assert.match(verifyJob, /SECONDS >= 600/, "metadata and tarball retries must fit the verification job");
+  assert.match(
+    verifyJob,
+    /\[\[ -f "\$consumer\/node_modules\/\$addon_package\/reddb\.node" \]\] &&\s*\[\[ -f "\$consumer\/node_modules\/\$platform_package\/package\.json" \]\]/,
+    "verify-published-sdk must retry until both the native addon and platform CLI optional dependencies materialize",
+  );
   const bashCheck = spawnSync("bash", ["--version"], { encoding: "utf8" });
   if (bashCheck.status !== 0) {
     return;
