@@ -38,7 +38,17 @@ fn main() -> Result<()> {
                 "gateway" => Destination::RedundantGateway,
                 _ => return Err("choose standalone, cluster or gateway".into()),
             };
-            let file = StdVfs.open(Path::new(journal), OpenMode::create_keep())?;
+            let journal = Path::new(journal);
+            let mut lock = journal.as_os_str().to_owned();
+            lock.push(".lock");
+            let writer = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock)?;
+            writer.try_lock()?;
+            let file = StdVfs.open(journal, OpenMode::create_keep())?;
             let mut sensor = Sensor::open(
                 file,
                 64 * 1024,
@@ -46,6 +56,11 @@ fn main() -> Result<()> {
                 destination,
                 key("REDDB_SENSOR_UPSTREAM_KEY")?,
             )?;
+            let parent = journal
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            StdVfs.sync_dir(parent)?;
             if let Some(sample) = samples.first() {
                 let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
                 sensor.append(time.as_nanos().try_into()?, sample.as_bytes())?;
@@ -55,7 +70,7 @@ fn main() -> Result<()> {
             loop {
                 let progress = transport.sync(
                     &mut sensor,
-                    clock.elapsed().as_millis() as u64,
+                    clock.elapsed().as_millis().try_into()?,
                     true,
                     &mut buf,
                 )?;
@@ -65,7 +80,9 @@ fn main() -> Result<()> {
                 );
                 match progress {
                     Progress::Idle => return Ok(()),
-                    Progress::Confirmed(_) | Progress::Replaying { .. } => {}
+                    Progress::Confirmed(_)
+                    | Progress::Replaying { .. }
+                    | Progress::Retry { after_ms: 0, .. } => {}
                     _ => {
                         return Err(
                             "journal retained, retry without a new sample after checking the link"

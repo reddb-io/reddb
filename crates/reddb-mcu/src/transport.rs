@@ -1,5 +1,6 @@
 use crate::edge::{
-    Progress, Sensor, StreamIdentity, MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_REPLY_BYTES,
+    queued_ack, valid_segment, Preparation, Progress, Sensor, StreamIdentity, MAX_BATCH_BYTES,
+    MAX_BATCH_RECORDS, MAX_REPLY_BYTES,
 };
 use crate::file::{edge_journal::EdgeJournalError, VfsFile};
 use aes_gcm::{
@@ -7,9 +8,8 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use reddb_wire::edge_sync::{
-    decode_custody_receipt, decode_custody_receipt_json, decode_sync_batch, decode_sync_batch_json,
-    encode_custody_receipt, encode_custody_receipt_json, encode_sync_batch, encode_sync_batch_json,
-    SyncBatch,
+    decode_custody_receipt, decode_custody_receipt_json, decode_sync_batch, encode_custody_receipt,
+    encode_custody_receipt_json, encode_sync_batch, encode_sync_batch_json, SyncBatch,
 };
 use std::io::{self, Error, ErrorKind};
 use std::net::UdpSocket;
@@ -89,6 +89,41 @@ pub struct Transport<L> {
     timeout: Duration,
 }
 
+struct Assembly {
+    id: [u8; 4],
+    message: Vec<u8>,
+    seen: Vec<bool>,
+    missing: usize,
+}
+
+impl Assembly {
+    fn new(id: [u8; 4], total: usize, chunk: usize) -> Self {
+        Self {
+            id,
+            message: vec![0; total],
+            seen: vec![false; total.div_ceil(chunk)],
+            missing: total,
+        }
+    }
+
+    fn insert(&mut self, total: usize, offset: usize, chunk: usize, data: &[u8]) -> io::Result<()> {
+        if total != self.message.len() {
+            return Err(invalid());
+        }
+        let target = &mut self.message[offset..offset + data.len()];
+        if self.seen[offset / chunk] {
+            if target != data {
+                return Err(invalid());
+            }
+        } else {
+            target.copy_from_slice(data);
+            self.seen[offset / chunk] = true;
+            self.missing -= data.len();
+        }
+        Ok(())
+    }
+}
+
 fn invalid() -> Error {
     Error::new(ErrorKind::InvalidData, "invalid sensor datagram")
 }
@@ -109,7 +144,11 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 
 fn validate(batch: &SyncBatch) -> io::Result<()> {
     if batch.records.len() > MAX_BATCH_RECORDS
-        || batch.records.iter().map(|r| r.payload.len()).sum::<usize>() > MAX_BATCH_BYTES
+        || batch
+            .records
+            .iter()
+            .try_fold(MAX_BATCH_BYTES, |left, r| left.checked_sub(r.payload.len()))
+            .is_none()
     {
         return Err(invalid());
     }
@@ -166,10 +205,18 @@ impl<L: Datagram> Transport<L> {
         let mut packet = [0; MAX_PACKET];
         packet[0] = if request.is_some() { REPLY } else { DATA };
         packet[1..5].copy_from_slice(&request.unwrap_or(&nonce)[..4]);
-        packet[5..7].copy_from_slice(&(message.len() as u16).to_be_bytes());
+        packet[5..7].copy_from_slice(
+            &u16::try_from(message.len())
+                .map_err(|_| invalid())?
+                .to_be_bytes(),
+        );
         let chunk = self.mtu - HEADER;
         for (i, part) in message.chunks(chunk).enumerate() {
-            packet[7..9].copy_from_slice(&((i * chunk) as u16).to_be_bytes());
+            packet[7..9].copy_from_slice(
+                &u16::try_from(i * chunk)
+                    .map_err(|_| invalid())?
+                    .to_be_bytes(),
+            );
             packet[HEADER..HEADER + part.len()].copy_from_slice(part);
             self.link
                 .send(&packet[..HEADER + part.len()], remaining(deadline)?)?;
@@ -183,13 +230,11 @@ impl<L: Datagram> Transport<L> {
         deadline: Instant,
     ) -> io::Result<([u8; NONCE], Vec<u8>)> {
         let mut packet = [0; MAX_PACKET + 1];
-        let mut message = Vec::new();
-        let mut seen = [false; MAX_MESSAGE.div_ceil(20 - HEADER)];
-        let mut missing = 0;
-        let mut id = [0; 4];
+        let mut active: Option<Assembly> = None;
+        let mut previous: Option<Assembly> = None;
         let chunk = self.mtu - HEADER;
         let direction = if request.is_some() { REPLY } else { DATA };
-        loop {
+        let completed = loop {
             let n = self
                 .link
                 .receive(&mut packet[..=self.mtu], remaining(deadline)?)?;
@@ -209,35 +254,25 @@ impl<L: Datagram> Transport<L> {
             {
                 return Err(invalid());
             }
-            if message.is_empty() {
-                id.copy_from_slice(&packet[1..5]);
-                message.resize(total, 0);
-                missing = total;
-            }
-            if id != packet[1..5] {
-                continue;
-            }
-            if total != message.len() {
-                return Err(invalid());
-            }
-            let target = &mut message[offset..offset + n - HEADER];
-            if seen[offset / chunk] {
-                if target != &packet[HEADER..n] {
-                    return Err(invalid());
+            let id = [packet[1], packet[2], packet[3], packet[4]];
+            if active.as_ref().is_none_or(|a| a.id != id) {
+                if previous.as_ref().is_some_and(|a| a.id == id) {
+                    std::mem::swap(&mut active, &mut previous);
+                } else {
+                    previous = active.replace(Assembly::new(id, total, chunk));
                 }
-                continue;
             }
-            target.copy_from_slice(&packet[HEADER..n]);
-            seen[offset / chunk] = true;
-            missing -= target.len();
-            if missing == 0 {
-                break;
+            let assembly = active.as_mut().ok_or_else(invalid)?;
+            assembly.insert(total, offset, chunk, &packet[HEADER..n])?;
+            if assembly.missing == 0 {
+                break active.ok_or_else(invalid)?;
             }
-        }
+        };
+        let message = completed.message;
         let mut nonce = [0u8; NONCE];
         nonce.copy_from_slice(&message[..NONCE]);
         let aad = context(request);
-        if request.is_none() && nonce[..4] != id {
+        if request.is_none() && nonce[..4] != completed.id {
             return Err(invalid());
         }
         let payload = Payload {
@@ -251,11 +286,9 @@ impl<L: Datagram> Transport<L> {
         Ok((nonce, body))
     }
 
-    pub fn exchange(&mut self, batch: &SyncBatch, reply: &mut [u8]) -> io::Result<(u16, usize)> {
-        validate(batch)?;
+    fn exchange(&mut self, data: &[u8], reply: &mut [u8]) -> io::Result<(u16, usize)> {
         let deadline = self.deadline()?;
-        let data = encode_sync_batch(batch).map_err(|_| invalid())?;
-        let nonce = self.send_message(&data, None, deadline)?;
+        let nonce = self.send_message(data, None, deadline)?;
         let (_, bytes) = self.receive_message(Some(&nonce), deadline)?;
         let (code, body) = bytes.split_at_checked(2).ok_or_else(invalid)?;
         let status = u16::from_be_bytes([code[0], code[1]]);
@@ -282,10 +315,14 @@ impl<L: Datagram> Transport<L> {
         connected: bool,
         reply: &mut [u8; MAX_REPLY_BYTES],
     ) -> Result<Progress, EdgeJournalError> {
-        sensor.tick(now_ms, connected, reply, |_, body, out| {
-            let batch = decode_sync_batch_json(body).map_err(|_| invalid())?;
-            self.exchange(&batch, out)
-        })
+        let upload = match sensor.prepare_encoded(now_ms, connected, encode_sync_batch)? {
+            Preparation::Progress(progress) => return Ok(progress),
+            Preparation::Ready(upload) => upload,
+        };
+        let response = self
+            .exchange(upload.body(), reply)
+            .map(|(status, n)| (status, &reply[..n]));
+        sensor.finish_upload(now_ms, upload, response)
     }
 
     pub fn serve_once(
@@ -297,7 +334,10 @@ impl<L: Datagram> Transport<L> {
         let (request, data) = self.receive_message(None, deadline)?;
         let batch = decode_sync_batch(&data).map_err(|_| invalid())?;
         validate(&batch)?;
-        if &batch.stream != expected || !valid_id(&expected.device) || !valid_id(&expected.stream) {
+        if &batch.stream != expected
+            || !valid_segment(&expected.device)
+            || !valid_segment(&expected.stream)
+        {
             return Err(Error::from(ErrorKind::PermissionDenied));
         }
         let path = format!(
@@ -318,27 +358,11 @@ impl<L: Datagram> Transport<L> {
                 }
                 response.extend(encode_custody_receipt(&receipt).map_err(|_| invalid())?);
             }
-            202 => {
-                let value =
-                    reddb_types::serde_json::from_slice::<reddb_types::serde_json::Value>(body)
-                        .map_err(|_| invalid())?;
-                if value["status"].as_str() != Some("queued")
-                    || value["authorizes_eviction"].as_bool() != Some(false)
-                {
-                    return Err(invalid());
-                }
-            }
+            202 if queued_ack(body) => {}
             400..=599 => {}
             _ => return Err(invalid()),
         }
         self.send_message(&response, Some(&request), deadline)?;
         Ok(())
     }
-}
-
-fn valid_id(id: &str) -> bool {
-    !matches!(id, "" | "." | "..")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
 }

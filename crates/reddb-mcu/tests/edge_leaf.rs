@@ -50,9 +50,9 @@ mod datagrams {
             },
         );
         Transport::new(link, KEY, mtu, WAIT)
-            .unwrap()
+            .expect("radio transport")
             .sync(leaf, now, true, &mut [0; MAX_REPLY_BYTES])
-            .unwrap()
+            .expect("sensor sync")
     }
 
     fn take(frames: &mut Packets, out: &mut [u8]) -> io::Result<usize> {
@@ -85,10 +85,11 @@ mod datagrams {
     #[test]
     fn radio_limits_allow_reordered_duplicate_fragments_and_durable_receipts() {
         for mtu in [20, 51, 72, 244, 255, 1200] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir().expect("journal directory");
             let mut leaf = open(&dir, Destination::ReplicatedCloud);
-            for t in 0..4 {
-                leaf.append(t, &[t as u8; 256]).unwrap();
+            for t in 0u8..4 {
+                leaf.append(i64::from(t), &[t; 256])
+                    .expect("persist test sample");
             }
             let progress = exchange(&mut leaf, mtu, 0, |mut frames| {
                 assert!(frames.len() > 1);
@@ -99,14 +100,14 @@ mod datagrams {
                         path,
                         "/v1/edge/streams/pump-1/telemetry/batches?receipt=required"
                     );
-                    let batch = decode_sync_batch_json(body).unwrap();
+                    let batch = decode_sync_batch_json(body).expect("gateway batch");
                     assert_eq!(batch.records.len(), 4);
-                    for (i, r) in batch.records.iter().enumerate() {
-                        assert_eq!(r.payload, [i as u8; 256]);
+                    for (i, r) in (0u8..4).zip(&batch.records) {
+                        assert_eq!(r.payload, [i; 256]);
                     }
                     answer(&receipt(stream(), 4, CustodyTier::Cloud, 2, 7), out)
                 })
-                .unwrap();
+                .expect("gateway exchange");
                 replies.make_contiguous().reverse();
                 replies
             });
@@ -123,9 +124,9 @@ mod datagrams {
 
     #[test]
     fn invalid_or_incomplete_frames_never_reach_ingestion() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("journal directory");
         let mut leaf = open(&dir, Destination::Standalone);
-        leaf.append(1, b"keep").unwrap();
+        leaf.append(1, b"keep").expect("persist test sample");
         let result = exchange(&mut leaf, 20, 0, |frames| {
             let reject = |frames, key, id| {
                 assert!(serve(frames, 20, key, id, |_, _, _| panic!(
@@ -166,14 +167,17 @@ mod datagrams {
 
     #[test]
     fn lost_stale_partial_and_weak_receipts_preserve_the_journal() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("journal directory");
         let mut sensor = open(&dir, Destination::ReplicatedCloud);
-        sensor.append(11, b"keep").unwrap();
+        sensor.append(11, b"keep").expect("persist test sample");
         let mut previous = Packets::new();
         for round in 0..6 {
             let progress = exchange(&mut sensor, 51, round * 60_000, |frames| {
                 let mut replies = serve(frames, 51, KEY, stream(), |_, body, out| {
-                    assert_eq!(decode_sync_batch_json(body).unwrap().records[0].sequence, 1);
+                    assert_eq!(
+                        decode_sync_batch_json(body).expect("gateway batch").records[0].sequence,
+                        1
+                    );
                     let copies = if round == 3 { 1 } else { 2 };
                     let signer = if round == 4 { 8 } else { 7 };
                     answer(
@@ -181,7 +185,7 @@ mod datagrams {
                         out,
                     )
                 })
-                .unwrap();
+                .expect("gateway exchange");
                 match round {
                     0 => {
                         previous = replies;
@@ -208,9 +212,9 @@ mod datagrams {
 
     #[test]
     fn provisional_success_and_bad_queued_messages_never_grant_custody() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("journal directory");
         let mut sensor = open(&dir, Destination::Standalone);
-        sensor.append(21, b"keep").unwrap();
+        sensor.append(21, b"keep").expect("persist test sample");
         for (index, body) in [
             br#"{"status":"queued","authorizes_eviction":false}"#.as_slice(),
             br#"{"status":"queued","authorizes_eviction":true}"#,
@@ -234,45 +238,170 @@ mod datagrams {
     }
 
     #[test]
-    fn ip_links_use_connected_udp_on_ipv4_and_ipv6() {
-        for address in ["127.0.0.1:0", "[::1]:0"] {
-            let client = UdpSocket::bind(address).unwrap();
-            let server = UdpSocket::bind(address).unwrap();
-            client.connect(server.local_addr().unwrap()).unwrap();
-            server.connect(client.local_addr().unwrap()).unwrap();
-            let mut gateway =
-                Transport::new(UdpLink::new(server).unwrap(), KEY, 512, WAIT).unwrap();
-            let mut transport =
-                Transport::new(UdpLink::new(client).unwrap(), KEY, 512, WAIT).unwrap();
-            let dir = tempfile::tempdir().unwrap();
-            let mut leaf = open(&dir, Destination::ReplicatedCloud);
-            leaf.append(33, &[7; 1024]).unwrap();
-            let mut reply = [0; MAX_REPLY_BYTES];
-            assert_eq!(
-                transport.sync(&mut leaf, 0, false, &mut reply).unwrap(),
-                Progress::Offline
-            );
-            let task = std::thread::spawn(move || {
-                gateway.serve_once(&stream(), |_, body, out| {
-                    let batch = decode_sync_batch_json(body).unwrap();
-                    assert_eq!(batch.records[0].payload, [7; 1024]);
-                    answer(&receipt(stream(), 1, CustodyTier::Cloud, 2, 7), out)
-                })
+    fn stale_request_fragments_do_not_block_the_next_batch() {
+        let dir = tempfile::tempdir().expect("journal directory");
+        let mut leaf = open(&dir, Destination::Standalone);
+        let outgoing = std::cell::RefCell::new(Packets::new());
+        let delayed = std::cell::RefCell::new(Packets::new());
+        let mut gateway = Transport::new(
+            Radio::new(
+                |p, _| {
+                    outgoing.borrow_mut().push_back(p.to_vec());
+                    Ok(())
+                },
+                |out, _| take(&mut delayed.borrow_mut(), out),
+            ),
+            KEY,
+            51,
+            WAIT,
+        )
+        .expect("gateway exchange");
+        let mut old = Packets::new();
+        for seq in 1..=2 {
+            leaf.append(seq, b"new").expect("persist test sample");
+            let result = exchange(&mut leaf, 51, 0, |mut frames| {
+                if seq == 1 {
+                    old = frames.iter().take(2).cloned().collect();
+                } else {
+                    frames.push_front(old.pop_front().expect("delayed packet"));
+                    frames.insert(2, old.pop_front().expect("delayed packet"));
+                }
+                delayed.borrow_mut().extend(frames);
+                gateway
+                    .serve_once(&stream(), |_, body, out| {
+                        let batch = decode_sync_batch_json(body).expect("gateway batch");
+                        assert_eq!(batch.records[0].sequence, seq as u64);
+                        answer(
+                            &receipt(stream(), seq as u64, CustodyTier::Cloud, 1, 7),
+                            out,
+                        )
+                    })
+                    .expect("gateway exchange");
+                outgoing.take()
             });
-            let progress = transport.sync(&mut leaf, 1, true, &mut reply).unwrap();
-            task.join().unwrap().unwrap();
-            assert!(matches!(progress, Progress::Confirmed(_)));
+            assert!(matches!(result, Progress::Confirmed(_)));
         }
     }
 
     #[test]
+    fn queued_radio_batches_advance_delivery_only_until_signed() {
+        let dir = tempfile::tempdir().expect("journal directory");
+        let mut sensor = open(&dir, Destination::ReplicatedCloud);
+        for seq in 1..=9 {
+            sensor.append(seq, b"keep").expect("persist test sample");
+        }
+        let mut now = 0;
+        for (i, first) in [1, 5, 9, 1, 5, 9].into_iter().enumerate() {
+            let progress = exchange(&mut sensor, 72, now, |frames| {
+                serve(frames, 72, KEY, stream(), |_, body, out| {
+                    let batch = decode_sync_batch_json(body).expect("gateway batch");
+                    assert_eq!(batch.records[0].sequence, first);
+                    if i < 3 {
+                        let queued = br#"{"status":"queued","authorizes_eviction":false}"#;
+                        out[..queued.len()].copy_from_slice(queued);
+                        Ok((202, queued.len()))
+                    } else {
+                        answer(&receipt(stream(), 9, CustodyTier::Cloud, 2, 7), out)
+                    }
+                })
+                .expect("gateway exchange")
+            });
+            if i < 3 {
+                let Progress::Retry {
+                    reason: RetryReason::Http(202),
+                    after_ms,
+                } = progress
+                else {
+                    panic!("expected a provisional response, got {progress:?}");
+                };
+                assert_eq!(after_ms == 0, i < 2);
+                now += after_ms;
+                assert_eq!(sensor.stats().unacked_sample_count, 9);
+            } else {
+                assert!(matches!(progress, Progress::Confirmed(_)));
+            }
+        }
+        assert_eq!(sensor.stats().durable_receipt_seq, 9);
+    }
+
+    #[test]
+    fn connected_udp_ipv4() {
+        udp_round_trip(UdpSocket::bind("127.0.0.1:0").expect("bind IPv4 socket"));
+    }
+
+    #[test]
+    fn connected_udp_ipv6_when_loopback_is_available() {
+        match UdpSocket::bind("[::1]:0") {
+            Ok(client) => udp_round_trip(client),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+                ) =>
+            {
+                eprintln!("IPv6 loopback unavailable on this host: {e}");
+            }
+            Err(e) => panic!("failed to bind IPv6 loopback: {e}"),
+        }
+    }
+
+    fn udp_round_trip(client: UdpSocket) {
+        let server = UdpSocket::bind((client.local_addr().expect("bound UDP address").ip(), 0))
+            .expect("bind gateway");
+        client
+            .connect(server.local_addr().expect("bound UDP address"))
+            .expect("connect UDP socket");
+        server
+            .connect(client.local_addr().expect("bound UDP address"))
+            .expect("connect UDP socket");
+        let mut gateway = Transport::new(
+            UdpLink::new(server).expect("connected gateway"),
+            KEY,
+            512,
+            WAIT,
+        )
+        .expect("paired transport");
+        let mut transport = Transport::new(
+            UdpLink::new(client).expect("connected sensor"),
+            KEY,
+            512,
+            WAIT,
+        )
+        .expect("paired transport");
+        let dir = tempfile::tempdir().expect("journal directory");
+        let mut leaf = open(&dir, Destination::ReplicatedCloud);
+        leaf.append(33, &[7; 1024]).expect("persist test sample");
+        let mut reply = [0; MAX_REPLY_BYTES];
+        assert_eq!(
+            transport
+                .sync(&mut leaf, 0, false, &mut reply)
+                .expect("sensor sync"),
+            Progress::Offline
+        );
+        let task = std::thread::spawn(move || {
+            gateway.serve_once(&stream(), |_, body, out| {
+                let batch = decode_sync_batch_json(body).expect("gateway batch");
+                assert_eq!(batch.records[0].payload, [7; 1024]);
+                answer(&receipt(stream(), 1, CustodyTier::Cloud, 2, 7), out)
+            })
+        });
+        let progress = transport
+            .sync(&mut leaf, 1, true, &mut reply)
+            .expect("sensor sync");
+        task.join()
+            .expect("gateway task")
+            .expect("gateway exchange");
+        assert!(matches!(progress, Progress::Confirmed(_)));
+    }
+
+    #[test]
     fn rejects_unpaired_socket_invalid_mtu_and_oversized_length_report() {
-        assert!(UdpLink::new(UdpSocket::bind("127.0.0.1:0").unwrap()).is_err());
+        assert!(UdpLink::new(UdpSocket::bind("127.0.0.1:0").expect("bind IPv4 socket")).is_err());
         let link = || Radio::new(|_, _| Ok(()), |_, _| Ok(usize::MAX));
         assert!(Transport::new(link(), KEY, 19, WAIT).is_err());
         assert!(Transport::new(link(), KEY, 1201, WAIT).is_err());
         assert!(Transport::new(link(), [0; 32], 51, WAIT).is_err());
-        let mut gateway = Transport::new(link(), KEY, 20, WAIT).unwrap();
+        let mut gateway = Transport::new(link(), KEY, 20, WAIT).expect("test transport");
         assert!(gateway.serve_once(&stream(), |_, _, _| panic!()).is_err());
     }
 }
