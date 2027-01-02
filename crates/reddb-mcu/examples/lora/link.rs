@@ -11,7 +11,11 @@ unsafe extern "C" {
     fn reddb_lora_receive(p: *mut c_void, out: *mut u8, cap: usize, n: *mut usize, ms: u16) -> i32;
 }
 
-pub unsafe fn link(radio: NonNull<c_void>, worst_case_send: Duration) -> impl Datagram {
+pub unsafe fn link(
+    radio: NonNull<c_void>,
+    worst_case_send: Duration,
+    receive_overhead: Duration,
+) -> impl Datagram {
     Radio::new(
         move |packet, wait| {
             if worst_case_send.is_zero() || wait < worst_case_send {
@@ -27,9 +31,14 @@ pub unsafe fn link(radio: NonNull<c_void>, worst_case_send: Duration) -> impl Da
             Ok(())
         },
         move |out, wait| {
-            let ms = wait.as_millis().try_into().unwrap_or(u16::MAX);
+            let ms = wait
+                .saturating_sub(receive_overhead)
+                .as_millis()
+                .try_into()
+                .unwrap_or(u16::MAX);
             let mut n = 0;
-            if ms == 0
+            if receive_overhead.is_zero()
+                || ms < 2
                 || unsafe {
                     reddb_lora_receive(radio.as_ptr(), out.as_mut_ptr(), out.len(), &mut n, ms)
                 } != 0

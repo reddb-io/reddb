@@ -102,8 +102,9 @@ HAL or scheduler can stall.
 ## Rust binding
 
 Include [link.rs](link.rs) as a module. Inside the board's `run` callback,
-pass a non-null pointer to the initialized C++ link and the measured
-worst-case send duration to the unsafe `link` constructor. The caller
+pass a non-null pointer to the initialized C++ link, the measured worst-case
+send duration and a positive bound on receive overhead (both as Rust
+`Duration`) to the unsafe `link` constructor. The caller
 must keep the object, radio and policy alive and exclusively available
 on that task until the Rust transport has been dropped. Include the
 board overhead in the budget. The binding cancels a deferred or failed

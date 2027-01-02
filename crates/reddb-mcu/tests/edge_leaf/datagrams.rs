@@ -51,13 +51,14 @@ mod radio_abi {
     }
 
     #[no_mangle]
-    extern "C" fn reddb_lora_receive(
-        _: *mut c_void,
+    unsafe extern "C" fn reddb_lora_receive(
+        state: *mut c_void,
         _: *mut u8,
         _: usize,
         _: *mut usize,
-        _: u16,
+        ms: u16,
     ) -> i32 {
+        unsafe { *state.cast::<u8>() = u8::try_from(ms).unwrap_or(255) };
         -1
     }
 
@@ -75,7 +76,9 @@ mod radio_abi {
             ErrorKind::TimedOut
         );
         let mut state = 0u8;
-        let mut lora = unsafe { lora_link::link(NonNull::from(&mut state).cast(), budget) };
+        let radio = NonNull::new(std::ptr::addr_of_mut!(state).cast()).expect("test radio");
+        let overhead = Duration::from_millis(5);
+        let mut lora = unsafe { lora_link::link(radio, budget, overhead) };
         assert_eq!(
             lora.send(&[0; 20], short).expect_err("no time").kind(),
             ErrorKind::TimedOut
@@ -86,6 +89,13 @@ mod radio_abi {
             ErrorKind::WouldBlock
         );
         assert_eq!(state, 2);
+        for wait in [short, overhead, overhead + short] {
+            lora.receive(&mut [0; 21], wait).expect_err("no RX budget");
+            assert_eq!(state, 2);
+        }
+        lora.receive(&mut [0; 21], budget)
+            .expect_err("radio timeout");
+        assert_eq!(state, 25);
     }
 }
 
