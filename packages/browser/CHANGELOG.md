@@ -1,5 +1,11 @@
 # @reddb-io/browser
 
+## 1.67.0
+
+### Patch Changes
+
+- [#4608](https://github.com/reddb-io/reddb/pull/4608) [`2f48f9d`](https://github.com/reddb-io/reddb/commit/2f48f9d1e007f8bced373d1747a96b0f6e3e4492) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Re-enable `reddb-server`'s `ai` and `geo-h3` features on the `target_os = "wasi"` target of `reddb-io-ffi` so `@reddb-io/browser` and the docs playground retain `ASK`, `AUTO EMBED`, and `H3_*` functions while keeping native embedded FFI builds slim.
+
 ## 1.66.0
 
 ## 1.65.0
