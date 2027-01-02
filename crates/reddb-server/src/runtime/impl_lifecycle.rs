@@ -1491,7 +1491,26 @@ impl RedDBRuntime {
                     && !runtime.db().options().read_only,
                 runtime.replication_role(),
             ) {
-                runtime.start_replica_loop(primary_addr);
+                let configured_replica_id = runtime.config_string("replication.replica_id", "");
+                let stage_recovery_ok = if !configured_replica_id.is_empty() {
+                    match runtime.recover_replica_stage_wal(&configured_replica_id) {
+                        Ok(_) => true,
+                        Err(err) => {
+                            runtime.persist_replication_health(
+                                "cursor_error",
+                                &format!("failed to replay staged replica WAL: {err}"),
+                                None,
+                                None,
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if stage_recovery_ok {
+                    runtime.start_replica_loop(primary_addr);
+                }
             }
         }
         runtime.inner.lifecycle.mark_ready();

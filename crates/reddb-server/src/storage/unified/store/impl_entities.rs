@@ -774,6 +774,23 @@ impl UnifiedStore {
         config: &crate::serde_json::Value,
         replay_wal: DeferredStoreWalActions,
     ) -> Result<(), StoreError> {
+        self.publish_replica_control_values_with_wal_mode(metadata, config, replay_wal, false)
+    }
+    pub(crate) fn publish_stage_backed_replica_control_values_with_wal(
+        &self,
+        metadata: &[(&str, reddb_types::Value)],
+        config: &crate::serde_json::Value,
+        replay_wal: DeferredStoreWalActions,
+    ) -> Result<(), StoreError> {
+        self.publish_replica_control_values_with_wal_mode(metadata, config, replay_wal, true)
+    }
+    fn publish_replica_control_values_with_wal_mode(
+        &self,
+        metadata: &[(&str, reddb_types::Value)],
+        config: &crate::serde_json::Value,
+        replay_wal: DeferredStoreWalActions,
+        stage_backed: bool,
+    ) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         let mut rows = RowPublication::default();
         for (key, value) in metadata {
@@ -785,7 +802,11 @@ impl UnifiedStore {
             )?;
         }
         self.try_set_key_value_tree("red.config", "replication", config, Some(&mut rows))?;
-        let result = self.publish_replica_control_rows(rows, replay_wal);
+        let result = if stage_backed {
+            self.publish_stage_backed_replica_control_rows(rows, replay_wal)
+        } else {
+            self.publish_replica_control_rows(rows, replay_wal)
+        };
         self.config_reads.write().clear();
         result
     }

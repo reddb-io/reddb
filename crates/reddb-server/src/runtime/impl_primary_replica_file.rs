@@ -1034,7 +1034,23 @@ impl RedDBRuntime {
             let _publication = store.vault_publication_lock.lock();
             let current_raw = crate::replication::metadata::read(&store, &pending_key)?;
             if current_raw.as_deref() != Some(&bookmark.encode()[..]) {
-                return Ok(end_lsn);
+                let referenced = self
+                    .replica_relay_manifest(replica_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|manifest| {
+                        manifest
+                            .segments
+                            .iter()
+                            .any(|seg| seg.relative_path == segment_ref.relative_path)
+                    });
+                if !referenced {
+                    let _ = std::fs::remove_file(&seg_path);
+                }
+                store
+                    .sync_control_metadata()
+                    .map_err(RedDBError::internal)?;
+                return Ok(0);
             }
             let mut manifest = self.current_replica_relay_manifest(replica_id, plan.timeline)?;
             if end_lsn > manifest.flushed_lsn {
@@ -1188,10 +1204,14 @@ impl RedDBRuntime {
             super::replica_replay::REPLICA_LOOP_BEFORE_PROGRESS_COMMIT,
             wave_last_lsn,
         );
-        store.publish_replica_control_values_with_wal(&metadata, cursor, replay_wal)?;
-        if force_seal || next_bm.is_seal_ready() {
+        let seal_ready = force_seal || next_bm.is_seal_ready();
+        if seal_ready {
+            store.publish_replica_control_values_with_wal(&metadata, cursor, replay_wal)?;
             Ok(RelayDeferral::SealReady)
         } else {
+            store.publish_stage_backed_replica_control_values_with_wal(
+                &metadata, cursor, replay_wal,
+            )?;
             Ok(RelayDeferral::Buffered)
         }
     }
@@ -3207,5 +3227,353 @@ mod tests {
         assert_eq!(bm2.timeline, promoted_id.0);
         assert_eq!(bm2.start_lsn, 2);
         assert_eq!(bm2.end_lsn, 2);
+    }
+    #[test]
+    fn stage_backed_replica_defers_uwal_fsync_until_seal_and_recovers_on_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_path = dir.path().join("primary_stage_defer.rdb");
+        let replica_path = dir.path().join("replica_stage_defer.rdb");
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&primary_path)
+                .with_durability_mode(crate::api::DurabilityMode::Strict)
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        primary.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER, payload TEXT)");
+        let ddl_lsn = primary.primary_logical_head_lsn();
+        for i in 1..=24i64 {
+            let mut state = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1);
+            let payload: String = (0..7_000)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (b'a' + (state % 26) as u8) as char
+                })
+                .collect();
+            primary.exec(&format!(
+                "INSERT INTO orders (id, amount, payload) VALUES ({i}, {}, '{payload}')",
+                i * 10
+            ));
+        }
+        let repl = primary.primary_replication().expect("repl");
+        repl.sync_durable_projections().expect("sync projections");
+        let head = primary.primary_logical_head_lsn();
+        let all_records = repl.wal_buffer.read_since(0, 64);
+        assert_eq!(head, ddl_lsn + 24);
+        let (ddl, dml) = all_records.split_at(usize::try_from(ddl_lsn).expect("ddl_lsn"));
+        let replica_opts = || {
+            RedDBOptions::persistent(&replica_path)
+                .with_storage_profile(crate::storage::StorageProfileSelection {
+                    deploy_profile: crate::storage::DeployProfile::Embedded,
+                    packaging: crate::storage::StoragePackaging::OperationalDirectory,
+                    replica_count: 1,
+                    managed_backup: false,
+                    wal_retention: false,
+                })
+                .expect("operational directory profile")
+                .with_durability_mode(crate::api::DurabilityMode::Strict)
+                .with_group_commit_max_wal_bytes(64 * 1024)
+                .with_replication(crate::replication::ReplicationConfig::replica(
+                    "http://127.0.0.1:1",
+                ))
+                .with_replica_loop_enabled(false)
+        };
+        let replica_id = {
+            let replica = RedDBRuntime::with_options(replica_opts()).expect("replica");
+            assert!(
+                replica.inner.db.snapshot().store().wal_lane_count() > 0,
+                "test requires paged StoreCommitCoordinator WAL"
+            );
+            let replica_id = replica.resolve_replica_id();
+            let (stage_path, session_timeline) =
+                replica.replica_stage_wal_plan(&replica_id).expect("plan");
+            let applier = crate::replication::logical::LogicalChangeApplier::new(0);
+            for (_, raw) in ddl {
+                let ddl_change = crate::replication::cdc::ChangeRecord::decode(raw).expect("ddl");
+                applier
+                    .apply_fenced_with_progress(
+                        replica.inner.db.snapshot().as_ref(),
+                        &ddl_change,
+                        crate::replication::logical::ApplyMode::Replica,
+                        None,
+                        None,
+                    )
+                    .expect("apply ddl");
+            }
+            let ddl_refs: Vec<(u64, &[u8])> = ddl.iter().map(|(l, r)| (*l, r.as_slice())).collect();
+            let ddl_cursor = crate::json!({ "last_applied_lsn": ddl_lsn });
+            replica
+                .record_replica_relay_batch_with_cursor(
+                    &replica_id,
+                    &ddl_refs,
+                    ddl_lsn,
+                    Some(&ddl_cursor),
+                    crate::storage::unified::DeferredStoreWalActions::default(),
+                    false,
+                )
+                .expect("record ddl");
+            let mut stage_wal = ReplicaStageWal::open(&stage_path, ddl_lsn).expect("stage wal");
+            let store = replica.inner.db.snapshot().store();
+            let fsyncs_before_small = store.wal_fsync_count();
+            // First 3 waves (12 rows, ~52 KiB < 64 KiB watermark) stay coalesced
+            // in lane.queue with zero per-wave -uwal fsyncs.
+            for wave in dml[..12].chunks(4) {
+                let refs: Vec<(u64, u64, &[u8])> =
+                    wave.iter().map(|(l, r)| (*l, 1u64, r.as_slice())).collect();
+                let (_, start_off, end_off) =
+                    stage_wal.append_batch_and_sync(&refs).expect("stage");
+                let wave_first = wave.first().expect("first").0;
+                let wave_last = wave.last().expect("last").0;
+                let changes: Vec<_> = wave
+                    .iter()
+                    .map(|(_, r)| crate::replication::cdc::ChangeRecord::decode(r).expect("decode"))
+                    .collect();
+                let mut publish = |actions: crate::storage::unified::DeferredStoreWalActions| {
+                    let cursor = crate::json!({ "last_applied_lsn": wave_last });
+                    let deferral = replica
+                        .record_replica_stage_backed_relay_with_cursor_on_timeline(
+                            &replica_id,
+                            Some(session_timeline),
+                            wave_first,
+                            wave_last,
+                            wave.len() as u64,
+                            start_off,
+                            end_off,
+                            &cursor,
+                            actions,
+                        )?;
+                    assert_eq!(deferral, RelayDeferral::Buffered);
+                    Ok(())
+                };
+                applier
+                    .apply_replica_batch_with_progress(
+                        replica.inner.db.snapshot().as_ref(),
+                        &changes,
+                        None,
+                        Some(
+                            &mut publish
+                                as &mut crate::replication::logical::ReplicaProgressPublisher<'_>,
+                        ),
+                    )
+                    .expect("apply small wave");
+            }
+            assert_eq!(
+                store.wal_fsync_count(),
+                fsyncs_before_small,
+                "stage-backed Stage-2 waves below watermark must do zero -uwal fsyncs"
+            );
+            // Next 2 waves (8 rows, ~35 KiB) cross the 64 KiB watermark and
+            // flush+sync inline as a single coalesced v4 WAL wave (1 fsync, not 5).
+            for wave in dml[12..20].chunks(4) {
+                let refs: Vec<(u64, u64, &[u8])> =
+                    wave.iter().map(|(l, r)| (*l, 1u64, r.as_slice())).collect();
+                let (_, start_off, end_off) =
+                    stage_wal.append_batch_and_sync(&refs).expect("stage");
+                let wave_first = wave.first().expect("first").0;
+                let wave_last = wave.last().expect("last").0;
+                let changes: Vec<_> = wave
+                    .iter()
+                    .map(|(_, r)| crate::replication::cdc::ChangeRecord::decode(r).expect("decode"))
+                    .collect();
+                let mut publish = |actions: crate::storage::unified::DeferredStoreWalActions| {
+                    let cursor = crate::json!({ "last_applied_lsn": wave_last });
+                    let deferral = replica
+                        .record_replica_stage_backed_relay_with_cursor_on_timeline(
+                            &replica_id,
+                            Some(session_timeline),
+                            wave_first,
+                            wave_last,
+                            wave.len() as u64,
+                            start_off,
+                            end_off,
+                            &cursor,
+                            actions,
+                        )?;
+                    assert_eq!(deferral, RelayDeferral::Buffered);
+                    Ok(())
+                };
+                applier
+                    .apply_replica_batch_with_progress(
+                        replica.inner.db.snapshot().as_ref(),
+                        &changes,
+                        None,
+                        Some(
+                            &mut publish
+                                as &mut crate::replication::logical::ReplicaProgressPublisher<'_>,
+                        ),
+                    )
+                    .expect("apply watermark wave");
+            }
+            let fsyncs_after_20 = store.wal_fsync_count();
+            assert_eq!(
+                fsyncs_after_20 - fsyncs_before_small,
+                1,
+                "5 waves crossing the 64 KiB watermark must coalesce into 1 synced flush"
+            );
+            let live_res = replica.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM orders");
+            assert_eq!(
+                live_res.result.records[0].get("n"),
+                Some(&Value::Integer(20))
+            );
+            assert_eq!(
+                live_res.result.records[0].get("s"),
+                Some(&Value::Integer(2_100))
+            );
+            let sealed = replica
+                .seal_stage_backed_replica_relay(&replica_id)
+                .expect("seal");
+            assert_eq!(sealed, ddl_lsn + 20);
+            assert!(
+                store.wal_fsync_count() > fsyncs_after_20,
+                "sealing must sync remaining coalesced Stage-2 -uwal writes before advancing safe_reset"
+            );
+            // Apply final 4 rows without explicit seal to verify clean Drop flush + reopen.
+            let tail = &dml[20..];
+            let tail_refs: Vec<(u64, u64, &[u8])> =
+                tail.iter().map(|(l, r)| (*l, 1u64, r.as_slice())).collect();
+            let (_, start_off, end_off) =
+                stage_wal.append_batch_and_sync(&tail_refs).expect("tail");
+            let wave_first = tail.first().expect("first").0;
+            let wave_last = tail.last().expect("last").0;
+            let changes: Vec<_> = tail
+                .iter()
+                .map(|(_, r)| crate::replication::cdc::ChangeRecord::decode(r).expect("decode"))
+                .collect();
+            let fsyncs_before_tail = store.wal_fsync_count();
+            let mut publish_tail = |actions: crate::storage::unified::DeferredStoreWalActions| {
+                let cursor = crate::json!({ "last_applied_lsn": wave_last });
+                let deferral = replica.record_replica_stage_backed_relay_with_cursor_on_timeline(
+                    &replica_id,
+                    Some(session_timeline),
+                    wave_first,
+                    wave_last,
+                    tail.len() as u64,
+                    start_off,
+                    end_off,
+                    &cursor,
+                    actions,
+                )?;
+                assert_eq!(deferral, RelayDeferral::Buffered);
+                Ok(())
+            };
+            applier
+                .apply_replica_batch_with_progress(
+                    replica.inner.db.snapshot().as_ref(),
+                    &changes,
+                    None,
+                    Some(
+                        &mut publish_tail
+                            as &mut crate::replication::logical::ReplicaProgressPublisher<'_>,
+                    ),
+                )
+                .expect("apply tail");
+            assert_eq!(store.wal_fsync_count(), fsyncs_before_tail);
+            drop(stage_wal);
+            replica_id
+        };
+        let reopened = RedDBRuntime::with_options(replica_opts()).expect("reopen");
+        assert_eq!(reopened.config_u64("replication.last_applied_lsn", 0), head);
+        let res = reopened.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM orders");
+        assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(24)));
+        assert_eq!(res.result.records[0].get("s"), Some(&Value::Integer(3_000)));
+        reopened
+            .validate_replica_relay_history(&replica_id)
+            .expect("validate relay");
+        let manifest = reopened
+            .replica_relay_manifest(&replica_id)
+            .expect("manifest result")
+            .expect("manifest");
+        assert_eq!(manifest.applied_lsn, head);
+        let plan = reopened.primary_replica_file_plan().expect("plan");
+        manifest
+            .validate_segments(plan.relay_dir(&replica_id))
+            .expect("segments valid");
+    }
+    #[test]
+    fn replica_startup_recovers_stage_wal_synchronously_before_ready() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_path = dir.path().join("primary_sync_boot.rdb");
+        let replica_path = dir.path().join("replica_sync_boot.rdb");
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&primary_path)
+                .with_durability_mode(crate::api::DurabilityMode::Strict)
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        primary.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER)");
+        let ddl_lsn = primary.primary_logical_head_lsn();
+        for i in 1..=4i64 {
+            primary.exec(&format!(
+                "INSERT INTO orders (id, amount) VALUES ({i}, {})",
+                i * 100
+            ));
+        }
+        let repl = primary.primary_replication().expect("repl");
+        repl.sync_durable_projections().expect("sync projections");
+        let head = primary.primary_logical_head_lsn();
+        let all_records = repl.wal_buffer.read_since(0, 32);
+        let (ddl, dml) = all_records.split_at(usize::try_from(ddl_lsn).expect("ddl_lsn"));
+        let make_opts = |loop_enabled: bool| {
+            RedDBOptions::persistent(&replica_path)
+                .with_storage_profile(crate::storage::StorageProfileSelection {
+                    deploy_profile: crate::storage::DeployProfile::Embedded,
+                    packaging: crate::storage::StoragePackaging::OperationalDirectory,
+                    replica_count: 1,
+                    managed_backup: false,
+                    wal_retention: false,
+                })
+                .expect("operational directory profile")
+                .with_durability_mode(crate::api::DurabilityMode::Strict)
+                .with_replication(crate::replication::ReplicationConfig::replica(
+                    "http://127.0.0.1:1",
+                ))
+                .with_replica_loop_enabled(loop_enabled)
+        };
+        {
+            let replica = RedDBRuntime::with_options(make_opts(false)).expect("replica");
+            let replica_id = replica.resolve_replica_id();
+            let stage_path = replica.replica_stage_wal_path(&replica_id).expect("stage");
+            let applier = crate::replication::logical::LogicalChangeApplier::new(0);
+            for (_, raw) in ddl {
+                let ddl_change = crate::replication::cdc::ChangeRecord::decode(raw).expect("ddl");
+                applier
+                    .apply_fenced_with_progress(
+                        replica.inner.db.snapshot().as_ref(),
+                        &ddl_change,
+                        crate::replication::logical::ApplyMode::Replica,
+                        None,
+                        None,
+                    )
+                    .expect("apply ddl");
+            }
+            let ddl_refs: Vec<(u64, &[u8])> = ddl.iter().map(|(l, r)| (*l, r.as_slice())).collect();
+            let ddl_cursor = crate::json!({ "last_applied_lsn": ddl_lsn });
+            replica
+                .record_replica_relay_batch_with_cursor(
+                    &replica_id,
+                    &ddl_refs,
+                    ddl_lsn,
+                    Some(&ddl_cursor),
+                    crate::storage::unified::DeferredStoreWalActions::default(),
+                    false,
+                )
+                .expect("record ddl");
+            // Stage DML records into wal_stage.bin without applying Stage 2
+            // (simulating SIGKILL between Stage-1 ACK and Stage-2 -uwal flush).
+            let mut stage_wal = ReplicaStageWal::open(&stage_path, ddl_lsn).expect("stage wal");
+            let refs: Vec<(u64, u64, &[u8])> =
+                dml.iter().map(|(l, r)| (*l, 1u64, r.as_slice())).collect();
+            stage_wal.append_batch_and_sync(&refs).expect("stage dml");
+            drop(stage_wal);
+        }
+        // Reopen as live replica: with_options must replay wal_stage.bin synchronously
+        // before mark_ready() so the very first query sees all acknowledged rows.
+        let reopened = RedDBRuntime::with_options(make_opts(true)).expect("reopen live replica");
+        assert_eq!(reopened.config_u64("replication.last_applied_lsn", 0), head);
+        let res = reopened.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM orders");
+        assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(4)));
+        assert_eq!(res.result.records[0].get("s"), Some(&Value::Integer(1_000)));
+        reopened.stop_replica_loop();
     }
 }

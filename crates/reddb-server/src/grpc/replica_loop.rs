@@ -732,12 +732,17 @@ impl ApplyWorkerLoop {
     }
     fn seal_if_buffered(&mut self) {
         if self.has_buffered && !self.failed {
-            self.has_buffered = false;
-            if let Ok(sealed) = self
+            match self
                 .runtime
                 .seal_stage_backed_replica_relay(&self.replica_id)
             {
-                self.materialized = self.materialized.max(sealed);
+                Ok(sealed) => {
+                    self.has_buffered = false;
+                    self.materialized = self.materialized.max(sealed);
+                }
+                Err(err) => {
+                    self.fail(format!("seal stage-backed replica relay: {err}"));
+                }
             }
         }
     }
@@ -751,6 +756,9 @@ impl ApplyWorkerLoop {
     }
     fn finish_drain(&mut self, reply: SyncSender<Result<u64, String>>) {
         self.seal_if_buffered();
+        if self.has_buffered {
+            let _ = self.runtime.db().store().sync_control_metadata();
+        }
         self.update_safe_reset();
         let err = self.last_error.lock().take();
         self.failed = false;

@@ -53,6 +53,13 @@ enum Logged {
     Queued(PendingDeferredFsyncs),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlWalMode {
+    Standard,
+    ReplicaSynced,
+    ReplicaStageBacked,
+}
+
 struct Unanswered {
     logged: Logged,
     results: Vec<PublicationResult>,
@@ -482,7 +489,7 @@ impl UnifiedStore {
                 None,
                 None,
                 early,
-                false,
+                ControlWalMode::Standard,
             );
             let published = match logged {
                 Ok(logged) if early => {
@@ -559,8 +566,15 @@ impl UnifiedStore {
         unanswered
     }
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(rows, &[], None, None, false, false)
-            .map(|_| ())
+        self.publish_row_group_with_transients(
+            rows,
+            &[],
+            None,
+            None,
+            false,
+            ControlWalMode::Standard,
+        )
+        .map(|_| ())
     }
     pub(super) fn publish_control_rows(
         &self,
@@ -573,7 +587,7 @@ impl UnifiedStore {
             Some(replay_wal),
             None,
             false,
-            false,
+            ControlWalMode::Standard,
         )
         .map(|_| ())
     }
@@ -582,8 +596,30 @@ impl UnifiedStore {
         rows: RowPublication,
         replay_wal: DeferredStoreWalActions,
     ) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal), None, false, true)
-            .map(|_| ())
+        self.publish_row_group_with_transients(
+            vec![rows],
+            &[],
+            Some(replay_wal),
+            None,
+            false,
+            ControlWalMode::ReplicaSynced,
+        )
+        .map(|_| ())
+    }
+    pub(super) fn publish_stage_backed_replica_control_rows(
+        &self,
+        rows: RowPublication,
+        replay_wal: DeferredStoreWalActions,
+    ) -> Result<(), StoreError> {
+        self.publish_row_group_with_transients(
+            vec![rows],
+            &[],
+            Some(replay_wal),
+            None,
+            false,
+            ControlWalMode::ReplicaStageBacked,
+        )
+        .map(|_| ())
     }
     pub(crate) fn publish_keyed_chain(
         &self,
@@ -622,7 +658,14 @@ impl UnifiedStore {
         }
         generation.fetch_add(1, Ordering::AcqRel);
         let _chain = EndChain(generation);
-        self.publish_row_group_with_transients(rows, &ids, None, None, false, false)?;
+        self.publish_row_group_with_transients(
+            rows,
+            &ids,
+            None,
+            None,
+            false,
+            ControlWalMode::Standard,
+        )?;
         Ok(true)
     }
     pub(crate) fn publish_rows_with_outbox(
@@ -637,7 +680,7 @@ impl UnifiedStore {
             None,
             Some(Box::new(commit)),
             false,
-            false,
+            ControlWalMode::Standard,
         )
         .map(|_| ())
     }
@@ -650,7 +693,7 @@ impl UnifiedStore {
             Box<dyn FnOnce(DeferredStoreWalActions) -> Result<(), StoreError> + '_>,
         >,
         early: bool,
-        wal_only_control: bool,
+        control_mode: ControlWalMode,
     ) -> Result<Logged, StoreError> {
         let _publication = self.vault_publication_lock.lock();
         for request in &rows {
@@ -860,6 +903,11 @@ impl UnifiedStore {
                 }
                 return Ok(Logged::OnDisk);
             }
+            let wal_only_control = matches!(
+                control_mode,
+                ControlWalMode::ReplicaSynced | ControlWalMode::ReplicaStageBacked
+            );
+            let defer_replica_wal_sync = control_mode == ControlWalMode::ReplicaStageBacked;
             if let Some(commit) = self
                 .commit
                 .as_ref()
@@ -892,7 +940,14 @@ impl UnifiedStore {
                     }
                 }
                 let epoch_guard = self.append_result_cache_epoch_action(&mut actions.actions)?;
-                let references = if mode == DurabilityMode::Strict {
+                let references = if defer_replica_wal_sync {
+                    commit
+                        .append_stage_backed_replica_actions(
+                            &actions.actions,
+                            track || mode == DurabilityMode::Strict,
+                        )
+                        .map_err(StoreError::Io)?
+                } else if mode == DurabilityMode::Strict {
                     commit
                         .append_checkpoint_actions(&actions.actions)
                         .map_err(StoreError::Io)?
@@ -907,7 +962,7 @@ impl UnifiedStore {
                 if let Some(guard) = epoch_guard {
                     guard.commit();
                 }
-                if durable_control && mode == DurabilityMode::Async {
+                if durable_control && !defer_replica_wal_sync && mode == DurabilityMode::Async {
                     self.sync_control_metadata()?;
                 }
                 Ok(Logged::OnDisk)
