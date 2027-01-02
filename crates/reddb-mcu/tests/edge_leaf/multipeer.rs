@@ -129,14 +129,26 @@ fn capture(id: StreamIdentity, key: [u8; 32], mtu: usize) -> Vec<Vec<u8>> {
     packets
 }
 
+#[track_caller]
 fn confirm(client: UdpSocket, id: StreamIdentity, key: [u8; 32], mtu: usize) {
     let dir = tempfile::tempdir().expect("sensor directory");
     let mut sensor = sensor(&dir, id);
     let mut transport =
         Transport::new(UdpLink::new(client).expect("client"), key, mtu, WAIT).expect("transport");
-    let result = transport
+    let mut result = transport
         .sync(&mut sensor, 0, true, &mut [0; MAX_REPLY_BYTES])
         .expect("sync");
+    if let Progress::Retry {
+        reason: RetryReason::Transport,
+        after_ms,
+    } = result
+    {
+        assert_eq!(sensor.stats().unacked_sample_count, 1);
+        assert_eq!(sensor.stats().durable_receipt_seq, 0);
+        result = transport
+            .sync(&mut sensor, after_ms, true, &mut [0; MAX_REPLY_BYTES])
+            .expect("retry pending sample after datagram loss");
+    }
     assert!(matches!(result, Progress::Confirmed(_)), "{result:?}");
     assert_eq!(sensor.stats().durable_receipt_seq, 1);
     assert_eq!(sensor.stats().unacked_sample_count, 0);
