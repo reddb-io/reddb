@@ -834,10 +834,14 @@ npm() {
     echo "npm error 404 Not Found - GET sdk-$VERSION.tgz" >&2
     return 1
   fi
-  # npm can report success while omitting the optional addon.
-  if (( install_attempt == 5 )); then
+  # npm can report success while omitting optional platform or addon packages.
+  if (( install_attempt >= 5 )); then
     mkdir -p "$consumer/node_modules/$addon_package"
     touch "$consumer/node_modules/$addon_package/reddb.node"
+  fi
+  if (( install_attempt == 6 )); then
+    mkdir -p "$consumer/node_modules/$platform_package"
+    touch "$consumer/node_modules/$platform_package/package.json"
   fi
 }
 """
@@ -846,8 +850,8 @@ npm() {
                                     env={**os.environ, 'TMPDIR': '.'}, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             attempts = (Path(directory) / 'attempts').read_text().splitlines()
-            self.assertEqual(len(attempts), 5)
-            self.assertEqual(len(set(attempts)), 5)
+            self.assertEqual(len(attempts), 6)
+            self.assertEqual(len(set(attempts)), 6)
 
             expired = subprocess.run(['bash', '-c', fake_npm + 'SECONDS=600\n' + install],
                                      cwd=directory, env={**os.environ, 'TMPDIR': '.'},
