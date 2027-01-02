@@ -48,7 +48,64 @@ pub(crate) fn install_server_ports() {
         ports::register_replica_loop_runner(|runtime, primary_addr, stopped, shutdown_notify| {
             runtime.run_replica_loop(primary_addr, stopped, shutdown_notify);
         });
+        ports::register_op_dedup_replication_port(&SERVER_OP_DEDUP_REPLICATION_PORT);
+        ports::register_command_catalog_lookup(|command_id| {
+            crate::server::command_catalog()
+                .command(command_id)
+                .is_some()
+        });
     });
+}
+
+struct ServerOpDedupReplicationPort;
+
+static SERVER_OP_DEDUP_REPLICATION_PORT: ServerOpDedupReplicationPort =
+    ServerOpDedupReplicationPort;
+
+fn decode_and_verify_op_dedup_record<'a>(
+    rec: &'a crate::replication::cdc::ChangeRecord,
+    fence: Option<&crate::replication::cdc::RangeAuthority>,
+) -> RedDBResult<(&'a str, u64, crate::cluster::op_dedup::OpDedupRecord)> {
+    let (target, rid, bytes) = rec.op_dedup_payload().ok_or_else(|| {
+        RedDBError::invalid_op("invalid op-dedup replication record payload or key")
+    })?;
+    if let Some(f) = fence.filter(|f| f.range_id != rid) {
+        return Err(RedDBError::invalid_op(format!(
+            "op-dedup record range {rid} does not match range fence {}",
+            f.range_id
+        )));
+    }
+    let dec = crate::cluster::op_dedup::decode_record(bytes).map_err(|e| {
+        RedDBError::invalid_op(format!("invalid op-dedup record checksum or codec: {e}"))
+    })?;
+    let expected = format!("{rid}/{target}/op/{}", dec.operation_id.client_op_id);
+    if rec.metadata.as_ref().and_then(|v| v.as_str()) != Some(expected.as_str()) {
+        return Err(RedDBError::invalid_op(
+            "op-dedup replication key does not match decoded client_op_id",
+        ));
+    }
+    Ok((target, rid, dec))
+}
+
+impl ports::OpDedupReplicationPort for ServerOpDedupReplicationPort {
+    fn verify_record(
+        &self,
+        rec: &crate::replication::cdc::ChangeRecord,
+        fence: Option<&crate::replication::cdc::RangeAuthority>,
+    ) -> RedDBResult<()> {
+        let _ = decode_and_verify_op_dedup_record(rec, fence)?;
+        Ok(())
+    }
+
+    fn stage_record(
+        &self,
+        store: &UnifiedStore,
+        rec: &crate::replication::cdc::ChangeRecord,
+    ) -> RedDBResult<()> {
+        let (target, rid, dec) = decode_and_verify_op_dedup_record(rec, None)?;
+        store.stage_op_dedup_record(target, rid, &dec)?;
+        Ok(())
+    }
 }
 
 struct ServerReplicaBootstrapPort;
@@ -79,7 +136,7 @@ impl ports::ReplicaBootstrapPort for ServerReplicaBootstrapPort {
                 .await?
                 .max_decoding_message_size(max_message_bytes)
                 .max_encoding_message_size(max_message_bytes);
-            crate::replication::replica::fetch_first_copy(
+            crate::grpc::replica_snapshot::fetch_first_copy(
                 &mut client,
                 replica_id,
                 &request_auth,

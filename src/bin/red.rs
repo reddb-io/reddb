@@ -1694,7 +1694,7 @@ fn run_cli() {
                         std::process::exit(1);
                     }
                 };
-                std::process::exit(reddb::rpc_stdio::run_remote(
+                std::process::exit(reddb::grpc::stdio_remote::run_remote(
                     &endpoint,
                     flag_ne(flags, "token"),
                 ));
@@ -3393,7 +3393,7 @@ fn build_completion_tree() -> Vec<(String, Vec<(String, Vec<String>)>)> {
 fn parse_args(command: Option<&str>, args: &[String]) -> cli::schema::SchemaResult {
     let mut flags = cli::commands::flags_for_command(command);
     if command == Some("server") {
-        flags = reddb::operational_bootstrap::without_role_default(flags);
+        flags = reddb::cli::types::without_role_default(flags);
     }
     cli::schema::SchemaParser::new(flags).parse(&cli::token::tokenize(args))
 }

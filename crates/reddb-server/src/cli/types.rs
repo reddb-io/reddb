@@ -58,6 +58,13 @@ pub struct FlagSchema {
     pub hidden: bool,
 }
 
+pub fn without_role_default(mut flags: Vec<FlagSchema>) -> Vec<FlagSchema> {
+    for flag in flags.iter_mut().filter(|flag| flag.long == "role") {
+        flag.default = None;
+    }
+    flags
+}
+
 impl FlagSchema {
     pub fn new(long: &str) -> Self {
         Self {

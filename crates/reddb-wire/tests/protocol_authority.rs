@@ -577,7 +577,7 @@ fn legacy_engine_and_client_connector_point_to_canonical_replacements() {
     let client_manifest = read(root.join("crates/reddb-client/Cargo.toml"));
     let server_manifest = read(root.join("crates/reddb-server/Cargo.toml"));
     let client_connector = read(root.join("crates/reddb-client/src/connector/mod.rs"));
-    let server_stdio = read(root.join("crates/reddb-server/src/rpc_stdio.rs"));
+    let server_stdio = read(root.join("crates/reddb-server/src/grpc/stdio_remote.rs"));
     assert!(
         engine.contains("#[deprecated(")
             && engine.contains("SILENT NO-OP")
@@ -954,9 +954,10 @@ fn redwire_json_operation_payloads_live_in_reddb_wire() {
     let root = repo_root();
     let client = read(root.join("crates/reddb-client/src/redwire/mod.rs"));
     let server = format!(
-        "{}{}",
+        "{}{}{}",
         read(root.join("crates/reddb-server/src/wire/redwire/session.rs")),
         read(root.join("crates/reddb-server/src/presentation/query_result.rs")),
+        read(root.join("crates/reddb-server/src/presentation/query_result_server.rs")),
     );
     for forbidden in [
         "obj.insert(\n            \"collection\"",

@@ -26,6 +26,8 @@ pub(crate) mod query_result;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) mod query_result_json;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub(crate) mod query_result_server;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) mod query_result_toon;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) mod query_view;

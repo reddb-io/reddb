@@ -123,16 +123,6 @@ pub struct OperationalBootstrapPlan {
     pub config_file_path: String,
 }
 
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-pub fn without_role_default(
-    mut flags: Vec<crate::cli::types::FlagSchema>,
-) -> Vec<crate::cli::types::FlagSchema> {
-    for flag in flags.iter_mut().filter(|flag| flag.long == "role") {
-        flag.default = None;
-    }
-    flags
-}
-
 pub fn resolve_operational_bootstrap(
     input: OperationalBootstrapInput,
 ) -> Result<OperationalBootstrapPlan, String> {
@@ -529,9 +519,15 @@ mod tests {
         .unwrap();
         assert_eq!(plan.config_file_path, "/custom/reddb.json");
     }
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     #[test]
     fn b118e_router_role_survives_cli_schema_defaults() {
-        use crate::cli::{commands, schema::SchemaParser, token, types::FlagValue};
+        use crate::cli::{
+            commands,
+            schema::SchemaParser,
+            token,
+            types::{without_role_default, FlagValue},
+        };
         for flag in [Some("--role"), Some("--node-role"), None] {
             let mut args = vec!["server".to_string()];
             if let Some(flag) = flag {

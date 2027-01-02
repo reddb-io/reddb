@@ -1,0 +1,859 @@
+use std::fmt::Write;
+
+use crate::grpc::proto::QueryReply;
+use crate::json::Value as JsonValue;
+use crate::runtime::RuntimeQueryResult;
+use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
+use reddb_types::encoding::hex;
+use reddb_types::Value;
+use reddb_wire::redwire::operations::encode_query_result_summary_payload;
+use reddb_wire::redwire::{
+    build_dispatch_reply_frame, build_error_frame_lossy, Frame, MessageKind,
+};
+
+pub(crate) fn json(
+    result: &RuntimeQueryResult,
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+) -> JsonValue {
+    super::query_result_json::runtime_query_json(result, entity_types, capabilities)
+}
+
+pub(crate) fn envelope_frame(
+    correlation_id: u64,
+    outcome: Result<&RuntimeQueryResult, String>,
+) -> Frame {
+    match outcome {
+        Ok(result) => {
+            let mut body = String::with_capacity(256 + result.result.records.len() * 64);
+            super::query_result_json::write_runtime_query_json(result, &None, &None, &mut body)
+                .expect("writing JSON to String cannot fail");
+            build_dispatch_reply_frame(correlation_id, MessageKind::Result, body.into_bytes())
+        }
+        Err(message) => build_error_frame_lossy(correlation_id, &message),
+    }
+}
+
+pub(crate) fn summary_frame(
+    correlation_id: u64,
+    outcome: Result<&RuntimeQueryResult, String>,
+) -> Frame {
+    match outcome {
+        Ok(result) => build_dispatch_reply_frame(
+            correlation_id,
+            MessageKind::Result,
+            encode_query_result_summary_payload(result.statement_type, result.affected_rows),
+        ),
+        Err(message) => build_error_frame_lossy(correlation_id, &message),
+    }
+}
+
+pub(crate) fn proto_reply(
+    result: RuntimeQueryResult,
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+) -> QueryReply {
+    proto_reply_view(std::borrow::Cow::Owned(result), entity_types, capabilities)
+}
+
+pub(crate) fn owned_proto_reply(
+    result: crate::runtime::OwnedQueryResult,
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+) -> QueryReply {
+    result.render(|value| proto_reply_view(value, entity_types, capabilities))
+}
+
+fn proto_reply_view(
+    value: std::borrow::Cow<'_, RuntimeQueryResult>,
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+) -> QueryReply {
+    use std::borrow::Cow;
+    let mode = super::query_result_json::query_mode_name(value.mode).to_string();
+    let statement = value.statement;
+    let engine = value.engine;
+    let affected_rows = value.affected_rows;
+    let ask = if statement == "ask" {
+        super::query_result::ask_json(&value.result.records).or_else(|| {
+            value
+                .result
+                .records
+                .is_empty()
+                .then(super::query_result::empty_ask_json)
+        })
+    } else {
+        None
+    };
+    if let Some(ask) = ask {
+        let result_json = ask.to_string_compact();
+        let columns = match value {
+            Cow::Owned(value) => value.result.columns,
+            Cow::Borrowed(value) => value.result.columns.clone(),
+        };
+        return QueryReply {
+            ok: true,
+            mode,
+            statement: statement.to_string(),
+            engine: engine.to_string(),
+            columns,
+            record_count: 1,
+            result_json,
+            affected_rows,
+        };
+    }
+    if value.result.pre_serialized_json.is_some() {
+        let count = value.result.stats.rows_scanned;
+        let (columns, pre_serialized_json) = match value {
+            Cow::Owned(value) => (value.result.columns, value.result.pre_serialized_json),
+            Cow::Borrowed(value) => (
+                value.result.columns.clone(),
+                value.result.pre_serialized_json.clone(),
+            ),
+        };
+        return QueryReply {
+            ok: true,
+            mode,
+            statement: statement.to_string(),
+            engine: engine.to_string(),
+            columns,
+            record_count: count,
+            result_json: pre_serialized_json.expect("pre-serialized result was checked"),
+            affected_rows,
+        };
+    }
+    let result = &value.result;
+    let records =
+        super::query_view::filter_query_records(&result.records, entity_types, capabilities);
+    QueryReply {
+        ok: true,
+        mode,
+        statement: statement.to_string(),
+        engine: engine.to_string(),
+        columns: result.columns.clone(),
+        record_count: records.len() as u64,
+        result_json: flat_result_json_string(result, &records, entity_types, capabilities),
+        affected_rows,
+    }
+}
+
+#[allow(deprecated)]
+fn flat_result_json_string(
+    result: &UnifiedResult,
+    records: &[UnifiedRecord],
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+) -> String {
+    let selection_scope = if entity_types.is_none() && capabilities.is_none() {
+        "any"
+    } else {
+        "filtered"
+    };
+    let mut buf = String::with_capacity(128 + records.len() * 200);
+    buf.push_str("{\"columns\":[");
+    for (i, col) in result.columns.iter().enumerate() {
+        if i > 0 {
+            buf.push(',');
+        }
+        write_json_string(&mut buf, col);
+    }
+    buf.push_str("],\"record_count\":");
+    let _ = write!(buf, "{}", records.len());
+    buf.push_str(",\"selection\":{\"scope\":\"");
+    buf.push_str(selection_scope);
+    buf.push_str("\"},\"records\":[");
+    for (ri, record) in records.iter().enumerate() {
+        if ri > 0 {
+            buf.push(',');
+        }
+        buf.push('{');
+        let mut first = true;
+        for (key, value) in record.iter_fields() {
+            if !first {
+                buf.push(',');
+            }
+            first = false;
+            write_json_string(&mut buf, key);
+            buf.push(':');
+            write_value_json(&mut buf, value);
+        }
+        buf.push('}');
+    }
+    buf.push_str("]}");
+    buf
+}
+
+#[deprecated(
+    note = "Use crate::serde_json::Value::to_string_compact for boundary emission; see ADR 0010 / issue #177"
+)]
+#[inline]
+fn write_json_string(buf: &mut String, s: &str) {
+    buf.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => buf.push_str("\\\""),
+            '\\' => buf.push_str("\\\\"),
+            '\n' => buf.push_str("\\n"),
+            '\r' => buf.push_str("\\r"),
+            '\t' => buf.push_str("\\t"),
+            c if c < '\x20' => {
+                let _ = write!(buf, "\\u{:04x}", c as u32);
+            }
+            c => buf.push(c),
+        }
+    }
+    buf.push('"');
+}
+
+#[allow(deprecated)]
+#[inline]
+fn write_value_json(buf: &mut String, value: &Value) {
+    match value {
+        Value::Null => buf.push_str("null"),
+        Value::Boolean(b) => buf.push_str(if *b { "true" } else { "false" }),
+        Value::Integer(n)
+        | Value::BigInt(n)
+        | Value::Timestamp(n)
+        | Value::TimestampMs(n)
+        | Value::Duration(n) => {
+            let _ = write!(buf, "{n}");
+        }
+        Value::UnsignedInteger(n) | Value::Phone(n) => {
+            let _ = write!(buf, "{n}");
+        }
+        Value::Date(days) => {
+            let _ = write!(buf, "{days}");
+        }
+        Value::Time(ms) => {
+            let _ = write!(buf, "{ms}");
+        }
+        Value::EnumValue(i) => {
+            let _ = write!(buf, "{i}");
+        }
+        Value::Port(p) => {
+            let _ = write!(buf, "{p}");
+        }
+        Value::PageRef(p) => {
+            let _ = write!(buf, "{p}");
+        }
+        Value::Float(f) => {
+            if !f.is_finite() {
+                buf.push_str("null");
+            } else if f.abs() >= 9_007_199_254_740_992.0 {
+                let _ = write!(buf, "{f:e}");
+            } else {
+                let _ = write!(buf, "{f}");
+            }
+        }
+        Value::Latitude(micro) | Value::Longitude(micro) => {
+            let _ = write!(buf, "{}", *micro as f64 / 1_000_000.0);
+        }
+        Value::Text(s) => write_json_string(buf, s),
+        Value::Email(s)
+        | Value::Url(s)
+        | Value::NodeRef(s)
+        | Value::EdgeRef(s)
+        | Value::AssetCode(s)
+        | Value::TableRef(s)
+        | Value::DecimalText(s) => write_json_string(buf, s),
+        Value::Decimal(v) => write_json_string(buf, &Value::Decimal(*v).display_string()),
+        Value::Uuid(bytes) => write_json_string(buf, &super::query_result::format_uuid(bytes)),
+        Value::Blob(bytes) => {
+            buf.push('"');
+            buf.push_str(&hex::encode(bytes));
+            buf.push('"');
+        }
+        Value::Json(bytes) => {
+            match crate::document_body::decode_container_to_json(bytes)
+                .or_else(|| crate::json::from_slice::<JsonValue>(bytes).ok())
+            {
+                Some(json) => buf.push_str(&json.to_string_compact()),
+                None => buf.push_str("null"),
+            }
+        }
+        Value::Array(elems) => {
+            buf.push('[');
+            for (i, elem) in elems.iter().enumerate() {
+                if i > 0 {
+                    buf.push(',');
+                }
+                write_value_json(buf, elem);
+            }
+            buf.push(']');
+        }
+        Value::Vector(floats) => {
+            buf.push('[');
+            for (i, f) in floats.iter().enumerate() {
+                if i > 0 {
+                    buf.push(',');
+                }
+                if !f.is_finite() {
+                    buf.push_str("null");
+                } else if f.abs() >= 9_007_199_254_740_992.0 {
+                    let _ = write!(buf, "{f:e}");
+                } else {
+                    let _ = write!(buf, "{f}");
+                }
+            }
+            buf.push(']');
+        }
+        Value::Secret(_) | Value::Password(_) => buf.push_str("\"***\""),
+        _ => {
+            buf.push_str(&super::entity_json::storage_value_to_json(value).to_string_compact());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::query_result::tagged_summary;
+    use super::{envelope_frame, json, proto_reply, summary_frame};
+    use crate::json::Value as JsonValue;
+    use crate::runtime::RuntimeQueryResult;
+    use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
+    use reddb_rql::modes::QueryMode;
+    use reddb_types::Value;
+    use reddb_wire::redwire::MessageKind;
+    use std::sync::Arc;
+    const UUID_BYTES: [u8; 16] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ];
+    const EXOTIC_COLUMNS: [&str; 7] = ["id", "name", "ts", "blob", "uuid", "ratio", "big"];
+    fn result_with(columns: &[&str], values: Vec<Value>) -> UnifiedResult {
+        let mut result =
+            UnifiedResult::with_columns(columns.iter().map(|name| (*name).to_string()).collect());
+        let schema: Arc<Vec<Arc<str>>> = Arc::new(columns.iter().map(|n| Arc::from(*n)).collect());
+        result.push(UnifiedRecord::with_schema(schema, values));
+        result
+    }
+    fn runtime_result(
+        statement: &'static str,
+        affected_rows: u64,
+        result: UnifiedResult,
+    ) -> RuntimeQueryResult {
+        RuntimeQueryResult {
+            query: "SELECT * FROM people".into(),
+            mode: QueryMode::Sql,
+            statement,
+            engine: "fixture",
+            result,
+            affected_rows,
+            statement_type: statement,
+            bookmark: None,
+            notice: None,
+        }
+    }
+    fn exotic_fixture(statement: &'static str, affected_rows: u64) -> RuntimeQueryResult {
+        runtime_result(
+            statement,
+            affected_rows,
+            result_with(
+                &EXOTIC_COLUMNS,
+                vec![
+                    Value::Integer(7),
+                    Value::text("Ada \"L\"\n"),
+                    Value::Timestamp(1_700_000_000),
+                    Value::Blob(vec![0xde, 0xad, 0xbe, 0xef]),
+                    Value::Uuid(UUID_BYTES),
+                    Value::Float(f64::NAN),
+                    Value::BigInt(9_007_199_254_740_993),
+                ],
+            ),
+        )
+    }
+    fn finite_fixture(statement: &'static str, affected_rows: u64) -> RuntimeQueryResult {
+        runtime_result(
+            statement,
+            affected_rows,
+            result_with(&["id", "name"], vec![Value::Integer(7), Value::text("Ada")]),
+        )
+    }
+    fn non_finite_fixture() -> RuntimeQueryResult {
+        runtime_result(
+            "select",
+            0,
+            result_with(
+                &["nan", "positive_infinity", "negative_infinity"],
+                vec![
+                    Value::Float(f64::NAN),
+                    Value::Float(f64::INFINITY),
+                    Value::Float(f64::NEG_INFINITY),
+                ],
+            ),
+        )
+    }
+    fn ask_fixture() -> RuntimeQueryResult {
+        let result = result_with(
+            &[
+                "answer",
+                "reasoning",
+                "exploratory_queries",
+                "final_query",
+                "final_query_params",
+                "sources_flat",
+                "citations",
+                "validation",
+                "cache_hit",
+                "provider",
+                "model",
+                "prompt_tokens",
+                "completion_tokens",
+                "cost_usd",
+                "mode",
+                "retry_count",
+            ],
+            vec![
+                Value::text("Deploy failed [^1]."),
+                Value::Json(
+                    br#"{"evidence_policy":"final_query_only","summary":"Checked deploy events","steps":[]}"#
+                        .to_vec(),
+                ),
+                Value::Json(
+                    br#"[{"params":[],"purpose":"Locate recent failures","sql":"SELECT id FROM deploys WHERE status = 'failed' LIMIT 5"}]"#
+                        .to_vec(),
+                ),
+                Value::text("SELECT id, status FROM deploys WHERE id = $1"),
+                Value::Json(br#"[42]"#.to_vec()),
+                Value::Json(
+                    br#"[{"payload":"{\"status\":\"failed\"}","urn":"urn:reddb:row:d:1"}]"#
+                        .to_vec(),
+                ),
+                Value::Json(br#"[{"marker":1,"urn":"urn:reddb:row:d:1"}]"#.to_vec()),
+                Value::Json(
+                    br#"{"errors":[{"detail":"missing source","kind":"out_of_range"}],"ok":false,"warnings":[{"detail":"provider fallback","kind":"mode_fallback"}]}"#
+                        .to_vec(),
+                ),
+                Value::Boolean(true),
+                Value::text("acme"),
+                Value::text("m-1"),
+                Value::UnsignedInteger(41),
+                Value::UnsignedInteger(17),
+                Value::Float(0.125),
+                Value::text("lenient"),
+                Value::UnsignedInteger(1),
+            ],
+        );
+        RuntimeQueryResult {
+            query: "ASK 'why?'".into(),
+            mode: QueryMode::Sql,
+            statement: "ask",
+            engine: "runtime-ai",
+            result,
+            affected_rows: 0,
+            statement_type: "select",
+            bookmark: None,
+            notice: None,
+        }
+    }
+    #[test]
+    fn tagged_jsonrpc_target_golden_bytes() {
+        let rendered = tagged_summary(&exotic_fixture("select", 0)).to_string_compact();
+        assert_eq!(
+            rendered,
+            concat!(
+                r#"{"affected":0,"#,
+                r#""columns":["big","blob","id","name","ratio","ts","uuid"],"#,
+                r#""rows":[{"big":{"$int":"9007199254740993"},"#,
+                r#""blob":{"$bytes":"3q2+7w=="},"id":7,"name":"Ada \"L\"\n","#,
+                r#""ratio":{"$float":"NaN"},"ts":{"$ts":"1700000000"},"#,
+                r#""uuid":{"$uuid":"00112233-4455-6677-8899-aabbccddeeff"}}],"#,
+                r#""statement":"select"}"#
+            )
+        );
+    }
+    #[test]
+    fn tagged_jsonrpc_zero_affected_golden_bytes() {
+        let mut result = exotic_fixture("delete", 0);
+        result.result.records.clear();
+        assert_eq!(
+            tagged_summary(&result).to_string_compact(),
+            r#"{"affected":0,"columns":[],"rows":[],"statement":"delete"}"#
+        );
+    }
+    #[test]
+    fn tagged_jsonrpc_ask_target_is_the_shared_envelope() {
+        let rendered = tagged_summary(&ask_fixture()).to_string_compact();
+        assert!(rendered.contains(r#""answer":"Deploy failed [^1].""#));
+        assert!(rendered.contains(r#""citations":[{"marker":1,"urn":"urn:reddb:row:d:1"}]"#));
+        assert!(!rendered.contains(r#""rows""#));
+    }
+    #[test]
+    fn canonical_envelope_non_finite_float_golden_round_trips() {
+        let result = non_finite_fixture();
+        let envelope = json(&result, &None, &None);
+        let records = envelope["result"]["records"].as_array().expect("");
+        let values = &records[0]["values"];
+        assert_eq!(
+            values.to_string_compact(),
+            concat!(
+                r#"{"nan":{"$float":"NaN"},"negative_infinity":{"$float":"-Infinity"},"#,
+                r#""positive_infinity":{"$float":"Infinity"}}"#
+            )
+        );
+        let rendered = envelope.to_string_compact();
+        let parsed: JsonValue = crate::json::from_slice(rendered.as_bytes()).expect("");
+        assert_eq!(parsed.to_string_compact(), rendered);
+        let parsed_records = parsed["result"]["records"].as_array().expect("");
+        assert_eq!(&parsed_records[0]["values"], values);
+        let frame = envelope_frame(29, Ok(&result));
+        assert_eq!(frame.payload, rendered.as_bytes());
+        let parsed_frame: JsonValue = crate::json::from_slice(&frame.payload).expect("");
+        assert_eq!(parsed_frame, parsed);
+    }
+    #[test]
+    fn grpc_non_finite_float_golden_uses_null() {
+        let reply = proto_reply(non_finite_fixture(), &None, &None);
+        assert_eq!(
+            reply.result_json,
+            concat!(
+                r#"{"columns":["nan","positive_infinity","negative_infinity"],"#,
+                r#""record_count":1,"selection":{"scope":"any"},"records":[{"#,
+                r#""nan":null,"positive_infinity":null,"negative_infinity":null}]}"#
+            )
+        );
+        let _: JsonValue = crate::json::from_slice(reply.result_json.as_bytes()).expect("");
+    }
+    #[test]
+    fn grpc_result_json_target_golden_bytes() {
+        let reply = proto_reply(exotic_fixture("select", 0), &None, &None);
+        assert_eq!(
+            reply.result_json,
+            concat!(
+                r#"{"columns":["id","name","ts","blob","uuid","ratio","big"],"#,
+                r#""record_count":1,"selection":{"scope":"any"},"#,
+                r#""records":[{"id":7,"name":"Ada \"L\"\n","ts":1700000000,"#,
+                r#""blob":"deadbeef","uuid":"00112233-4455-6677-8899-aabbccddeeff","#,
+                r#""ratio":null,"big":9007199254740993}]}"#
+            )
+        );
+        assert_eq!(reply.mode, "sql");
+        assert_eq!(reply.affected_rows, 0);
+        assert_eq!(reply.record_count, 1);
+    }
+    #[test]
+    fn grpc_distinguishes_large_whole_floats_from_integer_tokens() {
+        let result = result_with(
+            &["id", "amount", "samples", "edge"],
+            vec![
+                Value::BigInt(1_000_000_000_000_000_000),
+                Value::Float(1e18),
+                Value::Vector(vec![-1e18, 0.5]),
+                Value::Array(vec![Value::Float(-9_007_199_254_740_992.0)]),
+            ],
+        );
+        let reply = proto_reply(runtime_result("select", 0, result), &None, &None);
+        assert!(reply.result_json.contains(concat!(
+            r#""id":1000000000000000000,"amount":1e18,"#,
+            r#""samples":[-1e18,0.5],"edge":[-9.007199254740992e15]"#
+        )));
+    }
+    #[test]
+    fn grpc_result_json_preserves_bigint_and_extended_scalar_types() {
+        let result = result_with(
+            &[
+                "big", "neg_big", "ts_ms", "date", "time", "dec", "arr", "vec", "secret",
+            ],
+            vec![
+                Value::BigInt(42),
+                Value::BigInt(-9_223_372_036_854_775_808),
+                Value::TimestampMs(1_700_000_000_123),
+                Value::Date(19_723),
+                Value::Time(43_200_000),
+                Value::Decimal(123_4500),
+                Value::Array(vec![Value::BigInt(1), Value::text("two")]),
+                Value::Vector(vec![0.5, -1.25]),
+                Value::Secret(vec![1, 2, 3]),
+            ],
+        );
+        let runtime_result = RuntimeQueryResult::select(
+            "SELECT * FROM extended".into(),
+            QueryMode::Sql,
+            "select",
+            "unified",
+            result,
+        );
+        let reply = proto_reply(runtime_result, &None, &None);
+        let parsed: JsonValue = crate::json::from_slice(reply.result_json.as_bytes()).expect("");
+        let records = parsed["records"].as_array().expect("");
+        let row = &records[0];
+        assert_eq!(row["big"], JsonValue::Integer(42));
+        assert!(reply
+            .result_json
+            .contains(r#""neg_big":-9223372036854775808"#));
+        assert_eq!(row["ts_ms"], JsonValue::Integer(1_700_000_000_123));
+        assert_eq!(row["date"], JsonValue::Integer(19_723));
+        assert_eq!(row["time"], JsonValue::Integer(43_200_000));
+        assert_eq!(row["dec"], JsonValue::String("123.4500".into()));
+        assert_eq!(
+            row["arr"],
+            JsonValue::Array(vec![JsonValue::Integer(1), JsonValue::String("two".into()),])
+        );
+        assert_eq!(
+            row["vec"],
+            JsonValue::Array(vec![JsonValue::Number(0.5), JsonValue::Number(-1.25)])
+        );
+        assert_eq!(row["secret"], JsonValue::String("***".into()));
+    }
+    #[test]
+    fn grpc_result_json_filtered_selection_keeps_scope_only_shape() {
+        let reply = proto_reply(
+            exotic_fixture("select", 0),
+            &Some(vec!["row".to_string()]),
+            &None,
+        );
+        assert!(reply
+            .result_json
+            .contains(r#""selection":{"scope":"filtered"},"#));
+    }
+    #[test]
+    fn grpc_ask_target_renders_the_shared_envelope() {
+        let reply = proto_reply(ask_fixture(), &None, &None);
+        assert_eq!(reply.record_count, 1);
+        assert!(reply
+            .result_json
+            .contains(r#""answer":"Deploy failed [^1].""#));
+        assert!(!reply.result_json.contains(r#""records""#));
+    }
+    #[test]
+    fn ask_grounding_envelope_is_identical_over_http_grpc_and_stdio() {
+        let expected = concat!(
+            r#"{"answer":"Deploy failed [^1].","cache_hit":true,"#,
+            r#""citations":[{"marker":1,"urn":"urn:reddb:row:d:1"}],"#,
+            r#""completion_tokens":17,"cost_usd":0.125,"#,
+            r#""exploratory_queries":[{"params":[],"purpose":"Locate recent failures","sql":"SELECT id FROM deploys WHERE status = 'failed' LIMIT 5"}],"#,
+            r#""final_query":"SELECT id, status FROM deploys WHERE id = $1","final_query_params":[42],"#,
+            r#""mode":"lenient","model":"m-1","prompt_tokens":41,"provider":"acme","#,
+            r#""reasoning":{"evidence_policy":"final_query_only","steps":[],"summary":"Checked deploy events"},"retry_count":1,"#,
+            r#""sources_flat":[{"payload":"{\"status\":\"failed\"}","urn":"urn:reddb:row:d:1"}],"#,
+            r#""validation":{"errors":[{"detail":"missing source","kind":"out_of_range"}],"#,
+            r#""ok":false,"warnings":[{"detail":"provider fallback","kind":"mode_fallback"}]}}"#,
+        );
+        let http = json(&ask_fixture(), &None, &None);
+        let http_record = http
+            .get("result")
+            .and_then(|result| result.get("records"))
+            .and_then(JsonValue::as_array)
+            .and_then(|records| records.first())
+            .expect("")
+            .to_string_compact();
+        let grpc = proto_reply(ask_fixture(), &None, &None).result_json;
+        let stdio = tagged_summary(&ask_fixture()).to_string_compact();
+        assert_eq!(http_record, expected);
+        assert_eq!(grpc, expected);
+        assert_eq!(stdio, expected);
+    }
+    fn ask_result(columns: &[&str], values: Vec<Value>) -> RuntimeQueryResult {
+        RuntimeQueryResult {
+            result: result_with(columns, values),
+            ..ask_fixture()
+        }
+    }
+    fn http_ask_record(result: &RuntimeQueryResult) -> JsonValue {
+        let http = json(result, &None, &None);
+        let mut streamed = String::new();
+        crate::presentation::query_result_json::write_runtime_query_json(
+            result,
+            &None,
+            &None,
+            &mut streamed,
+        )
+        .unwrap();
+        assert_eq!(streamed, http.to_string_compact());
+        http.get("result")
+            .and_then(|result| result.get("records"))
+            .and_then(JsonValue::as_array)
+            .and_then(|records| records.first())
+            .expect("")
+            .clone()
+    }
+    #[test]
+    fn ask_budget_is_present_only_on_metered_answers() {
+        let mut result = ask_fixture();
+        assert!(http_ask_record(&result).get("budget_usd").is_none());
+        let row = &mut result.result.records[0];
+        row.set("budget_usd", Value::Float(0.01));
+        row.set("budget_used_usd", Value::Float(0.002));
+        let answer = http_ask_record(&result);
+        assert_eq!(answer["budget_usd"].as_f64(), Some(0.01));
+        assert_eq!(answer["budget_used_usd"].as_f64(), Some(0.002));
+    }
+    #[test]
+    fn ask_how_to_suggestion_reaches_every_json_transport() {
+        let how_to = ask_result(
+            &["answer", "intent", "suggestion", "advisory", "executed"],
+            vec![
+                Value::text("Add a column."),
+                Value::text("how_to"),
+                Value::Json(
+                    br#"[{"mutating":true,"rql":"ALTER TABLE t ADD COLUMN phone TEXT"}]"#.to_vec(),
+                ),
+                Value::Boolean(true),
+                Value::Boolean(false),
+            ],
+        );
+        let http = http_ask_record(&how_to).to_string_compact();
+        for expected in [
+            r#""intent":"how_to""#,
+            r#""suggestion":[{"mutating":true,"rql":"ALTER TABLE t ADD COLUMN phone TEXT"}]"#,
+            r#""executed":false"#,
+        ] {
+            assert!(http.contains(expected));
+        }
+        assert_eq!(tagged_summary(&how_to).to_string_compact(), http);
+        assert_eq!(proto_reply(how_to, &None, &None).result_json, http);
+    }
+    #[test]
+    fn ask_plan_without_an_answer_renders_as_a_record() {
+        let plan = || {
+            ask_result(
+                &["plan_only", "intent", "candidate_query"],
+                vec![
+                    Value::Boolean(true),
+                    Value::text("factual"),
+                    Value::text("SELECT 1"),
+                ],
+            )
+        };
+        let http = http_ask_record(&plan()).to_string_compact();
+        assert!(http.contains(r#""candidate_query":"SELECT 1""#));
+        let grpc = proto_reply(plan(), &None, &None).result_json;
+        assert!(grpc.contains(r#""candidate_query":"SELECT 1""#));
+    }
+    #[test]
+    fn ask_grounding_envelope_has_one_presentation_assembly_site() {
+        let presentation = include_str!("query_result.rs");
+        let postgres = include_str!("../wire/postgres/server.rs");
+        let postgres_encode = include_str!("../wire/postgres/server/encode.rs");
+        let assembly = concat!("AskResult ", "{");
+        assert_eq!(presentation.matches(assembly).count(), 1);
+        assert!(!postgres.contains(assembly));
+        assert!(!postgres_encode.contains(assembly));
+    }
+    #[test]
+    fn grpc_answers_a_read_by_row_id_like_a_scan() {
+        let runtime =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
+        for sql in [
+            "CREATE DOCUMENT docs",
+            r#"INSERT INTO docs DOCUMENT VALUES ({"name": "a", "deep": {"n": [1, 2.5]}})"#,
+            "CREATE TABLE t (id INT, big BIGINT, day DATE, code UUID, note TEXT)",
+            "INSERT INTO t (id, big, day, code, note) VALUES (1, 9007199254740993, '1970-01-31', '6f9619ff-8b86-d011-b42d-00cf4fc964ff', 'a')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let records = |sql: &str| {
+            let result = runtime.execute_query(sql).expect(sql);
+            let reply = proto_reply(result, &None, &None);
+            assert_eq!(reply.record_count, 1);
+            let json: crate::json::Value = crate::json::from_str(&reply.result_json)
+                .unwrap_or_else(|error| panic!("{sql}: {error}: {}", reply.result_json));
+            json.get("records").cloned().expect("")
+        };
+        for table in ["docs", "t"] {
+            let rid = runtime.scan_collection(table, None, 1).expect("").items[0]
+                .logical_id()
+                .raw();
+            let scanned = records(&format!("SELECT * FROM {table}"));
+            for condition in ["rid", "entity_id", "_entity_id"] {
+                let sql = format!("SELECT * FROM {table} WHERE {condition} = {rid}");
+                assert_eq!(records(&sql), scanned);
+            }
+        }
+    }
+    #[test]
+    fn grpc_pre_serialized_scan_fast_path_is_passed_through() {
+        let mut result = exotic_fixture("select", 0);
+        result.result.pre_serialized_json = Some(r#"{"records":["fast path"]}"#.to_string());
+        result.result.stats.rows_scanned = 41;
+        let reply = proto_reply(result, &None, &None);
+        assert_eq!(reply.result_json, r#"{"records":["fast path"]}"#);
+        assert_eq!(reply.record_count, 41);
+    }
+    #[test]
+    fn redwire_summary_target_golden_bytes() {
+        let result = exotic_fixture("insert", 3);
+        let frame = summary_frame(11, Ok(&result));
+        assert_eq!(frame.kind, MessageKind::Result);
+        assert_eq!(frame.correlation_id, 11);
+        assert_eq!(
+            String::from_utf8(frame.payload).unwrap(),
+            r#"{"affected":3,"ok":true,"statement":"insert"}"#
+        );
+        let zero = exotic_fixture("delete", 0);
+        assert_eq!(
+            String::from_utf8(summary_frame(12, Ok(&zero)).payload).unwrap(),
+            r#"{"affected":0,"ok":true,"statement":"delete"}"#
+        );
+    }
+    #[test]
+    fn redwire_frames_carry_two_distinct_target_encodings() {
+        let result = finite_fixture("select", 0);
+        let summary = summary_frame(1, Ok(&result));
+        let envelope = envelope_frame(2, Ok(&result));
+        assert_ne!(summary.payload, envelope.payload);
+        let summary_json: JsonValue = crate::json::from_slice(&summary.payload).unwrap();
+        assert!(summary_json.get("result").is_none());
+        assert!(summary_json.get("affected").is_some());
+        let envelope_json: JsonValue = crate::json::from_slice(&envelope.payload).unwrap();
+        assert!(envelope_json.get("result").is_some());
+    }
+    #[test]
+    fn error_outcomes_render_an_error_frame_on_both_query_frames() {
+        for frame in [
+            summary_frame(23, Err("boom".to_string())),
+            envelope_frame(23, Err("boom".to_string())),
+        ] {
+            assert_eq!(frame.kind, MessageKind::Error);
+            assert_eq!(frame.correlation_id, 23);
+            assert_eq!(frame.payload, b"boom");
+        }
+    }
+    #[test]
+    fn every_query_mode_has_one_golden_name_for_every_encoding() {
+        let modes = [
+            (QueryMode::Sql, "sql"),
+            (QueryMode::Gremlin, "gremlin"),
+            (QueryMode::Cypher, "cypher"),
+            (QueryMode::Sparql, "sparql"),
+            (QueryMode::Path, "path"),
+            (QueryMode::Natural, "natural"),
+            (QueryMode::Unknown, "unknown"),
+        ];
+        for (mode, expected) in modes {
+            let mut result = finite_fixture("select", 0);
+            result.mode = mode;
+            assert_eq!(json(&result, &None, &None)["mode"].as_str(), Some(expected));
+            let frame = envelope_frame(17, Ok(&result));
+            let payload: JsonValue = crate::json::from_slice(&frame.payload).unwrap();
+            assert_eq!(payload["mode"].as_str(), Some(expected));
+            assert_eq!(proto_reply(result, &None, &None).mode, expected);
+        }
+    }
+    #[test]
+    fn every_statement_type_has_a_golden_in_every_encoding() {
+        let statements = [
+            "select", "insert", "update", "delete", "create", "drop", "alter",
+        ];
+        for (index, statement) in statements.into_iter().enumerate() {
+            let affected = index as u64;
+            let result = exotic_fixture(statement, affected);
+            assert_eq!(
+                String::from_utf8(summary_frame(3, Ok(&result)).payload).unwrap(),
+                format!(r#"{{"affected":{affected},"ok":true,"statement":"{statement}"}}"#)
+            );
+            let tagged = tagged_summary(&result).to_string_compact();
+            assert!(
+                tagged.starts_with(&format!(r#"{{"affected":{affected},"#))
+                    && tagged.ends_with(&format!(r#""statement":"{statement}"}}"#))
+            );
+            assert_eq!(
+                json(&finite_fixture(statement, affected), &None, &None)["statement"].as_str(),
+                Some(statement)
+            );
+            let proto = proto_reply(result, &None, &None);
+            assert_eq!(proto.statement, statement);
+            assert_eq!(proto.affected_rows, affected);
+        }
+    }
+}
