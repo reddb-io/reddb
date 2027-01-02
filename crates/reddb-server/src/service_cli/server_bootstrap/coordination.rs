@@ -108,15 +108,17 @@ pub(super) fn start_coordination(
             http_addr,
             redwire_addr,
         )?;
-        if data_only {
-            cluster_cfg.http_advertise_addr.clear();
-            cluster_cfg.redwire_advertise_addr.clear();
-            for peer in &mut cluster_cfg.peers {
-                if peer.node_id == cluster_cfg.node_id {
-                    peer.http_addr.clear();
-                    peer.redwire_addr.clear();
-                }
-            }
+        if data_only
+            && (!cluster_cfg.http_advertise_addr.is_empty()
+                || !cluster_cfg.redwire_advertise_addr.is_empty()
+                || cluster_cfg.peers.iter().any(|peer| {
+                    peer.node_id == cluster_cfg.node_id
+                        && (peer.is_witness
+                            || !peer.http_addr.is_empty()
+                            || !peer.redwire_addr.is_empty())
+                }))
+        {
+            return Err("data must appear as a gRPC-only data peer in the shared cluster inventory; remove HTTP and RedWire advertisements on every node".into());
         }
         let mut sup_cfg = build_sharded_supervisor_config(&mut cluster_cfg, profile, managed)?;
         let inventory = if managed {

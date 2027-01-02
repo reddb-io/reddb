@@ -353,7 +353,10 @@ fn check_router_auth(
         peer.insert("x-reddb-inventory", inventory.clone());
     }
     node.verify_inbound_auth(&MetadataMap::from_headers(peer))
-        .map_err(|_| Status::unauthenticated("router authentication failed"))
+        .map_err(|err| match err.as_str() {
+            "cluster inventory mismatch" => Status::permission_denied(err),
+            _ => Status::unauthenticated("router authentication failed"),
+        })
 }
 
 impl NamedService for GrpcCatalogService {

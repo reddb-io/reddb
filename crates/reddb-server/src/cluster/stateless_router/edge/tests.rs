@@ -245,6 +245,19 @@ async fn append_never_replays_or_follows_redirects_and_keeps_upstream_errors() {
 }
 
 #[tokio::test]
+async fn sample_pages_stream_past_the_control_reply_limit() {
+    let bytes = Bytes::from(vec![42; REPLY_MAX as usize + 1]);
+    let (app, mut seen) = gateway(StatusCode::OK, bytes.clone()).await;
+    let req = HttpRequest::get(format!("{STREAM}/samples?generation=3&limit=4"))
+        .body(Body::empty())
+        .unwrap();
+    let res = call(&app, req).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(to_bytes(res.into_body(), bytes.len()).await.unwrap(), bytes);
+    assert!(seen.try_recv().is_ok());
+}
+
+#[tokio::test]
 async fn rejects_ambiguous_identity_and_oversize_bodies() {
     let (app, mut seen) = gateway(
         StatusCode::OK,

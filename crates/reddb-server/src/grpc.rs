@@ -136,7 +136,7 @@ const GRPC_CONCURRENCY_LIMIT_PER_CONNECTION: usize = 256;
 const GRPC_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const GRPC_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-fn configured_transport_builder() -> tonic::transport::Server {
+pub(crate) fn configured_transport_builder() -> tonic::transport::Server {
     tonic::transport::Server::builder()
         .max_concurrent_streams(Some(GRPC_MAX_CONCURRENT_STREAMS))
         .concurrency_limit_per_connection(GRPC_CONCURRENCY_LIMIT_PER_CONNECTION)
@@ -405,7 +405,7 @@ impl GrpcRuntime {
     }
 }
 
-fn grpc_query_value_to_param_value(value: QueryValue) -> Result<ParamValue, Status> {
+pub(crate) fn grpc_query_value_to_param_value(value: QueryValue) -> Result<ParamValue, Status> {
     use proto::query_value::Kind;
     match value
         .kind

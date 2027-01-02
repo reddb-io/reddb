@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -142,10 +143,17 @@ async fn forward(State(gateway): State<Arc<Gateway>>, req: Request) -> Response 
     let Some(path) = parts.uri.path_and_query() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let stream_samples = parts.method == Method::GET && parts.uri.path().ends_with("/samples");
     let url = format!("{}{path}", gateway.origin);
     match tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        gateway.send(&parts.method, &url, &headers, &bytes)
+        gateway.send(
+            &parts.method,
+            &url,
+            &headers,
+            &bytes,
+            stream_samples,
+            permit,
+        )
     })
     .await
     {
@@ -181,18 +189,15 @@ impl Gateway {
         url: &str,
         headers: &HeaderMap,
         body: &[u8],
+        stream_samples: bool,
+        permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<Response, ureq::Error> {
         let mut upstream = if method == Method::GET {
             with_headers(self.agent.get(url), headers).call()?
         } else {
             with_headers(self.agent.post(url), headers).send(body)?
         };
-        let bytes = upstream
-            .body_mut()
-            .with_config()
-            .limit(REPLY_MAX)
-            .read_to_vec()?;
-        let mut reply = Response::new(Body::from(bytes));
+        let mut reply = Response::new(Body::empty());
         *reply.status_mut() = upstream.status();
         for name in [
             header::CONTENT_TYPE,
@@ -204,6 +209,38 @@ impl Gateway {
                 reply.headers_mut().insert(name, value.clone());
             }
         }
+        *reply.body_mut() = if stream_samples && upstream.status().is_success() {
+            let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(2);
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let mut reader = upstream.into_body().into_reader();
+                loop {
+                    let mut chunk = vec![0; 64 * 1024];
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            chunk.truncate(n);
+                            if tx.blocking_send(Ok(chunk)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.blocking_send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            });
+            Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+        } else {
+            Body::from(
+                upstream
+                    .body_mut()
+                    .with_config()
+                    .limit(REPLY_MAX)
+                    .read_to_vec()?,
+            )
+        };
         Ok(reply)
     }
 }
