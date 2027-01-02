@@ -117,7 +117,11 @@ async fn generated_client_routes_typed_queries_and_rejects_unsupported_calls() {
     unknown
         .metadata_mut()
         .insert("x-reddb-inventory", "invalid".parse().expect("header"));
-    for req in [filter, typed, unknown] {
+    let mut partial = request();
+    partial
+        .metadata_mut()
+        .insert("x-reddb-allow-partial-regions", "true".parse().unwrap());
+    for req in [filter, typed, unknown, partial] {
         assert_eq!(
             client.query(req).await.expect_err("unsupported").code(),
             Code::Unimplemented
@@ -131,6 +135,36 @@ async fn generated_client_routes_typed_queries_and_rejects_unsupported_calls() {
     );
     assert_eq!(forwards.lock().len(), 1);
     server.abort();
+}
+
+#[test]
+fn oversized_write_reply_is_uncertain_after_blob_conversion() {
+    let result = || RouterForwardResult {
+        statement_type: "update".into(),
+        affected: 1,
+        columns: vec!["payload".into()],
+        rows: vec![serde_json::Map::from_iter([(
+            "payload".into(),
+            JsonValue::String(reddb_types::encoding::base64_encode(&[0xff; 1024])),
+        )])],
+        unsigned: vec![],
+        blobs: vec![(0, "payload".into())],
+        bookmark: None,
+    };
+    let sql = "UPDATE orders SET payload = $1 RETURNING payload";
+    let reply = checked_reply(sql, result(), usize::MAX).unwrap();
+    let size = prost::Message::encoded_len(reply.get_ref());
+    assert!(reply.get_ref().result_json.contains(&"ff".repeat(1024)));
+    assert!(checked_reply(sql, result(), size).is_ok());
+    let error = checked_reply(sql, result(), size - 1).unwrap_err();
+    assert_eq!(error.code(), Code::DeadlineExceeded);
+    assert!(error.message().starts_with("commit_uncertain:"));
+    assert_eq!(
+        checked_reply("SELECT payload FROM orders", result(), size - 1)
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
 }
 
 #[test]

@@ -130,7 +130,6 @@ fn validate_metadata(headers: &HeaderMap) -> Result<(), Status> {
                 | "x-reddb-min-bookmark"
                 | "x-reddb-bookmark-wait-timeout-ms"
                 | "x-reddb-causal-fallback"
-                | "x-reddb-allow-partial-regions"
                 | "x-reddb-operation-id"
                 | "x-reddb-origin-region"
         ) {
@@ -212,13 +211,34 @@ async fn query(
         )
         .await
         .map_err(|error| query_error(&req.query, error))?;
-    query_reply(result).map_err(|error| {
-        if super::is_read_only_allowed_sql(&req.query) {
-            error
-        } else {
-            uncertain()
-        }
-    })
+    checked_reply(
+        &req.query,
+        result,
+        crate::transport::grpc_max_message_bytes(),
+    )
+}
+
+fn checked_reply(
+    sql: &str,
+    result: RouterForwardResult,
+    limit: usize,
+) -> Result<Response<QueryReply>, Status> {
+    query_reply(result)
+        .and_then(|reply| {
+            if prost::Message::encoded_len(reply.get_ref()) > limit {
+                return Err(Status::resource_exhausted(
+                    "query reply exceeds the gRPC message limit",
+                ));
+            }
+            Ok(reply)
+        })
+        .map_err(|error| {
+            if super::is_read_only_allowed_sql(sql) {
+                error
+            } else {
+                uncertain()
+            }
+        })
 }
 
 fn uncertain() -> Status {
