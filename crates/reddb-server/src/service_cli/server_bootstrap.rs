@@ -18,6 +18,7 @@ enum ServerShape {
     Router,
     Dual,
     Grpc,
+    DataTls,
     Http,
     Wire,
     WireTls,
@@ -26,6 +27,9 @@ enum ServerShape {
 
 impl ServerShape {
     fn detect(config: &ServerCommandConfig) -> Option<Self> {
+        if config.role == "data" && config.grpc_tls_bind_addr.is_some() {
+            return Some(Self::DataTls);
+        }
         if config.router_bind_addr.is_some() {
             return Some(Self::Router);
         }
@@ -46,7 +50,7 @@ impl ServerShape {
         match self {
             Self::Router => "red-server-router",
             Self::Dual => "red-server-dual",
-            Self::Grpc => "red-server-grpc",
+            Self::Grpc | Self::DataTls => "red-server-grpc",
             Self::Http => "red-server-http",
             Self::Wire => "red-server-wire",
             Self::WireTls => "red-server-wire-tls",
@@ -111,7 +115,11 @@ impl ServerStartup {
         let topology = env_nonempty("REDDB_TOPOLOGY")
             .as_deref()
             .and_then(OperationalTopology::parse)
-            .unwrap_or(OperationalTopology::Standalone);
+            .unwrap_or(if role == "data" {
+                OperationalTopology::Cluster
+            } else {
+                OperationalTopology::Standalone
+            });
         Self::resolve_inputs(
             topology,
             role,
@@ -127,6 +135,9 @@ impl ServerStartup {
     ) -> Result<Self, String> {
         let environment = env_nonempty("REDDB_STARTUP_POLICY");
         let policy = StartupPolicy::resolve(path, policy.or(environment.as_deref()))?;
+        if role == "data" && topology != OperationalTopology::Cluster {
+            return Err("data requires cluster topology".into());
+        }
         let coordination = match role {
             "witness" | "router" => Coordination::Local,
             _ => Coordination::resolve(topology)?,
@@ -178,8 +189,38 @@ fn validate_peer_transport(
     Ok(())
 }
 
+fn validate_data_node(
+    config: &ServerCommandConfig,
+    coordination: &Coordination,
+) -> Result<(), String> {
+    if config.role != "data" {
+        return Ok(());
+    }
+    if !matches!(coordination, Coordination::Cluster { .. })
+        || config.storage_profile.deploy_profile != DeployProfile::Cluster
+        || config.primary_addr.is_some()
+        || config.read_only
+    {
+        return Err("data requires writable cluster storage and cluster peers".into());
+    }
+    if config.grpc_bind_addr.is_some() == config.grpc_tls_bind_addr.is_some()
+        || config.router_bind_addr.is_some()
+        || config.http_bind_addr.is_some()
+        || config.http_tls_bind_addr.is_some()
+        || config.wire_bind_addr.is_some()
+        || config.wire_tls_bind_addr.is_some()
+        || config.pg_bind_addr.is_some()
+        || config.ui
+        || config.ui_dir.is_some()
+    {
+        return Err("data accepts one peer gRPC listener and no client listeners or UI".into());
+    }
+    Ok(())
+}
+
 impl BootedNode {
     fn boot(config: ServerCommandConfig, startup: ServerStartup) -> Result<Self, String> {
+        validate_data_node(&config, &startup.coordination)?;
         let Some(shape) = ServerShape::detect(&config) else {
             return Err("at least one server bind address must be configured".to_string());
         };
@@ -228,10 +269,15 @@ impl BootedNode {
             });
         }
         resolve_degraded_front_binds(shape, &config, &mut front)?;
-        for bound in &mut front {
-            bound.starting = bound.listener.as_ref().and_then(StartingPort::answer);
+        if config.role != "data" {
+            for bound in &mut front {
+                bound.starting = bound.listener.as_ref().and_then(StartingPort::answer);
+            }
         }
         let mut db_options = config.to_db_options()?;
+        if config.role == "data" && db_options.read_only {
+            return Err("data requires writable cluster storage".into());
+        }
         if config.role == "sensor"
             && (db_options.read_only
                 || config.primary_addr.is_some()
@@ -351,12 +397,18 @@ impl BootedNode {
                     .map(|a| format!("http://{a}"))
                     .unwrap_or_default();
                 let redwire_addr = address(TransportKind::Wire).unwrap_or_default();
+                let scheme = if peer.kind == TransportKind::GrpcTls {
+                    "https"
+                } else {
+                    "http"
+                };
                 Some(start_coordination(
                     self.coordination,
                     &context.runtime,
-                    &peer.bind_addr,
+                    &format!("{scheme}://{}", peer.bind_addr),
                     &http_addr,
                     redwire_addr,
+                    context.config.role == "data",
                 )?)
             };
             context.grpc_server =
@@ -435,6 +487,13 @@ pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
                 TransportRole::Secondary,
             );
         }
+        ServerShape::DataTls => push(
+            &mut descriptors,
+            TransportKind::GrpcTls,
+            &config.grpc_tls_bind_addr,
+            true,
+            TransportRole::Primary,
+        ),
         ServerShape::Grpc => {
             push(
                 &mut descriptors,
@@ -654,6 +713,9 @@ fn bind_deferred_transport(
             Ok(options) => PreparedTransport::GrpcTls(options),
             Err(err) => {
                 let reason = format!("gRPC TLS config error: {err}");
+                if config.role == "data" {
+                    return Err(reason);
+                }
                 readiness.failed(
                     transport,
                     &descriptor.bind_addr,
@@ -810,7 +872,7 @@ fn build_shared_grpc_server(
     if let Some(supervisor) = supervisor {
         grpc = grpc.with_supervisor(supervisor);
     }
-    grpc
+    grpc.with_data_only(context.config.role == "data")
 }
 
 fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
@@ -1007,6 +1069,7 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
         router_cfg.pg_bind_addr = config.pg_bind_addr.clone();
     }
     let pg_bind_addr = router_cfg.pg_bind_addr.clone();
+    let client_grpc_addr = env_nonempty("REDDB_ROUTER_GRPC_BIND");
     let pg_tls = pg_bind_addr
         .as_ref()
         .and_then(|_| resolve_pg_wire_tls(&config));
@@ -1029,6 +1092,20 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
         let wire_listener = tokio::net::TcpListener::bind(&wire_bind_addr)
             .await
             .map_err(|err| format!("bind stateless router RedWire {wire_bind_addr}: {err}"))?;
+        let grpc_listener = match client_grpc_addr {
+            Some(addr) => {
+                let listener = tokio::net::TcpListener::bind(&addr)
+                    .await
+                    .map_err(|err| format!("bind stateless router gRPC {addr}: {err}"))?;
+                tracing::info!(
+                    target: "reddb::cluster::stateless_router",
+                    grpc = %bound_addr(&addr, listener.local_addr()),
+                    "stateless cluster router client gRPC listener online"
+                );
+                Some(listener)
+            }
+            None => None,
+        };
         let pg_listener = match pg_bind_addr {
             Some(ref addr) => {
                 let listener = tokio::net::TcpListener::bind(addr)
@@ -1053,7 +1130,15 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
             wire = %bound_addr(&wire_bind_addr, wire_listener.local_addr()),
             "stateless cluster router online (zero local storage)"
         );
-        serve_stateless_router(router, http_listener, wire_listener, pg_listener, shutdown).await
+        serve_stateless_router(
+            router,
+            http_listener,
+            wire_listener,
+            pg_listener,
+            grpc_listener,
+            shutdown,
+        )
+        .await
     });
     tokio_runtime.shutdown_timeout(Duration::from_secs(2));
     result
@@ -1078,9 +1163,17 @@ async fn serve_stateless_router(
     http_listener: tokio::net::TcpListener,
     wire_listener: tokio::net::TcpListener,
     pg_listener: Option<(tokio::net::TcpListener, Option<crate::wire::WireTlsConfig>)>,
+    grpc_listener: Option<tokio::net::TcpListener>,
     shutdown: impl Future<Output = std::io::Result<()>>,
 ) -> Result<(), String> {
     let watcher = router.spawn_topology_watcher();
+    let grpc_router = Arc::clone(&router);
+    let grpc_future = async move {
+        match grpc_listener {
+            Some(listener) => grpc_router.serve_client_grpc(listener).await,
+            None => std::future::pending().await,
+        }
+    };
     let pg_router = Arc::clone(&router);
     let pg_future = async move {
         match pg_listener {
@@ -1088,11 +1181,27 @@ async fn serve_stateless_router(
             None => std::future::pending::<Result<(), String>>().await,
         }
     };
+    let (stop_http, stopped) = tokio::sync::oneshot::channel::<()>();
+    let http = Arc::clone(&router).serve_http_until(http_listener, async move {
+        let _ = stopped.await;
+    });
+    tokio::pin!(http);
+    let drain_budget = router
+        .config()
+        .rpc_timeout
+        .saturating_mul(2)
+        .saturating_add(Duration::from_secs(1));
     let result = tokio::select! {
-        res = Arc::clone(&router).serve_http(http_listener) => res,
+        res = &mut http => res,
         res = router.serve_redwire(wire_listener) => res,
         res = pg_future => res,
-        res = shutdown => res.map_err(|err| format!("stateless router shutdown: {err}")),
+        res = grpc_future => res,
+        res = shutdown => {
+            let _ = stop_http.send(());
+            let drained = tokio::time::timeout(drain_budget, http).await
+                .unwrap_or_else(|_| Err("router HTTP shutdown exceeded the drain timeout".into()));
+            res.map_err(|err| format!("stateless router shutdown: {err}")).and(drained)
+        },
     };
     watcher.abort();
     let _ = watcher.await;
@@ -1504,6 +1613,44 @@ fn keep_owners_for_their_lease(
 mod tests {
     use super::*;
     #[test]
+    fn data_node_requires_exclusive_peer_transport_and_cluster() {
+        let mut config = super::super::tests::no_auth_test_config(true);
+        let cluster = Coordination::Cluster {
+            peers: Vec::new(),
+            managed: false,
+        };
+        config.role = "data".into();
+        config.storage_profile = crate::storage::StorageDeployPreset::Cluster.selection();
+        config.router_bind_addr = None;
+        assert!(validate_data_node(&config, &cluster).is_err());
+        config.grpc_bind_addr = Some("127.0.0.1:55055".into());
+        assert!(validate_data_node(&config, &Coordination::Local).is_err());
+        validate_data_node(&config, &cluster).unwrap();
+        for set in [
+            |c: &mut ServerCommandConfig| c.router_bind_addr = Some("127.0.0.1:5000".into()),
+            |c: &mut ServerCommandConfig| c.http_bind_addr = Some("127.0.0.1:5000".into()),
+            |c: &mut ServerCommandConfig| c.http_tls_bind_addr = Some("127.0.0.1:5000".into()),
+            |c: &mut ServerCommandConfig| c.wire_bind_addr = Some("127.0.0.1:5000".into()),
+            |c: &mut ServerCommandConfig| c.wire_tls_bind_addr = Some("127.0.0.1:5000".into()),
+            |c: &mut ServerCommandConfig| c.pg_bind_addr = Some("127.0.0.1:5000".into()),
+            |c: &mut ServerCommandConfig| c.primary_addr = Some("http://127.0.0.1:5000".into()),
+            |c: &mut ServerCommandConfig| c.ui = true,
+            |c: &mut ServerCommandConfig| c.read_only = true,
+        ] {
+            let mut invalid = config.clone();
+            set(&mut invalid);
+            assert!(validate_data_node(&invalid, &cluster).is_err());
+        }
+        config.grpc_tls_bind_addr = Some("127.0.0.1:55056".into());
+        assert!(validate_data_node(&config, &cluster).is_err());
+        config.grpc_bind_addr = None;
+        validate_data_node(&config, &cluster).unwrap();
+        let set = transport_set(&config);
+        assert_eq!(set.descriptors().len(), 1);
+        assert_eq!(set.descriptors()[0].kind, TransportKind::GrpcTls);
+        assert_eq!(set.descriptors()[0].role, TransportRole::Primary);
+    }
+    #[test]
     fn sensor_bootstrap_rejects_primary_or_distributed_storage_from_library_callers() {
         if crate::ran_with_test_env(&[]) {
             return;
@@ -1701,7 +1848,7 @@ mod tests {
         };
         tokio::time::timeout(
             Duration::from_secs(5),
-            serve_stateless_router(router, http, wire, None, shutdown),
+            serve_stateless_router(router, http, wire, None, None, shutdown),
         )
         .await
         .expect("router waited for the seed RPC or next poll")
@@ -1716,9 +1863,10 @@ mod tests {
         start_coordination(
             ServerStartup::from_env("standalone")?.coordination,
             &runtime,
-            "127.0.0.1:55055",
+            "http://127.0.0.1:55055",
             "",
             "",
+            false,
         )
     }
     #[test]

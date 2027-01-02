@@ -225,6 +225,23 @@ impl fmt::Debug for ReloadableGrpcClientTls {
     }
 }
 
+pub(crate) async fn configure_peer_endpoint(
+    endpoint: tonic::transport::Endpoint,
+) -> Result<tonic::transport::Endpoint, String> {
+    if endpoint.uri().scheme_str() != Some("https") {
+        return Ok(endpoint);
+    }
+    let tls = tokio::task::spawn_blocking(ReloadableGrpcClientTls::from_env)
+        .await
+        .map_err(|err| format!("load gRPC peer TLS: {err}"))??;
+    match tls {
+        Some(tls) => endpoint
+            .tls_config(tls.current_config())
+            .map_err(|err| format!("configure gRPC peer TLS: {err}")),
+        None => Ok(endpoint),
+    }
+}
+
 impl ReloadableGrpcClientTls {
     pub fn load(files: GrpcClientTlsFiles) -> Result<Self, String> {
         let validated = files.load_validated()?;

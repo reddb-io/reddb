@@ -207,7 +207,7 @@ fn write_json_string(buf: &mut String, s: &str) {
 
 #[allow(deprecated)]
 #[inline]
-fn write_value_json(buf: &mut String, value: &Value) {
+pub(crate) fn write_value_json(buf: &mut String, value: &Value) {
     match value {
         Value::Null => buf.push_str("null"),
         Value::Boolean(b) => buf.push_str(if *b { "true" } else { "false" }),

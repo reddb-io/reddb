@@ -412,6 +412,30 @@ async fn scatter_never_returns_a_mismatched_partition_after_retries() {
 }
 
 #[test]
+fn forwarded_results_keep_the_grpc_scalar_representation() {
+    let mut result = build_count_star_result("", 1);
+    let row = &mut result.result.records[0];
+    row.set("id", Value::Uuid([0xab; 16]));
+    row.set("time", Value::Time(43_200_000));
+    row.set("amount", Value::Decimal(123_4500));
+    row.set("big", Value::BigInt(i64::MIN));
+    row.set("payload", Value::Blob(vec![0, 255]));
+    row.set(
+        "nested",
+        Value::Array(vec![Value::Decimal(-123_4500), Value::Secret(vec![1, 2])]),
+    );
+    let reply = encode_runtime_result_to_forward_reply(result).unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&reply.rows_json).unwrap();
+    let row = &envelope["rows"][0];
+    assert_eq!(row["id"], "abababab-abab-abab-abab-abababababab");
+    assert_eq!(row["time"], 43_200_000);
+    assert_eq!(row["amount"], "123.4500");
+    assert_eq!(row["big"], i64::MIN);
+    assert_eq!(row["payload"], "AP8=");
+    assert_eq!(row["nested"], serde_json::json!(["-123.4500", "***"]));
+}
+
+#[test]
 fn forwarded_native_rows_keep_nested_json_and_unsigned_time() {
     let mut result = build_count_star_result("", 1);
     let row = &mut result.result.records[0];

@@ -3961,6 +3961,7 @@ impl SupervisorNode {
             .initial_connection_window_size(Some(16 * 1024 * 1024))
             .initial_stream_window_size(Some(4 * 1024 * 1024))
             .tcp_nodelay(true);
+        let endpoint = crate::server::tls_reload::configure_peer_endpoint(endpoint).await?;
         let channel = tokio::time::timeout(connect_timeout, endpoint.connect())
             .await
             .map_err(|_| "connect timeout".to_string())?

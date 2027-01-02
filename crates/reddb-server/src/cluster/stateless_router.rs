@@ -46,6 +46,9 @@ use crate::server::tls_reload::{
 };
 use ::serde_json::{self, json, Value as JsonValue};
 
+mod client_grpc;
+mod edge;
+
 const DEFAULT_TOPOLOGY_POLL_MS: u64 = 2_000;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_BOOKMARK_WAIT_TIMEOUT_MS: u64 = 2_000;
@@ -1021,8 +1024,14 @@ struct CachedPeerChannel {
     tls_generation: u64,
 }
 
+enum RouterAuthentication<'a> {
+    Identity(Option<&'a str>),
+    Login(&'a str),
+}
+
 pub struct StatelessRouterNode {
     config: StatelessRouterConfig,
+    edge_http: Router,
     topology: RwLock<Option<CachedTopology>>,
     discovered_inventory_id: RwLock<Option<String>>,
     channels: Arc<Mutex<HashMap<String, CachedPeerChannel>>>,
@@ -1050,6 +1059,7 @@ impl StatelessRouterNode {
         config: StatelessRouterConfig,
         client_tls: Option<Arc<ReloadableGrpcClientTls>>,
     ) -> Result<Arc<Self>, String> {
+        let edge_http = edge::from_env(config.rpc_timeout)?;
         let channels = Arc::new(Mutex::new(HashMap::new()));
         let tls_reload_guard = client_tls.as_ref().map(|tls| {
             let hook_name = router_tls_reload_hook_name(&config.node_id);
@@ -1084,6 +1094,7 @@ impl StatelessRouterNode {
         });
         Ok(Arc::new(Self {
             config,
+            edge_http,
             topology: RwLock::new(None),
             discovered_inventory_id: RwLock::new(None),
             channels,
@@ -1680,28 +1691,86 @@ impl StatelessRouterNode {
         }
         Ok(channel)
     }
+    fn router_auth_request<T>(&self, message: T) -> Request<T> {
+        let mut req = self.decorate_outbound(message);
+        if let Some(value) = req.metadata_mut().remove("authorization") {
+            req.metadata_mut()
+                .insert("x-reddb-router-authorization", value);
+        }
+        req
+    }
+    async fn authenticate_at(
+        &self,
+        addr: &str,
+        channel: Channel,
+        auth: RouterAuthentication<'_>,
+    ) -> Result<reddb_grpc_proto::PayloadReply, tonic::Status> {
+        use reddb_grpc_proto::{red_db_client::RedDbClient, Empty, JsonPayloadRequest};
+        let mut client = RedDbClient::new(channel.clone());
+        for attempt in 0..=1 {
+            let result = tokio::time::timeout(self.config.rpc_timeout, async {
+                match auth {
+                    RouterAuthentication::Identity(token) => {
+                        let mut req = self.router_auth_request(Empty {});
+                        if let Some(token) = token {
+                            if token.trim().is_empty() {
+                                return Err(tonic::Status::unauthenticated("empty token"));
+                            }
+                            let mut value = MetadataValue::try_from(format!("Bearer {token}"))
+                                .map_err(|_| tonic::Status::unauthenticated("invalid token"))?;
+                            value.set_sensitive(true);
+                            req.metadata_mut().insert("authorization", value);
+                        }
+                        client.auth_who_am_i(req).await
+                    }
+                    RouterAuthentication::Login(payload) => {
+                        client
+                            .auth_login(self.router_auth_request(JsonPayloadRequest {
+                                payload_json: payload.into(),
+                            }))
+                            .await
+                    }
+                }
+            })
+            .await
+            .map_err(|_| tonic::Status::deadline_exceeded("router authentication timeout"))?;
+            match result {
+                Err(status) if is_inventory_mismatch_status(&status) => {
+                    self.record_inventory_mismatch(addr, status.message());
+                    if attempt == 0
+                        && self.config.inventory_id.is_none()
+                        && matches!(
+                            self.discover_inventory_id(addr, channel.clone()).await,
+                            Ok(Some(_))
+                        )
+                    {
+                        continue;
+                    }
+                    return Err(tonic::Status::unavailable("router inventory mismatch"));
+                }
+                other => return other.map(tonic::Response::into_inner),
+            }
+        }
+        Err(tonic::Status::unavailable("router inventory unavailable"))
+    }
     pub(crate) async fn authenticate(
         &self,
         token: Option<&str>,
     ) -> Result<Caller, StatelessRouterError> {
-        use reddb_grpc_proto::{red_db_client::RedDbClient, Empty};
         use StatelessRouterError::Unauthorized;
         for seed in self.config.seed_peers.iter().filter(|p| !p.is_witness) {
             let Ok(channel) = self.peer_channel(&seed.grpc_addr).await else {
                 continue;
             };
-            let mut req = Request::new(Empty {});
-            if let Some(token) = token {
-                crate::bail_if!(token.trim().is_empty(), Unauthorized);
-                let mut value =
-                    MetadataValue::try_from(format!("Bearer {token}")).map_err(|_| Unauthorized)?;
-                value.set_sensitive(true);
-                req.metadata_mut().insert("authorization", value);
-            }
-            let mut client = RedDbClient::new(channel);
-            match client.auth_who_am_i(req).await {
+            match self
+                .authenticate_at(
+                    &seed.grpc_addr,
+                    channel,
+                    RouterAuthentication::Identity(token),
+                )
+                .await
+            {
                 Ok(reply) => {
-                    let reply = reply.into_inner();
                     crate::bail_if!(!reply.ok, Unauthorized);
                     let identity =
                         serde_json::from_str(&reply.payload).map_err(|_| Unauthorized)?;
@@ -1728,7 +1797,6 @@ impl StatelessRouterNode {
         password: &str,
         tenant: Option<&str>,
     ) -> Result<Caller, StatelessRouterError> {
-        use reddb_grpc_proto::{red_db_client::RedDbClient, JsonPayloadRequest};
         use StatelessRouterError::Unauthorized;
         crate::bail_if!(password.trim().is_empty(), Unauthorized);
         if !username.trim().is_empty() {
@@ -1752,13 +1820,11 @@ impl StatelessRouterNode {
                 let Ok(channel) = self.peer_channel(&addr).await else {
                     continue;
                 };
-                let mut client = RedDbClient::new(channel);
-                let req = Request::new(JsonPayloadRequest {
-                    payload_json: payload_json.clone(),
-                });
-                match tokio::time::timeout(self.config.rpc_timeout, client.auth_login(req)).await {
-                    Ok(Ok(reply)) => {
-                        let reply = reply.into_inner();
+                match self
+                    .authenticate_at(&addr, channel, RouterAuthentication::Login(&payload_json))
+                    .await
+                {
+                    Ok(reply) => {
                         if !reply.ok {
                             break;
                         }
@@ -1766,7 +1832,7 @@ impl StatelessRouterNode {
                             serde_json::from_str(&reply.payload).map_err(|_| Unauthorized)?;
                         return Caller::from_login_payload(&identity);
                     }
-                    Ok(Err(status))
+                    Err(status)
                         if matches!(
                             status.code(),
                             tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
@@ -1774,13 +1840,10 @@ impl StatelessRouterNode {
                     {
                         self.evict_channel(&addr);
                     }
-                    Err(_) => {
-                        self.evict_channel(&addr);
-                    }
-                    Ok(Err(status)) if status.code() == tonic::Code::ResourceExhausted => {
+                    Err(status) if status.code() == tonic::Code::ResourceExhausted => {
                         return Err(Unauthorized);
                     }
-                    Ok(Err(_)) => {
+                    Err(_) => {
                         break;
                     }
                 }
@@ -3315,13 +3378,23 @@ impl StatelessRouterNode {
                 get(http_kv_get).put(http_kv_put).delete(http_kv_delete),
             )
             .with_state(Arc::clone(self))
+            .merge(self.edge_http.clone())
     }
     pub async fn serve_http(self: Arc<Self>, listener: TcpListener) -> Result<(), String> {
+        self.serve_http_until(listener, std::future::pending())
+            .await
+    }
+    pub(crate) async fn serve_http_until(
+        self: Arc<Self>,
+        listener: TcpListener,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<(), String> {
         let app = self.build_http_router();
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .with_graceful_shutdown(shutdown)
         .await
         .map_err(|err| format!("stateless router HTTP server: {err}"))
     }
@@ -6234,7 +6307,7 @@ mod tests {
         });
         (addr, forwards, killed)
     }
-    async fn spawn_mock_data_node(
+    pub(super) async fn spawn_mock_data_node(
         node_id: &str,
         secret: &str,
         topology: Arc<RwLock<ClusterTopologyReply>>,
@@ -8885,7 +8958,10 @@ mod tests {
         (https_addr, bare_addr, observed_certs, handle)
     }
 
-    fn single_owner_mtls_topology(owner_id: &str, owner_grpc_addr: &str) -> ClusterTopologyReply {
+    pub(super) fn single_owner_mtls_topology(
+        owner_id: &str,
+        owner_grpc_addr: &str,
+    ) -> ClusterTopologyReply {
         ClusterTopologyReply {
             cluster_id: "mtls-router-cluster".into(),
             supervisor_term: 1,
@@ -9242,7 +9318,7 @@ mod tests {
         (addr, forwards)
     }
 
-    fn build_test_router(
+    pub(super) fn build_test_router(
         node_id: &str,
         seed_id: &str,
         seed_addr: &str,

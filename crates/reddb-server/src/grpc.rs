@@ -136,7 +136,7 @@ const GRPC_CONCURRENCY_LIMIT_PER_CONNECTION: usize = 256;
 const GRPC_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const GRPC_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-fn configured_transport_builder() -> tonic::transport::Server {
+pub(crate) fn configured_transport_builder() -> tonic::transport::Server {
     tonic::transport::Server::builder()
         .max_concurrent_streams(Some(GRPC_MAX_CONCURRENT_STREAMS))
         .concurrency_limit_per_connection(GRPC_CONCURRENCY_LIMIT_PER_CONNECTION)
@@ -164,6 +164,7 @@ pub struct RedDBGrpcServer {
     prepared_registry: Arc<PreparedRegistry>,
     oauth_validator: Option<Arc<crate::auth::OAuthValidator>>,
     supervisor: Option<Arc<crate::replication::supervisor::SupervisorNode>>,
+    data_only: bool,
     topology_broadcaster: Option<Arc<crate::cluster::TopologyBroadcaster>>,
 }
 
@@ -207,8 +208,13 @@ impl RedDBGrpcServer {
             prepared_registry: Arc::new(PreparedRegistry::new()),
             oauth_validator: None,
             supervisor: None,
+            data_only: false,
             topology_broadcaster: None,
         }
+    }
+    pub(crate) fn with_data_only(mut self, data_only: bool) -> Self {
+        self.data_only = data_only;
+        self
     }
     pub fn with_supervisor(
         mut self,
@@ -315,7 +321,15 @@ impl RedDBGrpcServer {
                 }
             })
         });
-        let mut router = builder.add_service(Self::configured_service(self.grpc_runtime()));
+        let mut service = Self::configured_service(self.grpc_runtime());
+        if self.data_only {
+            let node = self
+                .supervisor
+                .as_ref()
+                .ok_or("data requires a supervisor")?;
+            service.restrict_to_router(Arc::clone(node))?;
+        }
+        let mut router = builder.add_service(service);
         if let Some(supervisor) = &self.supervisor {
             supervisor.start_background_loop(&tokio::runtime::Handle::current());
             router = router
@@ -391,7 +405,7 @@ impl GrpcRuntime {
     }
 }
 
-fn grpc_query_value_to_param_value(value: QueryValue) -> Result<ParamValue, Status> {
+pub(crate) fn grpc_query_value_to_param_value(value: QueryValue) -> Result<ParamValue, Status> {
     use proto::query_value::Kind;
     match value
         .kind

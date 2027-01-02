@@ -256,6 +256,9 @@ impl DistTxnRpcClient {
             .initial_connection_window_size(Some(16 * 1024 * 1024))
             .initial_stream_window_size(Some(4 * 1024 * 1024))
             .tcp_nodelay(true);
+        let endpoint = crate::server::tls_reload::configure_peer_endpoint(endpoint)
+            .await
+            .map_err(DistTxnClientError::Connect)?;
         let channel = tokio::time::timeout(timeout, endpoint.connect())
             .await
             .map_err(|_| DistTxnClientError::Timeout(format!("connect timeout to {normalized}")))?

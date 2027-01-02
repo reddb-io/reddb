@@ -3528,6 +3528,29 @@ pub(super) struct ForwardRows {
     pub(super) blobs: Vec<(usize, String)>,
 }
 
+fn forward_result_value(value: &Value) -> RedDBResult<serde_json::Value> {
+    match value {
+        Value::Null
+        | Value::Boolean(_)
+        | Value::Integer(_)
+        | Value::BigInt(_)
+        | Value::Duration(_)
+        | Value::UnsignedInteger(_)
+        | Value::Float(_)
+        | Value::Text(_)
+        | Value::DecimalText(_)
+        | Value::Timestamp(_)
+        | Value::TimestampMs(_)
+        | Value::Date(_)
+        | Value::Port(_) => value_to_serde_json(value),
+        _ => {
+            let mut json = String::new();
+            crate::presentation::query_result_server::write_value_json(&mut json, value);
+            serde_json::from_str(&json).map_err(|e| RedDBError::Query(e.to_string()))
+        }
+    }
+}
+
 pub(super) fn encode_runtime_result_to_forward_reply(
     res: RuntimeQueryResult,
 ) -> RedDBResult<ClusterForwardReply> {
@@ -3550,7 +3573,7 @@ pub(super) fn encode_runtime_result_to_forward_reply(
                     );
                 }
                 _ => {
-                    obj.insert(k.to_string(), value_to_serde_json(v)?);
+                    obj.insert(k.to_string(), forward_result_value(v)?);
                 }
             }
         }

@@ -78,9 +78,10 @@ pub(super) fn resolve_coordination_grpc_client_tls(
 pub(super) fn start_coordination(
     coordination: Coordination,
     runtime: &RedDBRuntime,
-    bind_addr: &str,
+    default_advertise: &str,
     http_addr: &str,
     redwire_addr: &str,
+    data_only: bool,
 ) -> Result<Arc<SupervisorNode>, String> {
     if let Some(client_tls) = resolve_coordination_grpc_client_tls()? {
         tracing::info!(
@@ -92,7 +93,6 @@ pub(super) fn start_coordination(
         );
     }
     let default_node_id = runtime.node_id();
-    let default_advertise = format!("http://{bind_addr}");
     let profile = runtime.db().options().replication.failover_profile;
     coordination.validate_peers(
         &std::env::var("REDDB_NODE_ID")
@@ -104,10 +104,22 @@ pub(super) fn start_coordination(
         let mut cluster_cfg = crate::cluster::ClusterConfig::from_env_with_peers(
             peers,
             &default_node_id,
-            &default_advertise,
+            default_advertise,
             http_addr,
             redwire_addr,
         )?;
+        if data_only
+            && (!cluster_cfg.http_advertise_addr.is_empty()
+                || !cluster_cfg.redwire_advertise_addr.is_empty()
+                || cluster_cfg.peers.iter().any(|peer| {
+                    peer.node_id == cluster_cfg.node_id
+                        && (peer.is_witness
+                            || !peer.http_addr.is_empty()
+                            || !peer.redwire_addr.is_empty())
+                }))
+        {
+            return Err("data must appear as a gRPC-only data peer in the shared cluster inventory; remove HTTP and RedWire advertisements on every node".into());
+        }
         let mut sup_cfg = build_sharded_supervisor_config(&mut cluster_cfg, profile, managed)?;
         let inventory = if managed {
             Some(cluster_cfg.prepare_inventory(&mut sup_cfg)?)
@@ -117,7 +129,7 @@ pub(super) fn start_coordination(
             }
             None
         };
-        require_supervisor_secret(runtime.db().options().auth.enabled, &sup_cfg)?;
+        require_supervisor_secret(data_only || runtime.db().options().auth.enabled, &sup_cfg)?;
         let supervisor = crate::replication::supervisor::SupervisorNode::new_data_with_inventory(
             runtime.clone(),
             sup_cfg,
@@ -140,12 +152,8 @@ pub(super) fn start_coordination(
     let Coordination::Supervisor(peers) = coordination else {
         return Err("local startup has no supervisor".into());
     };
-    let config = SupervisorConfig::from_env_with_peers(
-        &default_node_id,
-        &default_advertise,
-        profile,
-        peers,
-    )?;
+    let config =
+        SupervisorConfig::from_env_with_peers(&default_node_id, default_advertise, profile, peers)?;
     require_supervisor_secret(runtime.db().options().auth.enabled, &config)?;
     Ok(SupervisorNode::new_data(runtime.clone(), config))
 }

@@ -20,6 +20,7 @@ pub mod topology {
 }
 
 pub use tonic;
+pub use tonic_prost::ProstCodec;
 
 #[cfg(test)]
 mod runtime_type_tests {
