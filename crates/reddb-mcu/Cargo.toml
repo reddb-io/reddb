@@ -18,9 +18,11 @@ name = "reddb_mcu"
 [features]
 default = []
 host-flash-model = []
-edge-sync = ["dep:reddb-wire", "dep:ed25519-dalek"]
+edge-sync = ["dep:reddb-wire", "dep:ed25519-dalek", "dep:aes-gcm", "dep:getrandom"]
 
 [dependencies]
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"], optional = true }
+getrandom = { version = "0.4", optional = true }
 reddb-engine = { package = "reddb-io-engine", path = "../reddb-engine", version = "1.0", default-features = false }
 reddb-file = { package = "reddb-io-file", path = "../reddb-file", version = "1.0", default-features = false }
 reddb-types = { workspace = true }
@@ -30,6 +32,10 @@ ed25519-dalek = { version = "3", default-features = false, optional = true }
 [dev-dependencies]
 tempfile = "3"
 ureq = { version = "3.3", default-features = false, features = ["rustls"] }
+
+[[example]]
+name = "edge_datagram"
+required-features = ["edge-sync"]
 
 [[example]]
 name = "edge_leaf"

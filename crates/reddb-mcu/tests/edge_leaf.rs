@@ -16,6 +16,267 @@ fn stream() -> StreamIdentity {
     StreamIdentity::new("default", "pump-1", "telemetry", 1).unwrap()
 }
 
+mod datagrams {
+    use super::*;
+    use reddb_mcu::transport::{Radio, Transport, UdpLink};
+    use std::collections::VecDeque;
+    use std::net::UdpSocket;
+    use std::time::Duration;
+    const KEY: [u8; 32] = [42; 32];
+    const WAIT: Duration = Duration::from_secs(5);
+    type Packets = VecDeque<Vec<u8>>;
+
+    fn exchange<F: VfsFile>(
+        leaf: &mut Sensor<F>,
+        mtu: usize,
+        now: u64,
+        bridge: impl FnOnce(Packets) -> Packets,
+    ) -> Progress {
+        let mut frames = Packets::new();
+        let mut incoming = Packets::new();
+        let mut bridge = Some(bridge);
+        let pending = std::cell::RefCell::new(&mut frames);
+        let link = Radio::new(
+            |p, _| {
+                assert!(p.len() <= mtu);
+                pending.borrow_mut().push_back(p.to_vec());
+                Ok(())
+            },
+            |out, _| {
+                if let Some(serve) = bridge.take() {
+                    incoming = serve(std::mem::take(*pending.borrow_mut()));
+                }
+                take(&mut incoming, out)
+            },
+        );
+        Transport::new(link, KEY, mtu, WAIT)
+            .unwrap()
+            .sync(leaf, now, true, &mut [0; MAX_REPLY_BYTES])
+            .unwrap()
+    }
+
+    fn take(frames: &mut Packets, out: &mut [u8]) -> io::Result<usize> {
+        let packet = frames.pop_front().ok_or(io::ErrorKind::TimedOut)?;
+        let n = packet.len();
+        out[..n].copy_from_slice(&packet);
+        Ok(n)
+    }
+
+    fn serve(
+        mut frames: Packets,
+        mtu: usize,
+        key: [u8; 32],
+        expected: StreamIdentity,
+        post: impl FnOnce(&str, &[u8], &mut [u8]) -> io::Result<(u16, usize)>,
+    ) -> io::Result<Packets> {
+        let mut replies = Packets::new();
+        let radio = Radio::new(
+            |packet, _| {
+                assert!(packet.len() <= mtu);
+                replies.push_back(packet.to_vec());
+                Ok(())
+            },
+            |out, _| take(&mut frames, out),
+        );
+        Transport::new(radio, key, mtu, WAIT)?.serve_once(&expected, post)?;
+        Ok(replies)
+    }
+
+    #[test]
+    fn radio_limits_allow_reordered_duplicate_fragments_and_durable_receipts() {
+        for mtu in [20, 51, 72, 244, 255, 1200] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut leaf = open(&dir, Destination::ReplicatedCloud);
+            for t in 0..4 {
+                leaf.append(t, &[t as u8; 256]).unwrap();
+            }
+            let progress = exchange(&mut leaf, mtu, 0, |mut frames| {
+                assert!(frames.len() > 1);
+                frames.make_contiguous().reverse();
+                frames.push_front(frames[0].clone());
+                let mut replies = serve(frames, mtu, KEY, stream(), |path, body, out| {
+                    assert_eq!(
+                        path,
+                        "/v1/edge/streams/pump-1/telemetry/batches?receipt=required"
+                    );
+                    let batch = decode_sync_batch_json(body).unwrap();
+                    assert_eq!(batch.records.len(), 4);
+                    for (i, r) in batch.records.iter().enumerate() {
+                        assert_eq!(r.payload, [i as u8; 256]);
+                    }
+                    answer(&receipt(stream(), 4, CustodyTier::Cloud, 2, 7), out)
+                })
+                .unwrap();
+                replies.make_contiguous().reverse();
+                replies
+            });
+            assert!(matches!(progress, Progress::Confirmed(_)));
+            drop(leaf);
+            assert_eq!(
+                open(&dir, Destination::ReplicatedCloud)
+                    .stats()
+                    .durable_receipt_seq,
+                4
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_or_incomplete_frames_never_reach_ingestion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut leaf = open(&dir, Destination::Standalone);
+        leaf.append(1, b"keep").unwrap();
+        let result = exchange(&mut leaf, 20, 0, |frames| {
+            let reject = |frames, key, id| {
+                assert!(serve(frames, 20, key, id, |_, _, _| panic!(
+                    "forwarded invalid data"
+                ))
+                .is_err());
+            };
+            let mut missing = frames.clone();
+            missing.remove(1);
+            reject(missing, KEY, stream());
+            let mut altered = frames.clone();
+            altered[1][10] ^= 1;
+            reject(altered, KEY, stream());
+            let mut conflict = frames.clone();
+            conflict.push_front(conflict[0].clone());
+            conflict[1][10] ^= 1;
+            reject(conflict, KEY, stream());
+            for field in [0, 5, 7] {
+                let mut invalid = frames.clone();
+                invalid[0][field] = 255;
+                reject(invalid, KEY, stream());
+            }
+            reject(frames.clone(), [43; 32], stream());
+            let mut other = stream();
+            other.generation += 1;
+            reject(frames, KEY, other);
+            Packets::new()
+        });
+        assert!(matches!(
+            result,
+            Progress::Retry {
+                reason: RetryReason::Transport,
+                ..
+            }
+        ));
+        assert_eq!(leaf.stats().unacked_sample_count, 1);
+    }
+
+    #[test]
+    fn lost_stale_partial_and_weak_receipts_preserve_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sensor = open(&dir, Destination::ReplicatedCloud);
+        sensor.append(11, b"keep").unwrap();
+        let mut previous = Packets::new();
+        for round in 0..6 {
+            let progress = exchange(&mut sensor, 51, round * 60_000, |frames| {
+                let mut replies = serve(frames, 51, KEY, stream(), |_, body, out| {
+                    assert_eq!(decode_sync_batch_json(body).unwrap().records[0].sequence, 1);
+                    let copies = if round == 3 { 1 } else { 2 };
+                    let signer = if round == 4 { 8 } else { 7 };
+                    answer(
+                        &receipt(stream(), 1, CustodyTier::Cloud, copies, signer),
+                        out,
+                    )
+                })
+                .unwrap();
+                match round {
+                    0 => {
+                        previous = replies;
+                        Packets::new()
+                    }
+                    1 => previous.clone(),
+                    2 => {
+                        replies.pop_back();
+                        replies
+                    }
+                    _ => replies,
+                }
+            });
+            if round < 5 {
+                assert!(matches!(progress, Progress::Retry { .. }));
+                assert_eq!(sensor.stats().durable_receipt_seq, 0);
+                assert_eq!(sensor.stats().unacked_sample_count, 1);
+            } else {
+                assert!(matches!(progress, Progress::Confirmed(_)));
+                assert_eq!(sensor.stats().durable_receipt_seq, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn provisional_success_and_bad_queued_messages_never_grant_custody() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sensor = open(&dir, Destination::Standalone);
+        sensor.append(21, b"keep").unwrap();
+        for (index, body) in [
+            br#"{"status":"queued","authorizes_eviction":false}"#.as_slice(),
+            br#"{"status":"queued","authorizes_eviction":true}"#,
+            b"",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let result = exchange(&mut sensor, 64, index as u64 * 60_000, |frames| {
+                let replies = serve(frames, 64, KEY, stream(), |_, _, out| {
+                    out[..body.len()].copy_from_slice(body);
+                    Ok((202, body.len()))
+                });
+                assert_eq!(replies.is_ok(), index == 0);
+                replies.unwrap_or_default()
+            });
+            assert!(!matches!(result, Progress::Confirmed(_)));
+            assert_eq!(sensor.stats().durable_receipt_seq, 0);
+            assert_eq!(sensor.stats().unacked_sample_count, 1);
+        }
+    }
+
+    #[test]
+    fn ip_links_use_connected_udp_on_ipv4_and_ipv6() {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let client = UdpSocket::bind(address).unwrap();
+            let server = UdpSocket::bind(address).unwrap();
+            client.connect(server.local_addr().unwrap()).unwrap();
+            server.connect(client.local_addr().unwrap()).unwrap();
+            let mut gateway =
+                Transport::new(UdpLink::new(server).unwrap(), KEY, 512, WAIT).unwrap();
+            let mut transport =
+                Transport::new(UdpLink::new(client).unwrap(), KEY, 512, WAIT).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut leaf = open(&dir, Destination::ReplicatedCloud);
+            leaf.append(33, &[7; 1024]).unwrap();
+            let mut reply = [0; MAX_REPLY_BYTES];
+            assert_eq!(
+                transport.sync(&mut leaf, 0, false, &mut reply).unwrap(),
+                Progress::Offline
+            );
+            let task = std::thread::spawn(move || {
+                gateway.serve_once(&stream(), |_, body, out| {
+                    let batch = decode_sync_batch_json(body).unwrap();
+                    assert_eq!(batch.records[0].payload, [7; 1024]);
+                    answer(&receipt(stream(), 1, CustodyTier::Cloud, 2, 7), out)
+                })
+            });
+            let progress = transport.sync(&mut leaf, 1, true, &mut reply).unwrap();
+            task.join().unwrap().unwrap();
+            assert!(matches!(progress, Progress::Confirmed(_)));
+        }
+    }
+
+    #[test]
+    fn rejects_unpaired_socket_invalid_mtu_and_oversized_length_report() {
+        assert!(UdpLink::new(UdpSocket::bind("127.0.0.1:0").unwrap()).is_err());
+        let link = || Radio::new(|_, _| Ok(()), |_, _| Ok(usize::MAX));
+        assert!(Transport::new(link(), KEY, 19, WAIT).is_err());
+        assert!(Transport::new(link(), KEY, 1201, WAIT).is_err());
+        assert!(Transport::new(link(), [0; 32], 51, WAIT).is_err());
+        let mut gateway = Transport::new(link(), KEY, 20, WAIT).unwrap();
+        assert!(gateway.serve_once(&stream(), |_, _, _| panic!()).is_err());
+    }
+}
+
 #[test]
 fn refuses_to_relabel_an_existing_journal() {
     let dir = tempfile::tempdir().unwrap();

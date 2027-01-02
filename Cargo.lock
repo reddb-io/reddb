@@ -2999,7 +2999,9 @@ dependencies = [
 name = "reddb-io-mcu"
 version = "1.67.0"
 dependencies = [
+ "aes-gcm",
  "ed25519-dalek",
+ "getrandom 0.4.3",
  "reddb-io-engine",
  "reddb-io-file",
  "reddb-io-types",
