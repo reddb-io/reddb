@@ -207,6 +207,77 @@ impl RedDBRuntime {
             );
         }
     }
+    pub(crate) fn create_untyped_collection(
+        &self,
+        name: &str,
+        default_ttl_ms: Option<u64>,
+    ) -> RedDBResult<()> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.has_cluster_coordinator() {
+            return Err(RedDBError::invalid_op("this call can't be used in a cluster: it creates the collection on one server only. Use CREATE TABLE, with query() of the client or with POST /query"));
+        }
+        self.authorize_statement(&reddb_rql::ast::QueryExpr::CreateCollection(
+            reddb_rql::ast::CreateCollectionQuery {
+                name: name.to_string(),
+                ..Default::default()
+            },
+        ))?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        crate::bail_if!(
+            crate::runtime::is_system_schema_name(name),
+            RedDBError::query("system schema is read-only")
+        );
+        self.refuse_name_of_a_view(name)?;
+        self.db()
+            .store()
+            .create_collection(name)
+            .map_err(|error| crate::err!(InvalidOperation, "{error:?}"))?;
+        if let Some(default_ttl_ms) = default_ttl_ms {
+            self.db()
+                .set_collection_default_ttl_ms(name, default_ttl_ms);
+        }
+        self.db().persist_metadata().map_err(RedDBError::internal)?;
+        self.publish_definition(name)
+    }
+    pub(crate) fn drop_named_collection(&self, name: &str) -> RedDBResult<()> {
+        let quoted = name.replace('\\', "\\\\").replace('"', "\"\"");
+        let statement = format!("DROP COLLECTION \"{quoted}\"");
+        let parsed = reddb_rql::parser::parse(&statement).map_err(RedDBError::query)?;
+        crate::bail_if!(
+            !matches!(&parsed.query, reddb_rql::ast::QueryExpr::DropCollection(drop) if drop.name == name),
+            RedDBError::query("collection name cannot be used in DROP COLLECTION")
+        );
+        self.execute_client_query(&statement)?;
+        self.db().clear_collection_default_ttl_ms(name);
+        self.db().persist_metadata().map_err(RedDBError::internal)
+    }
+    pub(crate) fn authorize_index_maintenance(&self, collection: Option<&str>) -> RedDBResult<()> {
+        let collections = match collection {
+            Some(collection) => vec![collection.to_string()],
+            None => {
+                let mut collections = self.db().collections();
+                collections.retain(|name| !crate::runtime::is_system_schema_name(name));
+                collections
+            }
+        };
+        for name in collections {
+            self.authorize_statement(&reddb_rql::ast::QueryExpr::AlterTable(
+                reddb_rql::ast::AlterTableQuery {
+                    name,
+                    operations: Vec::new(),
+                },
+            ))?;
+        }
+        Ok(())
+    }
+    pub(crate) fn authorize_named_index_maintenance(&self, index: &str) -> RedDBResult<()> {
+        for state in self.declared_indexes() {
+            if state.name == index {
+                self.authorize_index_maintenance(state.collection.as_deref())?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn publish_definition(&self, name: &str) -> RedDBResult<()> {
         if self.primary_replication().is_none() || !has_definition(name) {
             return Ok(());

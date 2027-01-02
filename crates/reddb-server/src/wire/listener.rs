@@ -1,5 +1,6 @@
 use crate::application::CreateRowsBatchInput;
 use crate::runtime::memory_buffers::QueryBufferError;
+use crate::server_ports::RedDBRuntimeServerExt;
 use crate::storage::query::unified::UnifiedRecord;
 use reddb_rql::ast::PolicyAction;
 use std::collections::HashMap;

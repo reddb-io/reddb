@@ -8684,6 +8684,7 @@ mod bounded_wal_replay_tests {
         use crate::cluster::op_dedup::{
             compute_request_fingerprint, OpDedupRecord, OpOutcomeSummary, OperationId,
         };
+        use crate::cluster::op_dedup_store::OpDedupStoreExt;
         let dir = tempfile::tempdir().unwrap();
         let rt = open_rt_grouped(&dir.path().join("op_dedup_sync_guard.rdb"));
         rt.execute_query("CREATE TABLE fast_tbl (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(1000)')").unwrap();

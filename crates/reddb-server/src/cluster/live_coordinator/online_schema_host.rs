@@ -1381,7 +1381,7 @@ fn apply_local_create_index_phase(
         return Ok(());
     }
 
-    let lifecycle = IndexLifecycleState::from_schema_element_state(target_state)
+    let lifecycle = crate::server_ports::index_lifecycle_state_from_schema_element(target_state)
         .unwrap_or(IndexLifecycleState::Public);
     let prev_lifecycle = idx.index_lifecycle(collection, index_name);
     if prev_lifecycle.is_none() {
@@ -1451,7 +1451,9 @@ fn apply_local_drop_index_phase(
             }
         }
         other => {
-            if let Some(lifecycle) = IndexLifecycleState::from_schema_element_state(other) {
+            if let Some(lifecycle) =
+                crate::server_ports::index_lifecycle_state_from_schema_element(other)
+            {
                 let _ = idx.set_index_lifecycle(collection, index_name, lifecycle);
             }
         }

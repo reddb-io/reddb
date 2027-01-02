@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::server_ports::RedDBRuntimeServerExt;
 use reddb_engine::hlc::HlcTimestamp;
 use reddb_wire::replication::{
     decode_change_batch_binary, encode_change_record_fragments, frame_change_record_fragments,

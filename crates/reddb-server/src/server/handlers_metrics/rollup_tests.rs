@@ -44,7 +44,7 @@ fn write(runtime: &RedDBRuntime, host: &str, points: &[(i64, f64)]) {
         namespace: "default".into(),
         snappy_write_request: body,
     };
-    runtime.insert_cluster_metrics("sre", batch).expect("");
+    insert_cluster_metrics(runtime, "sre", batch).expect("");
 }
 
 fn rows(runtime: &RedDBRuntime, name: &str) -> Vec<UnifiedEntity> {

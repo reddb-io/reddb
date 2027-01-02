@@ -1349,9 +1349,8 @@ impl RedDB {
     ) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(test)]
         let qualification_started = std::time::Instant::now();
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if self.runtime.get().is_none() {
-            let _ = self.ec_consolidate_all();
+            let _ = crate::runtime::ports::consolidate_reddb_ec_all(self);
         }
         #[cfg(test)]
         flush_local_only_qualification_phase(&qualification_started, "ec-consolidation");
@@ -1439,9 +1438,8 @@ impl RedDB {
         };
         let _publication = self.store.vault_publication_lock.lock();
         let snap_fence = self.store.begin_embedded_snapshot_fence();
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if self.runtime.get().is_none() {
-            let _ = self.ec_consolidate_all();
+            let _ = crate::runtime::ports::consolidate_reddb_ec_all(self);
         }
         let snapshot = self.embedded_snapshot_bytes()?;
         let _ = crate::storage::EmbeddedRdbArtifact::compact_snapshot(path, &snapshot)?;

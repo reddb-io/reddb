@@ -1591,9 +1591,7 @@ impl RedDb for GrpcRuntime {
                     "retention" => Some(n.apply_retention_policy().map(|()| None)),
                     "checkpoint" => Some(n.checkpoint().map(|()| None)),
                     "ec_consolidate" => Some(
-                        self.runtime
-                            .db()
-                            .ec_consolidate_all()
+                        crate::ec::RedDBEcExt::ec_consolidate_all(self.runtime.db().as_ref())
                             .map(Some)
                             .map_err(crate::RedDBError::internal),
                     ),
@@ -2449,10 +2447,12 @@ impl RedDb for GrpcRuntime {
             return Err(Status::permission_denied("replica identity mismatch"));
         }
         let (rt, report) = (self.runtime.clone(), r.into_inner());
-        tokio::task::spawn_blocking(move || rt.exchange_volumes(report))
-            .await
-            .map_err(|_| Status::internal("volume observation unavailable"))?
-            .map(Response::new)
+        tokio::task::spawn_blocking(move || {
+            crate::grpc::volume_topology::exchange_volumes(&rt, report)
+        })
+        .await
+        .map_err(|_| Status::internal("volume observation unavailable"))?
+        .map(Response::new)
     }
     async fn topology(&self, r: Request<TopologyRequest>) -> RpcRes<TopologyReply> {
         let auth = self.resolve_auth(r.metadata());

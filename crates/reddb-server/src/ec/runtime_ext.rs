@@ -11,6 +11,7 @@ use crate::runtime::queue_records;
 use crate::runtime::transactional_replication::{MAX_PENDING_BYTES, MAX_PENDING_RECORDS};
 use crate::runtime::write_gate::WriteKind;
 use crate::runtime::RedDBRuntime;
+use crate::server_ports::RedDBRuntimeServerInternalExt;
 
 #[derive(PartialEq)]
 struct LogRevision {
@@ -66,8 +67,349 @@ fn update_bytes(mut record: ChangeRecord) -> usize {
     record.encode().len()
 }
 
-impl RedDBRuntime {
-    pub fn ec_add(
+pub trait RedDBRuntimeEcExt {
+    fn ec_add(
+        &self,
+        collection: &str,
+        field: &str,
+        target_id: u64,
+        value: f64,
+        source: Option<&str>,
+    ) -> RedDBResult<u64>;
+    fn ec_sub(
+        &self,
+        collection: &str,
+        field: &str,
+        target_id: u64,
+        value: f64,
+        source: Option<&str>,
+    ) -> RedDBResult<u64>;
+    fn ec_set(
+        &self,
+        collection: &str,
+        field: &str,
+        target_id: u64,
+        value: f64,
+        source: Option<&str>,
+    ) -> RedDBResult<u64>;
+    fn ec_consolidate(
+        &self,
+        collection: &str,
+        field: &str,
+        target_id: Option<u64>,
+    ) -> RedDBResult<consolidation::ConsolidationResult>;
+    fn ec_status(&self, collection: &str, field: &str, target_id: u64) -> consolidation::EcStatus;
+    fn ec_register_field(&self, config: EcFieldConfig);
+    fn ec_global_status(&self) -> Vec<crate::ec::consolidation::EcStatus>;
+    fn ec_shutdown(&self) -> RedDBResult<u64>;
+}
+
+pub(crate) fn ec_mutate(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    field: &str,
+    target_id: u64,
+    value: f64,
+    operation: EcOperation,
+    source: Option<&str>,
+) -> RedDBResult<u64> {
+    let _cutover = runtime.swap_cutover_lock().read();
+    runtime.check_write(WriteKind::Dml)?;
+    let config = ec_config_or_default(runtime, collection, field);
+    let tx_collection = config.tx_collection_name();
+    let store = runtime.db().store();
+    check_counter_publication(runtime)?;
+    let publication = store.vault_publication_lock.lock();
+    let target =
+        consolidation::counter_row(&store, &config, target_id).map_err(RedDBError::Query)?;
+    let entity = transaction_row(
+        &store,
+        &tx_collection,
+        target_id,
+        field,
+        value,
+        operation,
+        source,
+    );
+    let admitted = if runtime.primary_replication().is_some() {
+        let manager = store.get_or_create_collection(&tx_collection);
+        let size = check_counter_capacity(runtime, &store, &manager, &config, target, &entity)?;
+        Some((manager, size))
+    } else {
+        None
+    };
+    let id = entity.id;
+    let last_lsn = publish_counter_rows(
+        runtime,
+        &store,
+        RowPublication {
+            inserts: vec![(tx_collection.clone(), entity, None)],
+            ..Default::default()
+        },
+    )?;
+    if let Some((manager, size)) = admitted {
+        if let Some(log) = runtime.ec_pending_sizes().lock().get_mut(&tx_collection) {
+            log.groups.insert(target_id, size);
+            log.revision = LogRevision::read(&store, &manager);
+        }
+    }
+    drop(publication);
+    runtime.send_logged_records(last_lsn)?;
+    if config.mode == EcMode::Sync {
+        let result = consolidate_counter(runtime, &config, Some(target_id))?;
+        if let Some(error) = result.error {
+            crate::bail!(
+                Internal,
+                "the amount is saved as transaction {} but not applied yet: {error}",
+                id.raw()
+            );
+        }
+    }
+    Ok(id.raw())
+}
+
+fn check_counter_capacity(
+    runtime: &RedDBRuntime,
+    store: &UnifiedStore,
+    manager: &SegmentManager,
+    config: &EcFieldConfig,
+    target: UnifiedEntity,
+    candidate: &UnifiedEntity,
+) -> RedDBResult<MarkerSize> {
+    let collection = config.tx_collection_name();
+    let target_id = target.id.raw();
+    let mut marker = candidate.clone();
+    marker.sequence_id = u64::MAX;
+    transactions::set_applied(&mut marker, true, true).map_err(RedDBError::Internal)?;
+    let mut preview = RowPublication {
+        replacements: vec![(collection.clone(), marker, None)],
+        ..Default::default()
+    };
+    consolidation::set_counter_value(&mut preview, store, config, target, config.initial_value)
+        .map_err(RedDBError::Internal)?;
+    let [marker, balance]: [ChangeRecord; 2] = counter_records(runtime, &preview)?
+        .try_into()
+        .map_err(|_| RedDBError::internal("invalid counter preview"))?;
+    let revision = LogRevision::read(store, manager);
+    let mut cacheable = marker.publication.is_none();
+    let cached = runtime
+        .ec_pending_sizes()
+        .lock()
+        .get(&collection)
+        .filter(|log| cacheable && log.revision == revision)
+        .map(|log| log.groups.get(&target_id).copied().unwrap_or_default());
+    let mut group = if let Some(group) = cached {
+        group
+    } else {
+        let mut groups = HashMap::<u64, MarkerSize>::new();
+        for (id, eid) in transactions::pending_ids(manager)? {
+            let size = groups.entry(id).or_default();
+            if size.count >= MAX_PENDING_RECORDS || size.bytes > MAX_PENDING_BYTES {
+                continue;
+            }
+            let rows =
+                match transactions::transaction_updates(store, &collection, &[eid], true, true) {
+                    Ok(rows) => rows,
+                    Err(error) if id == target_id => return Err(RedDBError::Internal(error)),
+                    Err(_) => {
+                        cacheable = false;
+                        continue;
+                    }
+                };
+            for record in counter_records(runtime, &rows)? {
+                size.add(update_bytes(record));
+            }
+        }
+        let group = groups.get(&target_id).copied().unwrap_or_default();
+        let mut logs = runtime.ec_pending_sizes().lock();
+        if cacheable {
+            logs.insert(collection, PendingSizes { revision, groups });
+        } else {
+            logs.remove(&collection);
+        }
+        group
+    };
+    group.add(update_bytes(marker));
+    crate::bail_if!(
+        group.count >= MAX_PENDING_RECORDS
+            || group.bytes.saturating_add(update_bytes(balance))
+                > queue_records::transaction_byte_limit(),
+        RedDBError::invalid_op("counter amount not saved: the pending group would exceed the replication transaction limit")
+    );
+    Ok(group)
+}
+
+pub(crate) fn ec_consolidate_all(runtime: &RedDBRuntime) -> RedDBResult<u64> {
+    let _cutover = runtime.swap_cutover_lock().read();
+    runtime.check_write(WriteKind::Dml)?;
+    drain_counters(runtime)
+}
+
+fn drain_counters(runtime: &RedDBRuntime) -> RedDBResult<u64> {
+    consolidation::consolidate_all_with(runtime.ec_registry().all_configs(), |config| {
+        consolidate_counter(runtime, config, None).map_err(|error| error.to_string())
+    })
+    .map_err(RedDBError::Internal)
+}
+
+fn consolidate_counter(
+    runtime: &RedDBRuntime,
+    config: &EcFieldConfig,
+    target_id: Option<u64>,
+) -> RedDBResult<consolidation::ConsolidationResult> {
+    check_counter_publication(runtime)?;
+    let store = runtime.db().store();
+    let publication = store.vault_publication_lock.lock();
+    let collection = config.tx_collection_name();
+    let manager = store.get_collection(&collection);
+    let before = manager.as_ref().map(|m| LogRevision::read(&store, m));
+    let mut last_lsn = 0;
+    let result = consolidation::consolidate_with(&store, config, target_id, |rows| {
+        last_lsn = publish_counter_rows(runtime, &store, rows).map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .map_err(RedDBError::Internal)?;
+    if result.errors == 0 && result.transactions_applied != 0 {
+        if let Some(manager) = manager {
+            let mut logs = runtime.ec_pending_sizes().lock();
+            if let Some(log) = logs
+                .get_mut(&collection)
+                .filter(|log| before.as_ref() == Some(&log.revision))
+            {
+                if let Some(id) = target_id {
+                    log.groups.remove(&id);
+                } else {
+                    log.groups = HashMap::new();
+                }
+                log.revision = LogRevision::read(&store, &manager);
+            }
+        }
+    }
+    drop(publication);
+    runtime.send_logged_records(last_lsn)?;
+    Ok(result)
+}
+
+fn check_counter_publication(runtime: &RedDBRuntime) -> RedDBResult<()> {
+    crate::bail_if!(
+        runtime.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active(),
+        RedDBError::invalid_op("counter writes require an independent publication")
+    );
+    Ok(())
+}
+
+fn counter_records(
+    runtime: &RedDBRuntime,
+    rows: &RowPublication,
+) -> RedDBResult<Vec<ChangeRecord>> {
+    let mut records = Vec::with_capacity(rows.inserts.len() + rows.replacements.len());
+    for (operation, items) in [
+        (ChangeOperation::Insert, &rows.inserts),
+        (ChangeOperation::Update, &rows.replacements),
+    ] {
+        for (collection, entity, metadata) in items {
+            let mut record = runtime.prebuilt_record(
+                0,
+                operation,
+                collection,
+                entity,
+                "row",
+                metadata.as_ref(),
+                &[],
+            )?;
+            runtime.capture_publication(&mut record);
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
+fn publish_counter_rows(
+    runtime: &RedDBRuntime,
+    store: &UnifiedStore,
+    rows: RowPublication,
+) -> RedDBResult<u64> {
+    let count = rows.inserts.len() + rows.replacements.len();
+    let statement = runtime.statement_records(count);
+    crate::bail_if!(
+        statement.is_none() && runtime.primary_replication().is_some(),
+        RedDBError::invalid_op("cannot publish counter rows without replication records")
+    );
+    let mut changes = Vec::with_capacity(count);
+    for (operation, items) in [
+        (ChangeOperation::Insert, &rows.inserts),
+        (ChangeOperation::Update, &rows.replacements),
+    ] {
+        for (collection, entity, _) in items {
+            changes.push((operation, collection.clone(), entity.logical_id()));
+        }
+    }
+    let mut last_lsn = 0;
+    if statement.is_some() {
+        let records = queue_records::join(counter_records(runtime, &rows)?);
+        crate::bail_if!(
+            records.len() != 1,
+            RedDBError::invalid_op("counter consolidation exceeds the replication transaction limit. Amounts remain pending")
+        );
+        store.publish_rows_with_outbox(rows, |actions| {
+            last_lsn = UnifiedStore::without_deferred_fsyncs(|| {
+                let logged = runtime.log_rows_and_records(actions, records, 0)?;
+                runtime.finish_logged_records(logged)
+            })
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            Ok(())
+        })?;
+    } else {
+        store.publish_rows(rows)?;
+    }
+    let mut previous = None;
+    for (operation, collection, id) in &changes {
+        runtime
+            .cdc_buffer()
+            .emit(*operation, collection, id.raw(), "row");
+        if previous != Some(collection) {
+            runtime.invalidate_result_cache_for_table(collection);
+            previous = Some(collection);
+        }
+    }
+    Ok(last_lsn)
+}
+
+pub(crate) fn start_ec_worker_if_needed(
+    runtime: &RedDBRuntime,
+    _cutover: &parking_lot::RwLockWriteGuard<'_, ()>,
+) {
+    let db = runtime.db();
+    if !runtime.is_replica()
+        && !db.options().read_only
+        && db.options().background_work
+        && !runtime.ec_worker().is_running()
+        && !runtime.ec_registry().async_configs().is_empty()
+    {
+        let gate = runtime.write_gate_arc();
+        start_counter_worker(runtime, move || gate.check(WriteKind::Dml).is_ok());
+    }
+}
+
+fn start_counter_worker(runtime: &RedDBRuntime, can_write: impl Fn() -> bool + Send + 'static) {
+    let weak = runtime.weak_runtime();
+    runtime
+        .ec_worker()
+        .start_when(runtime.ec_registry().clone(), can_write, move |config| {
+            let runtime = weak.upgrade().ok_or("counter runtime stopped")?;
+            consolidate_counter(&runtime, config, None).map_err(|e| e.to_string())
+        });
+}
+
+fn ec_config_or_default(runtime: &RedDBRuntime, collection: &str, field: &str) -> EcFieldConfig {
+    runtime
+        .ec_registry()
+        .get(collection, field)
+        .unwrap_or_else(|| EcFieldConfig::new(collection, field))
+}
+
+impl RedDBRuntimeEcExt for RedDBRuntime {
+    fn ec_add(
         &self,
         collection: &str,
         field: &str,
@@ -75,7 +417,8 @@ impl RedDBRuntime {
         value: f64,
         source: Option<&str>,
     ) -> RedDBResult<u64> {
-        self.ec_mutate(
+        ec_mutate(
+            self,
             collection,
             field,
             target_id,
@@ -84,7 +427,7 @@ impl RedDBRuntime {
             source,
         )
     }
-    pub fn ec_sub(
+    fn ec_sub(
         &self,
         collection: &str,
         field: &str,
@@ -92,7 +435,8 @@ impl RedDBRuntime {
         value: f64,
         source: Option<&str>,
     ) -> RedDBResult<u64> {
-        self.ec_mutate(
+        ec_mutate(
+            self,
             collection,
             field,
             target_id,
@@ -101,7 +445,7 @@ impl RedDBRuntime {
             source,
         )
     }
-    pub fn ec_set(
+    fn ec_set(
         &self,
         collection: &str,
         field: &str,
@@ -109,7 +453,8 @@ impl RedDBRuntime {
         value: f64,
         source: Option<&str>,
     ) -> RedDBResult<u64> {
-        self.ec_mutate(
+        ec_mutate(
+            self,
             collection,
             field,
             target_id,
@@ -118,138 +463,7 @@ impl RedDBRuntime {
             source,
         )
     }
-    pub(crate) fn ec_mutate(
-        &self,
-        collection: &str,
-        field: &str,
-        target_id: u64,
-        value: f64,
-        operation: EcOperation,
-        source: Option<&str>,
-    ) -> RedDBResult<u64> {
-        let _cutover = self.swap_cutover_lock().read();
-        self.check_write(WriteKind::Dml)?;
-        let config = self.ec_config_or_default(collection, field);
-        let tx_collection = config.tx_collection_name();
-        let store = self.db().store();
-        self.check_counter_publication()?;
-        let publication = store.vault_publication_lock.lock();
-        let target =
-            consolidation::counter_row(&store, &config, target_id).map_err(RedDBError::Query)?;
-        let entity = transaction_row(
-            &store,
-            &tx_collection,
-            target_id,
-            field,
-            value,
-            operation,
-            source,
-        );
-        let admitted = if self.primary_replication().is_some() {
-            let manager = store.get_or_create_collection(&tx_collection);
-            let size = self.check_counter_capacity(&store, &manager, &config, target, &entity)?;
-            Some((manager, size))
-        } else {
-            None
-        };
-        let id = entity.id;
-        let last_lsn = self.publish_counter_rows(
-            &store,
-            RowPublication {
-                inserts: vec![(tx_collection.clone(), entity, None)],
-                ..Default::default()
-            },
-        )?;
-        if let Some((manager, size)) = admitted {
-            if let Some(log) = self.ec_pending_sizes().lock().get_mut(&tx_collection) {
-                log.groups.insert(target_id, size);
-                log.revision = LogRevision::read(&store, &manager);
-            }
-        }
-        drop(publication);
-        self.send_logged_records(last_lsn)?;
-        if config.mode == EcMode::Sync {
-            let result = self.consolidate_counter(&config, Some(target_id))?;
-            if let Some(error) = result.error {
-                crate::bail!(
-                    Internal,
-                    "the amount is saved as transaction {} but not applied yet: {error}",
-                    id.raw()
-                );
-            }
-        }
-        Ok(id.raw())
-    }
-    fn check_counter_capacity(
-        &self,
-        store: &UnifiedStore,
-        manager: &SegmentManager,
-        config: &EcFieldConfig,
-        target: UnifiedEntity,
-        candidate: &UnifiedEntity,
-    ) -> RedDBResult<MarkerSize> {
-        let collection = config.tx_collection_name();
-        let target_id = target.id.raw();
-        let mut marker = candidate.clone();
-        marker.sequence_id = u64::MAX;
-        transactions::set_applied(&mut marker, true, true).map_err(RedDBError::Internal)?;
-        let mut preview = RowPublication {
-            replacements: vec![(collection.clone(), marker, None)],
-            ..Default::default()
-        };
-        consolidation::set_counter_value(&mut preview, store, config, target, config.initial_value)
-            .map_err(RedDBError::Internal)?;
-        let [marker, balance]: [ChangeRecord; 2] = self
-            .counter_records(&preview)?
-            .try_into()
-            .map_err(|_| RedDBError::internal("invalid counter preview"))?;
-        let revision = LogRevision::read(store, manager);
-        let mut cacheable = marker.publication.is_none();
-        let cached = self
-            .ec_pending_sizes()
-            .lock()
-            .get(&collection)
-            .filter(|log| cacheable && log.revision == revision)
-            .map(|log| log.groups.get(&target_id).copied().unwrap_or_default());
-        let mut group = if let Some(group) = cached {
-            group
-        } else {
-            let mut groups = HashMap::<u64, MarkerSize>::new();
-            for (id, eid) in transactions::pending_ids(manager)? {
-                let size = groups.entry(id).or_default();
-                if size.count >= MAX_PENDING_RECORDS || size.bytes > MAX_PENDING_BYTES {
-                    continue;
-                }
-                let rows =
-                    match transactions::transaction_updates(store, &collection, &[eid], true, true)
-                    {
-                        Ok(rows) => rows,
-                        Err(error) if id == target_id => return Err(RedDBError::Internal(error)),
-                        Err(_) => {
-                            cacheable = false;
-                            continue;
-                        }
-                    };
-                for record in self.counter_records(&rows)? {
-                    size.add(update_bytes(record));
-                }
-            }
-            let group = groups.get(&target_id).copied().unwrap_or_default();
-            let mut logs = self.ec_pending_sizes().lock();
-            if cacheable {
-                logs.insert(collection, PendingSizes { revision, groups });
-            } else {
-                logs.remove(&collection);
-            }
-            group
-        };
-        group.add(update_bytes(marker));
-        crate::bail_if!(group.count >= MAX_PENDING_RECORDS
-            || group.bytes.saturating_add(update_bytes(balance))
-                > queue_records::transaction_byte_limit(), RedDBError::invalid_op("counter amount not saved: the pending group would exceed the replication transaction limit"));
-        Ok(group)
-    }
-    pub fn ec_consolidate(
+    fn ec_consolidate(
         &self,
         collection: &str,
         field: &str,
@@ -257,181 +471,27 @@ impl RedDBRuntime {
     ) -> RedDBResult<consolidation::ConsolidationResult> {
         let _cutover = self.swap_cutover_lock().read();
         self.check_write(WriteKind::Dml)?;
-        let config = self.ec_config_or_default(collection, field);
-        self.consolidate_counter(&config, target_id)
+        let config = ec_config_or_default(self, collection, field);
+        consolidate_counter(self, &config, target_id)
     }
-    pub(crate) fn ec_consolidate_all(&self) -> RedDBResult<u64> {
+    fn ec_status(&self, collection: &str, field: &str, target_id: u64) -> consolidation::EcStatus {
         let _cutover = self.swap_cutover_lock().read();
-        self.check_write(WriteKind::Dml)?;
-        self.drain_counters()
-    }
-    fn drain_counters(&self) -> RedDBResult<u64> {
-        consolidation::consolidate_all_with(self.ec_registry().all_configs(), |config| {
-            self.consolidate_counter(config, None)
-                .map_err(|error| error.to_string())
-        })
-        .map_err(RedDBError::Internal)
-    }
-    fn consolidate_counter(
-        &self,
-        config: &EcFieldConfig,
-        target_id: Option<u64>,
-    ) -> RedDBResult<consolidation::ConsolidationResult> {
-        self.check_counter_publication()?;
-        let store = self.db().store();
-        let publication = store.vault_publication_lock.lock();
-        let collection = config.tx_collection_name();
-        let manager = store.get_collection(&collection);
-        let before = manager.as_ref().map(|m| LogRevision::read(&store, m));
-        let mut last_lsn = 0;
-        let result = consolidation::consolidate_with(&store, config, target_id, |rows| {
-            last_lsn = self
-                .publish_counter_rows(&store, rows)
-                .map_err(|e| e.to_string())?;
-            Ok(())
-        })
-        .map_err(RedDBError::Internal)?;
-        if result.errors == 0 && result.transactions_applied != 0 {
-            if let Some(manager) = manager {
-                let mut logs = self.ec_pending_sizes().lock();
-                if let Some(log) = logs
-                    .get_mut(&collection)
-                    .filter(|log| before.as_ref() == Some(&log.revision))
-                {
-                    if let Some(id) = target_id {
-                        log.groups.remove(&id);
-                    } else {
-                        log.groups = HashMap::new();
-                    }
-                    log.revision = LogRevision::read(&store, &manager);
-                }
-            }
-        }
-        drop(publication);
-        self.send_logged_records(last_lsn)?;
-        Ok(result)
-    }
-    fn check_counter_publication(&self) -> RedDBResult<()> {
-        crate::bail_if!(
-            self.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active(),
-            RedDBError::invalid_op("counter writes require an independent publication")
-        );
-        Ok(())
-    }
-    fn counter_records(&self, rows: &RowPublication) -> RedDBResult<Vec<ChangeRecord>> {
-        let mut records = Vec::with_capacity(rows.inserts.len() + rows.replacements.len());
-        for (operation, items) in [
-            (ChangeOperation::Insert, &rows.inserts),
-            (ChangeOperation::Update, &rows.replacements),
-        ] {
-            for (collection, entity, metadata) in items {
-                let mut record = self.prebuilt_record(
-                    0,
-                    operation,
-                    collection,
-                    entity,
-                    "row",
-                    metadata.as_ref(),
-                    &[],
-                )?;
-                self.capture_publication(&mut record);
-                records.push(record);
-            }
-        }
-        Ok(records)
-    }
-    fn publish_counter_rows(&self, store: &UnifiedStore, rows: RowPublication) -> RedDBResult<u64> {
-        let count = rows.inserts.len() + rows.replacements.len();
-        let statement = self.statement_records(count);
-        crate::bail_if!(
-            statement.is_none() && self.primary_replication().is_some(),
-            RedDBError::invalid_op("cannot publish counter rows without replication records")
-        );
-        let mut changes = Vec::with_capacity(count);
-        for (operation, items) in [
-            (ChangeOperation::Insert, &rows.inserts),
-            (ChangeOperation::Update, &rows.replacements),
-        ] {
-            for (collection, entity, _) in items {
-                changes.push((operation, collection.clone(), entity.logical_id()));
-            }
-        }
-        let mut last_lsn = 0;
-        if statement.is_some() {
-            let records = queue_records::join(self.counter_records(&rows)?);
-            crate::bail_if!(records.len() != 1, RedDBError::invalid_op("counter consolidation exceeds the replication transaction limit. Amounts remain pending"));
-            store.publish_rows_with_outbox(rows, |actions| {
-                last_lsn = UnifiedStore::without_deferred_fsyncs(|| {
-                    let logged = self.log_rows_and_records(actions, records, 0)?;
-                    self.finish_logged_records(logged)
-                })
-                .map_err(|e| StoreError::Internal(e.to_string()))?;
-                Ok(())
-            })?;
-        } else {
-            store.publish_rows(rows)?;
-        }
-        let mut previous = None;
-        for (operation, collection, id) in &changes {
-            self.cdc_buffer().emit(*operation, collection, id.raw(), "row");
-            if previous != Some(collection) {
-                self.invalidate_result_cache_for_table(collection);
-                previous = Some(collection);
-            }
-        }
-        Ok(last_lsn)
-    }
-    pub fn ec_status(
-        &self,
-        collection: &str,
-        field: &str,
-        target_id: u64,
-    ) -> consolidation::EcStatus {
-        let _cutover = self.swap_cutover_lock().read();
-        let config = self.ec_config_or_default(collection, field);
+        let config = ec_config_or_default(self, collection, field);
         consolidation::get_ec_status(self.db().store().as_ref(), &config, target_id)
     }
-    pub fn ec_register_field(&self, config: EcFieldConfig) {
+    fn ec_register_field(&self, config: EcFieldConfig) {
         let cutover = self.swap_cutover_lock().write();
         self.ec_registry().register(config);
-        self.start_ec_worker_if_needed(&cutover);
+        start_ec_worker_if_needed(self, &cutover);
     }
-    pub(crate) fn start_ec_worker_if_needed(
-        &self,
-        _cutover: &parking_lot::RwLockWriteGuard<'_, ()>,
-    ) {
-        let db = self.db();
-        if !self.is_replica()
-            && !db.options().read_only
-            && db.options().background_work
-            && !self.ec_worker().is_running()
-            && !self.ec_registry().async_configs().is_empty()
-        {
-            let gate = self.write_gate_arc();
-            self.start_counter_worker(move || gate.check(WriteKind::Dml).is_ok());
-        }
-    }
-    fn start_counter_worker(&self, can_write: impl Fn() -> bool + Send + 'static) {
-        let runtime = self.weak_runtime();
-        self.ec_worker()
-            .start_when(self.ec_registry().clone(), can_write, move |config| {
-                let runtime = runtime.upgrade().ok_or("counter runtime stopped")?;
-                runtime
-                    .consolidate_counter(config, None)
-                    .map_err(|e| e.to_string())
-            });
-    }
-    pub fn ec_global_status(&self) -> Vec<crate::ec::consolidation::EcStatus> {
+    fn ec_global_status(&self) -> Vec<crate::ec::consolidation::EcStatus> {
         let _cutover = self.swap_cutover_lock().read();
         let configs = self.ec_registry().all_configs();
         let mut statuses = Vec::new();
         for config in configs {
             let tx_collection = config.tx_collection_name();
-            let pending = consolidation::pending_for_status(
-                self.db().store().as_ref(),
-                &tx_collection,
-                None,
-            );
+            let pending =
+                consolidation::pending_for_status(self.db().store().as_ref(), &tx_collection, None);
             let total_pending = pending.len() as u64;
             statuses.push(crate::ec::consolidation::EcStatus {
                 consolidated: 0.0,
@@ -451,19 +511,14 @@ impl RedDBRuntime {
         }
         statuses
     }
-    pub fn ec_shutdown(&self) -> RedDBResult<u64> {
+    fn ec_shutdown(&self) -> RedDBResult<u64> {
         let _cutover = self.swap_cutover_lock().write();
         self.ec_worker().stop();
         if self.write_gate().is_read_only() {
             return Ok(0);
         }
         self.check_write(WriteKind::Maintenance)?;
-        self.drain_counters()
-    }
-    fn ec_config_or_default(&self, collection: &str, field: &str) -> EcFieldConfig {
-        self.ec_registry()
-            .get(collection, field)
-            .unwrap_or_else(|| EcFieldConfig::new(collection, field))
+        drain_counters(self)
     }
 }
 
@@ -471,6 +526,7 @@ impl RedDBRuntime {
 mod tests {
     use super::*;
     use crate::ec::config::EcReducer;
+    use crate::ec::RedDBEcExt;
     use crate::RedDBOptions;
     use reddb_types::Value;
     #[test]
@@ -527,7 +583,7 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let (admit, admitted) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
-        rt.start_counter_worker(move || {
+        start_counter_worker(&rt, move || {
             gate.check(WriteKind::Dml).expect("");
             admit.send(()).expect("");
             paused.recv_timeout(timeout).expect("");
@@ -1265,7 +1321,8 @@ mod tests {
                 .env(CHILD, &path)
                 .env(POINT, point)
                 .env_remove("REDDB_TRANSACTION_REPLICATION_CRASH_AT")
-                .output().expect("");
+                .output()
+                .expect("");
             assert_eq!(child.status.code(), Some(173));
             assert!(String::from_utf8_lossy(&child.stdout)
                 .contains(&format!("starting counter consolidation: {point}")));

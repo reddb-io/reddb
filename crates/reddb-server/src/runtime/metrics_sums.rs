@@ -719,4 +719,51 @@ impl RedDBRuntime {
         }
         Ok(next.holds)
     }
+    pub(crate) fn insert_metrics_samples(
+        &self,
+        contract: &CollectionContract,
+        entities: Vec<UnifiedEntity>,
+    ) -> RedDBResult<(Vec<EntityId>, Vec<Rollups>)> {
+        let tiers = self.changed_metrics(contract, &entities, false)?;
+        let ids = self.insert_prepared_metrics_samples(&contract.name, entities)?;
+        Ok((ids, tiers))
+    }
+    pub(crate) fn insert_prepared_metrics_samples(
+        &self,
+        collection: &str,
+        mut entities: Vec<UnifiedEntity>,
+    ) -> RedDBResult<Vec<EntityId>> {
+        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let sizes = entities
+            .iter()
+            .map(crate::storage::unified::memory_size::entity_bytes);
+        self.check_memory_line(collection, sizes.sum::<usize>() as u64)?;
+        let store = self.db().store();
+        let ids = if let Some(xid) = self.write_xid(collection) {
+            for entity in &mut entities {
+                entity.set_xmin(xid);
+                self.stamp_vcs_creation(collection, entity)?;
+            }
+            let ids = store.bulk_insert(collection, entities)?;
+            self.cdc_emit_insert_batch_no_cache_invalidate(collection, &ids, "timeseries")?;
+            ids
+        } else if self.vcs_is_versioned(collection)? {
+            let _publication = store.vault_publication_lock.lock();
+            self.with_versioned_graph_insert(|| {
+                let xid = self
+                    .write_xid(collection)
+                    .or_else(|| self.graph_insert_xid())
+                    .expect("versioned writer");
+                for entity in &mut entities {
+                    entity.set_xmin(xid);
+                    self.stamp_vcs_creation(collection, entity)?;
+                }
+                Ok(store.bulk_insert(collection, entities)?)
+            })?
+        } else {
+            store.bulk_insert(collection, entities)?
+        };
+        self.invalidate_result_cache();
+        Ok(ids)
+    }
 }

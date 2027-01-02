@@ -9,6 +9,7 @@ use crate::cluster::op_dedup::{
     encode_record, OpDedupError, OpDedupGcOutcome, OpDedupLookup, OpDedupRecord,
     OpDedupRetentionPolicy, OpOutcomeSummary, OperationId, RangeOpDedupTable,
 };
+use crate::cluster::op_dedup_store::OpDedupStoreExt;
 use crate::cluster::placement_policy::DurabilityFloor;
 use crate::cluster::regional_failover::StrictWriteHaltReason as RegionalStrictWriteHaltReason;
 use crate::cluster::strict_durability::{

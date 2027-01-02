@@ -8,7 +8,7 @@ use reddb_server::auth::browser_token::{
 };
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
 use reddb_server::server::RedDBServer;
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::{RedDBOptions, RedDBRuntime, RedDBRuntimeServerExt};
 use reddb_wire::redwire::{
     build_auth_response_frame, build_auth_response_oauth_jwt_payload, build_client_hello_frame,
     build_open_stream_frame, build_query_frame, read_frame_async, write_frame_async, Frame,

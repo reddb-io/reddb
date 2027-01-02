@@ -7628,29 +7628,4 @@ mod online_index_lifecycle_tests {
         assert!(store.drop_index("idx_sku", "products"));
         assert_eq!(store.index_lifecycle("products", "idx_sku"), None);
     }
-
-    #[test]
-    fn from_schema_element_state_maps_every_f1_phase() {
-        use reddb_topology::online_schema::SchemaElementState;
-        assert_eq!(
-            IndexLifecycleState::from_schema_element_state(SchemaElementState::Absent),
-            None
-        );
-        assert_eq!(
-            IndexLifecycleState::from_schema_element_state(SchemaElementState::DeleteOnly),
-            Some(IndexLifecycleState::DeleteOnly)
-        );
-        assert_eq!(
-            IndexLifecycleState::from_schema_element_state(SchemaElementState::WriteOnly),
-            Some(IndexLifecycleState::WriteOnly)
-        );
-        assert_eq!(
-            IndexLifecycleState::from_schema_element_state(SchemaElementState::Backfill),
-            Some(IndexLifecycleState::WriteOnly)
-        );
-        assert_eq!(
-            IndexLifecycleState::from_schema_element_state(SchemaElementState::Public),
-            Some(IndexLifecycleState::Public)
-        );
-    }
 }

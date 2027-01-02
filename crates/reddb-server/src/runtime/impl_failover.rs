@@ -996,6 +996,8 @@ mod tests {
     #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn online_swap(options: impl Fn(&std::path::Path) -> RedDBOptions) {
         use crate::ec::config::{EcFieldConfig, EcMode, EcReducer};
+        use crate::ec::RedDBRuntimeEcExt;
+        use crate::server_ports::RedDBRuntimeServerInternalExt;
         let dir = tempfile::tempdir().expect("");
         let replica_path = dir.path().join("replica.rdb");
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&replica_path);

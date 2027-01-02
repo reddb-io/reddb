@@ -623,10 +623,7 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ("runtime/impl_queue.rs", "exec_queue_push"),
     ("runtime/impl_queue.rs", "insert_with_meta"),
     ("runtime/impl_stream.rs", "stream_append_direct"),
-    (
-        "server/handlers_metrics.rs",
-        "insert_prepared_metrics_samples",
-    ),
+    ("runtime/metrics_sums.rs", "insert_prepared_metrics_samples"),
     ("application/topology_collections.rs", "refresh"),
     ("application/topology_collections.rs", "write_meta"),
     ("cli/bootstrap_manifest.rs", "insert_config_value"),

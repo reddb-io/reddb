@@ -473,8 +473,26 @@ pub(crate) fn command_catalog_has(command_id: &str) -> bool {
         .is_none_or(|lookup| lookup(command_id))
 }
 
+pub(crate) type RedDbEcConsolidateAllFn =
+    fn(&crate::storage::unified::devx::RedDB) -> Result<u64, Box<dyn std::error::Error>>;
+
+static REDDB_EC_CONSOLIDATE_ALL: OnceLock<RedDbEcConsolidateAllFn> = OnceLock::new();
+
+pub(crate) fn register_reddb_ec_consolidate_all(handler: RedDbEcConsolidateAllFn) {
+    let _ = REDDB_EC_CONSOLIDATE_ALL.set(handler);
+}
+
+pub(crate) fn consolidate_reddb_ec_all(
+    db: &crate::storage::unified::devx::RedDB,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    match REDDB_EC_CONSOLIDATE_ALL.get() {
+        Some(handler) => handler(db),
+        None => Ok(0),
+    }
+}
+
 #[cfg(test)]
-mod boundary_audit_tests {
+pub(crate) mod boundary_audit_tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
 
@@ -688,7 +706,18 @@ mod boundary_audit_tests {
         "replication/supervisor",
         "replication/topology_advertiser",
         "replication/witness",
+        "transport/ingress_connection.rs",
     ];
+
+    pub(crate) fn is_server_only_source(rel: &str) -> bool {
+        let top = rel.split('/').next().unwrap_or("").trim_end_matches(".rs");
+        SERVER_TOP_LEVEL_EXCLUDES.contains(&top)
+            || SERVER_SUBMODULE_EXCLUDES.iter().any(|prefix| {
+                rel == *prefix
+                    || rel.starts_with(&format!("{prefix}/"))
+                    || rel.starts_with(&format!("{prefix}."))
+            })
+    }
 
     #[test]
     fn runtime_and_storage_upward_server_refs_confined_to_allowlist() {
@@ -699,7 +728,6 @@ mod boundary_audit_tests {
 
         let allowlist: BTreeSet<&str> = UPWARD_SERVER_REF_ALLOWLIST.iter().copied().collect();
         let test_only: BTreeSet<&str> = TEST_ONLY_MODULES.iter().copied().collect();
-        let server_top: BTreeSet<&str> = SERVER_TOP_LEVEL_EXCLUDES.iter().copied().collect();
         let mut found_in_allowlist = BTreeSet::new();
         let mut violations = Vec::new();
 
@@ -709,13 +737,7 @@ mod boundary_audit_tests {
                 .expect("under src")
                 .to_string_lossy()
                 .replace('\\', "/");
-            let top = rel.split('/').next().unwrap_or("").trim_end_matches(".rs");
-            if server_top.contains(top)
-                || SERVER_SUBMODULE_EXCLUDES.iter().any(|prefix| {
-                    rel == *prefix
-                        || rel.starts_with(&format!("{prefix}/"))
-                        || rel.starts_with(&format!("{prefix}."))
-                })
+            if is_server_only_source(&rel)
                 || rel.ends_with("_tests.rs")
                 || rel.ends_with("_test.rs")
                 || test_only.contains(rel.as_str())

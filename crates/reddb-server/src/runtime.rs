@@ -1689,6 +1689,9 @@ impl RedDBRuntime {
             .store(false, AtomicOrdering::Release);
         *self.inner.cluster_port.write() = None;
     }
+    pub fn detach_cluster_coordinator(&self) {
+        self.detach_cluster_port();
+    }
     #[inline]
     pub(crate) fn cluster_port(&self) -> Option<Arc<dyn ports::ClusterPort>> {
         if !self
