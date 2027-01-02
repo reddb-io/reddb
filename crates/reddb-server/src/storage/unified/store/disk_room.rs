@@ -279,6 +279,14 @@ impl UnifiedStore {
     ) -> Result<Option<RoomTaken>, NoRoom> {
         self.take_disk_room_for_rows(actions.iter().map(bytes_of).sum())
     }
+    pub(super) fn take_disk_room_with_preframed(
+        &self,
+        preframed_bytes: u64,
+        actions: &[StoreWalAction],
+    ) -> Result<Option<RoomTaken>, NoRoom> {
+        let extra: u64 = actions.iter().map(bytes_of).sum();
+        self.take_disk_room_for_rows(preframed_bytes.saturating_add(extra))
+    }
     pub(crate) fn take_disk_room_for_rows(&self, bytes: u64) -> Result<Option<RoomTaken>, NoRoom> {
         let Some(seen) = self.disk_room() else {
             return Ok(None);

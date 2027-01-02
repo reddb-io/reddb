@@ -27,6 +27,10 @@ pub const CASES: &[(&str, fn())] = &[
         "contract_write_ttl_overrides_and_bounds",
         ttl_overrides_and_bounds,
     ),
+    (
+        "contract_write_normalize_columnar_batch_direct",
+        normalize_columnar_batch_direct_cases,
+    ),
 ];
 
 pub fn contract() -> CollectionContract {
@@ -464,4 +468,123 @@ fn ttl_overrides_and_bounds() {
             assert_eq!(explicit, original);
         }
     }
+}
+
+fn normalize_columnar_batch_direct_cases() {
+    let mut c = contract();
+    c.declared_columns.clear();
+    c.table_def = Some(TableDef {
+        name: "orders".into(),
+        columns: vec![
+            ColumnDef::new("id", DataType::BigInt).not_null(),
+            ColumnDef::new("qty", DataType::Integer).not_null(),
+            ColumnDef::new("u", DataType::UnsignedInteger),
+            ColumnDef::new("price", DataType::Float),
+            ColumnDef::new("ts", DataType::Timestamp),
+        ],
+        primary_key: vec!["id".into()],
+        indexes: vec![],
+        constraints: vec![],
+        version: 1,
+        created_at: 1,
+        updated_at: 1,
+    });
+    let schema: Vec<String> = ["id", "qty", "u", "price", "ts"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut rows = vec![
+        vec![
+            Value::Integer(10),
+            Value::BigInt(20),
+            Value::Integer(30),
+            Value::BigInt(i64::MAX),
+            Value::TimestampMs(2_500),
+        ],
+        vec![
+            Value::BigInt(11),
+            Value::Integer(-5),
+            Value::Null,
+            Value::Integer(i64::MIN),
+            Value::Timestamp(9),
+        ],
+    ];
+    let mut expected = rows.clone();
+    assert_eq!(
+        normalize_columnar_batch_direct(&c, "orders", &schema, &mut rows).expect(""),
+        Some(true)
+    );
+    let normalizer = InsertNormalizer::new(&c, "orders", 100, 100)
+        .expect("")
+        .expect("");
+    assert!(normalizer
+        .normalize_columnar_batch(&schema, &mut expected)
+        .expect(""));
+    assert_eq!(rows, expected);
+
+    // Null on NOT NULL fails with the same error.
+    let mut null_rows = vec![vec![
+        Value::Null,
+        Value::Integer(1),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    ]];
+    let direct_err =
+        normalize_columnar_batch_direct(&c, "orders", &schema, &mut null_rows).unwrap_err();
+    let norm_err = normalizer
+        .normalize_columnar_batch(&schema, &mut null_rows)
+        .unwrap_err();
+    assert_eq!(direct_err.to_string(), norm_err.to_string());
+
+    // Negative UnsignedInteger or string coercion falls back cleanly (`Ok(None)`) and stays
+    // idempotent when InsertNormalizer re-runs over already-normalized earlier rows.
+    let mut fallback_rows = vec![
+        vec![
+            Value::Integer(1),
+            Value::BigInt(2),
+            Value::Integer(3),
+            Value::Integer(4),
+            Value::TimestampMs(3_000),
+        ],
+        vec![
+            Value::text("2"),
+            Value::Integer(5),
+            Value::Integer(6),
+            Value::Float(7.5),
+            Value::Timestamp(8),
+        ],
+    ];
+    let mut expected_fb = fallback_rows.clone();
+    assert_eq!(
+        normalize_columnar_batch_direct(&c, "orders", &schema, &mut fallback_rows).expect(""),
+        None
+    );
+    assert!(normalizer
+        .normalize_columnar_batch(&schema, &mut fallback_rows)
+        .expect(""));
+    assert!(normalizer
+        .normalize_columnar_batch(&schema, &mut expected_fb)
+        .expect(""));
+    assert_eq!(fallback_rows, expected_fb);
+
+    // Empty table_def.columns with non-empty declared_columns must fall back (`Ok(None)`).
+    let mut empty_td = contract();
+    empty_td.table_def = Some(TableDef {
+        name: "orders".into(),
+        columns: vec![],
+        primary_key: vec![],
+        indexes: vec![],
+        constraints: vec![],
+        version: 1,
+        created_at: 1,
+        updated_at: 1,
+    });
+    assert!(!empty_td.declared_columns.is_empty());
+    let mut empty_rows = vec![vec![Value::Integer(1)]];
+    assert_eq!(
+        normalize_columnar_batch_direct(&empty_td, "orders", &["x".into()], &mut empty_rows)
+            .expect(""),
+        None
+    );
 }

@@ -588,6 +588,102 @@ impl UnifiedStore {
         }
         Ok(Some(guard))
     }
+    pub(super) fn append_result_cache_epoch_action_for_preframed(
+        &self,
+        collection: &str,
+        extra: &mut Vec<StoreWalAction>,
+    ) -> Result<Option<ResultCacheEpochGuard>, StoreError> {
+        let state = &self.result_cache_epoch;
+        let epoch = state.epoch.load(Ordering::SeqCst);
+        if NON_DATA_PUBLICATION.with(Cell::get) || epoch == 0 {
+            return Ok(None);
+        }
+        let primary_touches_non_cache = collection != CACHE_COLLECTION;
+        let extra_touches_non_cache = extra.iter().any(|action| match action {
+            StoreWalAction::CreateCollection { name } | StoreWalAction::DropCollection { name } => {
+                name != CACHE_COLLECTION
+            }
+            StoreWalAction::UpsertEntityRecord { collection, .. }
+            | StoreWalAction::DeleteEntityRecord { collection, .. }
+            | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+            | StoreWalAction::BulkStampXmax { collection, .. }
+            | StoreWalAction::BulkDeleteEntityRecords { collection, .. }
+            | StoreWalAction::RefreshCollection { collection, .. } => {
+                collection != CACHE_COLLECTION
+            }
+            StoreWalAction::SetAuxMetadata { .. } => true,
+        });
+        if !primary_touches_non_cache && !extra_touches_non_cache {
+            return Ok(None);
+        }
+        let mut history = state.history.lock();
+        state.pending.fetch_add(1, Ordering::SeqCst);
+        let guard = ResultCacheEpochGuard {
+            state: Arc::clone(state),
+            committed: false,
+        };
+        let next = epoch
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Io(std::io::Error::other("result-cache epoch exhausted")))?;
+        let mut marker = Vec::new();
+        self.update_result_cache_epoch_marker(next, &mut marker)?;
+        let mut changed = HashSet::new();
+        let mut scoped = true;
+        let mut record_col = |name: &str| {
+            if name == CACHE_COLLECTION {
+                return true;
+            }
+            let canonical = reddb_engine::storage::system_collection_names::canonical_or_self(name);
+            if canonical.starts_with("red.") || name.len() > 256 || changed.len() >= 16 {
+                return false;
+            }
+            changed.insert(name.to_string());
+            true
+        };
+        if !record_col(collection) {
+            scoped = false;
+        }
+        if scoped {
+            for action in extra.iter() {
+                let name = match action {
+                    StoreWalAction::UpsertEntityRecord { collection, .. }
+                    | StoreWalAction::DeleteEntityRecord { collection, .. }
+                    | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                    | StoreWalAction::BulkStampXmax { collection, .. }
+                    | StoreWalAction::BulkDeleteEntityRecords { collection, .. }
+                    | StoreWalAction::RefreshCollection { collection, .. } => collection.as_str(),
+                    StoreWalAction::CreateCollection { .. }
+                    | StoreWalAction::DropCollection { .. }
+                    | StoreWalAction::SetAuxMetadata { .. } => {
+                        scoped = false;
+                        break;
+                    }
+                };
+                if !record_col(name) {
+                    scoped = false;
+                    break;
+                }
+            }
+        }
+        extra.extend(marker);
+        history.push_back(CachePublication {
+            epoch: next,
+            collections: scoped.then_some(changed),
+            row_updates: None,
+        });
+        while history.len() > HISTORY_LIMIT {
+            history.pop_front();
+        }
+        state.epoch.store(next, Ordering::SeqCst);
+        drop(history);
+        #[cfg(test)]
+        let hook = state.on_pending.lock().clone();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(Some(guard))
+    }
     pub(super) fn append_result_cache_epoch_action_for_collection(
         &self,
         collection: &str,

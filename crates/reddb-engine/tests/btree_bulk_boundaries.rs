@@ -403,3 +403,31 @@ fn reference_dictionary_survives_page_moves_and_reopen() {
         println!("physical_merge compact={compact} delete_us={elapsed} pages_freed={freed}");
     }
 }
+
+#[test]
+fn bulk_insert_sorted_slices_matches_lookup_and_rejects_oversize_key() {
+    let dir = Fixture::new();
+    let path = dir.0.join("slices.rdb");
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
+    let pager =
+        Arc::new(Pager::open_owned(file, path, PagerConfig::default(), NoWal, true).expect(""));
+    let tree = BTree::new(Arc::clone(&pager));
+    let keys: Vec<[u8; 8]> = (0..256u64).map(u64::to_be_bytes).collect();
+    let values: Vec<Vec<u8>> = (0..256u64)
+        .map(|i| format!("slice-payload-{i:04}").into_bytes())
+        .collect();
+    let items: Vec<(&[u8], &[u8])> = keys
+        .iter()
+        .zip(values.iter())
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    tree.bulk_insert_sorted_slices(&items).expect("");
+    for (k, v) in keys.iter().zip(values.iter()) {
+        assert_eq!(tree.get(k).expect("").as_deref(), Some(v.as_slice()));
+    }
+    let big_key = vec![b'k'; 2048];
+    assert!(matches!(
+        tree.bulk_insert_sorted_slices(&[(big_key.as_slice(), b"v")]),
+        Err(BTreeError::KeyTooLarge(2048))
+    ));
+}

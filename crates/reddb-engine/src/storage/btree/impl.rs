@@ -436,6 +436,16 @@ impl<P: PageStore> BTree<P> {
         Ok(true)
     }
     pub fn bulk_insert_sorted(&self, items: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let slices: Vec<(&[u8], &[u8])> = items
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        self.bulk_insert_sorted_slices(&slices)
+    }
+    pub fn bulk_insert_sorted_slices(&self, items: &[(&[u8], &[u8])]) -> BTreeResult<()> {
         let _change = self.change();
         if items.is_empty() {
             return Ok(());
@@ -443,12 +453,12 @@ impl<P: PageStore> BTree<P> {
         for (key, _) in items {
             crate::bail_if!(key.len() > MAX_KEY_SIZE, BTreeError::KeyTooLarge(key.len()));
         }
-        let values: Vec<&[u8]> = items.iter().map(|(_, v)| v.as_slice()).collect();
+        let values: Vec<&[u8]> = items.iter().map(|(_, v)| *v).collect();
         let (encoded_cells, first_oversize) =
             value_layout::encode_batch(self.pager.as_ref(), &values)?;
         let encoded_items: Vec<(&[u8], &[u8])> = encoded_cells
             .iter()
-            .map(|(idx, stored)| (items[*idx].0.as_slice(), stored.as_slice()))
+            .map(|(idx, stored)| (items[*idx].0, stored.as_slice()))
             .collect();
         self.bulk_insert_encoded_sorted_locked(&encoded_items)?;
         if let Some(n) = first_oversize {
