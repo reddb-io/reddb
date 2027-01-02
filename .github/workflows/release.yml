@@ -1536,10 +1536,15 @@ jobs:
     name: Publish @reddb-io/red-* platform packages (npm)
     needs: [plan, publish-github, verify-release-assets]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     if: |-
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
@@ -1560,15 +1565,20 @@ jobs:
           node scripts/release/npm-platform-packages.mjs build \
             --version "$VERSION" --assets "$RUNNER_TEMP/assets" --out "$RUNNER_TEMP/platform-packages" \
             | tee "$RUNNER_TEMP/platform-dirs.txt"
+      - name: Authenticate npm publish WIF
+        id: npm-wif
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: reddb-io-staging
+          workload_identity_provider: projects/551212850730/locations/global/workloadIdentityPools/org-npm-publish-stg/providers/publish
+          create_credentials_file: false
+          export_environment_variables: false
       - name: Publish
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GOOGLE_AUTH_TOKEN: ${{ steps.npm-wif.outputs.auth_token }}
           VERSION: ${{ needs.plan.outputs.package_version }}
         run: |
-          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
-            echo "::warning::NPM_TOKEN secret not set — skipping. Add an Automation token from npmjs.com as NPM_TOKEN in repo secrets."
-            exit 0
-          fi
+          set -euo pipefail
           TAG=$([[ "${{ needs.plan.outputs.release_channel }}" == "next" ]] && echo "next" || echo "latest")
           while read -r dir; do
             name="$(node -p "require('${dir}/package.json').name")"
@@ -1578,17 +1588,22 @@ jobs:
               continue
             fi
             echo "==> publishing ${name}@${VERSION}"
-            pnpm publish "${dir}" --tag "${TAG}" --access public --no-git-checks
+            node "$GITHUB_WORKSPACE/.github/scripts/org-wif-secret.mjs" exec-npm -- pnpm publish "${dir}" --tag "${TAG}" --access public --no-git-checks
           done < "$RUNNER_TEMP/platform-dirs.txt"
 
   publish-npm:
     name: Publish CLI npm package
     needs: [plan, publish-github, verify-release-assets, publish-npm-platforms]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     if: |-
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
@@ -1603,25 +1618,35 @@ jobs:
           bash scripts/release/check-versions.sh
       - name: Add platform packages as optionalDependencies
         run: node scripts/release/npm-platform-packages.mjs inject --version "${{ needs.plan.outputs.package_version }}" package.json
+      - name: Authenticate npm publish WIF
+        id: npm-wif
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: reddb-io-staging
+          workload_identity_provider: projects/551212850730/locations/global/workloadIdentityPools/org-npm-publish-stg/providers/publish
+          create_credentials_file: false
+          export_environment_variables: false
       - name: Publish
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GOOGLE_AUTH_TOKEN: ${{ steps.npm-wif.outputs.auth_token }}
         run: |
-          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
-            echo "::warning::NPM_TOKEN secret not set — skipping. Add an Automation token from npmjs.com as NPM_TOKEN in repo secrets."
-            exit 0
-          fi
+          set -euo pipefail
           TAG=$([[ "${{ needs.plan.outputs.release_channel }}" == "next" ]] && echo "next" || echo "latest")
-          pnpm publish --tag "${TAG}" --access public --no-git-checks
+          node "$GITHUB_WORKSPACE/.github/scripts/org-wif-secret.mjs" exec-npm -- pnpm publish --tag "${TAG}" --access public --no-git-checks
 
   publish-cargo:
     name: Publish crates to crates.io
     needs: [plan, publish-github]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
     if: |-
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' && needs.plan.outputs.publish_cargo == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
       - uses: ./.github/actions/install-protoc
         with:
@@ -1635,11 +1660,17 @@ jobs:
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
           node scripts/release/sync-version.js
           bash scripts/release/check-versions.sh
+      - name: Authenticate crates.io publish WIF
+        id: cargo-wif
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: reddb-io-staging
+          workload_identity_provider: projects/551212850730/locations/global/workloadIdentityPools/org-cargo-publish-stg/providers/publish
+          create_credentials_file: false
+          export_environment_variables: false
       - name: Publish workspace crates
         env:
-          # cargo reads CARGO_REGISTRY_TOKEN from the environment directly,
-          # no need for the deprecated `--token` flag.
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          GOOGLE_AUTH_TOKEN: ${{ steps.cargo-wif.outputs.auth_token }}
         run: |
           set -euo pipefail
           VERSION="${{ needs.plan.outputs.package_version }}"
@@ -1651,22 +1682,21 @@ jobs:
           publish_one() {
             local crate="$1"
             echo "==> publish ${crate}@${VERSION}"
-            local attempt out
+            local attempt log_file="$RUNNER_TEMP/publish-${crate}.log"
             for attempt in 1 2 3; do
-              if out=$(cargo publish --locked --allow-dirty --no-verify -p "$crate" 2>&1); then
-                echo "$out"
+              rm -f "$log_file"
+              if node "$GITHUB_WORKSPACE/.github/scripts/org-wif-secret.mjs" exec-cargo --output-file "$log_file" -- cargo publish --locked --allow-dirty --no-verify -p "$crate"; then
                 return 0
               fi
-              if echo "$out" | grep -qE "already uploaded|already exists"; then
+              if [[ -f "$log_file" ]] && grep -qE "already uploaded|already exists" "$log_file"; then
                 echo "  ${crate}@${VERSION} already on crates.io — skipping"
                 return 0
               fi
-              if [[ "$attempt" -lt 3 ]] && echo "$out" | grep -qE "failed to select a version|status 429|status 50[0-9]|timed out|connection reset"; then
+              if [[ "$attempt" -lt 3 ]] && [[ -f "$log_file" ]] && grep -qE "failed to select a version|status 429|status 50[0-9]|timed out|connection reset" "$log_file"; then
                 echo "  transient crates.io error for ${crate}@${VERSION} (attempt ${attempt}/3); retrying in 15s"
                 sleep 15
                 continue
               fi
-              echo "$out" >&2
               return 1
             done
           }
@@ -1691,10 +1721,15 @@ jobs:
     name: Publish @reddb-io/sdk (npm)
     needs: [plan, publish-github, verify-release-assets, publish-npm-platforms]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     if: |-
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
@@ -1712,17 +1747,22 @@ jobs:
       - name: Verify pack
         working-directory: drivers/js
         run: pnpm pack --pack-destination "$RUNNER_TEMP"
+      - name: Authenticate npm publish WIF
+        id: npm-wif
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: reddb-io-staging
+          workload_identity_provider: projects/551212850730/locations/global/workloadIdentityPools/org-npm-publish-stg/providers/publish
+          create_credentials_file: false
+          export_environment_variables: false
       - name: Publish
         working-directory: drivers/js
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GOOGLE_AUTH_TOKEN: ${{ steps.npm-wif.outputs.auth_token }}
         run: |
-          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
-            echo "::warning::NPM_TOKEN secret not set — skipping. Add an Automation token from npmjs.com as NPM_TOKEN in repo secrets."
-            exit 0
-          fi
+          set -euo pipefail
           TAG=$([[ "${{ needs.plan.outputs.release_channel }}" == "next" ]] && echo "next" || echo "latest")
-          pnpm publish --tag "${TAG}" --access public --no-git-checks
+          node "$GITHUB_WORKSPACE/.github/scripts/org-wif-secret.mjs" exec-npm -- pnpm publish --tag "${TAG}" --access public --no-git-checks
 
   verify-published-sdk:
     name: Verify npm addon (${{ matrix.asset_name }})
@@ -1776,6 +1816,10 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
@@ -1783,9 +1827,17 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: browser-package
+      - name: Authenticate npm publish WIF
+        id: npm-wif
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: reddb-io-staging
+          workload_identity_provider: projects/551212850730/locations/global/workloadIdentityPools/org-npm-publish-stg/providers/publish
+          create_credentials_file: false
+          export_environment_variables: false
       - name: Publish the tested tarball and verify its integrity
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GOOGLE_AUTH_TOKEN: ${{ steps.npm-wif.outputs.auth_token }}
           VERSION: ${{ needs.plan.outputs.package_version }}
         run: |
           set -euo pipefail
@@ -1812,15 +1864,13 @@ jobs:
             exit 1
           fi
 
-          if ! publish_out="$(npm publish "$archive" --tag "$tag" --access public --provenance 2>&1)"; then
-            echo "$publish_out"
-            if echo "$publish_out" | grep -qiE "E409|EPUBLISHCONFLICT|previously published|previously staged|cannot publish over"; then
+          publish_log="$cache_root/publish.log"
+          if ! node .github/scripts/org-wif-secret.mjs exec-npm-provenance --output-file "$publish_log" -- npm publish "$archive" --tag "$tag" --access public --provenance; then
+            if [[ -f "$publish_log" ]] && grep -qiE "E409|EPUBLISHCONFLICT|previously published|previously staged|cannot publish over" "$publish_log"; then
               echo "==> @reddb-io/browser@$VERSION already staged/published on npm — verifying registry integrity"
             else
               exit 1
             fi
-          else
-            echo "$publish_out"
           fi
 
           # Use a fresh per-attempt npm cache dir so a stale/negative packument
@@ -1892,10 +1942,15 @@ jobs:
     name: Publish @reddb-io/client (npm)
     needs: [plan, publish-github, verify-release-assets]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     if: |-
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
@@ -1911,26 +1966,36 @@ jobs:
       - name: Verify pack
         working-directory: drivers/js-client
         run: pnpm pack --pack-destination "$RUNNER_TEMP"
+      - name: Authenticate npm publish WIF
+        id: npm-wif
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: reddb-io-staging
+          workload_identity_provider: projects/551212850730/locations/global/workloadIdentityPools/org-npm-publish-stg/providers/publish
+          create_credentials_file: false
+          export_environment_variables: false
       - name: Publish
         working-directory: drivers/js-client
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GOOGLE_AUTH_TOKEN: ${{ steps.npm-wif.outputs.auth_token }}
         run: |
-          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
-            echo "::warning::NPM_TOKEN secret not set — skipping. Add an Automation token from npmjs.com as NPM_TOKEN in repo secrets."
-            exit 0
-          fi
+          set -euo pipefail
           TAG=$([[ "${{ needs.plan.outputs.release_channel }}" == "next" ]] && echo "next" || echo "latest")
-          pnpm publish --tag "${TAG}" --access public --no-git-checks
+          node "$GITHUB_WORKSPACE/.github/scripts/org-wif-secret.mjs" exec-npm -- pnpm publish --tag "${TAG}" --access public --no-git-checks
 
   publish-bun-client:
     name: Publish @reddb-io/client-bun (npm)
     needs: [plan, publish-github, verify-release-assets, publish-js-client]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     if: |-
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
@@ -1950,26 +2015,36 @@ jobs:
       - name: Verify pack
         working-directory: drivers/bun
         run: pnpm pack --pack-destination "$RUNNER_TEMP"
+      - name: Authenticate npm publish WIF
+        id: npm-wif
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: reddb-io-staging
+          workload_identity_provider: projects/551212850730/locations/global/workloadIdentityPools/org-npm-publish-stg/providers/publish
+          create_credentials_file: false
+          export_environment_variables: false
       - name: Publish
         working-directory: drivers/bun
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GOOGLE_AUTH_TOKEN: ${{ steps.npm-wif.outputs.auth_token }}
         run: |
-          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
-            echo "::warning::NPM_TOKEN secret not set — skipping. Add an Automation token from npmjs.com as NPM_TOKEN in repo secrets."
-            exit 0
-          fi
+          set -euo pipefail
           TAG=$([[ "${{ needs.plan.outputs.release_channel }}" == "next" ]] && echo "next" || echo "latest")
-          pnpm publish --tag "${TAG}" --access public --no-git-checks
+          node "$GITHUB_WORKSPACE/.github/scripts/org-wif-secret.mjs" exec-npm -- pnpm publish --tag "${TAG}" --access public --no-git-checks
 
   publish-mcp:
     name: Publish @reddb-io/mcp (npm)
     needs: [plan, publish-github, verify-release-assets]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     if: |-
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
@@ -1985,17 +2060,22 @@ jobs:
       - name: Verify pack
         working-directory: packages/mcp
         run: pnpm pack --pack-destination "$RUNNER_TEMP"
+      - name: Authenticate npm publish WIF
+        id: npm-wif
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: reddb-io-staging
+          workload_identity_provider: projects/551212850730/locations/global/workloadIdentityPools/org-npm-publish-stg/providers/publish
+          create_credentials_file: false
+          export_environment_variables: false
       - name: Publish
         working-directory: packages/mcp
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GOOGLE_AUTH_TOKEN: ${{ steps.npm-wif.outputs.auth_token }}
         run: |
-          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
-            echo "::warning::NPM_TOKEN secret not set — skipping. Add an Automation token from npmjs.com as NPM_TOKEN in repo secrets."
-            exit 0
-          fi
+          set -euo pipefail
           TAG=$([[ "${{ needs.plan.outputs.release_channel }}" == "next" ]] && echo "next" || echo "latest")
-          pnpm publish --tag "${TAG}" --access public --no-git-checks
+          node "$GITHUB_WORKSPACE/.github/scripts/org-wif-secret.mjs" exec-npm -- pnpm publish --tag "${TAG}" --access public --no-git-checks
 
   build-server-image:
     name: Build server image candidate
@@ -2626,12 +2706,16 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   rc-publish-npm:
-    permissions: {contents: read}
+    permissions:
+      contents: read
+      id-token: write
     name: Publish npm packages @rc
     needs: [rc-plan, rc-publish-github]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
@@ -2660,22 +2744,28 @@ jobs:
           node scripts/release/npm-platform-packages.mjs inject \
             --version "${{ needs.rc-plan.outputs.rc_version }}" package.json drivers/js/package.json
 
+      - name: Authenticate npm publish WIF
+        id: npm-wif
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: reddb-io-staging
+          workload_identity_provider: projects/551212850730/locations/global/workloadIdentityPools/org-npm-publish-stg/providers/publish
+          create_credentials_file: false
+          export_environment_variables: false
+
       - name: Publish all public packages
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GOOGLE_AUTH_TOKEN: ${{ steps.npm-wif.outputs.auth_token }}
         run: |
-          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
-            echo "::warning::NPM_TOKEN not set — skipping npm @rc publish."
-            exit 0
-          fi
+          set -euo pipefail
           # Platform packages first: cli/sdk list them as optionalDependencies.
           while read -r dir; do
             echo "==> publishing ${dir}"
-            pnpm publish "${dir}" --tag rc --access public --no-git-checks
+            node "$GITHUB_WORKSPACE/.github/scripts/org-wif-secret.mjs" exec-npm -- pnpm publish "${dir}" --tag rc --access public --no-git-checks
           done < "$RUNNER_TEMP/platform-dirs.txt"
           for PKG_DIR in . drivers/js drivers/js-client drivers/bun; do
             echo "==> publishing ${PKG_DIR}"
-            pnpm publish --filter "./${PKG_DIR}" --tag rc --access public --no-git-checks
+            node "$GITHUB_WORKSPACE/.github/scripts/org-wif-secret.mjs" exec-npm -- pnpm publish --filter "./${PKG_DIR}" --tag rc --access public --no-git-checks
           done
 
   staging-image:

@@ -372,7 +372,10 @@ test("changesets checkout leaves no credentials before release PAT handoff", () 
   assert.match(checkoutStep, /fetch-depth: 0/);
   assert.match(checkoutStep, /^\s*persist-credentials: false$/m);
   assert.doesNotMatch(checkoutStep, /^\s*token:/m);
-  assert.match(workflow, /GITHUB_TOKEN: \$\{\{ secrets\.RELEASE_PAT \|\| secrets\.GITHUB_TOKEN \}\}/);
+  assert.match(workflow, /org-release-pat-stg\/providers\/publish/);
+  assert.match(workflow, /GITHUB_TOKEN: \$\{\{ env\.RELEASE_PAT_TOKEN \}\}/);
+  assert.match(workflow, /printf 'RELEASE_PAT_TOKEN=\\n' >> "\$GITHUB_ENV"/);
+  assert.doesNotMatch(workflow, /secrets\.RELEASE_PAT/);
 });
 test("local coverage gates enforce the line floor and propagate failures", () => {
   const checks = read("scripts/local-checks.mk");
