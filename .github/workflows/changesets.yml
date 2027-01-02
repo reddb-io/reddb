@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: write
+      id-token: write
       pull-requests: write
       actions: write
       issues: write
@@ -62,7 +63,7 @@ jobs:
           done
 
       - name: Install
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Configure git identity
         run: |
@@ -74,6 +75,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/release/changesets-tag-release.sh
+
+      - name: Authenticate release PAT WIF (changesets)
+        id: pat-wif-changesets
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: reddb-io-staging
+          workload_identity_provider: projects/551212850730/locations/global/workloadIdentityPools/org-release-pat-stg/providers/publish
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Export release PAT for changesets/action
+        env:
+          GOOGLE_AUTH_TOKEN: ${{ steps.pat-wif-changesets.outputs.auth_token }}
+        run: node .github/scripts/org-wif-secret.mjs export-release-pat
 
       - name: Create release PR or tag the release
         id: changesets
@@ -97,11 +112,14 @@ jobs:
           # that as part of the `publish-github` job once binaries are built.
           createGithubReleases: false
         env:
-          # A PAT lets a new and an updated release PR trigger normal PR checks.
-          # Publishing uses workflow_dispatch, which also works with the
-          # workflow token.
-          GITHUB_TOKEN: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
+          # A federated release PAT lets a new and an updated release PR trigger
+          # normal PR checks. Publishing uses workflow_dispatch with github.token.
+          GITHUB_TOKEN: ${{ env.RELEASE_PAT_TOKEN }}
           GH_TOKEN: ${{ github.token }}
+
+      - name: Clear release PAT from job environment
+        if: always()
+        run: printf 'RELEASE_PAT_TOKEN=\n' >> "$GITHUB_ENV"
 
       - name: Release the merged version when only empty changesets remain
         if: >-
@@ -111,14 +129,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/release/changesets-tag-release.sh
 
+      - name: Authenticate release PAT WIF (merge)
+        if: vars.AUTOMATIC_RELEASES == 'on' && steps.changesets.outputs.pullRequestNumber != ''
+        id: pat-wif-merge
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: reddb-io-staging
+          workload_identity_provider: projects/551212850730/locations/global/workloadIdentityPools/org-release-pat-stg/providers/publish
+          create_credentials_file: false
+          export_environment_variables: false
+
       - name: Merge the version when its checks are green and release it
         if: vars.AUTOMATIC_RELEASES == 'on' && steps.changesets.outputs.pullRequestNumber != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          # GitHub names the owner of the token as the author of the merge.
-          MERGE_TOKEN: ${{ secrets.RELEASE_PAT || github.token }}
+          GOOGLE_AUTH_TOKEN: ${{ steps.pat-wif-merge.outputs.auth_token }}
           VERSION_PR: ${{ steps.changesets.outputs.pullRequestNumber }}
-        run: bash scripts/release/release-next-version.sh "$VERSION_PR"
+        run: node .github/scripts/org-wif-secret.mjs exec-merge-version-pr -- bash scripts/release/release-next-version.sh "$VERSION_PR"
 
       - name: Open or close the issue
         if: vars.AUTOMATIC_RELEASES == 'on' && !cancelled()
