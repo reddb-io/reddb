@@ -137,7 +137,7 @@ fn confirm(client: UdpSocket, id: StreamIdentity, key: [u8; 32], mtu: usize) {
     let result = transport
         .sync(&mut sensor, 0, true, &mut [0; MAX_REPLY_BYTES])
         .expect("sync");
-    assert!(matches!(result, Progress::Confirmed(_)));
+    assert!(matches!(result, Progress::Confirmed(_)), "{result:?}");
     assert_eq!(sensor.stats().durable_receipt_seq, 1);
     assert_eq!(sensor.stats().unacked_sample_count, 0);
 }
@@ -209,25 +209,30 @@ fn rejects_unprovisioned_mixed_truncated_and_wrong_stream_requests_then_recovers
                 unknown.send_to(packet, addr).expect("unregistered packet");
                 b.send(packet).expect("wrong key");
             }
+            confirm(b.try_clone().unwrap(), second(), B, mtu);
+            assert_eq!(posts.load(Ordering::SeqCst), 1);
             for (index, packet) in packets.iter().enumerate() {
                 let client = if index % 2 == 0 { &a } else { &b };
                 client.send(packet).expect("split across sources");
             }
+            confirm(b, second(), B, mtu);
+            assert_eq!(posts.load(Ordering::SeqCst), 2);
             let mut oversized = overlong[0].clone();
             oversized.resize(1500, 0);
             a.send(&oversized).expect("oversized prefix");
             for packet in &overlong[1..] {
                 a.send(packet).expect("remaining fragments");
             }
+            confirm(a.try_clone().unwrap(), stream(), A, mtu);
+            assert_eq!(posts.load(Ordering::SeqCst), 3);
             a.send(&truncated[0][..mtu - 1]).expect("truncated prefix");
             for packet in truncated[1..].iter().chain(&relabeled) {
                 a.send(packet).expect("invalid request");
             }
             confirm(a, stream(), A, mtu);
-            confirm(b, second(), B, mtu);
         },
     );
-    assert_eq!(posts.load(Ordering::SeqCst), 2);
+    assert_eq!(posts.load(Ordering::SeqCst), 4);
 }
 
 #[test]
