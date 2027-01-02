@@ -751,7 +751,7 @@ impl RedDBRuntime {
         self.record_result_cache_evictions(evicted);
         Some(result)
     }
-    pub(super) fn promote_volatile_result_cache_entry(&self) {
+    pub(crate) fn promote_volatile_result_cache_entry(&self) {
         let store = self.inner.db.snapshot().store();
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
             return;

@@ -63,7 +63,28 @@ pub(crate) fn install_server_ports() {
         ports::register_reddb_ec_consolidate_all(|db| {
             crate::ec::RedDBEcExt::ec_consolidate_all(db)
         });
+        #[cfg(test)]
+        ports::register_fast_lookup_sim_arrive(fast_lookup_sim_arrive_bridge);
     });
+}
+
+#[cfg(test)]
+fn fast_lookup_sim_arrive_bridge(
+    runtime: &RedDBRuntime,
+    point: ports::FastLookupSimPoint,
+) -> ports::FastLookupSimDecision {
+    use crate::cluster::live_coordinator::deterministic_sim::{Decision, Point};
+    let sim_point = match point {
+        ports::FastLookupSimPoint::CandidateReady => Point::CandidateReady,
+        ports::FastLookupSimPoint::ResidentMiss => Point::ResidentMiss,
+        ports::FastLookupSimPoint::BeforeBackingRetry => Point::BeforeBackingRetry,
+    };
+    match runtime.fast_lookup_sim_arrive(sim_point) {
+        Decision::Continue => ports::FastLookupSimDecision::Continue,
+        Decision::StopBeforeNextStage | Decision::FailIo => {
+            ports::FastLookupSimDecision::StopBeforeNextStage
+        }
+    }
 }
 
 struct ServerOpDedupReplicationPort;
@@ -646,6 +667,7 @@ impl RedDBRuntimeServerInternalExt for RedDBRuntime {
         &self,
         hook: Option<crate::cluster::live_coordinator::deterministic_sim::ActorHandle>,
     ) {
+        install_server_ports();
         *self.fast_lookup_sim_hook_slot().lock() =
             hook.map(|actor| Box::new(actor) as Box<dyn Any + Send + Sync>);
     }
@@ -754,6 +776,15 @@ mod tests {
             index_lifecycle_state_from_schema_element(SchemaElementState::Public),
             Some(IndexLifecycleState::Public)
         );
+    }
+
+    #[test]
+    fn index_store_implements_indexed_watermark_provider() {
+        let store = IndexStore::new();
+        store.record_collection_indexed_lsn("orders", 14);
+        let provider: &dyn IndexedWatermarkProvider = &store;
+        assert_eq!(provider.collection_indexed_lsn("orders"), 14);
+        assert_eq!(provider.collection_indexed_lsn("users"), 0);
     }
 
     fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

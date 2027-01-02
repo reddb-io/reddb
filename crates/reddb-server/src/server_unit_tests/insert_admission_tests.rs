@@ -8,8 +8,6 @@ use reddb_wire::redwire::{
     encode_bulk_stream_start_payload,
 };
 
-use super::execution_context::{with_snapshot_bundle, SnapshotBundle};
-use super::write_gate::LeaseGateState;
 use crate::api::RedDBOptions;
 use crate::application::ports::RuntimeEntityPort;
 use crate::auth::enforcement_mode::PolicyEnforcementMode;
@@ -17,6 +15,8 @@ use crate::auth::policies::Policy;
 use crate::auth::store::PrincipalRef;
 use crate::auth::{AuthConfig, AuthStore, Role, UserId};
 use crate::replication::ReplicationRole;
+use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
+use crate::runtime::write_gate::LeaseGateState;
 use crate::wire::listener::{
     handle_bulk_insert, handle_bulk_insert_binary, handle_bulk_insert_binary_prevalidated,
     handle_stream_commit, handle_stream_rows, handle_stream_start,
@@ -633,7 +633,6 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ("replication/logical.rs", "apply_member_inner"),
     ("replication/logical.rs", "try_apply_replica_inserts"),
     ("runtime/batch_insert.rs", "insert_receipt_by_digest"),
-    ("runtime/cold_keyed_models.rs", "insert_unrelated_overlay"),
     (
         "runtime/continuous_materialized_view.rs",
         "follow_descriptor",

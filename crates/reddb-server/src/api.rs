@@ -1049,13 +1049,4 @@ mod client_facing_message_tests {
             client_facing_message(&err)
         });
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    #[test]
-    fn grpc_status_logs_hidden_details_only_on_its_own_target() {
-        check_error_log("reddb::grpc", "reddb::wire", |err| {
-            let status = crate::grpc::control_support::to_status(err);
-            assert_eq!(status.code(), tonic::Code::Internal);
-            status.message().to_string()
-        });
-    }
 }

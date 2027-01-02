@@ -1862,7 +1862,7 @@ impl StoreCommitCoordinator {
     pub(crate) fn append_actions(&self, actions: &[StoreWalAction]) -> io::Result<()> {
         self.append_actions_impl(actions, false, false).map(|_| ())
     }
-    pub(super) fn append_checkpoint_actions(
+    pub(crate) fn append_checkpoint_actions(
         &self,
         actions: &[StoreWalAction],
     ) -> io::Result<CheckpointWalBatch> {
@@ -1998,7 +1998,7 @@ impl StoreCommitCoordinator {
         }
         Ok(references)
     }
-    pub(super) fn checkpoint_row_matches(
+    pub(crate) fn checkpoint_row_matches(
         &self,
         reference: WalRowReference,
         expected: &[u8],
@@ -2013,7 +2013,7 @@ impl StoreCommitCoordinator {
         })?;
         Ok(present && matches)
     }
-    pub(super) fn checkpoint_row_bytes(&self, reference: WalRowReference) -> io::Result<Vec<u8>> {
+    pub(crate) fn checkpoint_row_bytes(&self, reference: WalRowReference) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let present = self.visit_checkpoint_row(reference, |chunk| {
             if bytes.is_empty() {
@@ -8677,48 +8677,6 @@ mod bounded_wal_replay_tests {
             });
         }
         assert!(s.wal_fsync_count().saturating_sub(before_strict) >= 3);
-    }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    #[test]
-    fn op_dedup_collection_never_inherits_async_window() {
-        use crate::cluster::op_dedup::{
-            compute_request_fingerprint, OpDedupRecord, OpOutcomeSummary, OperationId,
-        };
-        use crate::cluster::op_dedup_store::OpDedupStoreExt;
-        let dir = tempfile::tempdir().unwrap();
-        let rt = open_rt_grouped(&dir.path().join("op_dedup_sync_guard.rdb"));
-        rt.execute_query("CREATE TABLE fast_tbl (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(1000)')").unwrap();
-        let s = rt.db().store();
-        let op_col = super::super::OP_DEDUP_COLLECTION;
-        s.set_collection_async_window_ms(op_col, Some(500));
-        assert_eq!(s.collection_async_window_ms(op_col), None);
-        let before = s.wal_fsync_count();
-        for seq in 1u64..=3 {
-            let e = named_table_row(
-                "fast_tbl",
-                30_000 + seq,
-                seq,
-                vec![Value::Integer(seq as i64), Value::text(format!("op-{seq}"))],
-                &["id", "body"],
-            );
-            let rec = OpDedupRecord {
-                operation_id: OperationId::new(format!("op-{seq}"), 1_000 + seq).unwrap(),
-                request_fingerprint_blake3: compute_request_fingerprint("fast_tbl", 1, b"payload"),
-                outcome: OpOutcomeSummary {
-                    applied_lsn: seq,
-                    ownership_epoch: 1,
-                    affected_rows: 1,
-                    result_digest_blake3: [seq as u8; 32],
-                },
-            };
-            run_captured(&s, (seq != 1).then_some("fast_tbl"), || {
-                s.insert("fast_tbl", e).unwrap();
-                s.stage_op_dedup_record("fast_tbl", 1, &rec).unwrap();
-                s.stage_range_cursor("fast_tbl", 1, range_cursor(seq))
-                    .unwrap();
-            });
-        }
-        assert!(s.wal_fsync_count().saturating_sub(before) >= 3);
     }
     #[test]
     fn b54_background_flusher_wakes_handoff_waiters_without_deadlock() {

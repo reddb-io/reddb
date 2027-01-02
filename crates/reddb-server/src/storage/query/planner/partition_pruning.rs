@@ -446,7 +446,7 @@ fn derive_single_eq(predicate: &PrunePredicate, column: &str) -> Option<PruneVal
     }
 }
 
-fn prune_value_shard_key_bytes(value: &PruneValue) -> Option<Vec<u8>> {
+pub(crate) fn prune_value_shard_key_bytes(value: &PruneValue) -> Option<Vec<u8>> {
     match value {
         PruneValue::Int(i) => Some(i.to_string().into_bytes()),
         PruneValue::Float(f) => {
@@ -873,114 +873,5 @@ mod tests {
             prune_hash(&spec_hash(), &wide_children, &pred),
             vec!["match", "zero_mod"]
         );
-    }
-    #[test]
-    fn hash_pruning_matches_partition_catalog_prune_for_query() {
-        use crate::cluster::partitioning::{
-            uniform_slot_bindings, CompositeKeyPrefix, CompositePartitionScheme,
-            LogicalPartitionId, PartitionCatalog, PartitionLevel, PartitionPredicates,
-        };
-        use crate::cluster::placement_policy::{
-            resolve_effective_policy, DurabilityFloor, PlacementPolicyLayer,
-        };
-        use std::collections::BTreeSet;
-        let bucket_count: u16 = 8;
-        let scheme = CompositePartitionScheme::new(vec![PartitionLevel::Hash {
-            column: "user_id".to_owned(),
-            bucket_count,
-        }])
-        .expect("");
-        let mut catalog = PartitionCatalog::new(scheme);
-        let policy = resolve_effective_policy(
-            &PlacementPolicyLayer {
-                owner_regions: Some(BTreeSet::from(["us-east-1".to_owned()])),
-                replica_regions: Some(BTreeSet::from(["us-east-1".to_owned()])),
-                min_durability: Some(DurabilityFloor::RegionalQuorum),
-                min_replicas: Some(3),
-                ..PlacementPolicyLayer::default()
-            },
-            None,
-            None,
-        )
-        .expect("");
-        let start_range_id = 100u64;
-        let owners = vec!["n1".to_owned(), "n2".to_owned()];
-        let bindings = uniform_slot_bindings(bucket_count, start_range_id, &owners, 1).expect("");
-        catalog
-            .register_partition(
-                LogicalPartitionId::new("all").expect(""),
-                CompositeKeyPrefix {
-                    list_group: None,
-                    window_start_ns: None,
-                    window_end_ns: None,
-                    hash_slot: None,
-                },
-                policy,
-                bindings,
-            )
-            .expect("");
-        let children: Vec<HashChild> = (0..u32::from(bucket_count))
-            .map(|remainder| HashChild {
-                name: format!("h{remainder}"),
-                modulus: u32::from(bucket_count),
-                remainder,
-            })
-            .collect();
-        let cases = [
-            PruneValue::Int(-7),
-            PruneValue::Int(0),
-            PruneValue::Int(42),
-            PruneValue::Int(1001),
-            PruneValue::Float(0.0),
-            PruneValue::Float(-0.0),
-            PruneValue::Float(1.5),
-            PruneValue::Text(String::new()),
-            PruneValue::Text("a".to_owned()),
-            PruneValue::Text("tenant-1".to_owned()),
-            PruneValue::Text("tenant-2".to_owned()),
-            PruneValue::Text("user:42".to_owned()),
-            PruneValue::Text("orders:1001".to_owned()),
-            PruneValue::Text("café".to_owned()),
-            PruneValue::Bool(true),
-            PruneValue::Bool(false),
-        ];
-        for value in cases {
-            let pred = PrunePredicate::Compare {
-                column: "user_id".into(),
-                op: PruneOp::Eq,
-                value: value.clone(),
-            };
-            let kept = prune_hash(&spec_hash(), &children, &pred);
-            assert_eq!(kept.len(), 1);
-            let key_bytes = prune_value_shard_key_bytes(&value).expect("");
-            let plan = catalog
-                .prune_for_query(&PartitionPredicates {
-                    hash_eq: Some(key_bytes),
-                    ..PartitionPredicates::default()
-                })
-                .expect("");
-            assert_eq!(plan.targets.len(), 1);
-            let expected_bucket = plan.targets[0].range_id - start_range_id;
-            assert_eq!(kept, vec![format!("h{expected_bucket}")]);
-        }
-        let zero_int = prune_hash(
-            &spec_hash(),
-            &children,
-            &PrunePredicate::Compare {
-                column: "user_id".into(),
-                op: PruneOp::Eq,
-                value: PruneValue::Int(0),
-            },
-        );
-        let neg_zero_float = prune_hash(
-            &spec_hash(),
-            &children,
-            &PrunePredicate::Compare {
-                column: "user_id".into(),
-                op: PruneOp::Eq,
-                value: PruneValue::Float(-0.0),
-            },
-        );
-        assert_eq!(zero_int, neg_zero_float);
     }
 }

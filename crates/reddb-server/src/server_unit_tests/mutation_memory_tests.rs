@@ -140,7 +140,7 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
             < runtime.memory_budget().resolved_bytes
     );
     {
-        let _scope = super::execution_context::SecretStoreGuard::install(&runtime);
+        let _scope = crate::runtime::execution_context::SecretStoreGuard::install(&runtime);
         let response = crate::wire::query_direct::try_handle_query_binary_direct(
             &runtime,
             "SELECT id FROM secret_inputs WHERE id BETWEEN 1 AND 3 AND payload IS NOT NULL",
@@ -380,7 +380,7 @@ fn mutation_memory_late_budget_denial_does_not_publish_earlier_chunks() {
             reddb_types::Value::text("x".repeat(3000)),
         ),
     ];
-    let per_row = super::memory_admission::estimate_row_growth(&fields)
+    let per_row = crate::runtime::memory_admission::estimate_row_growth(&fields)
         + runtime.index_store_ref().estimate_insert_growth(
             "growth",
             std::iter::once(fields.as_slice()),
@@ -446,7 +446,7 @@ fn mutation_memory_index_growth_is_reserved_before_data_changes() {
 
 #[test]
 fn mutation_memory_reservation_survives_publication_until_indexes_finish() {
-    use super::index_store::MutationTestPhase;
+    use crate::runtime::index_store::MutationTestPhase;
     use crate::storage::memory_pools::MemoryPool;
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
@@ -523,7 +523,7 @@ fn mutation_memory_wal_recovery_preserves_success_and_excludes_denied_update() {
     let output = std::process::Command::new(std::env::current_exe().expect(""))
         .args([
             "--exact",
-            "runtime::mutation_memory_tests::mutation_memory_wal_child",
+            "server_unit_tests::mutation_memory_tests::mutation_memory_wal_child",
             "--nocapture",
         ])
         .env("REDDB_MUTATION_MEMORY_WAL_TEST_PATH", &path)
@@ -717,7 +717,7 @@ fn bulk_update_wal_batches_and_recovers_every_key_after_process_exit() {
     let output = std::process::Command::new(std::env::current_exe().expect(""))
         .args([
             "--exact",
-            "runtime::mutation_memory_tests::bulk_update_wal_child",
+            "server_unit_tests::mutation_memory_tests::bulk_update_wal_child",
             "--nocapture",
         ])
         .env("REDDB_BULK_UPDATE_WAL_TEST_PATH", &path)
@@ -1281,7 +1281,7 @@ fn mutation_memory_queue_push_rejects_growth_before_message_or_metadata_publicat
             let metadata = runtime
                 .db()
                 .store()
-                .get_collection(super::impl_queue::QUEUE_META_COLLECTION)
+                .get_collection(crate::runtime::impl_queue::QUEUE_META_COLLECTION)
                 .expect("");
             let metadata_before = metadata.count();
             let suffix = if !metadata_suffix.is_empty() {

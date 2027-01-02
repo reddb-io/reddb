@@ -172,7 +172,7 @@ mod tests {
     fn hold_except(
         runtime: &RedDBRuntime,
         bytes: usize,
-    ) -> super::super::memory_admission::QueryBufferReservation {
+    ) -> crate::runtime::memory_admission::QueryBufferReservation {
         runtime.refresh_memory_accounting();
         let available =
             runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();

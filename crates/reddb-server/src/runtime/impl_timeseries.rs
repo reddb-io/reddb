@@ -4504,47 +4504,4 @@ mod hydration_tests {
         assert_eq!(groups(&rt, &narrow), exp);
         assert!(col(&rt, "ht_agg").backing_is_free());
     }
-    #[test]
-    fn b113_prometheus_metrics_exposes_hypertable_zone_blocks_and_projection_cache() {
-        use crate::server::RedDBServer;
-        let (_d, opts) = bounded_disk_opts("b113_ht_metrics.rdb", Some(64 * 1024 * 1024));
-        let rt = open_no_cache(&opts);
-        let s = |k: &str| -> u64 {
-            let name = format!("reddb_hypertable_{k}_total");
-            let resp = RedDBServer::new(rt.clone()).handle_metrics();
-            assert_eq!(resp.status, 200);
-            let body = String::from_utf8(resp.body.to_vec()).unwrap();
-            assert!(
-                body.contains(&format!("# HELP {name} "))
-                    && body.contains(&format!("# TYPE {name} counter"))
-            );
-            let line = body
-                .lines()
-                .find_map(|l| l.strip_prefix(&name)?.strip_prefix(' '));
-            line.unwrap_or_else(|| panic!("{name} {body}"))
-                .trim()
-                .parse()
-                .unwrap()
-        };
-        create_ht(&rt, "b113_ht", "1h");
-        let (base, step) = (TS_BASE as i64, SEC_NS as i64);
-        insert_range(&rt, "b113_ht (ts,device_id,metric_val)", 2_048, 256, |i| {
-            let (ts, d, v) = (base + (i as i64) * step, i % 16, (i % 100) + 1);
-            format!("({ts},{d},{v})")
-        });
-        rt.checkpoint().unwrap();
-        let (lo, hi) = (base + 1_024 * step, base + 1_150 * step);
-        let q = format!("SELECT COUNT(*) AS n, SUM(metric_val) AS s FROM b113_ht WHERE ts >= {lo} AND ts <= {hi}");
-        let (b_reb, b_hits) = (s("projection_rebuilds"), s("projection_hits"));
-        let (b_tot, b_cand) = (s("zone_blocks"), s("zone_blocks_candidate"));
-        assert_eq!(count_of(&rt, &q), 127);
-        assert!(s("projection_rebuilds") > b_reb);
-        assert_eq!(count_of(&rt, &q), 127);
-        let (dt, dc) = (
-            s("zone_blocks") - b_tot,
-            s("zone_blocks_candidate") - b_cand,
-        );
-        assert!(s("projection_hits") > b_hits);
-        assert!(dt >= 8 && dc > 0 && dc < dt);
-    }
 }

@@ -492,6 +492,45 @@ pub(crate) fn consolidate_reddb_ec_all(
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FastLookupSimPoint {
+    CandidateReady,
+    ResidentMiss,
+    BeforeBackingRetry,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FastLookupSimDecision {
+    Continue,
+    StopBeforeNextStage,
+}
+
+#[cfg(test)]
+pub(crate) type FastLookupSimArriveFn =
+    fn(&RedDBRuntime, FastLookupSimPoint) -> FastLookupSimDecision;
+
+#[cfg(test)]
+static FAST_LOOKUP_SIM_ARRIVE: OnceLock<FastLookupSimArriveFn> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn register_fast_lookup_sim_arrive(handler: FastLookupSimArriveFn) {
+    let _ = FAST_LOOKUP_SIM_ARRIVE.set(handler);
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn fast_lookup_sim_arrive(
+    runtime: &RedDBRuntime,
+    point: FastLookupSimPoint,
+) -> FastLookupSimDecision {
+    match FAST_LOOKUP_SIM_ARRIVE.get() {
+        Some(handler) => handler(runtime, point),
+        None => FastLookupSimDecision::Continue,
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod boundary_audit_tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
@@ -517,6 +556,11 @@ pub(crate) mod boundary_audit_tests {
         "crate::cli",
         "crate::regress",
         "crate::auth::browser_token",
+        // Split literal so `engine_layers_do_not_import_presentation` does not match this audit table.
+        concat!("crate::presen", "tation::query_result_json"),
+        concat!("crate::presen", "tation::query_result_server"),
+        concat!("crate::presen", "tation::query_result_toon"),
+        concat!("crate::presen", "tation::query_view"),
         "crate::replication::election",
         "crate::replication::failover",
         "crate::replication::reconnect",
@@ -540,16 +584,27 @@ pub(crate) mod boundary_audit_tests {
         "prost::",
     ];
 
-    /// Strict shrinking allowlist across the entire slim embedded core under
-    /// `crates/reddb-server/src/` for files that still hold direct non-test references to
-    /// server-only modules or crates.
-    /// Every slim module (`storage/`, `runtime/`, `replication/` slim files, `presentation/` slim
-    /// files, `operational_bootstrap.rs`, `rpc_stdio.rs`, etc.) now has zero upward references
-    /// except the single composition-root `crate::server_ports::install_server_ports()` bootstrap
-    /// call in `runtime/impl_lifecycle.rs` until physical `crates/reddb-runtime` crate extraction.
-    const UPWARD_SERVER_REF_ALLOWLIST: &[&str] = &["runtime/impl_lifecycle.rs"];
+    const SERVER_ROOT_REEXPORTS: &[&str] = &[
+        "RedDBServer",
+        "RedDBGrpcServer",
+        "GrpcServerOptions",
+        "GrpcTlsOptions",
+        "ServerOptions",
+        "LiveClusterCoordinator",
+        "ClusterConfig",
+        "BrowserTokenAuthority",
+        "SupervisorNode",
+    ];
 
-    const TEST_ONLY_MODULES: &[&str] = &["runtime/cold_keyed_models.rs"];
+    /// Strict shrinking allowlist across the entire slim embedded core under
+    /// `crates/reddb-server/src/` (both production code and `#[cfg(test)]` modules) for files
+    /// that still hold direct references to server-only modules or crates.
+    /// Every slim module (`storage/`, `runtime/`, `replication/` slim files, `presentation/` slim
+    /// files, `operational_bootstrap.rs`, `rpc_stdio.rs`, `ai.rs`, `api.rs`, etc.) now has zero
+    /// upward references — in both production and unit tests — except the single composition-root
+    /// `crate::server_ports::install_server_ports()` bootstrap call in `runtime/impl_lifecycle.rs`
+    /// until physical `crates/reddb-runtime` crate extraction.
+    const UPWARD_SERVER_REF_ALLOWLIST: &[&str] = &["runtime/impl_lifecycle.rs"];
 
     fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -587,66 +642,45 @@ pub(crate) mod boundary_audit_tests {
         false
     }
 
-    fn has_upward_server_ref(source: &str) -> Option<(usize, String)> {
-        let lines: Vec<&str> = source.lines().collect();
-        let mut skip_next_test_item = false;
-        let mut test_item_brace_depth: usize = 0;
-        let mut skipping_test_item_braces = false;
+    fn strip_string_literals(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut chars = line.chars().peekable();
+        let mut in_str = false;
+        while let Some(ch) = chars.next() {
+            if in_str {
+                if ch == '\\' {
+                    let _ = chars.next();
+                } else if ch == '"' {
+                    in_str = false;
+                    out.push(' ');
+                }
+            } else if ch == '"' {
+                in_str = true;
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
 
-        for (idx, raw_line) in lines.iter().enumerate() {
+    fn has_upward_server_ref(rel: &str, source: &str) -> Option<(usize, String)> {
+        for (idx, raw_line) in source.lines().enumerate() {
             let trimmed = raw_line.trim();
             if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with('"') {
                 continue;
             }
-            if skipping_test_item_braces {
-                for ch in trimmed.chars() {
-                    if ch == '{' {
-                        test_item_brace_depth += 1;
-                    } else if ch == '}' {
-                        test_item_brace_depth = test_item_brace_depth.saturating_sub(1);
-                    }
-                }
-                if test_item_brace_depth == 0 {
-                    skipping_test_item_braces = false;
-                }
+            if rel == "replication/mod.rs" && trimmed.starts_with("pub use supervisor::") {
                 continue;
             }
-            if trimmed.starts_with("#[cfg(") && trimmed.contains("test") {
-                if let Some(next) = lines.get(idx + 1).map(|l| l.trim()) {
-                    if next.starts_with("mod ") || next.starts_with("pub mod ") {
-                        break;
-                    }
-                }
-                skip_next_test_item = true;
-                continue;
-            }
-            if skip_next_test_item {
-                if trimmed.starts_with("#[") {
-                    continue;
-                }
-                if trimmed.contains('{') {
-                    let opens = trimmed.chars().filter(|&c| c == '{').count();
-                    let closes = trimmed.chars().filter(|&c| c == '}').count();
-                    if opens > closes {
-                        skipping_test_item_braces = true;
-                        test_item_brace_depth = opens - closes;
-                    }
-                    skip_next_test_item = false;
-                    continue;
-                }
-                if trimmed.ends_with(';') || trimmed.ends_with(',') {
-                    skip_next_test_item = false;
-                }
-                continue;
-            }
-
-            let code = trimmed.split("//").next().unwrap_or("");
+            let code = strip_string_literals(trimmed.split("//").next().unwrap_or(""));
             for prefix in SERVER_MODULE_PREFIXES
                 .iter()
                 .chain(SERVER_CRATE_PREFIXES.iter())
+                .chain(SERVER_ROOT_REEXPORTS.iter())
             {
-                if contains_token(code, prefix) {
-                    return Some((idx + 1, format!("{prefix} in `{code}`")));
+                if contains_token(&code, prefix) {
+                    return Some((idx + 1, format!("{prefix} in `{trimmed}`")));
                 }
             }
         }
@@ -670,6 +704,7 @@ pub(crate) mod boundary_audit_tests {
         "regress",
         "server",
         "server_ports",
+        "server_unit_tests",
         "service_cli",
         "service_router",
         "streams",
@@ -727,7 +762,6 @@ pub(crate) mod boundary_audit_tests {
         files.sort();
 
         let allowlist: BTreeSet<&str> = UPWARD_SERVER_REF_ALLOWLIST.iter().copied().collect();
-        let test_only: BTreeSet<&str> = TEST_ONLY_MODULES.iter().copied().collect();
         let mut found_in_allowlist = BTreeSet::new();
         let mut violations = Vec::new();
 
@@ -737,22 +771,24 @@ pub(crate) mod boundary_audit_tests {
                 .expect("under src")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if is_server_only_source(&rel)
-                || rel.ends_with("_tests.rs")
-                || rel.ends_with("_test.rs")
-                || test_only.contains(rel.as_str())
-            {
+            if is_server_only_source(&rel) {
                 continue;
             }
             let content = std::fs::read_to_string(&path).expect("read source");
-            if rel == "runtime/ports.rs" {
-                let prod_section = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            let scan_source = if rel == "runtime/ports.rs" {
+                let prod_section = content
+                    .split("pub(crate) mod boundary_audit_tests")
+                    .next()
+                    .unwrap_or(&content);
                 assert!(
                     !prod_section.contains(r#"feature = "server""#),
                     "runtime/ports.rs must remain feature-agnostic"
                 );
-            }
-            if let Some((line, detail)) = has_upward_server_ref(&content) {
+                prod_section
+            } else {
+                &content
+            };
+            if let Some((line, detail)) = has_upward_server_ref(&rel, scan_source) {
                 if allowlist.contains(rel.as_str()) {
                     if rel == "runtime/impl_lifecycle.rs" {
                         assert!(

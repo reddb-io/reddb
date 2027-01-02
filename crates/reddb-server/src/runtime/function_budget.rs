@@ -21,10 +21,10 @@ thread_local! {
     static CURRENT: Cell<Option<Budget>> = const { Cell::new(None) };
 }
 
-pub(super) struct Scope(PhantomData<Rc<()>>);
+pub(crate) struct Scope(PhantomData<Rc<()>>);
 
 impl Scope {
-    pub(super) fn enter(work_max: u64, timeout_ms: u64) -> RedDBResult<Self> {
+    pub(crate) fn enter(work_max: u64, timeout_ms: u64) -> RedDBResult<Self> {
         if work_max == 0 || timeout_ms == 0 {
             return Err(super::function_validation::error(
                 "execution work_max and timeout_ms must be positive",

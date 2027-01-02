@@ -1,24 +1,33 @@
-use super::blockchain_kind::{
+use crate::api::{RedDBError, RedDBOptions, RedDBResult};
+use crate::json::Value as JsonValue;
+use crate::runtime::blockchain_kind::{
     persist_integrity_flag, try_is_integrity_broken_persisted, try_persist_integrity_flag,
 };
-use super::dml_target_scan::DmlTargetScan;
-use super::integrity_tombstone::{
+use crate::runtime::dml_target_scan::DmlTargetScan;
+use crate::runtime::integrity_tombstone::{
     record_rid, serialize_ranges, TombstoneRange, VerifyMode, TOMBSTONE_KEY,
 };
-use super::signed_writes_kind;
-use super::*;
+use crate::runtime::signed_writes_kind;
+use crate::runtime::*;
 use crate::serde_json::json;
 use crate::server::output_stream::{open_stream, StreamConfig, SystemClock};
 use crate::storage::engine::{BTree, PAGE_SIZE};
 use crate::storage::memory_pools::MemoryPool;
 use crate::storage::profile::StorageDeployPreset;
+use crate::storage::query::unified::UnifiedRecord;
 use crate::storage::unified::store::secondary_index;
-use crate::storage::{RedDB, RowData, StoreError};
+use crate::storage::{
+    EntityData, EntityId, EntityKind, RedDB, RowData, StoreError, UnifiedEntity, UnifiedStore,
+};
 use reddb_engine::storage::collection_read::{
     CollectionCursor, CollectionRead, EncodedRecord, PagedCollection,
 };
 use reddb_engine::storage::segment_key_lookup::SegmentKeyLookup;
+use reddb_rql::ast::{CompareOp, FieldRef, Filter};
+use reddb_types::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+use std::sync::Arc;
 use std::time::Duration;
 
 const DML_T: &str = "cold_dml_probe";
@@ -276,7 +285,7 @@ fn child_test(
     let mut cmd = std::process::Command::new(std::env::current_exe().expect(""));
     cmd.args([
         "--exact",
-        &format!("runtime::cold_keyed_models::{name}"),
+        &format!("server_unit_tests::cold_keyed_models::{name}"),
         "--nocapture",
     ])
     .env(path_k, path);
@@ -857,7 +866,7 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
     {
         let rt = open_cold(&opts);
         btree_ready(&rt, T);
-        let eq = super::paged_btree_index::equality_storage_name(IDX);
+        let eq = crate::runtime::paged_btree_index::equality_storage_name(IDX);
         rt.db()
             .store()
             .rebuild_secondary_indices_on_next_checkpoint(T, &[IDX, eq.as_str()]);
@@ -957,7 +966,7 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
         .expect("")
         .expect("");
     let col = &resume.collections[T];
-    let eq = super::paged_btree_index::equality_storage_name(IDX);
+    let eq = crate::runtime::paged_btree_index::equality_storage_name(IDX);
     for name in [IDX, eq.as_str()] {
         assert_eq!(
             col.secondary_indices[name].codec_version,
@@ -994,8 +1003,9 @@ fn non_queryable_index_lifecycle_invalidates_cached_candidates_and_falls_back_to
     rt.graceful_shutdown(false).expect("");
     drop(rt);
     let rt = open_cold(&opts);
-    let queryable =
-        |r: &RedDBRuntime| super::query_exec::runtime_indexes_queryable(T, r.index_store_ref());
+    let queryable = |r: &RedDBRuntime| {
+        crate::runtime::query_exec::runtime_indexes_queryable(T, r.index_store_ref())
+    };
     assert!(rt
         .index_store_ref()
         .list_indices(T)
@@ -1946,7 +1956,7 @@ fn cold_counter_mutations_keep_ttl_and_tags() {
         vec!["scope:prod"]
     );
     persist_plain(&rt, "cold_counters", 1);
-    let ops = super::impl_kv::KvAtomicOps::new(&rt);
+    let ops = crate::runtime::impl_kv::KvAtomicOps::new(&rt);
     assert!(ops.try_tags_for_key("cold_counters", "item").is_err());
     assert_eq!(ops.invalidate_tags("cold_counters", &[]).expect(""), 0);
     assert!(ops
@@ -1992,7 +2002,9 @@ fn cold_unreadable_signature_policy_blocks_an_unsigned_insert() {
 
 #[test]
 fn cold_vault_listing_keeps_own_pending_version_over_newer_committed_versions() {
-    use super::execution_context::{clear_current_connection_id, set_current_connection_id};
+    use crate::runtime::execution_context::{
+        clear_current_connection_id, set_current_connection_id,
+    };
     struct Scope;
     impl Drop for Scope {
         fn drop(&mut self) {
@@ -2390,7 +2402,7 @@ fn cold_chain_malformed_blocks_are_errors_instead_of_skipped_rows() {
 fn cold_chain_verification_obeys_work_budget_and_recovers_after_cancellation() {
     let (_dir, rt) = chain_rt(true);
     persist_cold(&rt, "cold_chain", 128 * 1024);
-    let scope = super::function_budget::Scope::enter(1, 60_000).expect("");
+    let scope = crate::runtime::function_budget::Scope::enter(1, 60_000).expect("");
     assert!(rt
         .try_verify_chain_for_collection("cold_chain")
         .expect_err("budget")
@@ -2875,7 +2887,7 @@ fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
                 .collect::<Vec<_>>()
         };
         let exp = vis();
-        let scope = super::delete_publication::DeletePublicationScope::begin();
+        let scope = crate::runtime::delete_publication::DeletePublicationScope::begin();
         UnifiedStore::begin_deferred_store_wal_capture();
         aff(&rt, DML_DEL2, 1);
         assert!(rt.snapshot_manager().oldest_active_xid().is_some());
@@ -3121,7 +3133,7 @@ fn cold_dml_late_io_failure_discards_prepared_updates_and_remains_retryable() {
 
 #[test]
 fn cold_dml_delete_row_lock_table_releases_distinct_completed_keys() {
-    let table = super::RmwLockTable::new();
+    let table = crate::runtime::RmwLockTable::new();
     for id in 0..10_000 {
         let key = format!("row:{id}");
         let (a, b) = (
@@ -3143,7 +3155,7 @@ fn cold_dml_delete_row_lock_table_releases_distinct_completed_keys() {
 
 #[test]
 fn cold_dml_delete_row_lock_cleanup_preserves_mutual_exclusion() {
-    let table = super::RmwLockTable::new();
+    let table = crate::runtime::RmwLockTable::new();
     let value = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..4 {

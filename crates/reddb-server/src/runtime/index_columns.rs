@@ -46,7 +46,7 @@ impl RedDBRuntime {
         }
         Ok(Cow::Owned(named))
     }
-    pub(super) fn repair_keyword_indexes(&self) {
+    pub(crate) fn repair_keyword_indexes(&self) {
         if self.db().options().read_only
             || self.write_gate().is_read_only()
             || self.write_gate().is_replica()

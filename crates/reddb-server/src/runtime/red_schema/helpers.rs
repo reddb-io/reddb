@@ -95,7 +95,7 @@ pub(in crate::runtime) fn creator_key(collection: &str) -> String {
     format!("{CREATOR_KEYS}{collection}")
 }
 
-pub(in crate::runtime) fn collection_creator(
+pub(crate) fn collection_creator(
     db: &crate::storage::RedDB,
     collection: &str,
 ) -> Option<Option<String>> {

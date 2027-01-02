@@ -19,7 +19,7 @@ use super::{RedDB, RedDBRuntime};
 use crate::storage::query::unified::UnifiedRecord;
 use crate::RedDBResult;
 
-pub(super) struct OwnColumn {
+pub(crate) struct OwnColumn {
     relation: String,
     column: String,
     names: Vec<String>,
@@ -29,7 +29,7 @@ pub(super) struct OwnColumn {
 
 pub(super) const HIDDEN: &str = "_\0join_hidden:";
 
-type OwnColumns = Rc<[OwnColumn]>;
+pub(crate) type OwnColumns = Rc<[OwnColumn]>;
 
 struct Declared {
     relation: String,
@@ -56,7 +56,7 @@ thread_local! {
     });
 }
 
-pub(super) fn current() -> OwnColumns {
+pub(crate) fn current() -> OwnColumns {
     CURRENT.with_borrow(|current| Rc::clone(&current.own))
 }
 
@@ -81,7 +81,7 @@ pub(super) fn drop_hidden(rows: &mut [UnifiedRecord]) {
     }
 }
 
-pub(super) struct Scope(Current);
+pub(crate) struct Scope(Current);
 
 impl Drop for Scope {
     fn drop(&mut self) {
@@ -89,7 +89,7 @@ impl Drop for Scope {
     }
 }
 
-pub(super) fn enter(runtime: &RedDBRuntime, query: &JoinQuery) -> Scope {
+pub(crate) fn enter(runtime: &RedDBRuntime, query: &JoinQuery) -> Scope {
     let mut sources = Vec::new();
     table_sides(query, &mut sources);
     let db = runtime.inner.db.snapshot();

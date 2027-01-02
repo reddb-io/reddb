@@ -45,7 +45,7 @@ def prepare(messages, destination):
     subprocess.run(["strip", "--strip-unneeded", str(binary)], check=True)
     listing = subprocess.check_output([str(binary), "--list"], text=True)
     required = (
-        "presentation::entity_json::historical_copy_qualification::"
+        "server_unit_tests::historical_copy_qualification::"
         "complete_runtime_historical_copy_preserves_sql_results: test"
     )
     if required not in listing:
@@ -56,7 +56,7 @@ def prepare(messages, destination):
     if host != "x86_64-unknown-linux-gnu":
         raise RuntimeError("this qualification artifact requires the Linux x86_64 GNU target")
     digest = hashlib.file_digest(binary.open("rb"), "sha256").hexdigest()
-    module = root / "crates/reddb-server/src/presentation/entity_json/historical_copy_qualification.rs"
+    module = root / "crates/reddb-server/src/server_unit_tests/historical_copy_qualification.rs"
     manifest = {
         "sourceCommit": commit,
         "profile": "release",

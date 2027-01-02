@@ -72,6 +72,8 @@ pub mod serde_json;
 pub mod server;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) mod server_ports;
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
+mod server_unit_tests;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub mod service_cli;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]

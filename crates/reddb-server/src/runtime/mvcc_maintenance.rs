@@ -6,7 +6,7 @@ use crate::storage::unified::store::MvccReclaimCursor;
 use crate::storage::StoreError;
 
 #[derive(Default)]
-pub(super) struct MvccMaintenance {
+pub(crate) struct MvccMaintenance {
     current: Option<MvccReclaimCursor>,
     after_collection: Option<String>,
     retry_after: Option<Instant>,
