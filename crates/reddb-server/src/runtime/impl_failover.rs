@@ -178,9 +178,11 @@ impl RedDBRuntime {
     pub fn db_causal(&self) -> RedDBResult<Arc<RedDB>> {
         self.inner.db.read_causal().map_err(RedDBError::invalid_op)
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub(crate) fn start_replica_loop(&self, primary_addr: String) {
         self.stop_replica_loop();
+        if !super::ports::has_replica_loop_runner() {
+            return;
+        }
         let stopped = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(tokio::sync::Notify::new());
         let worker_stopped = Arc::clone(&stopped);
@@ -197,7 +199,7 @@ impl RedDBRuntime {
                     background_tasks: None,
                     inner,
                 };
-                rt.run_replica_loop(primary_addr, worker_stopped, worker_notify);
+                super::ports::run_replica_loop(&rt, primary_addr, worker_stopped, worker_notify);
             })
             .ok();
         if let Some(thread) = thread {
@@ -389,13 +391,12 @@ impl RedDBRuntime {
             }),
         );
         self.publish_replica_watermark((demoted_head_lsn > 0).then_some(
-            super::impl_replica_loop::ReplicaReplayWatermark {
+            super::replica_replay::ReplicaReplayWatermark {
                 term: adopted_term,
                 first_lsn: demoted_head_lsn,
                 last_lsn: demoted_head_lsn,
             },
         ));
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         if db.options().replica_loop_enabled && !db.options().read_only {
             self.start_replica_loop(primary_addr.clone());
         }
@@ -426,7 +427,6 @@ impl RedDBRuntime {
         self.inner.write_gate.set_role(ReplicationRole::Replica {
             primary_addr: new_primary_addr.clone(),
         });
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
         {
             let db = self.db();
             if db.options().replica_loop_enabled && !db.options().read_only {

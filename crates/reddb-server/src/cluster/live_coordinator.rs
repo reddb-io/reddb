@@ -1176,7 +1176,7 @@ enum LocalCausalGateOutcome {
 }
 
 fn parse_causal_read_requirement() -> RedDBResult<Option<CausalReadRequirement>> {
-    let Some(opts) = crate::runtime::current_query_request_options() else {
+    let Some(opts) = crate::server::query_envelope::current_query_request_options() else {
         return Ok(None);
     };
     let Some(raw_bookmark) = opts.min_bookmark else {
@@ -1209,7 +1209,7 @@ fn parse_causal_read_requirement() -> RedDBResult<Option<CausalReadRequirement>>
 }
 
 fn current_allow_partial_regions() -> bool {
-    crate::runtime::current_query_request_options().is_some_and(|opts| opts.allow_partial_regions)
+    crate::server::query_envelope::current_query_request_options().is_some_and(|opts| opts.allow_partial_regions)
 }
 
 fn is_partial_omittable_reply_error(error: &str) -> bool {
@@ -4618,7 +4618,7 @@ impl LiveClusterCoordinator {
                 lag_ms,
             },
         );
-        crate::runtime::record_query_freshness(PartialReadReport {
+        crate::server::query_envelope::record_query_freshness(PartialReadReport {
             completeness: ReadCompleteness::Complete,
             catalog_version,
             omitted_partitions: Vec::new(),
@@ -10610,7 +10610,7 @@ impl LiveClusterCoordinator {
             }
         }
         let stmt_type = classify_write_statement_type(sql, parsed_expr.as_ref());
-        let op_dedup_payload = if crate::runtime::current_query_request_options()
+        let op_dedup_payload = if crate::server::query_envelope::current_query_request_options()
             .and_then(|opts| opts.operation_id)
             .is_some()
         {
@@ -11010,7 +11010,7 @@ impl LiveClusterCoordinator {
         let store_for_fsync = db_for_fsync.store();
         let op_dedup_req: Option<(String, u64, [u8; 32])> =
             if let Some(payload_bytes) = op_dedup_payload {
-                crate::runtime::current_query_request_options()
+                crate::server::query_envelope::current_query_request_options()
                     .and_then(|opts| {
                         opts.operation_id
                             .map(|id| (id, opts.operation_created_at_ms))
@@ -12009,7 +12009,7 @@ impl LiveClusterCoordinator {
         let anchor_coll = admitted[0].collection.clone();
         let anchor_rid = admitted[0].range_id.value();
         let op_dedup_req: Option<(String, u64, [u8; 32])> =
-            crate::runtime::current_query_request_options()
+            crate::server::query_envelope::current_query_request_options()
                 .and_then(|opts| {
                     opts.operation_id
                         .map(|id| (id, opts.operation_created_at_ms))
@@ -12501,7 +12501,7 @@ impl LiveClusterCoordinator {
             origin_region: self.effective_origin_region(),
             ..Default::default()
         };
-        if let Some(opts) = crate::runtime::current_query_request_options() {
+        if let Some(opts) = crate::server::query_envelope::current_query_request_options() {
             snap.allow_partial_regions = opts.allow_partial_regions;
             if let Some(min_bm) = opts.min_bookmark {
                 snap.min_bookmark = min_bm;

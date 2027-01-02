@@ -650,7 +650,7 @@ pub(crate) fn contract_saved(db: &RedDB, name: &str) {
 }
 
 #[cfg(any(test, not(target_family = "wasm")))]
-pub(super) fn metrics_replay_limit(changes: &[ChangeRecord]) -> Option<usize> {
+pub(crate) fn metrics_replay_limit(changes: &[ChangeRecord]) -> Option<usize> {
     let boundary = |change: &ChangeRecord| {
         change.operation == ChangeOperation::AccessRules
             && matches!(
@@ -1110,7 +1110,7 @@ mod tests {
             applier
                 .apply(&replica.db(), &record, ApplyMode::Replica)
                 .expect("");
-            impl_replica_loop::sync_replicated_change_aux_state(replica, &record);
+            replica_replay::sync_replicated_change_aux_state(replica, &record);
         }
     }
     fn answer(runtime: &RedDBRuntime, sql: &str) -> Vec<Vec<Option<Value>>> {

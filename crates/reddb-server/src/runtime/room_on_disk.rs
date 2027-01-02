@@ -50,7 +50,7 @@ impl RedDBRuntime {
         }
         self.check_room_on_disk(WriteKind::Delete)
     }
-    pub(super) fn lacks_room_for_copy(&self) -> bool {
+    pub(crate) fn lacks_room_for_copy(&self) -> bool {
         let store = self.inner.db.snapshot().store();
         store.check_disk_room(RoomUse::Takes).is_err()
     }

@@ -38,6 +38,8 @@ pub mod op_dedup;
 pub(crate) mod op_dedup_store;
 pub use reddb_topology::ownership;
 pub mod ownership_force;
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub(crate) mod ownership_gate;
 pub mod ownership_lease;
 pub use reddb_topology::ownership_transition;
 pub use reddb_topology::partitioning;

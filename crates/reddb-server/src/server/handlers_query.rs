@@ -18,13 +18,14 @@ use crate::runtime::integrity_tombstone::{TombstoneRange, VerifyMode};
 use crate::runtime::query_request::{
     PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
-use crate::runtime::{
-    QueryEnvelopeMetadata, QueryExecutionMetadataScope, QueryRequestOptions, RuntimeQueryResult,
-};
+use crate::runtime::RuntimeQueryResult;
 use crate::server::header_escape_guard::HeaderEscapeGuard;
 use crate::server::output_stream::{
     self, ChunkProducer, Clock, CloseReason, CursorReject, LeaseLookup, OpenStreamError,
     PrefixHasher, StreamConfig, StreamLease, SystemClock,
+};
+use crate::server::query_envelope::{
+    QueryEnvelopeMetadata, QueryExecutionMetadataScope, QueryRequestOptions,
 };
 use crate::storage::query::unified::UnifiedRecord;
 use crate::storage::unified::dsl::QueryResult as DslQueryResult;
@@ -602,7 +603,13 @@ fn resolve_query_request_with_options(
     body: &[u8],
     headers: &BTreeMap<String, String>,
     query_params: &BTreeMap<String, String>,
-) -> Result<(ParsedQueryRequest, crate::runtime::QueryRequestOptions), HttpResponse> {
+) -> Result<
+    (
+        ParsedQueryRequest,
+        crate::server::query_envelope::QueryRequestOptions,
+    ),
+    HttpResponse,
+> {
     let mut request = extract_query_request_with_http_context(body, headers, query_params)?;
     let header_bookmark_wait_timeout_ms = parse_header_bookmark_wait_timeout_ms(headers)?;
     let header_causal_fallback = parse_header_causal_fallback(headers)?;
@@ -612,7 +619,7 @@ fn resolve_query_request_with_options(
     if request.causal_fallback.is_none() {
         request.causal_fallback = header_causal_fallback;
     }
-    let options = crate::runtime::QueryRequestOptions {
+    let options = crate::server::query_envelope::QueryRequestOptions {
         operation_id: request.operation_id.clone(),
         operation_created_at_ms: request.operation_created_at_ms,
         allow_partial_regions: request.allow_partial_regions,
@@ -704,8 +711,8 @@ impl RedDBServer {
             run_sql(query, params)
         };
         if let Some(started) = started {
-            let op_id =
-                crate::runtime::current_query_request_options().and_then(|o| o.operation_id);
+            let op_id = crate::server::query_envelope::current_query_request_options()
+                .and_then(|o| o.operation_id);
             tracing::trace!(
                 target: "reddb::http::query",
                 engine_us = started.elapsed().as_micros() as u64,
@@ -745,7 +752,7 @@ impl RedDBServer {
         entity_types: &Option<Vec<String>>,
         capabilities: &Option<Vec<String>>,
         format: QueryResponseFormat,
-        envelope_metadata: Option<&crate::runtime::QueryEnvelopeMetadata>,
+        envelope_metadata: Option<&crate::server::query_envelope::QueryEnvelopeMetadata>,
     ) -> HttpResponse {
         if result.statement_type == "select" {
             use crate::runtime::memory_buffers::QueryBufferError as Qbe;
@@ -3356,7 +3363,7 @@ mod tests {
         let post = |p, h, q, b| post_route(&s, p, h, q, b);
         let def = assert_ok(post("/v1/query", &[], &[], br#"{"query":"SELECT 1 AS n"}"#));
         assert!(!def.contains("\"range_trace\"") && !def.contains("\"freshness\""));
-        assert!(crate::runtime::current_query_request_options().is_none());
+        assert!(crate::server::query_envelope::current_query_request_options().is_none());
         let hdrs = [
             ("x-reddb-operation-id", "op-http-1"),
             ("x-reddb-allow-partial-regions", "true"),
@@ -3366,7 +3373,7 @@ mod tests {
         let body = br#"{"query":"SELECT 1 AS n","operation_created_at_ms":1700000000000,"bookmark_wait_timeout_ms":90000,"causal_fallback":"fail_closed"}"#;
         for path in ["/query", "/v1/query"] {
             assert_ok(post(path, &hdrs, &[("range_trace", "true")], body));
-            assert!(crate::runtime::current_query_request_options().is_none());
+            assert!(crate::server::query_envelope::current_query_request_options().is_none());
         }
         let s1 = br#"{"query":"SELECT 1"}"#;
         let bad = br#"{"query":"SELECT 1","causal_fallback":"silently_ignore"}"#;
@@ -3719,7 +3726,7 @@ mod tests {
                     parsed.get("freshness").is_none(),
                     "single-node read without scatter freshness must omit freshness"
                 );
-                assert!(crate::runtime::current_query_request_options().is_none());
+                assert!(crate::server::query_envelope::current_query_request_options().is_none());
             }
         }
     }
@@ -3755,19 +3762,19 @@ mod tests {
         }];
         let report =
             build_scatter_report(true, 7, regions, omitted).expect("opt-in partial scatter report");
-        let scope = crate::runtime::QueryExecutionMetadataScope::enter(
-            crate::runtime::QueryRequestOptions {
+        let scope = crate::server::query_envelope::QueryExecutionMetadataScope::enter(
+            crate::server::query_envelope::QueryRequestOptions {
                 allow_partial_regions: true,
                 range_trace: false,
                 min_bookmark: Some(rbm2_token.clone()),
                 bookmark_wait_timeout_ms: Some(1_000),
                 causal_fallback: Some("fail_closed".to_string()),
-                ..crate::runtime::QueryRequestOptions::default()
+                ..crate::server::query_envelope::QueryRequestOptions::default()
             },
         );
-        crate::runtime::record_query_freshness(report);
+        crate::server::query_envelope::record_query_freshness(report);
         let envelope_metadata = scope.finish();
-        assert!(crate::runtime::current_query_request_options().is_none());
+        assert!(crate::server::query_envelope::current_query_request_options().is_none());
         assert!(!envelope_metadata.is_empty());
         let mut select_result = crate::runtime::RuntimeQueryResult::ok_records(
             "SELECT id FROM memories".to_string(),

@@ -150,7 +150,7 @@ impl RedDBRuntime {
                     if client_rx.has_changed().unwrap_or(false) {
                         client = client_rx.borrow_and_update().clone();
                     } else if let Ok(fresh) =
-                        crate::runtime::impl_replica_loop::connect_replica_client(&endpoint).await
+                        crate::grpc::replica_loop::connect_replica_client(&endpoint).await
                     {
                         client = fresh;
                     }

@@ -901,7 +901,7 @@ impl LiveClusterCoordinator {
                         .map_err(|err| {
                         RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}"))
                     })?;
-                    crate::runtime::record_query_freshness(report);
+                    crate::server::query_envelope::record_query_freshness(report);
                 }
                 self.record_scatter_fresh_reads(coll_name, &local_expected_cut);
                 self.emit_multi_range_trace(coll_id, &consulted_trace_entries, trace_kind);
@@ -1282,7 +1282,7 @@ impl LiveClusterCoordinator {
                         .map_err(|err| {
                             RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}"))
                         })?;
-                crate::runtime::record_query_freshness(report);
+                crate::server::query_envelope::record_query_freshness(report);
                 let completed_local_cuts = if local_ok {
                     local_expected_cut
                 } else {
@@ -2362,7 +2362,7 @@ impl LiveClusterCoordinator {
             let report =
                 build_scatter_report(true, catalog_version, regions, omitted_partitions)
                     .map_err(|err| RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}")))?;
-            crate::runtime::record_query_freshness(report);
+            crate::server::query_envelope::record_query_freshness(report);
         } else {
             for (_, reply, cuts) in served_remote_pairs {
                 combined_cuts.extend(cuts);
@@ -3054,7 +3054,7 @@ impl LiveClusterCoordinator {
                         .map_err(|err| {
                             RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}"))
                         })?;
-                crate::runtime::record_query_freshness(report);
+                crate::server::query_envelope::record_query_freshness(report);
             } else {
                 let local_expected: Vec<u64> =
                     local_mirror_cuts.iter().map(|c| c.range_id).collect();
@@ -3150,7 +3150,7 @@ impl LiveClusterCoordinator {
                 );
                 let report = build_scatter_report(true, catalog_version, regions, Vec::new())
                     .map_err(|err| RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}")))?;
-                crate::runtime::record_query_freshness(report);
+                crate::server::query_envelope::record_query_freshness(report);
             }
             return Ok(res);
         }
@@ -3404,7 +3404,7 @@ impl LiveClusterCoordinator {
             let report =
                 build_scatter_report(true, catalog_version, regions, omitted_partitions)
                     .map_err(|err| RedDBError::Query(format!("{SCATTER_UNAVAILABLE}: {err}")))?;
-            crate::runtime::record_query_freshness(report);
+            crate::server::query_envelope::record_query_freshness(report);
         } else {
             let local_expected: Vec<u64> = local_expected_cut.iter().map(|c| c.range_id).collect();
             let mut combined_cuts = if local_res.is_some() {

@@ -18,7 +18,7 @@ const REPLICA_STAGE_WAL_HEADER_LEN: usize = 28;
 const REPLICA_STAGE_WAL_PAD_MAGIC: &[u8; 4] = b"RRW0";
 const REPLICA_STAGE_WAL_PAD_HEADER_LEN: usize = 20;
 
-pub(super) fn staged_len(record: &[u8]) -> u64 {
+pub(crate) fn staged_len(record: &[u8]) -> u64 {
     (REPLICA_STAGE_WAL_HEADER_LEN + record.len()) as u64
 }
 
@@ -57,7 +57,7 @@ impl From<RedDBError> for NewCopyError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct StageRelayBookmark {
+pub(crate) struct StageRelayBookmark {
     pub timeline: u64,
     pub start_lsn: u64,
     pub end_lsn: u64,
@@ -67,7 +67,7 @@ pub(super) struct StageRelayBookmark {
 }
 
 impl StageRelayBookmark {
-    pub(super) fn encode(self) -> [u8; STAGE_RELAY_BOOKMARK_LEN] {
+    pub(crate) fn encode(self) -> [u8; STAGE_RELAY_BOOKMARK_LEN] {
         let mut out = [0u8; STAGE_RELAY_BOOKMARK_LEN];
         out[0..4].copy_from_slice(STAGE_RELAY_BOOKMARK_MAGIC);
         out[4..12].copy_from_slice(&self.timeline.to_le_bytes());
@@ -80,7 +80,7 @@ impl StageRelayBookmark {
         out[52..56].copy_from_slice(&crc.to_le_bytes());
         out
     }
-    pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != STAGE_RELAY_BOOKMARK_LEN || &bytes[0..4] != STAGE_RELAY_BOOKMARK_MAGIC {
             return None;
         }
@@ -110,7 +110,7 @@ impl StageRelayBookmark {
             record_count,
         })
     }
-    pub(super) fn is_seal_ready(&self) -> bool {
+    pub(crate) fn is_seal_ready(&self) -> bool {
         self.record_count >= STAGE_RELAY_SEAL_RECORDS
             || self
                 .stage_end_offset
@@ -119,7 +119,7 @@ impl StageRelayBookmark {
     }
 }
 
-pub(super) struct ReplicaStageWal {
+pub(crate) struct ReplicaStageWal {
     file: std::fs::File,
     #[cfg(target_os = "linux")]
     wt_file: Option<std::fs::File>,
@@ -276,7 +276,7 @@ fn zero_fill_file_to(file: &mut std::fs::File, target_len: u64) -> std::io::Resu
 }
 
 impl ReplicaStageWal {
-    pub(super) fn open(path: &std::path::Path, initial_lsn: u64) -> std::io::Result<Self> {
+    pub(crate) fn open(path: &std::path::Path, initial_lsn: u64) -> std::io::Result<Self> {
         use std::io::Seek;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -352,7 +352,7 @@ impl ReplicaStageWal {
         self.preallocated_bytes = zero_fill_file_to(&mut self.file, target)?;
         Ok(())
     }
-    pub(super) fn append_batch_and_sync(
+    pub(crate) fn append_batch_and_sync(
         &mut self,
         records: &[(u64, u64, &[u8])],
     ) -> std::io::Result<(u64, u64, u64)> {
@@ -449,7 +449,7 @@ impl ReplicaStageWal {
         self.max_staged_lsn = batch_max;
         Ok((batch_max, start_offset, end_offset))
     }
-    pub(super) fn rewind_before_write_if_caught_up(&mut self, safe_reset_lsn: u64) -> bool {
+    pub(crate) fn rewind_before_write_if_caught_up(&mut self, safe_reset_lsn: u64) -> bool {
         if safe_reset_lsn >= self.max_staged_lsn
             && self.write_offset >= REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES
         {
@@ -462,7 +462,7 @@ impl ReplicaStageWal {
         }
         false
     }
-    pub(super) fn truncate_all(&mut self) -> std::io::Result<()> {
+    pub(crate) fn truncate_all(&mut self) -> std::io::Result<()> {
         use std::io::Seek;
         self.file.set_len(0)?;
         self.file.seek(std::io::SeekFrom::Start(0))?;
@@ -595,7 +595,7 @@ pub(super) fn read_staged_wal_range(
     Ok(out)
 }
 
-pub(super) fn read_staged_wal_records_after(
+pub(crate) fn read_staged_wal_records_after(
     path: &std::path::Path,
     after_lsn: u64,
 ) -> std::io::Result<Vec<(u64, Vec<u8>)>> {
@@ -671,7 +671,7 @@ pub(super) fn read_staged_wal_records_after(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RelayDeferral {
+pub(crate) enum RelayDeferral {
     Synced,
     Buffered,
     SealReady,
@@ -787,7 +787,7 @@ impl RedDBRuntime {
         );
         Ok(manifest)
     }
-    pub(super) fn replica_stage_wal_path(&self, replica_id: &str) -> Option<std::path::PathBuf> {
+    pub(crate) fn replica_stage_wal_path(&self, replica_id: &str) -> Option<std::path::PathBuf> {
         let plan = self.primary_replica_file_plan()?;
         Some(plan.relay_dir(replica_id).join("wal_stage.bin"))
     }
@@ -853,7 +853,7 @@ impl RedDBRuntime {
             let changes = &changes[wave.clone()];
             let relay_records = &staged[wave];
             for change in changes {
-                replayed_wal = Some(super::impl_replica_loop::ReplicaReplayWatermark::including(
+                replayed_wal = Some(super::replica_replay::ReplicaReplayWatermark::including(
                     replayed_wal,
                     change,
                 ));
@@ -949,7 +949,7 @@ impl RedDBRuntime {
                 )
             })
     }
-    pub(super) fn materialize_pending_replica_relay(&self, replica_id: &str) -> RedDBResult<()> {
+    pub(crate) fn materialize_pending_replica_relay(&self, replica_id: &str) -> RedDBResult<()> {
         let _relay = self.inner.replica_relay_materialization.lock();
         let _ = self.seal_stage_backed_replica_relay_locked(replica_id)?;
         let Some(pending) = self.pending_replica_relay(replica_id)? else {
@@ -957,7 +957,7 @@ impl RedDBRuntime {
         };
         pending.materialize()
     }
-    pub(super) fn seal_stage_backed_replica_relay(&self, replica_id: &str) -> RedDBResult<u64> {
+    pub(crate) fn seal_stage_backed_replica_relay(&self, replica_id: &str) -> RedDBResult<u64> {
         let _relay = self.inner.replica_relay_materialization.lock();
         self.seal_stage_backed_replica_relay_locked(replica_id)
     }
@@ -1061,7 +1061,7 @@ impl RedDBRuntime {
         Ok(end_lsn)
     }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_replica_stage_backed_relay_with_cursor(
+    pub(crate) fn record_replica_stage_backed_relay_with_cursor(
         &self,
         replica_id: &str,
         wave_first_lsn: u64,
@@ -1078,7 +1078,7 @@ impl RedDBRuntime {
             return Ok(RelayDeferral::Synced);
         };
         let pending_key = replica_relay_wal_key(replica_id);
-        let force_seal = super::impl_replica_loop::replica_loop_has_relay_crash_injection();
+        let force_seal = super::replica_replay::replica_loop_has_relay_crash_injection();
         let mut publication = store.vault_publication_lock.lock();
         let existing_raw = crate::replication::metadata::read(&store, &pending_key)?;
         let (need_pre_seal, mut existing_bm) = match existing_raw.as_deref() {
@@ -1128,8 +1128,8 @@ impl RedDBRuntime {
         };
         let encoded = next_bm.encode().to_vec();
         let metadata = [(pending_key.as_str(), reddb_types::Value::Blob(encoded))];
-        super::impl_replica_loop::maybe_crash_replica_loop(
-            super::impl_replica_loop::REPLICA_LOOP_BEFORE_PROGRESS_COMMIT,
+        super::replica_replay::maybe_crash_replica_loop(
+            super::replica_replay::REPLICA_LOOP_BEFORE_PROGRESS_COMMIT,
             wave_last_lsn,
         );
         store.publish_replica_control_values_with_wal(&metadata, cursor, replay_wal)?;
@@ -1739,7 +1739,7 @@ impl RedDBRuntime {
         )
         .map(|_| ())
     }
-    pub(super) fn record_replica_relay_batch_with_cursor<T: AsRef<[u8]>>(
+    pub(crate) fn record_replica_relay_batch_with_cursor<T: AsRef<[u8]>>(
         &self,
         replica_id: &str,
         records: &[(u64, T)],
@@ -1780,7 +1780,7 @@ impl RedDBRuntime {
                     reddb_file::ReplicaRelayLogRecord::new(*lsn, payload.as_ref().to_vec())
                 })
                 .collect::<Vec<_>>();
-            let force_seal = super::impl_replica_loop::replica_loop_has_relay_crash_injection();
+            let force_seal = super::replica_replay::replica_loop_has_relay_crash_injection();
             if defer_segment {
                 let prev_pending = self.pending_replica_relay(replica_id)?;
                 let mut coalesced = false;
@@ -1918,8 +1918,8 @@ impl RedDBRuntime {
         let bytes = manifest.encode().map_err(RedDBError::internal)?;
         let key = format!("replication.relay.{}", hex::encode(replica_id));
         if let Some(cursor) = cursor {
-            super::impl_replica_loop::maybe_crash_replica_loop(
-                super::impl_replica_loop::REPLICA_LOOP_BEFORE_PROGRESS_COMMIT,
+            super::replica_replay::maybe_crash_replica_loop(
+                super::replica_replay::REPLICA_LOOP_BEFORE_PROGRESS_COMMIT,
                 applied_lsn,
             );
             let pending_key = replica_relay_wal_key(replica_id);
