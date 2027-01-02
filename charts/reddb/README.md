@@ -176,7 +176,8 @@ variable in `primary-replica` mode, so don't add it there.
 
 Set `router.enabled=true` in `mode=cluster` to send clients through a separate
 Deployment. The router has no data volume, WAL or Raft membership. Its Service
-accepts HTTP on port 5000 and RedWire on 5050. Use `routing=single-endpoint`
+accepts HTTP on port 5000, RedWire on 5050, and optional PostgreSQL wire v3 on
+port 5432 when `router.pgWire.enabled=true`. Use `routing=single-endpoint`
 in clients. The public topology omits peer addresses. The router uses the
 supervisor Secret to fetch topology and forward queries on private gRPC.
 The data Service stays `ClusterIP` and HTTP Ingress targets the router.
@@ -203,9 +204,16 @@ require a healthy hot mirror by default.
 
 Optional router operability settings:
 
-- **`router.region`:** Sets `REDDB_ROUTER_REGION` so the router prefers local-region hot mirrors for read-only queries.
+- **`router.region`:** Sets `REDDB_ROUTER_REGION` so the router prefers local-region hot mirrors for read-only and `AS OF SYSTEM TIME` follower reads.
+- **Router PGWire (`router.pgWire.enabled=true`):** Passes `--pg-bind 0.0.0.0:<router.pgWire.port>` on router pods and opens `router.service.pgPort` (default `5432`) on the router Service for PostgreSQL v3 clients and sticky multi-range transactions.
 - **Internal gRPC TLS (`grpc.tls.enabled=true`):** Automatically mounts `grpc.tls.secretName` (and optional `grpc.tls.clientCa.secretName`) onto router pods and wires `REDDB_GRPC_TLS_CERT`, `REDDB_GRPC_TLS_KEY`, and `REDDB_GRPC_TLS_CLIENT_CA` to match data pods.
 - **Router metrics (`GET /metrics`):** Router pods emit `prometheus.io/{scrape,port,path}` annotations (overridable via `router.podAnnotations`) and receive a dedicated router `ServiceMonitor` when `metrics.serviceMonitor.enabled=true`.
+
+Cluster runtime controls in `values.yaml` (`mode=cluster`):
+
+- **`cluster.distributedTxn`:** Defaults to `true` (emits `REDDB_CLUSTER_DISTRIBUTED_TXN=true` for 2PC and 1-RTT parallel commits).
+- **`cluster.gossip.*`:** Bounded advisory gossip self-healing loop (enabled by default; configures `REDDB_CLUSTER_GOSSIP_*`).
+- **`cluster.autonomousPlacement.*`:** Opt-in closed-loop placement reconciler (`enabled: false` by default; configures `REDDB_CLUSTER_AUTONOMOUS_PLACEMENT*`).
 
 ## Cluster witness tier
 
@@ -240,7 +248,7 @@ When enabled, the chart automatically:
 ## Observability (ServiceMonitor, PrometheusRule & Grafana Dashboard)
 
 - **`metrics.serviceMonitor.enabled=true`:** Creates a `ServiceMonitor` for RedDB data Services (`reddb.io/service-role: client`) and, when `router.enabled=true`, a dedicated router `ServiceMonitor`, both scraping `port: http` at `/metrics` with consistent `app.kubernetes.io/{component,instance,name}` labels.
-- **`monitoring.prometheusRule.enabled=true`:** Creates a `PrometheusRule` (`monitoring.coreos.com/v1`) with production alerts (`RedDBClusterLeaseLost`, `RedDBClusterNodeNotAdmitted`, `RedDBClusterDegradedRanges`, `RedDBClusterDegradedRangesCritical`, `RedDBRouterInventoryMismatch`, `RedDBClusterSnapshotThrottleSustained`, `RedDBReplicaApplyHalted`, `RedDBReplicaHighLag`, `RedDBWalArchiveLagHigh`, `RedDBVolumeSpaceLow`). Customize discovery labels via `monitoring.prometheusRule.additionalLabels`, target namespace via `monitoring.prometheusRule.namespace`, and alert windows/limits via `monitoring.prometheusRule.thresholds.*`.
+- **`monitoring.prometheusRule.enabled=true`:** Creates a `PrometheusRule` (`monitoring.coreos.com/v1`) with production alerts (`RedDBClusterLeaseLost`, `RedDBClusterNodeNotAdmitted`, `RedDBClusterDegradedRanges`, `RedDBClusterDegradedRangesCritical`, `RedDBRouterInventoryMismatch`, `RedDBClusterSnapshotThrottleSustained`, `RedDBReplicaApplyHalted`, `RedDBReplicaHighLag`, `RedDBWalArchiveLagHigh`, `RedDBVolumeSpaceLow`, `RedDBAutonomousPlacementCircuitOpen`, `RedDBOnlineSchemaChangeFailures`, `RedDBDistributedJoinErrors`, `RedDBRouterTlsReloadFailures`). Customize discovery labels via `monitoring.prometheusRule.additionalLabels`, target namespace via `monitoring.prometheusRule.namespace`, and alert windows/limits via `monitoring.prometheusRule.thresholds.*`.
 - **`monitoring.grafanaDashboard.enabled=true`:** Creates a `ConfigMap` containing `reddb-cluster-overview.json` labeled `grafana_dashboard: "1"` (configurable via `monitoring.grafanaDashboard.label` / `labelValue`) and annotated `grafana_folder: "RedDB"` (configurable via `monitoring.grafanaDashboard.folderAnnotation` / `folder`) for `kube-prometheus-stack` sidecar auto-discovery.
 
 ## Strict Network Separation
