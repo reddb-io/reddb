@@ -2407,7 +2407,7 @@ pub struct IndexStore {
     #[cfg(test)]
     pub(super) before_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
-    pub(super) mutation_hook: Mutex<Option<MutationTestHook>>,
+    pub(crate) mutation_hook: Mutex<Option<MutationTestHook>>,
 }
 
 pub(crate) struct IndexedMutationGuard<'a>(
@@ -7380,13 +7380,6 @@ mod indexed_lsn_tests {
         prepared.record_collection_indexed_lsn("orders", 14);
         store.replace_collection_from("orders", prepared);
         assert_eq!(store.collection_indexed_lsn("orders"), 14);
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        {
-            use crate::cluster::range_causal_wait::IndexedWatermarkProvider;
-            let provider: &dyn IndexedWatermarkProvider = &store;
-            assert_eq!(provider.collection_indexed_lsn("orders"), 14);
-            assert_eq!(provider.collection_indexed_lsn("users"), 0);
-        }
     }
     #[tokio::test]
     async fn wait_for_collection_indexed_lsn_wakes_immediately_without_polling() {

@@ -808,7 +808,7 @@ impl RedDBRuntime {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use crate::api::RedDBOptions;
     use crate::auth::store::AuthStore;
     use crate::auth::{AuthConfig, Role, UserId};
@@ -825,7 +825,7 @@ pub(super) mod tests {
             set_anonymous_request(false);
         }
     }
-    pub(in crate::runtime) fn as_user<F, R>(username: &str, role: Role, f: F) -> R
+    pub(crate) fn as_user<F, R>(username: &str, role: Role, f: F) -> R
     where
         F: FnOnce() -> R,
     {
@@ -843,7 +843,7 @@ pub(super) mod tests {
         set_anonymous_request(true);
         f()
     }
-    pub(in crate::runtime) fn setup_auth_runtime() -> (RedDBRuntime, Arc<AuthStore>) {
+    pub(crate) fn setup_auth_runtime() -> (RedDBRuntime, Arc<AuthStore>) {
         let runtime = RedDBRuntime::mem();
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
         auth.bootstrap("admin", "admin-pw").expect("");
@@ -1137,9 +1137,9 @@ pub(super) mod tests {
             assert!(!reopened.has_masked_tables());
         }
     }
-    pub(in crate::runtime) const RAW: &str = "alice@example.com";
-    pub(in crate::runtime) const MASKED: &str = "a***@example.com";
-    pub(in crate::runtime) fn seen(res: &crate::runtime::RuntimeQueryResult) -> String {
+    pub(crate) const RAW: &str = "alice@example.com";
+    pub(crate) const MASKED: &str = "a***@example.com";
+    pub(crate) fn seen(res: &crate::runtime::RuntimeQueryResult) -> String {
         let mut out = String::new();
         for record in &res.result.records {
             for (name, value) in record.iter_fields() {
@@ -1639,10 +1639,6 @@ pub(super) mod tests {
         assert!(!plan(false).covers("body.email") && !plan(true).covers("note"));
     }
 }
-
-#[cfg(test)]
-#[path = "masking_graph_tests.rs"]
-mod graph_tests;
 
 #[cfg(test)]
 #[path = "masking_policy_tests.rs"]

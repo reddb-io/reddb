@@ -17,9 +17,9 @@ use reddb_wire::redwire::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::RedDBRuntime;
 use crate::api::RedDBOptions;
 use crate::rpc_stdio::EmbeddedRpcSession;
+use crate::runtime::RedDBRuntime;
 
 const TIMES: i64 = 3;
 
@@ -479,7 +479,7 @@ async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
             ("guarded", true, [0; 3]),
         ] {
             if login {
-                super::impl_core::set_current_auth_identity(
+                crate::runtime::impl_core::set_current_auth_identity(
                     "someone".to_string(),
                     crate::auth::Role::Admin,
                 );
@@ -501,7 +501,7 @@ async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
             }
             let sql = format!("UPDATE {table} SET n = $1 WHERE id = $2");
             client.run(&sql, &[7, 2]).await;
-            super::impl_core::clear_current_auth_identity();
+            crate::runtime::impl_core::clear_current_auth_identity();
             let after = counted(&runtime);
             let took = [0, 1, 2].map(|way| after[way] - before[way]);
             assert_eq!(took, short);

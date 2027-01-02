@@ -1,6 +1,6 @@
-use super::tests::{as_user, seen, setup_auth_runtime, MASKED, RAW};
 use crate::auth::store::AuthStore;
 use crate::auth::Role;
+use crate::runtime::masking::tests::{as_user, seen, setup_auth_runtime, MASKED, RAW};
 use crate::runtime::{RedDBRuntime, RuntimeGraphComponentsMode, RuntimeGraphProjection};
 use std::sync::Arc;
 

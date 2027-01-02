@@ -348,7 +348,8 @@ fn fingerprint(store: &UnifiedStore, expected: &JsonValue) -> u64 {
             .try_scan_for_each(None, 16 * 1024 * 1024, |entity| {
                 let mut entity = entity.clone();
                 manager.restore_snapshot_row_layout(&mut entity);
-                let json = super::entity_json(&entity).to_string_compact();
+                let json =
+                    crate::presentation::entity_json::entity_json(&entity).to_string_compact();
                 let digest = crate::crypto::sha256(json.as_bytes());
                 if capture.is_some()
                     && count < 3

@@ -184,7 +184,6 @@ impl CascadeRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replication::election::Member;
     #[test]
     fn no_requested_source_streams_from_primary() {
         let (choice, refusal) = plan_upstream("r1", ReplicaClass::AsyncReadReplica, None);

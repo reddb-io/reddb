@@ -241,7 +241,7 @@ impl RedDBRuntime {
             super::resource_limits::ResourceLimits::from_env(),
         )
     }
-    pub(super) fn with_pool_and_limits(
+    pub(crate) fn with_pool_and_limits(
         options: RedDBOptions,
         pool_config: ConnectionPoolConfig,
         resource_limits: super::resource_limits::ResourceLimits,

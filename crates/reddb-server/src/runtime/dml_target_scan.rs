@@ -13,7 +13,7 @@ use reddb_rql::ast::{CompareOp, FieldRef, Filter, UpdateTarget};
 use reddb_types::{DataType, Value};
 use std::ops::RangeInclusive;
 
-pub(super) struct DmlTargetScan<'a> {
+pub(crate) struct DmlTargetScan<'a> {
     runtime: &'a RedDBRuntime,
     table: &'a str,
     filter: Option<&'a Filter>,
@@ -102,7 +102,7 @@ pub(super) fn table_index_candidates(
 }
 
 impl<'a> DmlTargetScan<'a> {
-    pub(super) fn new(
+    pub(crate) fn new(
         runtime: &'a RedDBRuntime,
         table: &'a str,
         filter: Option<&'a Filter>,
@@ -158,7 +158,7 @@ impl<'a> DmlTargetScan<'a> {
             .is_none_or(|context| context.branch.is_none());
         self
     }
-    pub(super) fn find_target_ids(&self) -> RedDBResult<Vec<EntityId>> {
+    pub(crate) fn find_target_ids(&self) -> RedDBResult<Vec<EntityId>> {
         let ddl_epoch = self.runtime.ddl_epoch();
         let db = self.runtime.db();
         let store = db.store();

@@ -5699,7 +5699,7 @@ impl RedDBRuntime {
     }
 }
 
-pub(super) fn equality_storage_name(name: &str) -> String {
+pub(crate) fn equality_storage_name(name: &str) -> String {
     format!(
         "\0reddb/btree-equality-v1/{}",
         hex::encode(Sha256::digest(name.as_bytes()))

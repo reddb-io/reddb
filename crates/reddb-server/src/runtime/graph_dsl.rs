@@ -12,7 +12,7 @@ pub(super) fn materialize_graph_with_projection(
     Ok(graph)
 }
 
-pub(super) fn resolve_graph_node_properties(
+pub(crate) fn resolve_graph_node_properties(
     runtime: &RedDBRuntime,
     source: &str,
 ) -> RedDBResult<UnifiedEntity> {

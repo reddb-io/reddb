@@ -2407,29 +2407,10 @@ mod fast_classify_tests {
             .expect("");
         let count = runtime.exec("SELECT COUNT(*) AS n FROM b118a_items");
         assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(3)));
-        assert_eq!(
-            reddb_wire::routing::HASH_SLOT_COUNT,
-            crate::cluster::slot::PRODUCTION_HASH_SLOT_COUNT
-        );
         for &(key, expected_slot) in reddb_wire::routing::HASH_SLOT_GOLDEN_VECTORS {
             assert_eq!(
                 reddb_wire::routing::hash_shard_key_to_slot(key),
                 expected_slot
-            );
-            assert_eq!(
-                crate::cluster::slot::hash_shard_key_to_slot(key).value(),
-                expected_slot
-            );
-            assert_eq!(
-                reddb_wire::routing::hash_shard_key_to_range_key(key),
-                crate::cluster::slot::hash_shard_key_to_range_key(key)
-            );
-        }
-        for i in 0..1_000u32 {
-            let key = format!("tenant:{}:order:{i}", i % 17);
-            assert_eq!(
-                reddb_wire::routing::hash_shard_key_to_slot(key.as_bytes()),
-                crate::cluster::slot::hash_shard_key_to_slot(key.as_bytes()).value()
             );
         }
     }

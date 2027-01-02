@@ -8,9 +8,9 @@ use crate::storage::UnifiedStore;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-const HOT_RELOAD_WHITELIST: &[&str] = &[CRITICAL_PCT_KEY];
+pub(crate) const HOT_RELOAD_WHITELIST: &[&str] = &[CRITICAL_PCT_KEY];
 
-const STORED_FOR_NEXT_START: &[&str] = &[
+pub(crate) const STORED_FOR_NEXT_START: &[&str] = &[
     "logging.level",
     "logging.format",
     "logging.keep_days",
@@ -178,7 +178,7 @@ fn contains_file(mut events: &[u8], file_name: &std::ffi::OsStr) -> bool {
     false
 }
 
-fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) -> Vec<String> {
+pub(crate) fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) -> Vec<String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -363,45 +363,6 @@ mod tests {
         task.abort();
         assert!(task.await.expect_err("cancel watcher").is_cancelled());
         assert_eq!(runtime.config_u64(CRITICAL_PCT_KEY, 90), 42);
-    }
-    #[test]
-    fn every_listed_setting_has_a_reader() {
-        let runtime = crate::RedDBRuntime::mem();
-        let folder = tempfile::tempdir().expect("");
-        let file = folder.path().join("config.json");
-        std::fs::write(
-            &file,
-            r#"{
-                "disk_space": {"critical_pct": 42},
-                "logging": {
-                    "level": "debug", "format": "json", "keep_days": 3,
-                    "dir": "/logs", "file_prefix": "other.log"
-                },
-                "slow_query": {"threshold_ms": 5, "sample_pct": 50}
-            }"#,
-        )
-        .expect("");
-        let mut restart = apply_hot_reload(&file, &runtime.db().store());
-        let logging = crate::service_cli::merge_telemetry_with_config(
-            crate::telemetry::TelemetryConfig::default(),
-            &runtime,
-        );
-        for name in HOT_RELOAD_WHITELIST.iter().chain(STORED_FOR_NEXT_START) {
-            let new_value_is_read = match *name {
-                CRITICAL_PCT_KEY => runtime.config_u64(CRITICAL_PCT_KEY, 90) == 42,
-                "logging.level" => logging.level_filter == "debug",
-                "logging.format" => logging.format == crate::telemetry::LogFormat::Json,
-                "logging.keep_days" => logging.rotation_keep_days == 3,
-                "logging.dir" => logging.log_dir.as_deref() == Some(std::path::Path::new("/logs")),
-                "logging.file_prefix" => logging.file_prefix == "other.log",
-                other => panic!("{other}"),
-            };
-            assert!(new_value_is_read);
-        }
-        let mut expected = STORED_FOR_NEXT_START.to_vec();
-        expected.sort_unstable();
-        restart.sort_unstable();
-        assert_eq!(restart, expected);
     }
     #[test]
     fn flatten_json_produces_dotted_keys() {

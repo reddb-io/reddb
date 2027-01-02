@@ -978,8 +978,8 @@ impl Default for PoolState {
 }
 
 #[derive(Debug, Clone)]
-struct RuntimeResultCacheEntry {
-    result: RuntimeQueryResult,
+pub(crate) struct RuntimeResultCacheEntry {
+    pub(crate) result: RuntimeQueryResult,
     cached_at: std::time::Instant,
     scopes: HashSet<String>,
     range: Option<crate::storage::unified::store::ResultCacheRange>,
@@ -994,20 +994,20 @@ pub(crate) const ASK_ANSWER_CACHE_NAMESPACE: &str = "runtime.ask_answer_cache";
 const RMW_LOCK_SHARDS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum RmwKey {
+pub(crate) enum RmwKey {
     Row { collection: Arc<str>, id: u64 },
     Named { collection: Arc<str>, key: String },
 }
 
-type RmwLockShard = parking_lot::Mutex<HashMap<RmwKey, std::sync::Weak<RmwRowLock>>>;
+pub(crate) type RmwLockShard = parking_lot::Mutex<HashMap<RmwKey, std::sync::Weak<RmwRowLock>>>;
 
-struct RmwLockTable {
-    shards: Vec<Arc<RmwLockShard>>,
+pub(crate) struct RmwLockTable {
+    pub(crate) shards: Vec<Arc<RmwLockShard>>,
     table_locks: parking_lot::RwLock<HashMap<Arc<str>, Arc<parking_lot::RwLock<()>>>>,
     update_table_locks: parking_lot::RwLock<HashMap<Arc<str>, Arc<parking_lot::RwLock<()>>>>,
 }
 
-struct RmwRowLock {
+pub(crate) struct RmwRowLock {
     table_lock: Arc<parking_lot::RwLock<()>>,
     mutex: Arc<parking_lot::Mutex<()>>,
     counter_waiters: std::sync::OnceLock<Box<kv_counter_queue::Waiters>>,
@@ -1015,7 +1015,7 @@ struct RmwRowLock {
     key: RmwKey,
 }
 
-struct RmwRowLockGuard<'a> {
+pub(crate) struct RmwRowLockGuard<'a> {
     _guard: parking_lot::MutexGuard<'a, ()>,
     _table_guard: parking_lot::RwLockReadGuard<'a, ()>,
 }
@@ -1036,7 +1036,7 @@ pub(super) enum OwnedRmwUpdateTableGuard {
 }
 
 impl RmwRowLock {
-    fn lock(&self) -> RmwRowLockGuard<'_> {
+    pub(crate) fn lock(&self) -> RmwRowLockGuard<'_> {
         let table_guard = self.table_lock.read_recursive();
         let guard = self.mutex.lock();
         RmwRowLockGuard {
@@ -1082,7 +1082,7 @@ impl RmwLockTable {
     fn row_key(logical_id: crate::storage::EntityId) -> String {
         format!("row:{}", logical_id.raw())
     }
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let shards = (0..RMW_LOCK_SHARDS)
             .map(|_| Arc::new(parking_lot::Mutex::new(HashMap::new())))
             .collect();
@@ -1180,7 +1180,7 @@ impl RmwLockTable {
             .map(|name| self.lock_for(collection, name).lock_owned())
             .collect()
     }
-    fn lock_for(&self, collection: &str, key: &str) -> Arc<RmwRowLock> {
+    pub(crate) fn lock_for(&self, collection: &str, key: &str) -> Arc<RmwRowLock> {
         if let Some(rest) = key.strip_prefix("row:") {
             if let Ok(id) = rest.parse::<u64>() {
                 return self.lock_row(collection, crate::storage::EntityId::new(id));
@@ -1282,12 +1282,12 @@ impl ScrubRuntimeState {
     }
 }
 
-struct RuntimeInner {
+pub(crate) struct RuntimeInner {
     #[cfg(test)]
-    short_ways: impl_fast_path::ShortWays,
+    pub(crate) short_ways: impl_fast_path::ShortWays,
     legacy_uuid_conflicts: std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
     functions: parking_lot::RwLock<function_catalog::FunctionCatalog>,
-    db: crate::replication::swap_db::SwapDb<RedDB>,
+    pub(crate) db: crate::replication::swap_db::SwapDb<RedDB>,
     layout: PhysicalLayout,
     embedded_single_file: bool,
     pub(crate) memory_budget: crate::storage::memory_budget::MemoryBudget,
@@ -1295,14 +1295,14 @@ struct RuntimeInner {
     pub(crate) auto_tuning_plan: crate::utils::AutoTuningPlan,
     pub(crate) hardware_governor: Arc<crate::utils::HardwareGovernor>,
     pub(crate) memory_accounting: Arc<crate::storage::memory_pools::MemoryAccounting>,
-    memory_reservations: parking_lot::Mutex<memory_admission::MemoryReservations>,
+    pub(crate) memory_reservations: parking_lot::Mutex<memory_admission::MemoryReservations>,
     pub(crate) memory_line: memory_line::MemoryLine,
     memory_count: memory_accounting::LastCount,
     probe_answers: probe_answers::ProbeAnswers,
     room_on_disk: room_on_disk::RoomOnDisk,
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
-    mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
+    pub(crate) mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
     indices: IndexCatalog,
     pool_config: ConnectionPoolConfig,
     pool: Mutex<PoolState>,
@@ -1328,13 +1328,13 @@ struct RuntimeInner {
         parking_lot::RwLock<HashMap<String, impl_fast_path::FastRangeLimitCacheEntry>>,
     fast_param_insert_cache:
         parking_lot::RwLock<HashMap<String, impl_fast_path::FastParamInsertCacheEntry>>,
-    fast_param_update_cache:
+    pub(crate) fast_param_update_cache:
         parking_lot::RwLock<HashMap<String, impl_fast_path::FastParamUpdateCacheEntry>>,
     runtime_cache_id: u64,
     result_blob_cache: crate::storage::cache::BlobCache,
     result_cache_format_lock: parking_lot::Mutex<()>,
     result_blob_promotion: parking_lot::Mutex<()>,
-    result_blob_entries: parking_lot::RwLock<(
+    pub(crate) result_blob_entries: parking_lot::RwLock<(
         HashMap<String, RuntimeResultCacheEntry>,
         std::collections::VecDeque<String>,
         bool,
@@ -1487,13 +1487,13 @@ struct RuntimeInner {
     stream_coordinator: std::sync::Arc<stream_coordinator::StreamCoordinator>,
     queue_hot_index: std::sync::Arc<queue_hot_index::QueueHotIndex>,
     pending_queue_wakes: parking_lot::RwLock<HashMap<u64, Vec<(String, String)>>>,
-    kv_tag_index: KvTagIndex,
-    chain_tip_cache:
+    pub(crate) kv_tag_index: KvTagIndex,
+    pub(crate) chain_tip_cache:
         parking_lot::Mutex<HashMap<String, crate::runtime::blockchain_kind::ChainTipFull>>,
-    chain_integrity_broken: parking_lot::Mutex<HashMap<String, bool>>,
+    pub(crate) chain_integrity_broken: parking_lot::Mutex<HashMap<String, bool>>,
     integrity_tombstones:
         parking_lot::Mutex<Vec<crate::runtime::integrity_tombstone::TombstoneRange>>,
-    integrity_tombstones_state: std::sync::atomic::AtomicU8,
+    pub(crate) integrity_tombstones_state: std::sync::atomic::AtomicU8,
     has_cluster_coordinator: std::sync::atomic::AtomicBool,
     cluster_port: parking_lot::RwLock<Option<Arc<dyn ports::ClusterPort>>>,
     #[cfg(test)]
@@ -1508,8 +1508,8 @@ struct RuntimeInner {
 
 #[derive(Clone)]
 pub struct RedDBRuntime {
-    background_tasks: Option<Arc<background_tasks::RuntimeBackgroundTasks>>,
-    inner: Arc<RuntimeInner>,
+    pub(crate) background_tasks: Option<Arc<background_tasks::RuntimeBackgroundTasks>>,
+    pub(crate) inner: Arc<RuntimeInner>,
 }
 
 #[derive(Clone)]
@@ -1895,10 +1895,10 @@ pub(crate) mod control_events_retention;
 mod copy_from;
 mod correlated_scalar;
 pub(crate) mod ddl;
-mod delete_publication;
+pub(crate) mod delete_publication;
 mod directed_path;
 pub mod disk_space_monitor;
-mod dml_target_scan;
+pub(crate) mod dml_target_scan;
 mod dump;
 mod durability_setting;
 pub(crate) mod engine_config_keys;
@@ -1912,7 +1912,7 @@ mod expr_eval;
 pub(crate) mod fast_hash;
 #[cfg(test)]
 mod geo_index_tests;
-mod graph_dsl;
+pub(crate) mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
 mod health_connection;
@@ -1985,7 +1985,6 @@ pub(crate) use impl_probabilistic::{sketch_of_state_row, SKETCHES_STATE_COLLECTI
 mod definitions_order_tests;
 pub mod impl_queue;
 mod impl_ranking;
-pub(crate) mod replica_replay;
 mod impl_replication_commit;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 mod impl_routing_topology;
@@ -1994,6 +1993,7 @@ mod impl_sql_joined_dml;
 pub mod impl_stream;
 mod impl_telemetry_accessors;
 mod impl_tenant_registry;
+pub(crate) mod replica_replay;
 mod store_forks;
 pub(crate) mod stream_coordinator;
 pub(crate) mod stream_storage_index;
@@ -2011,7 +2011,7 @@ mod evaluator_differential;
 mod failed_read_tests;
 #[cfg(test)]
 mod full_read_tests;
-mod function_budget;
+pub(crate) mod function_budget;
 pub(crate) mod function_catalog;
 mod function_execution;
 mod function_validation;
@@ -2047,15 +2047,9 @@ mod impl_vcs;
 mod index_columns;
 mod index_rights;
 pub(crate) mod index_store;
-#[cfg(test)]
-mod insert_admission_tests;
 pub(crate) mod lock_order;
 #[cfg(test)]
 mod repair_secrets_tests;
-#[cfg(test)]
-mod secret_storage_tests;
-#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
-mod short_way_tests;
 #[cfg(test)]
 mod short_write_tests;
 mod side_values;
@@ -2071,7 +2065,7 @@ pub(crate) use index_store::{
 };
 mod not_null_rows;
 mod old_index_entries;
-mod paged_btree_index;
+pub(crate) mod paged_btree_index;
 mod paged_count;
 mod paged_hash_index;
 pub(crate) mod partial_index;
@@ -2090,22 +2084,18 @@ pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, Mu
 #[cfg(test)]
 mod closed_rows_tests;
 #[cfg(test)]
-mod cold_keyed_models;
-#[cfg(test)]
 mod concurrent_end_tests;
 mod definition_list;
 mod hash_candidate_memory;
 #[cfg(test)]
 mod index_columns_tests;
 #[cfg(test)]
-mod index_intersection_memory;
-#[cfg(test)]
 mod index_limit_tests;
 #[cfg(test)]
 mod index_order_tests;
 pub mod integrity_tombstone;
 mod join_filter;
-mod join_own_columns;
+pub(crate) mod join_own_columns;
 mod keyed_spine;
 pub(crate) mod keyword_columns;
 mod kv_counter_queue;
@@ -2135,8 +2125,6 @@ pub(crate) mod metrics_sums;
 pub(crate) mod mutation;
 #[cfg(test)]
 mod mutation_index_topology_tests;
-#[cfg(test)]
-mod mutation_memory_tests;
 pub(crate) mod mvcc_lifecycle;
 #[cfg(test)]
 mod transaction_index_tests;
@@ -2208,7 +2196,7 @@ mod queue_wait_tests;
 pub mod quota_bucket;
 pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
-mod red_schema;
+pub(crate) mod red_schema;
 pub mod repair_secrets;
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub(crate) mod replica_saves;

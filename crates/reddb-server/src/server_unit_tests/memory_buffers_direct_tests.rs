@@ -1,4 +1,4 @@
-use super::BinaryQueryResponse;
+use crate::runtime::memory_buffers::BinaryQueryResponse;
 use crate::runtime::resource_limits::ResourceLimits;
 use crate::runtime::RedDBRuntime;
 use crate::storage::memory_pools::MemoryPool;

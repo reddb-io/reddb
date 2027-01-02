@@ -594,7 +594,7 @@ pub(crate) struct SecretStoreGuard {
 }
 
 impl SecretStoreGuard {
-    pub(super) fn install(runtime: &super::RedDBRuntime) -> Self {
+    pub(crate) fn install(runtime: &super::RedDBRuntime) -> Self {
         let caller = statement_caller();
         let mut previous = CURRENT_SECRET_RESOLVER.with(|cell| cell.take());
         let whole = previous.as_mut().filter(|whole| whole.caller == caller);
@@ -1204,7 +1204,7 @@ pub(crate) struct UniversalSourceGuard {
 }
 
 impl UniversalSourceGuard {
-    pub(super) fn install(runtime: &super::RedDBRuntime) -> Self {
+    pub(crate) fn install(runtime: &super::RedDBRuntime) -> Self {
         let previous = UNIVERSAL_SOURCE.with(|cell| {
             cell.replace(Some(UniversalSourceContext {
                 runtime: runtime.clone(),

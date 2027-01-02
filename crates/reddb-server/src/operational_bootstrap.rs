@@ -567,39 +567,6 @@ mod tests {
         .unwrap();
         assert_eq!(plan.config_file_path, "/custom/reddb.json");
     }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    #[test]
-    fn b118e_router_role_survives_cli_schema_defaults() {
-        use crate::cli::{
-            commands,
-            schema::SchemaParser,
-            token,
-            types::{without_role_default, FlagValue},
-        };
-        for flag in [Some("--role"), Some("--node-role"), None] {
-            let mut args = vec!["server".to_string()];
-            if let Some(flag) = flag {
-                args.extend([flag.to_string(), "router".to_string()]);
-            }
-            let parser = SchemaParser::new(without_role_default(commands::flags_for_command(
-                Some("server"),
-            )));
-            let result = parser.parse(&token::tokenize(&args));
-            assert!(result.errors.is_empty());
-            let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
-                role_flag: result.flags.get("role").map(FlagValue::as_str_value),
-                node_role: result
-                    .flags
-                    .get("node-role")
-                    .map(FlagValue::as_str_value)
-                    .or_else(|| flag.is_none().then(|| "router".into())),
-                ..Default::default()
-            })
-            .unwrap();
-            assert_eq!(plan.topology, OperationalTopology::Cluster);
-            assert_eq!(plan.process_role, "router");
-        }
-    }
     #[test]
     fn b137_role_flag_overrides_node_role() {
         let resolve = |topology: Option<&str>, role: Option<&str>, node_role: Option<&str>| {

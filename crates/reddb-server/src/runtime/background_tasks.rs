@@ -19,7 +19,7 @@ struct FirstPublicationQueue {
 }
 
 #[derive(Default)]
-pub(super) struct RuntimeBackgroundTasks {
+pub(crate) struct RuntimeBackgroundTasks {
     stopped: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     workers: parking_lot::Mutex<Vec<JoinHandle<()>>>,
@@ -161,7 +161,7 @@ impl RuntimeBackgroundTasks {
             workers.push(worker);
         }
     }
-    pub(super) fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
         let hooks = {

@@ -371,30 +371,6 @@ mod tests {
             .map(|_| ())
             .map_err(|error| error.to_string()),
         );
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        {
-            let server = crate::server::RedDBServer::new(runtime.clone());
-            let (parent, field) = key.rsplit_once('.').expect("");
-            for (path, body) in [
-                (key, r#"{"value":null}"#.to_string()),
-                (key, r#"{"value":9000000}"#.to_string()),
-                (parent, format!(r#"{{"value":{{"{field}":false}}}}"#)),
-                ("", format!(r#"{{"{key}":false}}"#)),
-                (key, String::new()),
-            ] {
-                let response = act(user, || match (path, body.as_str()) {
-                    ("", _) => server.handle_config_import(body.clone().into_bytes()),
-                    (_, "") => server.handle_config_delete_key(path),
-                    _ => server.handle_config_set_key(path, body.clone().into_bytes()),
-                });
-                let text = String::from_utf8_lossy(&response.body).into_owned();
-                outcomes.push(if response.status == 200 {
-                    Ok(())
-                } else {
-                    Err(text)
-                });
-            }
-        }
         outcomes
     }
     fn assert_refused(runtime: &RedDBRuntime, user: User, key: &str) {
@@ -575,63 +551,6 @@ mod tests {
             assert!(!seen.contains("system.bootstrap"));
         }
         assert!(ok(&runtime, ROOT, "SHOW CONFIG").contains("system.bootstrap.completed"));
-    }
-    #[test]
-    fn managed_settings_stay_managed_after_a_restart() {
-        use crate::cli::bootstrap_manifest::{apply_manifest_file, rehydrate_manifest_registry};
-        const LIST: &str = "system.bootstrap.manifest.registry_entries";
-        let dir = tempfile::tempdir().expect("");
-        let path = dir.path().join("own_managed.rdb");
-        let manifest = dir.path().join("manifest.json");
-        std::fs::write(
-            &manifest,
-            r#"{
-                "users": [{"username": "root", "password": "pw", "role": "admin"}],
-                "policies": [
-                    {"id": "all", "version": 1, "statements": [
-                        {"effect": "allow", "actions": ["*"], "resources": ["*"]}]},
-                    {"id": "config", "version": 1, "statements": [
-                        {"effect": "allow", "actions": ["config:write"], "resources": ["config:*"]}]}
-                ],
-                "attachments": [{"user": "root", "policy": "all"}],
-                "managed_config_namespaces": [{
-                    "id": "red.guard",
-                    "required_action": "guard:write",
-                    "required_resource": "guard:main",
-                    "evidence": "metadata"
-                }]
-            }"#,
-        )
-        .expect("");
-        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
-        let open = || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("");
-        let runtime = open();
-        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &manifest).expect("");
-        auth.create_user("plain", "pw", Role::Write).expect("");
-        auth.attach_policy(PrincipalRef::User(UserId::platform("plain")), "config")
-            .expect("");
-        runtime.set_auth_store(Arc::clone(&auth));
-        let list = runtime.db().store().get_config(LIST);
-        assert!(list.is_some());
-        let assert_managed = |runtime: &RedDBRuntime| {
-            ok(runtime, PLAIN, "SET CONFIG app.limit = 1");
-            let error = run(runtime, PLAIN, "SET CONFIG guard.limit = 1").expect_err("managed");
-            assert!(error.contains("managed config"));
-        };
-        assert_managed(&runtime);
-        for user in [PLAIN, ROOT] {
-            assert_refused(&runtime, user, LIST);
-            let error = run(&runtime, user, &format!("SET CONFIG {LIST} = '[]'"))
-                .expect_err("the list is engine state");
-            assert!(error.contains("engine state"));
-        }
-        runtime.checkpoint().expect("");
-        drop(runtime);
-        let runtime = open();
-        assert_eq!(runtime.db().store().get_config(LIST), list);
-        rehydrate_manifest_registry(&runtime, &runtime.config_registry()).expect("");
-        runtime.set_auth_store(auth);
-        assert_managed(&runtime);
     }
     #[test]
     fn a_guessed_schema_name_is_not_confirmed() {
@@ -878,10 +797,8 @@ mod tests {
             limit: None,
             offset: 0,
         };
-        #[cfg(all(feature = "server", not(target_family = "wasm")))]
-        let server = crate::server::RedDBServer::new(runtime.clone());
         let read = |user: User| {
-            let mut seen = vec![
+            vec![
                 ("SHOW CONFIG", ok(&runtime, user, "SHOW CONFIG")),
                 ("AS JSON", ok(&runtime, user, "SHOW CONFIG AS JSON")),
                 (
@@ -892,14 +809,7 @@ mod tests {
                     .map(|result| text(&result))
                     .expect(""),
                 ),
-            ];
-            #[cfg(all(feature = "server", not(target_family = "wasm")))]
-            seen.push((
-                "GET /config",
-                String::from_utf8_lossy(&act(user, || server.handle_config_export()).body)
-                    .into_owned(),
-            ));
-            seen
+            ]
         };
         for (surface, seen) in read(ROOT) {
             assert!(seen.contains("zzhid_tab"));
@@ -918,8 +828,6 @@ mod tests {
                 };
                 let found = act(user, || runtime.execute_config_command("GET CONFIG", &get));
                 assert!(found.map_or(true, |found| found.result.records.is_empty()));
-                #[cfg(all(feature = "server", not(target_family = "wasm")))]
-                assert_eq!(act(user, || server.handle_config_get_key(key)).status, 404);
                 assert!(!act(user, || {
                     crate::runtime::execution_context::config_read_permitted(key)
                 }));

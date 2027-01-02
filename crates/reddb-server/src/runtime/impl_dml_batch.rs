@@ -20,8 +20,8 @@ thread_local! {
 #[derive(Default)]
 pub(crate) struct DeleteBatchResult {
     pub(crate) affected: u64,
-    pub(super) changes: Vec<(EntityId, u64)>,
-    pub(super) pre_images: HashMap<u64, UnifiedEntity>,
+    pub(crate) changes: Vec<(EntityId, u64)>,
+    pub(crate) pre_images: HashMap<u64, UnifiedEntity>,
     pub(super) returned: Vec<UnifiedRecord>,
     _reservations: Vec<std::rc::Rc<super::memory_admission::OwnedMemoryReservation>>,
 }

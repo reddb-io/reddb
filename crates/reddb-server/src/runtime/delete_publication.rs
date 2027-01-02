@@ -483,12 +483,12 @@ impl Drop for DeletePublication {
     }
 }
 
-pub(super) struct DeletePublicationScope {
+pub(crate) struct DeletePublicationScope {
     active: bool,
 }
 
 impl DeletePublicationScope {
-    pub(super) fn begin() -> Self {
+    pub(crate) fn begin() -> Self {
         DEFERRED_DELETES.with(|slot| {
             assert!(slot.borrow().is_none(), "delete WAL scopes cannot nest");
             *slot.borrow_mut() = Some(Vec::new());

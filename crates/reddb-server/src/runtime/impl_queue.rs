@@ -304,7 +304,7 @@ pub static EVENTS_DRAIN_RETRIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static EVENTS_DLQ_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static EVENTS_ENQUEUED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-pub(super) const QUEUE_META_COLLECTION: &str = "red.queue.meta";
+pub(crate) const QUEUE_META_COLLECTION: &str = "red.queue.meta";
 pub(super) const KIND_QUEUE_PUSH_DEDUP: &str = "queue_push_dedup";
 pub(super) const QUEUE_POSITION_CENTER: u64 = u64::MAX / 2;
 const WORK_DEFAULT_GROUP: &str = "_work_default";

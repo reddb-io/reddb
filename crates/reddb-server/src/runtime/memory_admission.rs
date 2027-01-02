@@ -184,11 +184,11 @@ impl ClusterCheckpointWindow {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct MemoryReservations {
-    pub(super) reserved_bytes: u64,
-    pub(super) completed_bytes: u64,
+pub(crate) struct MemoryReservations {
+    pub(crate) reserved_bytes: u64,
+    pub(crate) completed_bytes: u64,
     #[cfg(test)]
-    pub(super) samples: usize,
+    pub(crate) samples: usize,
 }
 
 #[derive(Debug)]
@@ -416,7 +416,7 @@ fn finish_volume_delta_handoffs(slot: &mut Option<Vec<VolumeDeltaHandoff>>) {
 }
 
 impl crate::RedDBRuntime {
-    pub(super) fn try_reserve_query_buffer(&self, bytes: usize) -> Option<QueryBufferReservation> {
+    pub(crate) fn try_reserve_query_buffer(&self, bytes: usize) -> Option<QueryBufferReservation> {
         if !self.last_count_will_do(bytes as u64) {
             self.refresh_memory_accounting();
         }

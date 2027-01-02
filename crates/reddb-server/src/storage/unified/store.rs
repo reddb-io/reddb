@@ -370,7 +370,7 @@ pub(crate) use block_pages::{block_page_range, BlockPages};
 mod builder;
 mod checkpoint_cold_append;
 mod checkpoint_delta;
-mod checkpoint_wal;
+pub(crate) mod checkpoint_wal;
 pub(crate) use checkpoint_wal::PreparedBulkWalAction;
 mod commit;
 #[cfg(test)]
@@ -494,7 +494,7 @@ mod native_helpers;
 mod recovery_xid;
 pub mod secondary_index;
 
-use self::commit::StoreCommitCoordinator;
+pub(crate) use self::commit::StoreCommitCoordinator;
 pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard, TheseRows};
 
 #[cfg(test)]

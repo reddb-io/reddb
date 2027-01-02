@@ -714,7 +714,3 @@ fn column_pattern(resource: &ResourcePattern) -> Option<&str> {
 #[path = "denied_writes.rs"]
 mod writes;
 pub(in crate::runtime) use writes::{add_fields, add_fields_and_texts};
-
-#[cfg(test)]
-#[path = "denied_columns_tests.rs"]
-mod tests;
