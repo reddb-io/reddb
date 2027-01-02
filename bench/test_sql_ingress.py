@@ -205,6 +205,13 @@ class IngressTests(unittest.TestCase):
         self.assertNotIn("sensitive", json.dumps(report))
         self.assertEqual(report["failures"][0]["error"], "HTTP 401")
 
+    def test_routers_pointing_to_the_member_cluster_are_rejected_before_ddl(self):
+        for router in self.servers[2:]:
+            router.cluster = self.servers[0].cluster
+        report = self.run_cli(1)
+        self.assertIn("distinct REDDB_CLUSTER_ID", report["failures"][0]["error"])
+        self.assertFalse(any(server.calls for server in self.servers))
+
     def test_mixed_cluster_rejected_before_ddl(self):
         self.servers[3].cluster = "other"
         self.run_cli(1)

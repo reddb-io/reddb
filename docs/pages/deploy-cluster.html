@@ -191,9 +191,11 @@ REDDB_ROUTER_RPC_TIMEOUT_MS=10000</code></pre>
 export REDDB_NODE_ID=data-1
 export REDDB_CLUSTER_PEERS='data-1=grpc=https://data-1:55055,data-2=grpc=https://data-2:55055,data-3=grpc=https://data-3:55055'
 export REDDB_CLUSTER_VOTERS=data-1,data-2,data-3
+export REDDB_CLUSTER_FAILURE_DOMAINS=data-1=host-a,data-2=host-b,data-3=host-c
+export REDDB_GRPC_ADVERTISE_ADDR=https://data-1:55055
 export REDDB_GRPC_TLS_BIND=0.0.0.0:55055
 red server --role data --path /var/lib/reddb/data.rdb</code></pre>
-<p>Supply <code>REDDB_SUPERVISOR_SHARED_SECRET</code> from your secret store and configure <a href="#peer-tls">peer TLS</a> before starting. Give each node a distinct ID and matching certificate. Restrict access to peers and routers. For an isolated plaintext test, use <code>--grpc-bind</code> in place of <code>REDDB_GRPC_TLS_BIND</code>. A data node requires writable cluster storage and refuses a shared bind, HTTP, RedWire, PGWire or UI listeners.</p>
+<p>Supply <code>REDDB_SUPERVISOR_SHARED_SECRET</code> from your secret store and configure <a href="#peer-tls">peer TLS</a> before starting. Give each node a distinct ID, reachable advertised address and matching certificate. Use the same inventory and actual host failure domains on every node. Restrict access to peers and routers. For an isolated plaintext test, use <code>--grpc-bind</code> in place of <code>REDDB_GRPC_TLS_BIND</code> and switch all peer and advertised URLs to <code>http://</code>. A data node requires writable cluster storage and refuses a shared bind, HTTP, RedWire, PGWire or UI listeners.</p>
 <p>Upgrade routers first so they can authenticate requests to data nodes. Route clients and probes through the pool, then remove HTTP and RedWire advertisements for the affected nodes from the shared inventory on every member. Keep the same node IDs, storage and gRPC addresses. Follow the cluster's inventory update procedure and check quorum and data access before moving on to the next node. To roll back, restore the regular member role and listener configuration before directing any clients back to those members.</p>
 <h2 id="peer-tls">Secure peer transport and rotate certificates</h2>
 <p>For outbound gRPC TLS and mutual TLS between cluster members and stateless routers, set <code>REDDB_GRPC_CLIENT_CA</code> (or <code>REDDB_GRPC_TLS_CLIENT_CA</code>) along with paired <code>REDDB_GRPC_CLIENT_CERT</code> and <code>REDDB_GRPC_CLIENT_KEY</code> (or <code>REDDB_GRPC_TLS_CERT</code> and <code>REDDB_GRPC_TLS_KEY</code>), and optionally <code>REDDB_GRPC_CLIENT_DOMAIN</code>.</p>

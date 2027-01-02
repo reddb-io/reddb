@@ -1,6 +1,6 @@
 # Compare SQL access through members and dedicated routers
 
-Use two disposable clusters on the same RedDB revision. Give them the same storage, replication factor, commit policy, range count, client authentication and network conditions. Run one with ordinary `cluster-member` processes. In the other, use `data` nodes and a pool of `router` processes. Confirm the actual roles and allocated CPU and memory before measuring. The topology endpoint identifies the ingress nodes but cannot prove how the storage servers were launched.
+Use two disposable clusters with distinct `REDDB_CLUSTER_ID` values on the same RedDB revision. Give them the same storage, replication factor, commit policy, range count, client authentication and network conditions. Run one with ordinary `cluster-member` processes. In the other, use `data` nodes and a pool of `router` processes. Confirm the actual roles and allocated CPU and memory before measuring. The topology endpoint identifies the ingress nodes but cannot prove how the storage servers were launched.
 
 Run from a separate load generator with Python 3.10 or newer. Supply the name of an environment variable containing a client bearer token for authenticated clusters.
 

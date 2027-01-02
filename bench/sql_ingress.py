@@ -260,6 +260,8 @@ def benchmark(args, headers):
         for arm in arms:
             with ExitStack() as stack:
                 report["topology"][arm] = topology(connections(stack, arm))
+        require(report["topology"]["members"]["cluster_id"] != report["topology"]["routers"]["cluster_id"],
+                "use separate clusters with distinct REDDB_CLUSTER_ID values")
         for arm in arms:
             with ExitStack() as stack:
                 prepare(connections(stack, arm), tables[arm], args.timeout)
