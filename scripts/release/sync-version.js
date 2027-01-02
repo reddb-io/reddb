@@ -203,6 +203,7 @@ syncCargoLock(path.join(root, 'drivers', 'node', 'Cargo.lock'), [
 ])
 syncCargoLock(path.join(root, 'drivers', 'python', 'Cargo.lock'), [
   'reddb-io',
+  'reddb-io-mcu',
   'reddb-io-types',
   'reddb-io-crypto',
   'reddb-io-file',

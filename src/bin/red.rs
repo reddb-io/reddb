@@ -3476,6 +3476,12 @@ fn build_server_config(
         || (legacy_explicit && http_bind_addr.is_some() && grpc_bind_addr.is_none());
     let path = resolve_server_path(flags).map(PathBuf::from);
     let op_boot = resolve_operational_bootstrap(flags, forced_role)?;
+    let primary_addr = flag_or_env(flags, "primary-addr", "REDDB_PRIMARY_ADDR");
+    if op_boot.node_role == reddb::operational_bootstrap::OperationalNodeRole::Sensor
+        && primary_addr.is_some()
+    {
+        return Err("sensor cannot use --primary-addr or REDDB_PRIMARY_ADDR".into());
+    }
     let startup = ServerStartup::resolve(&op_boot, flag_ne(flags, "startup-policy").as_deref())?;
     let no_auth =
         flag_bool(flags, "no-auth") || flag_bool(flags, "dev") || env_truthy("REDDB_NO_AUTH");
@@ -3528,7 +3534,7 @@ fn build_server_config(
         bounded_disk_residency: flag_bool(flags, "bounded-disk-residency"),
         read_only: flag_bool(flags, "read-only"),
         role: op_boot.process_role,
-        primary_addr: flag_or_env(flags, "primary-addr", "REDDB_PRIMARY_ADDR"),
+        primary_addr,
         storage_profile: op_boot.storage_profile,
         auth: flag_bool_env(flags, "auth", "REDDB_AUTH"),
         require_auth: flag_bool_env(flags, "require-auth", "REDDB_REQUIRE_AUTH"),
@@ -6057,6 +6063,47 @@ mod tests {
         assert_eq!(role(&["server", "--role", "replica"]), "replica");
         assert_eq!(role(&["server", "--role=standalone"]), "standalone");
         assert_eq!(role(&["server", "-r", "replica"]), "replica");
+    }
+    #[test]
+    fn server_sensor_role_accepts_flags_or_environment_and_rejects_peers() {
+        let _env = env_scope(
+            &[
+                STORAGE_ENVS,
+                BIND_ENVS,
+                AUTH_ENVS,
+                "REDDB_CLUSTER_VOTERS REDDB_CLUSTER_PEERS REDDB_CLUSTER_PEERS_FILE",
+                "REDDB_SUPERVISOR_PEERS REDDB_SUPERVISOR_PEERS_FILE",
+            ],
+            &[],
+        );
+        let parse = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+            let parsed = parse_args(Some("server"), &args);
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            parsed.flags
+        };
+        let defaults = parse(&["server"]);
+        assert_eq!(srv_cfg(&defaults).role, "standalone");
+        for flag in ["--role", "--node-role", "-r"] {
+            let config = srv_cfg(&parse(&["server", flag, "sensor"]));
+            assert_eq!(config.role, "sensor");
+            assert_eq!(
+                config.storage_profile.deploy_profile,
+                DeployProfile::Embedded
+            );
+        }
+        let _sensor = EnvGuard::set(&[
+            ("REDDB_NODE_ROLE", "sensor"),
+            ("REDDB_TOPOLOGY", "standalone"),
+        ]);
+        assert_eq!(srv_cfg(&defaults).role, "sensor");
+        let err = srv_err(&parse(&["server", "--primary-addr", "http://n1:55055"]));
+        assert!(err.contains("--primary-addr"), "{err}");
+        for key in ["REDDB_CLUSTER_PEERS", "REDDB_SUPERVISOR_PEERS"] {
+            let _peer = EnvGuard::set(&[(key, "n1=http://n1:55055")]);
+            let err = srv_err(&defaults);
+            assert!(err.contains("sensor") && err.contains("peers"), "{err}");
+        }
     }
     #[test]
     fn build_server_config_reads_primary_addr_env_for_replica() {

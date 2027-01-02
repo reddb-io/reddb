@@ -952,12 +952,36 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
     assert_eq!(reply.status, 200, "{:?}", reply.body);
     let receipt = reddb_wire::edge_sync::decode_custody_receipt_json(&reply.body).unwrap();
     let key = fetch_custody_key(&client, &cloud_restarted.base_url());
-    CustodyTrustPolicy::new()
+    let trust = CustodyTrustPolicy::new()
         .with_cloud_key(key.key_id.as_str(), key.verifying_key)
-        .unwrap()
-        .verify_for_eviction(&receipt, &stream)
         .unwrap();
+    trust.verify_for_eviction(&receipt, &stream).unwrap();
     assert_eq!(receipt.payload.durable_replica_count, 1);
+    for base in [relay.base_url(), cloud_restarted.base_url()] {
+        let endpoint = format!(
+            "{base}/v1/edge/streams/{}/{}/relay?receipt=required",
+            stream.device, stream.stream
+        );
+        let wrapped = client
+            .post_json(&endpoint, &stream.tenant, None, &env_b3_bytes)
+            .unwrap();
+        assert_eq!(wrapped.status, 200);
+        let value: Value = serde_json::from_slice(&wrapped.body).unwrap();
+        assert!(value.get("receipt").is_some());
+        let compact = client
+            .post_json(
+                &format!("{endpoint}&compact=1"),
+                &stream.tenant,
+                None,
+                &env_b3_bytes,
+            )
+            .unwrap();
+        assert_eq!(compact.status, 200);
+        let proof = reddb_wire::edge_sync::decode_custody_receipt_json(&compact.body).unwrap();
+        trust.verify_for_eviction(&proof, &stream).unwrap();
+        assert_eq!(proof.payload.contiguous_seq, 5);
+    }
+    assert_cloud_samples_exact(&client, &cloud_restarted.base_url(), &stream, "relay-", 5);
     cloud_proxy.set_offline();
     assert_ne!(
         client

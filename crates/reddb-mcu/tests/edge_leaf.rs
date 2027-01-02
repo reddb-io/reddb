@@ -1,7 +1,10 @@
 #![cfg(feature = "edge-sync")]
 
 use ed25519_dalek::{Signer, SigningKey};
-use reddb_mcu::edge::{Destination, Leaf, Progress, RetryReason, StreamIdentity, MAX_REPLY_BYTES};
+use reddb_mcu::edge::{
+    Destination, Leaf, Preparation, Progress, RetryReason, Sensor, StreamIdentity, Upload,
+    MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_REPLY_BYTES,
+};
 use reddb_mcu::file::{edge_journal::EdgeJournalError, OpenMode, StdVfs, Vfs, VfsFile};
 use reddb_wire::edge_sync::{
     decode_sync_batch_json, encode_custody_receipt_json, CustodyReceipt, CustodyReceiptPayload,
@@ -90,7 +93,7 @@ fn open(dir: &tempfile::TempDir, mode: Destination) -> Leaf<impl VfsFile> {
     let file = StdVfs
         .open(&dir.path().join("samples"), OpenMode::create_keep())
         .unwrap();
-    Leaf::open(
+    Sensor::open(
         file,
         16384,
         stream(),
@@ -279,4 +282,143 @@ fn full_journal_backpressures_until_matching_custody_then_reuses_space() {
         assert_eq!(leaf.stats().active_segments, 0);
         assert_eq!(leaf.append(43, &data).unwrap(), end);
     }
+}
+
+fn prepare(sensor: &mut Sensor<impl VfsFile>, now_ms: u64) -> Upload {
+    match sensor.prepare_upload(now_ms, true).expect("prepare upload") {
+        Preparation::Ready(upload) => upload,
+        Preparation::Progress(progress) => panic!("expected an upload, got {progress:?}"),
+    }
+}
+
+#[test]
+fn upload_does_not_confirm_samples_appended_in_flight() -> Result<(), EdgeJournalError> {
+    let dir = tempfile::tempdir()?;
+    let mut sensor = open(&dir, Destination::Standalone);
+    sensor.append(10, b"first")?;
+    let upload = prepare(&mut sensor, 0);
+    sensor.append(20, b"second")?;
+    let batch = decode_sync_batch_json(upload.body()).expect("valid upload");
+    assert_eq!(batch.stream, stream());
+    assert_eq!(batch.records.len(), 1);
+    assert_eq!(batch.records[0].payload.as_slice(), b"first");
+    let ack = receipt(stream(), 2, CustodyTier::Cloud, 1, 7);
+    let result = sensor.finish_upload(1, upload, Ok((200, &ack)))?;
+    assert!(matches!(result, Progress::Confirmed(r) if r.durable_receipt_seq == 1));
+    drop(sensor);
+
+    let sensor = open(&dir, Destination::Standalone);
+    let pending = sensor.read_pending(0, usize::MAX)?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].sequence, 2);
+    assert_eq!(pending[0].event_time_ns, 20);
+    assert_eq!(pending[0].payload.as_slice(), b"second");
+    Ok(())
+}
+
+#[test]
+fn stale_and_overlapping_uploads_preserve_the_active_request() -> Result<(), EdgeJournalError> {
+    let dir = tempfile::tempdir()?;
+    let mut sensor = open(&dir, Destination::Standalone);
+    sensor.append(1, b"sample")?;
+    let stale = prepare(&mut sensor, 0);
+    drop(sensor);
+
+    let mut sensor = open(&dir, Destination::Standalone);
+    let active = prepare(&mut sensor, 1);
+    let ack = receipt(stream(), 1, CustodyTier::Cloud, 1, 7);
+    assert!(sensor.finish_upload(2, stale, Ok((200, &ack))).is_err());
+    assert!(sensor.prepare_upload(2, true).is_err());
+    assert!(sensor
+        .tick(2, false, &mut [0; MAX_REPLY_BYTES], |_, _, _| panic!())
+        .is_err());
+    assert_eq!(sensor.stats().durable_receipt_seq, 0);
+    drop(active);
+    let retry = prepare(&mut sensor, 3);
+    assert!(matches!(
+        sensor.finish_upload(4, retry, Ok((200, &ack)))?,
+        Progress::Confirmed(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn split_upload_rejects_foreign_and_oversized_receipts() -> Result<(), EdgeJournalError> {
+    let dir = tempfile::tempdir()?;
+    let mut sensor = open(&dir, Destination::Standalone);
+    sensor.append(1, b"sample")?;
+    let mut other = stream();
+    other.tenant = "other".into();
+    let mut oversized = receipt(stream(), 1, CustodyTier::Cloud, 1, 7);
+    oversized.resize(MAX_REPLY_BYTES + 1, b' ');
+    let mut now = 0;
+    for ack in [receipt(other, 1, CustodyTier::Cloud, 1, 7), oversized] {
+        let upload = prepare(&mut sensor, now);
+        let result = sensor.finish_upload(now, upload, Ok((200, &ack)))?;
+        let Progress::Retry {
+            reason: RetryReason::InvalidReceipt,
+            after_ms,
+        } = result
+        else {
+            panic!("unexpected receipt result {result:?}");
+        };
+        now += after_ms;
+    }
+    let ack = receipt(stream(), 1, CustodyTier::Cloud, 1, 7);
+    let result = sensor.tick(now, true, &mut [0; MAX_REPLY_BYTES], |_, _, reply| {
+        answer(&ack, reply)?;
+        Ok((200, usize::MAX))
+    })?;
+    assert!(matches!(
+        result,
+        Progress::Retry {
+            reason: RetryReason::InvalidReceipt,
+            ..
+        }
+    ));
+    assert_eq!(sensor.stats().durable_receipt_seq, 0);
+    assert_eq!(sensor.stats().unacked_sample_count, 1);
+    Ok(())
+}
+
+#[test]
+fn pending_reads_are_bounded_and_exclude_replay_history() -> Result<(), EdgeJournalError> {
+    let dir = tempfile::tempdir()?;
+    let mut sensor = open(&dir, Destination::Standalone);
+    for i in 1..=6 {
+        sensor.append(i, b"small")?;
+    }
+    sensor.append(7, &[7; MAX_BATCH_BYTES])?;
+    sensor.append(8, &[8; MAX_BATCH_BYTES])?;
+    assert!(sensor.read_pending(0, 0)?.is_empty());
+    assert!(sensor.read_pending(u64::MAX, 1)?.is_empty());
+    assert_eq!(sensor.read_pending(0, usize::MAX)?.len(), MAX_BATCH_RECORDS);
+    let page = sensor.read_pending(6, usize::MAX)?;
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].sequence, 7);
+    assert_eq!(page[0].payload.len(), MAX_BATCH_BYTES);
+
+    for seq in [2, 0] {
+        let upload = prepare(&mut sensor, 0);
+        let ack = receipt(stream(), seq, CustodyTier::Cloud, 1, 7);
+        let result = sensor.finish_upload(0, upload, Ok((200, &ack)))?;
+        if seq == 0 {
+            assert_eq!(result, Progress::Replaying { after_seq: 0 });
+        }
+    }
+    let replay = prepare(&mut sensor, 0);
+    assert_eq!(
+        decode_sync_batch_json(replay.body())
+            .expect("valid replay")
+            .records[0]
+            .sequence,
+        1
+    );
+    let page = sensor.read_pending(0, 2)?;
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0].sequence, 3);
+    assert_eq!(page[1].sequence, 4);
+    assert_eq!(sensor.read_pending(4, 1)?[0].sequence, 5);
+    assert_eq!(sensor.stats().durable_receipt_seq, 2);
+    Ok(())
 }

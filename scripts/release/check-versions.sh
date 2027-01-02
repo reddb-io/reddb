@@ -76,6 +76,7 @@ check "drivers/node/Cargo.lock reddb-io-server" "$(lock_version drivers/node/Car
 check "drivers/python"      "$(grep -m1 '^version'  drivers/python/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 check "drivers/python (py)" "$(grep -m1 '^version' drivers/python/pyproject.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 check "drivers/python/Cargo.lock reddb-io" "$(lock_version drivers/python/Cargo.lock reddb-io)"
+check "drivers/python/Cargo.lock reddb-io-mcu" "$(lock_version drivers/python/Cargo.lock reddb-io-mcu)"
 check "drivers/python/Cargo.lock reddb-io-types" "$(lock_version drivers/python/Cargo.lock reddb-io-types)"
 check "drivers/python/Cargo.lock reddb-io-crypto" "$(lock_version drivers/python/Cargo.lock reddb-io-crypto)"
 check "drivers/python/Cargo.lock reddb-io-file" "$(lock_version drivers/python/Cargo.lock reddb-io-file)"

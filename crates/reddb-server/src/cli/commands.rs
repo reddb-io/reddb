@@ -276,6 +276,8 @@ fn startup_policy_flag() -> FlagSchema {
 }
 
 fn server_flags() -> Vec<FlagSchema> {
+    use crate::operational_bootstrap::OperationalNodeRole;
+    let roles = OperationalNodeRole::ALL.map(OperationalNodeRole::as_str);
     let mut flags = vec![
         flag("path", "Persistent database file path (omit for in-memory)").with_short('d')
             .with_default("./data/reddb.rdb"),
@@ -299,25 +301,9 @@ fn server_flags() -> Vec<FlagSchema> {
         flag("topology", "Deployment topology (env REDDB_TOPOLOGY)")
             .with_choices(&["standalone", "primary-replica", "cluster", "serverless"]),
         flag("node-role", "Operational node role (env REDDB_NODE_ROLE)")
-            .with_choices(&[
-                "standalone",
-                "serverless",
-                "primary",
-                "replica",
-                "witness",
-                "cluster-member",
-                "router",
-            ]),
-        flag("role", "Replication role").with_short('r')
-            .with_choices(&[
-                "standalone",
-                "serverless",
-                "primary",
-                "replica",
-                "witness",
-                "cluster-member",
-                "router",
-            ])
+            .with_choices(&roles),
+        flag("role", "Server role (sensor for offline collection)").with_short('r')
+            .with_choices(&roles)
             .with_default("standalone"),
         storage_profile_flag(),
         storage_packaging_flag(),

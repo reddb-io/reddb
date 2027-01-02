@@ -14,6 +14,7 @@ use crate::edge_sync::{
 };
 
 const DEFAULT_GENERATION: u64 = 1;
+mod sensor;
 const DEFAULT_SAMPLES_LIMIT: usize = 1000;
 
 const _: () = {
@@ -71,7 +72,7 @@ impl RedDBServer {
                     Err(err) => return map_edge_coordinator_error(&err),
                 }
             }
-            EdgeSyncService::PeerRelay(_) => return peer_relay_no_custody_response(),
+            EdgeSyncService::PeerRelay(_) => return self.sensor_view(&identity, None),
         };
         assert!(
             status.read_only,
@@ -142,7 +143,7 @@ impl RedDBServer {
                 };
                 encode_samples_response(&status, &samples, Some(cloud_acked_seq))
             }
-            EdgeSyncService::PeerRelay(_) => peer_relay_no_custody_response(),
+            EdgeSyncService::PeerRelay(_) => self.sensor_view(&identity, Some((after_seq, limit))),
         }
     }
     pub(crate) fn handle_edge_ingest_batch(&self, req: &RouteRequest<'_>) -> HttpResponse {
@@ -162,6 +163,9 @@ impl RedDBServer {
             return mismatch;
         }
         let caller_tenant = self.stream_tenant_for(req.headers);
+        if let Some(response) = self.reject_sensor_relay(&batch.stream, req) {
+            return response;
+        }
         let service = match self.edge_sync_service() {
             Ok(service) => service,
             Err(err) => return map_edge_coordinator_error(&err),
@@ -189,7 +193,10 @@ impl RedDBServer {
                     &caller_tenant,
                     batch,
                     0,
-                    extract_auth_header(req.headers),
+                    self.sensor
+                        .is_none()
+                        .then(|| extract_auth_header(req.headers))
+                        .flatten(),
                 ) {
                     Ok(receipt) => compact_receipt(&receipt),
                     Err(err) => map_edge_coordinator_error(&err),
@@ -221,6 +228,11 @@ impl RedDBServer {
             return mismatch;
         }
         let caller_tenant = self.stream_tenant_for(req.headers);
+        if let Some(response) = self.reject_sensor_relay(&envelope.batch.stream, req) {
+            return response;
+        }
+        let compact = req.query.get("receipt").is_some_and(|v| v == "required")
+            && req.query.get("compact").is_some_and(|v| v == "1");
         let service = match self.edge_sync_service() {
             Ok(service) => service,
             Err(err) => return map_edge_coordinator_error(&err),
@@ -229,6 +241,7 @@ impl RedDBServer {
         match service {
             EdgeSyncService::Cloud(receiver) => {
                 match receiver.ingest_relayed(&caller_tenant, &envelope, now_ms) {
+                    Ok(outcome) if compact => compact_receipt(&outcome.receipt),
                     Ok(outcome) => encode_ingest_response(
                         &envelope.batch.stream,
                         &outcome,
@@ -240,6 +253,7 @@ impl RedDBServer {
             EdgeSyncService::Gateway(gateway) => {
                 let caller_auth = extract_auth_header(req.headers);
                 match gateway.ingest_batch(&caller_tenant, &envelope.batch, caller_auth, now_ms) {
+                    Ok(outcome) if compact => compact_receipt(&outcome.receipt),
                     Ok(outcome) => encode_gateway_ingest_response(
                         &envelope.batch.stream,
                         &outcome,
@@ -249,7 +263,11 @@ impl RedDBServer {
                 }
             }
             EdgeSyncService::PeerRelay(relay) => {
-                let caller_auth = extract_auth_header(req.headers);
+                let caller_auth = self
+                    .sensor
+                    .is_none()
+                    .then(|| extract_auth_header(req.headers))
+                    .flatten();
                 if req.query.get("receipt").is_some_and(|v| v == "required") {
                     return match relay.forward_for_receipt(
                         &caller_tenant,
@@ -257,6 +275,7 @@ impl RedDBServer {
                         envelope.hop_count,
                         caller_auth,
                     ) {
+                        Ok(receipt) if compact => compact_receipt(&receipt),
                         Ok(receipt) => match receipt.to_json_value() {
                             Ok(value) => {
                                 serde_json_response(200, ::serde_json::json!({"receipt": value}))
@@ -343,6 +362,9 @@ impl RedDBServer {
         }
     }
     pub(crate) fn handle_edge_drain(&self, req: &RouteRequest<'_>) -> HttpResponse {
+        if self.sensor.is_some() {
+            return peer_relay_no_custody_response();
+        }
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
             Err(response) => return response,

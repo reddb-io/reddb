@@ -17,7 +17,7 @@ use crate::edge_sync::receiver::{
     EdgeReceiver, EdgeReceiverError, EdgeStreamStore, InMemoryEdgeStore, IngestOutcome,
 };
 
-pub const EDGE_RELAY_MAX_HOPS: u8 = 8;
+pub const EDGE_RELAY_MAX_HOPS: u8 = reddb_mcu::edge::relay::MAX_RELAY_HOPS;
 
 const _: () = {
     assert!(EDGE_RELAY_MAX_HOPS >= 1);
