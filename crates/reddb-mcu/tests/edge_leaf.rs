@@ -16,6 +16,9 @@ fn stream() -> StreamIdentity {
     StreamIdentity::new("default", "pump-1", "telemetry", 1).unwrap()
 }
 
+#[path = "edge_leaf/datagrams.rs"]
+mod datagrams;
+
 #[test]
 fn refuses_to_relabel_an_existing_journal() {
     let dir = tempfile::tempdir().unwrap();

@@ -15,7 +15,7 @@ pub use reddb_wire::edge_sync::StreamIdentity;
 pub mod relay;
 pub mod routes;
 
-fn valid_segment(s: &str) -> bool {
+pub(crate) fn valid_segment(s: &str) -> bool {
     !matches!(s, "" | "." | "..")
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
@@ -97,7 +97,7 @@ pub fn authentic_relay_watermark(
     })
 }
 
-fn queued_ack(reply: &[u8]) -> bool {
+pub(crate) fn queued_ack(reply: &[u8]) -> bool {
     reply.len() <= MAX_REPLY_BYTES
         && from_slice::<Value>(reply).is_ok_and(|ack| {
             ack["status"].as_str() == Some("queued")
@@ -291,6 +291,15 @@ impl<F: VfsFile> Sensor<F> {
         now_ms: u64,
         connected: bool,
     ) -> Result<Preparation, EdgeJournalError> {
+        self.prepare_encoded(now_ms, connected, encode_sync_batch_json)
+    }
+
+    pub(crate) fn prepare_encoded(
+        &mut self,
+        now_ms: u64,
+        connected: bool,
+        encode: impl FnOnce(&SyncBatch) -> Result<Vec<u8>, reddb_wire::edge_sync::EdgeSyncError>,
+    ) -> Result<Preparation, EdgeJournalError> {
         if self.in_flight.upgrade().is_some() {
             return Err(EdgeJournalError::InvalidConfig {
                 reason: "sensor upload already in progress",
@@ -337,7 +346,7 @@ impl<F: VfsFile> Sensor<F> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(invalid)?;
         let batch = SyncBatch::new(self.stream.clone(), rows).map_err(invalid)?;
-        let body = encode_sync_batch_json(&batch).map_err(invalid)?;
+        let body = encode(&batch).map_err(invalid)?;
         let token = Arc::new(());
         self.in_flight = Arc::downgrade(&token);
         Ok(Preparation::Ready(Upload {

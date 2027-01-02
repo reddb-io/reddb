@@ -12,6 +12,8 @@ pub mod edge;
 pub mod fixed_file;
 #[cfg(feature = "host-flash-model")]
 pub mod flash_emulator;
+#[cfg(feature = "edge-sync")]
+pub mod transport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoardProfile {
