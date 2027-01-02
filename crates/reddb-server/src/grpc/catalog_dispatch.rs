@@ -307,12 +307,53 @@ pub(super) struct GrpcDispatchContext {
 pub(super) struct GrpcCatalogService {
     inner: RedDbServer<GrpcRuntime>,
     runtime: GrpcRuntime,
+    data_peer: Option<Arc<crate::replication::supervisor::SupervisorNode>>,
 }
 
 impl GrpcCatalogService {
     pub(super) fn new(inner: RedDbServer<GrpcRuntime>, runtime: GrpcRuntime) -> Self {
-        Self { inner, runtime }
+        Self {
+            inner,
+            runtime,
+            data_peer: None,
+        }
     }
+    pub(super) fn restrict_to_router(
+        &mut self,
+        peer: Arc<crate::replication::supervisor::SupervisorNode>,
+    ) -> Result<(), &'static str> {
+        if peer
+            .config()
+            .shared_secret
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err("data requires a supervisor shared secret");
+        }
+        self.data_peer = Some(peer);
+        Ok(())
+    }
+}
+
+fn check_router_auth(
+    node: &crate::replication::supervisor::SupervisorNode,
+    rpc: &str,
+    headers: &mut http::HeaderMap,
+) -> Result<(), Status> {
+    if !matches!(rpc, "AuthWhoAmI" | "AuthLogin") {
+        return Err(Status::permission_denied(
+            "client RPCs are disabled on data nodes",
+        ));
+    }
+    let mut peer = http::HeaderMap::new();
+    if let Some(value) = headers.remove("x-reddb-router-authorization") {
+        peer.insert("authorization", value);
+    }
+    if let Some(inventory) = headers.get("x-reddb-inventory") {
+        peer.insert("x-reddb-inventory", inventory.clone());
+    }
+    node.verify_inbound_auth(&MetadataMap::from_headers(peer))
+        .map_err(|_| Status::unauthenticated("router authentication failed"))
 }
 
 impl NamedService for GrpcCatalogService {
@@ -336,6 +377,9 @@ where
         let peer = crate::runtime::execution_context::RequestPeer::from(peer_ip(&request));
         let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
         let authorization = binding_for_path(request.uri().path()).and_then(|binding| {
+            if let Some(node) = &self.data_peer {
+                check_router_auth(node, binding.rpc, request.headers_mut())?;
+            }
             let peer_auth = match binding.auth {
                 GrpcAuthClass::Replication(_) => resolve_peer_auth(&request)?,
                 _ => None,
@@ -703,6 +747,62 @@ pub(super) fn account_stream<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn data_peer_auth_only_allows_router_login_and_preserves_client_identity() {
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorNode};
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        let config = SupervisorConfig::from_failover_profile(
+            "n1",
+            "http://127.0.0.1:55055",
+            Vec::new(),
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        );
+        let server = RedDBGrpcServer::new(runtime.clone());
+        let mut service = RedDBGrpcServer::configured_service(server.grpc_runtime());
+        assert!(service
+            .restrict_to_router(SupervisorNode::new_data(runtime.clone(), config.clone()))
+            .is_err());
+        let node = SupervisorNode::new_data(runtime, config.with_shared_secret("cluster-test"));
+        service.restrict_to_router(Arc::clone(&node)).unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("authorization", "Bearer user-test".parse().unwrap());
+        for rpc in ["AuthLogin", "AuthWhoAmI"] {
+            assert_eq!(
+                check_router_auth(&node, rpc, &mut headers)
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::Unauthenticated
+            );
+            headers.insert(
+                "x-reddb-router-authorization",
+                "Bearer cluster-test".parse().unwrap(),
+            );
+            headers.insert("x-reddb-inventory", "other".parse().unwrap());
+            assert!(check_router_auth(&node, rpc, &mut headers).is_err());
+            headers.remove("x-reddb-inventory");
+            headers.insert(
+                "x-reddb-router-authorization",
+                "Bearer cluster-test".parse().unwrap(),
+            );
+            check_router_auth(&node, rpc, &mut headers).unwrap();
+            assert!(!headers.contains_key("x-reddb-router-authorization"));
+            assert_eq!(headers["authorization"], "Bearer user-test");
+        }
+        headers.insert(
+            "x-reddb-router-authorization",
+            "Bearer cluster-test".parse().unwrap(),
+        );
+        for binding in GRPC_COMMAND_BINDINGS {
+            if !matches!(binding.rpc, "AuthLogin" | "AuthWhoAmI") {
+                assert_eq!(
+                    check_router_auth(&node, binding.rpc, &mut headers)
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::PermissionDenied
+                );
+            }
+        }
+    }
     #[tokio::test]
     async fn a_stream_ends_when_its_user_or_api_key_is_removed() {
         use tokio_stream::StreamExt;

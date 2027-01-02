@@ -46,6 +46,8 @@ use crate::server::tls_reload::{
 };
 use ::serde_json::{self, json, Value as JsonValue};
 
+mod edge;
+
 const DEFAULT_TOPOLOGY_POLL_MS: u64 = 2_000;
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_BOOKMARK_WAIT_TIMEOUT_MS: u64 = 2_000;
@@ -1023,6 +1025,7 @@ struct CachedPeerChannel {
 
 pub struct StatelessRouterNode {
     config: StatelessRouterConfig,
+    edge_http: Router,
     topology: RwLock<Option<CachedTopology>>,
     discovered_inventory_id: RwLock<Option<String>>,
     channels: Arc<Mutex<HashMap<String, CachedPeerChannel>>>,
@@ -1050,6 +1053,7 @@ impl StatelessRouterNode {
         config: StatelessRouterConfig,
         client_tls: Option<Arc<ReloadableGrpcClientTls>>,
     ) -> Result<Arc<Self>, String> {
+        let edge_http = edge::from_env(config.rpc_timeout)?;
         let channels = Arc::new(Mutex::new(HashMap::new()));
         let tls_reload_guard = client_tls.as_ref().map(|tls| {
             let hook_name = router_tls_reload_hook_name(&config.node_id);
@@ -1084,6 +1088,7 @@ impl StatelessRouterNode {
         });
         Ok(Arc::new(Self {
             config,
+            edge_http,
             topology: RwLock::new(None),
             discovered_inventory_id: RwLock::new(None),
             channels,
@@ -1680,6 +1685,14 @@ impl StatelessRouterNode {
         }
         Ok(channel)
     }
+    fn router_auth_request<T>(&self, message: T) -> Request<T> {
+        let mut req = self.decorate_outbound(message);
+        if let Some(value) = req.metadata_mut().remove("authorization") {
+            req.metadata_mut()
+                .insert("x-reddb-router-authorization", value);
+        }
+        req
+    }
     pub(crate) async fn authenticate(
         &self,
         token: Option<&str>,
@@ -1690,7 +1703,7 @@ impl StatelessRouterNode {
             let Ok(channel) = self.peer_channel(&seed.grpc_addr).await else {
                 continue;
             };
-            let mut req = Request::new(Empty {});
+            let mut req = self.router_auth_request(Empty {});
             if let Some(token) = token {
                 crate::bail_if!(token.trim().is_empty(), Unauthorized);
                 let mut value =
@@ -1753,7 +1766,7 @@ impl StatelessRouterNode {
                     continue;
                 };
                 let mut client = RedDbClient::new(channel);
-                let req = Request::new(JsonPayloadRequest {
+                let req = self.router_auth_request(JsonPayloadRequest {
                     payload_json: payload_json.clone(),
                 });
                 match tokio::time::timeout(self.config.rpc_timeout, client.auth_login(req)).await {
@@ -3315,6 +3328,7 @@ impl StatelessRouterNode {
                 get(http_kv_get).put(http_kv_put).delete(http_kv_delete),
             )
             .with_state(Arc::clone(self))
+            .merge(self.edge_http.clone())
     }
     pub async fn serve_http(self: Arc<Self>, listener: TcpListener) -> Result<(), String> {
         let app = self.build_http_router();

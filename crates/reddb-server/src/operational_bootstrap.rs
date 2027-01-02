@@ -40,6 +40,7 @@ pub enum OperationalNodeRole {
     Replica,
     Witness,
     ClusterMember,
+    Data,
     Router,
     Sensor,
 }
@@ -51,13 +52,14 @@ pub struct OperationalNodeCapabilities {
 }
 
 impl OperationalNodeRole {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Standalone,
         Self::Serverless,
         Self::Primary,
         Self::Replica,
         Self::Witness,
         Self::ClusterMember,
+        Self::Data,
         Self::Router,
         Self::Sensor,
     ];
@@ -82,7 +84,7 @@ impl OperationalNodeRole {
             Self::Standalone | Self::Sensor => OperationalTopology::Standalone,
             Self::Serverless => OperationalTopology::Serverless,
             Self::Primary | Self::Replica | Self::Witness => OperationalTopology::PrimaryReplica,
-            Self::ClusterMember | Self::Router => OperationalTopology::Cluster,
+            Self::ClusterMember | Self::Router | Self::Data => OperationalTopology::Cluster,
         }
     }
     pub const fn as_str(self) -> &'static str {
@@ -93,6 +95,7 @@ impl OperationalNodeRole {
             Self::Replica => "replica",
             Self::Witness => "witness",
             Self::ClusterMember => "cluster-member",
+            Self::Data => "data",
             Self::Router => "router",
             Self::Sensor => "sensor",
         }
@@ -135,6 +138,14 @@ pub fn resolve_operational_bootstrap(
         parsed => parsed?,
     };
     let roles = [forced_role, role_flag, env_node_role];
+    if roles.contains(&Some(OperationalNodeRole::Data))
+        && roles
+            .iter()
+            .flatten()
+            .any(|role| *role != OperationalNodeRole::Data)
+    {
+        return Err("data cannot be combined with another node role".into());
+    }
     if roles.contains(&Some(OperationalNodeRole::Sensor)) {
         if let Some(other) = roles
             .into_iter()
@@ -167,6 +178,11 @@ pub fn resolve_operational_bootstrap(
     validate_topology_node_role(topology, node_role)?;
     let process_role = node_role.process_role().to_string();
     let storage_profile = resolve_storage_selection(&input, topology)?;
+    if node_role == OperationalNodeRole::Data
+        && storage_profile.deploy_profile != DeployProfile::Cluster
+    {
+        return Err("data requires the cluster storage profile".into());
+    }
     if node_role == OperationalNodeRole::Sensor
         && (storage_profile.deploy_profile != DeployProfile::Embedded
             || storage_profile.replica_count != 0)
@@ -258,7 +274,7 @@ fn validate_topology_node_role(
             OperationalNodeRole::Witness
         ) | (
             OperationalTopology::Cluster,
-            OperationalNodeRole::ClusterMember
+            OperationalNodeRole::ClusterMember | OperationalNodeRole::Data
         ) | (OperationalTopology::Cluster, OperationalNodeRole::Witness)
             | (OperationalTopology::Cluster, OperationalNodeRole::Router)
             | (
@@ -347,6 +363,38 @@ fn default_storage_selection(topology: OperationalTopology) -> StorageProfileSel
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn data_is_opt_in_and_requires_cluster_storage() {
+        let data = || OperationalBootstrapInput {
+            role_flag: Some("data".into()),
+            ..Default::default()
+        };
+        let plan = resolve_operational_bootstrap(data()).unwrap();
+        assert_eq!(plan.node_role, OperationalNodeRole::Data);
+        assert_eq!(plan.process_role, "data");
+        assert_eq!(plan.topology, OperationalTopology::Cluster);
+        assert_eq!(plan.storage_profile.deploy_profile, DeployProfile::Cluster);
+        for input in [
+            OperationalBootstrapInput {
+                topology: Some("standalone".into()),
+                ..data()
+            },
+            OperationalBootstrapInput {
+                node_role: Some("cluster-member".into()),
+                ..data()
+            },
+            OperationalBootstrapInput {
+                storage_profile: Some("embedded".into()),
+                ..data()
+            },
+            OperationalBootstrapInput {
+                forced_role: Some("replica".into()),
+                ..data()
+            },
+        ] {
+            assert!(resolve_operational_bootstrap(input).is_err());
+        }
+    }
     #[test]
     fn sensor_collects_by_default_and_relay_is_opt_in() {
         let plan = resolve_operational_bootstrap(OperationalBootstrapInput {

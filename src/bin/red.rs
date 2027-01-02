@@ -3444,7 +3444,18 @@ fn build_server_config(
         }
     }
     let pg_bind_addr = flag_ne(flags, "pg-bind");
-    let router_bind_addr = (explicit_grpc_bind.is_none()
+    let op_boot = resolve_operational_bootstrap(flags, forced_role)?;
+    let data_only = op_boot.node_role == reddb::operational_bootstrap::OperationalNodeRole::Data;
+    let grpc_tls_bind_addr = env_trimmed("REDDB_GRPC_TLS_BIND");
+    if data_only
+        && (legacy_bind.is_some() || explicit_grpc_bind.is_none() && grpc_tls_bind_addr.is_none())
+    {
+        return Err(
+            "data requires --grpc-bind or REDDB_GRPC_TLS_BIND without a shared --bind".into(),
+        );
+    }
+    let router_bind_addr = (!data_only
+        && explicit_grpc_bind.is_none()
         && explicit_http_bind.is_none()
         && wire_bind_addr.is_none()
         && wire_tls_bind_addr.is_none()
@@ -3475,7 +3486,6 @@ fn build_server_config(
         || http_e.is_some()
         || (legacy_explicit && http_bind_addr.is_some() && grpc_bind_addr.is_none());
     let path = resolve_server_path(flags).map(PathBuf::from);
-    let op_boot = resolve_operational_bootstrap(flags, forced_role)?;
     let primary_addr = flag_or_env(flags, "primary-addr", "REDDB_PRIMARY_ADDR");
     if op_boot.node_role == reddb::operational_bootstrap::OperationalNodeRole::Sensor
         && primary_addr.is_some()
@@ -3506,7 +3516,7 @@ fn build_server_config(
         router_bind_explicit: legacy_explicit,
         grpc_bind_addr,
         grpc_bind_explicit,
-        grpc_tls_bind_addr: env_trimmed("REDDB_GRPC_TLS_BIND"),
+        grpc_tls_bind_addr,
         grpc_tls_cert: env_trimmed("REDDB_GRPC_TLS_CERT").map(PathBuf::from),
         grpc_tls_key: env_trimmed("REDDB_GRPC_TLS_KEY").map(PathBuf::from),
         grpc_tls_client_ca: env_trimmed("REDDB_GRPC_TLS_CLIENT_CA").map(PathBuf::from),
@@ -3645,7 +3655,7 @@ fn resolve_storage_profile(
 ) -> Result<reddb::storage::StorageProfileSelection, String> {
     let forced = matches!(
         role,
-        "standalone" | "primary" | "replica" | "witness" | "router"
+        "standalone" | "primary" | "replica" | "witness" | "router" | "data"
     )
     .then_some(role);
     Ok(resolve_operational_bootstrap_without_topology_env(flags, forced)?.storage_profile)
@@ -6119,6 +6129,41 @@ mod tests {
         assert_eq!(
             (c.role.as_str(), c.primary_addr.as_deref()),
             ("replica", Some("http://primary:55055"))
+        );
+    }
+    #[test]
+    fn server_data_role_never_defaults_to_the_shared_listener() {
+        let _env = env_scope(
+            &[
+                STORAGE_ENVS,
+                BIND_ENVS,
+                AUTH_ENVS,
+                "REDDB_GRPC_TLS_BIND REDDB_CLUSTER_VOTERS REDDB_CLUSTER_PEERS_FILE",
+            ],
+            &[(
+                "REDDB_CLUSTER_PEERS",
+                "n1=http://n1:55055,n2=http://n2:55055",
+            )],
+        );
+        let flags = f1("role", "data");
+        assert!(srv_err(&flags).contains("--grpc-bind"));
+        assert!(
+            srv_err(&sflags(&[("role", "data"), ("bind", "127.0.0.1:5000")]))
+                .contains("--grpc-bind")
+        );
+        let config = srv_cfg(&sflags(&[
+            ("role", "data"),
+            ("grpc-bind", "127.0.0.1:55055"),
+        ]));
+        assert_eq!(config.role, "data");
+        assert_eq!(config.grpc_bind_addr.as_deref(), Some("127.0.0.1:55055"));
+        assert!(config.router_bind_addr.is_none() && config.http_bind_addr.is_none());
+        let _tls = EnvGuard::set(&[("REDDB_GRPC_TLS_BIND", "127.0.0.1:55056")]);
+        let config = srv_cfg(&flags);
+        assert!(config.router_bind_addr.is_none() && config.grpc_bind_addr.is_none());
+        assert_eq!(
+            config.grpc_tls_bind_addr.as_deref(),
+            Some("127.0.0.1:55056")
         );
     }
     #[test]

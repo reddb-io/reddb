@@ -302,7 +302,7 @@ fn server_flags() -> Vec<FlagSchema> {
             .with_choices(&["standalone", "primary-replica", "cluster", "serverless"]),
         flag("node-role", "Operational node role (env REDDB_NODE_ROLE)")
             .with_choices(&roles),
-        flag("role", "Server role (sensor for offline collection)").with_short('r')
+        flag("role", "Server role (data for private cluster peers, sensor for offline collection)").with_short('r')
             .with_choices(&roles)
             .with_default("standalone"),
         storage_profile_flag(),
