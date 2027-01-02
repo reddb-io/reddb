@@ -1455,7 +1455,7 @@ impl LiveClusterCoordinator {
         } else {
             None
         };
-        let fwd_req_opts = crate::runtime::QueryRequestOptions {
+        let fwd_req_opts = crate::server::query_envelope::QueryRequestOptions {
             operation_id: (!req.operation_id.is_empty()).then(|| req.operation_id.clone()),
             operation_created_at_ms: (req.operation_created_at_ms > 0)
                 .then_some(req.operation_created_at_ms),
@@ -1475,7 +1475,8 @@ impl LiveClusterCoordinator {
             },
             causal_fallback: (!req.causal_fallback.is_empty()).then(|| req.causal_fallback.clone()),
         };
-        let _fwd_req_opts_guard = crate::runtime::QueryExecutionMetadataScope::enter(fwd_req_opts);
+        let _fwd_req_opts_guard =
+            crate::server::query_envelope::QueryExecutionMetadataScope::enter(fwd_req_opts);
         let hop_u8 = u8::try_from(req.hop.min(u32::from(u8::MAX))).unwrap_or(u8::MAX);
         let exec =
             match self.intercept_query(&req.sql, &params, commit_policy, hop_u8, req.local_only) {

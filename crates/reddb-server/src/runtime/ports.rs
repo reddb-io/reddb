@@ -13,7 +13,9 @@ use reddb_rql::ast::{InsertQuery, PartitionSpec, PlacementOptionsSpec, QueryExpr
 use reddb_types::Value;
 
 use crate::api::{RedDBError, RedDBResult};
+use crate::replication::cdc::RangeAuthority;
 use crate::replication::CommitPolicy;
+use crate::runtime::write_gate::CooperativeHandoffOutcome;
 use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
 use crate::storage::unified::store::{BootConfigSnapshot, DenseCheckpointRows};
 use crate::storage::unified::{EntityId, UnifiedEntity, UnifiedStore};
@@ -342,8 +344,11 @@ pub(crate) fn replica_bootstrap_port() -> Option<&'static dyn ReplicaBootstrapPo
     REPLICA_BOOTSTRAP_PORT.get().copied()
 }
 
-pub(crate) type AskSideEffectsForwardFn =
-    fn(endpoint: String, payload_json: String, daily_cost_cap_field: &'static str) -> RedDBResult<()>;
+pub(crate) type AskSideEffectsForwardFn = fn(
+    endpoint: String,
+    payload_json: String,
+    daily_cost_cap_field: &'static str,
+) -> RedDBResult<()>;
 
 static ASK_SIDE_EFFECTS_FORWARDER: OnceLock<AskSideEffectsForwardFn> = OnceLock::new();
 
@@ -362,6 +367,79 @@ pub(crate) fn submit_ask_side_effects_to_primary(
         )
     })?;
     forwarder(endpoint, payload_json, daily_cost_cap_field)
+}
+
+pub(crate) trait OwnershipAdmissionPort: Send + Sync + std::fmt::Debug {
+    fn check_admit(&self, kind_label: &'static str) -> RedDBResult<()>;
+    fn is_fenced(&self) -> bool;
+    fn promote_primary_replica_owner(
+        &self,
+        new_owner_subject: &str,
+        new_term: u64,
+    ) -> RedDBResult<()>;
+    fn assume_primary_replica_owner(
+        &self,
+        self_owner_subject: &str,
+        new_term: u64,
+    ) -> RedDBResult<()>;
+    fn sync_primary_replica_term(&self, term: u64);
+    fn register_primary_replica_hot_mirror(&self, mirror_subject: &str) -> RedDBResult<()>;
+    fn cooperative_handoff_primary_replica_owner(
+        &self,
+        new_owner_subject: &str,
+        new_term: u64,
+        target_lsn: u64,
+        commit_watermark: u64,
+    ) -> RedDBResult<CooperativeHandoffOutcome>;
+    fn primary_replica_range_authority(&self) -> Option<RangeAuthority>;
+    #[cfg(test)]
+    fn install_primary_replica_owner_for_test(&self, owner_subject: &str, term: u64);
+}
+
+pub(crate) type OwnershipAdmissionFactory =
+    fn(primary_replica_term: Option<u64>) -> Box<dyn OwnershipAdmissionPort>;
+
+static OWNERSHIP_ADMISSION_FACTORY: OnceLock<OwnershipAdmissionFactory> = OnceLock::new();
+
+pub(crate) fn register_ownership_admission_factory(factory: OwnershipAdmissionFactory) {
+    let _ = OWNERSHIP_ADMISSION_FACTORY.set(factory);
+}
+
+pub(crate) fn create_ownership_admission(
+    primary_replica_term: Option<u64>,
+) -> Option<Box<dyn OwnershipAdmissionPort>> {
+    OWNERSHIP_ADMISSION_FACTORY
+        .get()
+        .map(|factory| factory(primary_replica_term))
+}
+
+pub(crate) type ReplicaLoopRunnerFn = fn(
+    runtime: &RedDBRuntime,
+    primary_addr: String,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+);
+
+static REPLICA_LOOP_RUNNER: OnceLock<ReplicaLoopRunnerFn> = OnceLock::new();
+
+pub(crate) fn register_replica_loop_runner(runner: ReplicaLoopRunnerFn) {
+    let _ = REPLICA_LOOP_RUNNER.set(runner);
+}
+
+#[inline]
+pub(crate) fn has_replica_loop_runner() -> bool {
+    REPLICA_LOOP_RUNNER.get().is_some()
+}
+
+pub(crate) fn run_replica_loop(
+    runtime: &RedDBRuntime,
+    primary_addr: String,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+) {
+    if let Some(runner) = REPLICA_LOOP_RUNNER.get() {
+        runner(runtime, primary_addr, stopped, shutdown_notify);
+    }
 }
 
 #[cfg(test)]
@@ -407,14 +485,10 @@ mod boundary_audit_tests {
 
     /// Strict shrinking allowlist of files under `runtime/` and `storage/` that still hold
     /// direct non-test references to server-only modules or crates.
-    /// `storage/` has zero allowlisted entries; core runtime modules depend exclusively on
-    /// `crate::runtime::ports` instead.
-    const UPWARD_SERVER_REF_ALLOWLIST: &[&str] = &[
-        "runtime.rs",
-        "runtime/impl_lifecycle.rs",
-        "runtime/impl_replica_loop.rs",
-        "runtime/write_gate.rs",
-    ];
+    /// `storage/` has zero allowlisted entries, and `runtime/` retains only the single
+    /// composition-root `crate::server_ports::install_server_ports()` bootstrap call in
+    /// `runtime/impl_lifecycle.rs` until physical `crates/reddb-runtime` crate extraction.
+    const UPWARD_SERVER_REF_ALLOWLIST: &[&str] = &["runtime/impl_lifecycle.rs"];
 
     const TEST_ONLY_MODULES: &[&str] = &["runtime/cold_keyed_models.rs"];
 
@@ -555,6 +629,12 @@ mod boundary_audit_tests {
             }
             if let Some((line, detail)) = has_upward_server_ref(&content) {
                 if allowlist.contains(rel.as_str()) {
+                    if rel == "runtime/impl_lifecycle.rs" {
+                        assert!(
+                            detail.contains("crate::server_ports::install_server_ports()"),
+                            "runtime/impl_lifecycle.rs may only reference crate::server_ports::install_server_ports(), found line {line}: {detail}"
+                        );
+                    }
                     found_in_allowlist.insert(rel);
                 } else {
                     violations.push(format!("{rel}:{line}: {detail}"));

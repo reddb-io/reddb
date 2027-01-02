@@ -42,6 +42,12 @@ pub(crate) fn install_server_ports() {
         ports::register_replica_link_metrics_factory(|| Arc::new(ReplicaLinkMetrics::default()));
         ports::register_replica_bootstrap_port(&SERVER_REPLICA_BOOTSTRAP_PORT);
         ports::register_ask_side_effects_forwarder(submit_ask_side_effects_grpc);
+        ports::register_ownership_admission_factory(
+            crate::cluster::ownership_gate::create_ownership_admission,
+        );
+        ports::register_replica_loop_runner(|runtime, primary_addr, stopped, shutdown_notify| {
+            runtime.run_replica_loop(primary_addr, stopped, shutdown_notify);
+        });
     });
 }
 
@@ -540,6 +546,35 @@ impl RedDBRuntime {
             })
             .downcast_ref::<parking_lot::Mutex<crate::grpc::volume_topology::Observations>>()
             .expect("volume_observations_slot concrete type")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_fast_lookup_sim_hook(
+        &self,
+        hook: Option<crate::cluster::live_coordinator::deterministic_sim::ActorHandle>,
+    ) {
+        *self.fast_lookup_sim_hook_slot().lock() =
+            hook.map(|actor| Box::new(actor) as Box<dyn Any + Send + Sync>);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_lookup_sim_arrive(
+        &self,
+        point: crate::cluster::live_coordinator::deterministic_sim::Point,
+    ) -> crate::cluster::live_coordinator::deterministic_sim::Decision {
+        let handle = self.fast_lookup_sim_hook_slot().lock().as_ref().and_then(
+            |boxed| {
+                boxed
+                    .downcast_ref::<crate::cluster::live_coordinator::deterministic_sim::ActorHandle>()
+                    .cloned()
+            },
+        );
+        match handle {
+            Some(actor) => actor.arrive(point).unwrap_or(
+                crate::cluster::live_coordinator::deterministic_sim::Decision::StopBeforeNextStage,
+            ),
+            None => crate::cluster::live_coordinator::deterministic_sim::Decision::Continue,
+        }
     }
 }
 

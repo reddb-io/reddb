@@ -811,7 +811,7 @@ impl RedDBRuntime {
                 integrity_tombstones_state: std::sync::atomic::AtomicU8::new(0),
                 has_cluster_coordinator: std::sync::atomic::AtomicBool::new(false),
                 cluster_port: parking_lot::RwLock::new(None),
-                #[cfg(all(test, feature = "server", not(target_family = "wasm")))]
+                #[cfg(test)]
                 fast_lookup_sim_hook: parking_lot::Mutex::new(None),
                 #[cfg(not(test))]
                 background_tasks_ref: std::sync::OnceLock::new(),

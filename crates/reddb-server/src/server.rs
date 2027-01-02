@@ -145,6 +145,7 @@ pub mod http_request_metrics;
 pub mod ingest_pipeline;
 pub mod output_stream;
 mod patch_support;
+pub mod query_envelope;
 mod request_body;
 mod request_context;
 mod request_identity;

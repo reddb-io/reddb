@@ -739,7 +739,7 @@ impl RedDBRuntime {
         bookmark: &CausalBookmark,
         timeout: Duration,
     ) -> RedDBResult<Result<(), crate::replication::logical::BookmarkWaitError>> {
-        use super::impl_replica_loop::ReplicaReplayWatermark;
+        use super::replica_replay::ReplicaReplayWatermark;
         use crate::replication::logical::BookmarkWaitError as Bwe;
         use crate::replication::lsn_wait::{LsnWatermark, WaitParkOutcome};
         let check_rebootstrap = || -> RedDBResult<()> {
@@ -825,7 +825,7 @@ impl RedDBRuntime {
             }
             let slice = remaining.min(Duration::from_millis(50));
             #[cfg(test)]
-            let parking = impl_replica_loop::REPLAY_PARKING.take();
+            let parking = replica_replay::REPLAY_PARKING.take();
             #[cfg(test)]
             let slice = if let Some(ready) = &parking {
                 ready.send(()).unwrap();

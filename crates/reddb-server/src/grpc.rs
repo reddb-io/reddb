@@ -75,6 +75,7 @@ pub mod dist_txn_service;
 mod entity_ops;
 mod input_support;
 pub mod multi_raft_service;
+pub(crate) mod replica_loop;
 pub(crate) mod replica_snapshot;
 pub(crate) mod scan_json;
 pub mod supervisor_service;

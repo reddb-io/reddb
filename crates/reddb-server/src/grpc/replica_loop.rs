@@ -1,60 +1,37 @@
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-use super::impl_primary_replica_file::{NewCopyError, RelayDeferral, ReplicaStageWal};
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-use super::replica_saves::{waves, SavesOfReplica};
-use super::*;
+use crate::api::{RedDBError, RedDBResult};
+use crate::json::Value as JsonValue;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord, RangeAuthority};
 use crate::replication::logical::{
     ApplyErrorKind, ApplyMode, ApplyOutcome, LogicalApplyError, LogicalChangeApplier,
     ReplicaProgressPublisher,
 };
-use crate::replication::lsn_wait::LsnWatermark;
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
 use crate::replication::request_auth::ReplicaRequestAuth;
+use crate::runtime::impl_primary_replica_file::{NewCopyError, RelayDeferral, ReplicaStageWal};
+use crate::runtime::replica_replay::{
+    maybe_crash_replica_loop, replica_loop_crash_matches, sync_replicated_change_aux_state,
+    sync_single_change_aux_state, ReplicaRejoinStartup, ReplicaReplayWatermark,
+    REPLICA_LOOP_AFTER_ACK_BEFORE_RELAY, REPLICA_LOOP_AFTER_CURSOR_BEFORE_ACK,
+    REPLICA_LOOP_CRASH_ENV,
+};
+use crate::runtime::replica_saves::{waves, SavesOfReplica};
+use crate::runtime::RedDBRuntime;
 use crate::storage::unified::DeferredStoreWalActions;
 use crate::telemetry::operator_event::OperatorEvent;
 use reddb_wire::replication::{
     CatchupMode, CatchupModeReply, WalStreamChunk, WalStreamOpen, WalStreamRecord,
 };
-use std::sync::atomic::AtomicBool;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
 type GrpcClient = crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>;
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
 type BidiAckTx = tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>;
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
 type DecodedChunk = (
     WalStreamChunk,
     Option<reddb_wire::routing::RoutingEndpoints>,
 );
-
-#[cfg(test)]
-thread_local! {
-    pub(super) static REPLAY_PARKING: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
-        const { std::cell::Cell::new(None) };
-}
-
-#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
-pub(super) struct ReplicaReplayWatermark {
-    pub term: u64,
-    pub first_lsn: u64,
-    pub last_lsn: u64,
-}
-
-impl ReplicaReplayWatermark {
-    pub(super) fn including(previous: Option<Self>, change: &ChangeRecord) -> Self {
-        let first_lsn = previous
-            .filter(|applied| applied.term == change.term)
-            .map_or(change.lsn, |applied| applied.first_lsn);
-        Self {
-            term: change.term,
-            first_lsn,
-            last_lsn: change.lsn,
-        }
-    }
-}
 
 #[derive(Clone)]
 struct ReplicaHealthPublisher {
@@ -173,39 +150,6 @@ impl UnusableCopies {
     }
 }
 
-fn replica_health_updated_at_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-const REPLICA_LOOP_CRASH_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_AT";
-const REPLICA_LOOP_CRASH_LSN_ENV: &str = "REDDB_REPLICA_LOOP_CRASH_LSN";
-const REPLICA_LOOP_AFTER_CURSOR_BEFORE_ACK: &str = "after_cursor_before_ack";
-const REPLICA_LOOP_AFTER_ACK_BEFORE_RELAY: &str = "after_ack_before_relay";
-pub(super) const REPLICA_LOOP_BEFORE_PROGRESS_COMMIT: &str = "before_progress_commit";
-
-fn replica_loop_crash_matches(point: &str, applied_lsn: u64) -> bool {
-    let target_matches = std::env::var(REPLICA_LOOP_CRASH_LSN_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .is_none_or(|target| target == applied_lsn);
-    target_matches && std::env::var(REPLICA_LOOP_CRASH_ENV).ok().as_deref() == Some(point)
-}
-
-pub(super) fn replica_loop_has_relay_crash_injection() -> bool {
-    std::env::var(REPLICA_LOOP_CRASH_ENV).ok().as_deref()
-        == Some(REPLICA_LOOP_AFTER_ACK_BEFORE_RELAY)
-}
-
-pub(super) fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
-    if replica_loop_crash_matches(point, applied_lsn) {
-        std::process::exit(177);
-    }
-}
-
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
 const REPLICA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 const REPLICA_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
@@ -452,62 +396,6 @@ fn is_plain_dml_change(change: &ChangeRecord) -> bool {
         }
         _ => false,
     }
-}
-
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-fn finalize_replicated_queue_meta_delete(
-    runtime: &RedDBRuntime,
-    collection: &str,
-    entity_id: u64,
-    entity_kind: &str,
-    operation: ChangeOperation,
-) {
-    if operation != ChangeOperation::Delete {
-        return;
-    }
-    if collection == "red.queue.meta" || entity_kind == "queue_meta" {
-        let _ = runtime
-            .inner
-            .db
-            .snapshot()
-            .store()
-            .delete("red.queue.meta", EntityId::new(entity_id));
-        runtime.queue_hot_index().invalidate_all();
-    } else if collection == "red.stream.meta" {
-        let _ = runtime
-            .inner
-            .db
-            .snapshot()
-            .store()
-            .delete("red.stream.meta", EntityId::new(entity_id));
-    }
-}
-
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-fn sync_single_change_aux_state(runtime: &RedDBRuntime, c: &ChangeRecord) {
-    runtime.sync_replicated_aux_state(&c.collection, c.entity_id, &c.entity_kind, c.operation);
-    finalize_replicated_queue_meta_delete(
-        runtime,
-        &c.collection,
-        c.entity_id,
-        &c.entity_kind,
-        c.operation,
-    );
-}
-
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-pub(super) fn sync_replicated_change_aux_state(runtime: &RedDBRuntime, change: &ChangeRecord) {
-    if change.operation == ChangeOperation::Transaction {
-        if let Some(encoded) = change.refresh_records.as_ref() {
-            for raw in encoded {
-                if let Ok(member) = ChangeRecord::decode(raw) {
-                    sync_single_change_aux_state(runtime, &member);
-                }
-            }
-        }
-        return;
-    }
-    sync_single_change_aux_state(runtime, change);
 }
 
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
@@ -792,7 +680,7 @@ fn stage_ends(start: u64, batch_end: u64, records: &[(u64, Vec<u8>)], ends: &mut
     let mut end = start;
     let last_idx = records.len().saturating_sub(1);
     for (idx, (_, record)) in records.iter().enumerate() {
-        end += super::impl_primary_replica_file::staged_len(record);
+        end += crate::runtime::impl_primary_replica_file::staged_len(record);
         if idx == last_idx {
             debug_assert!(end <= batch_end);
             ends.push(batch_end);
@@ -881,11 +769,7 @@ impl ApplyWorkerLoop {
         }
         let applier_guard = self.applier.lock();
         let mut wm_guard = self.replayed_wal.lock();
-        let range_authority = self
-            .runtime
-            .inner
-            .write_gate
-            .primary_replica_range_authority();
+        let range_authority = self.runtime.write_gate().primary_replica_range_authority();
         let mut final_watermark = *wm_guard;
         let first_lsn = wave_changes.first().map_or(0, |c| c.lsn);
         let mut last_lsn = self.current_applied;
@@ -916,7 +800,7 @@ impl ApplyWorkerLoop {
         };
         applier_guard
             .apply_replica_batch_with_progress(
-                self.runtime.inner.db.snapshot().as_ref(),
+                self.runtime.db().as_ref(),
                 wave_changes,
                 range_authority.as_ref(),
                 Some(&mut publish_progress as &mut ReplicaProgressPublisher<'_>),
@@ -1262,7 +1146,7 @@ fn validate_wal_first_batch(
     since_lsn: u64,
 ) -> Option<(Option<Vec<ChangeRecord>>, Vec<u64>, u64)> {
     let current_term = runtime.current_replication_term();
-    let range_authority = runtime.inner.write_gate.primary_replica_range_authority();
+    let range_authority = runtime.write_gate().primary_replica_range_authority();
     let mut expected_lsn = since_lsn;
     let mut terms = Vec::with_capacity(records.len());
     let mut decoded_legacy: Option<Vec<ChangeRecord>> = None;
@@ -1731,18 +1615,6 @@ async fn pull_wal_chunk(
         .map_err(|error| tonic::Status::data_loss(error.to_string()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ReplicaRejoinStartup {
-    Continue {
-        since_lsn: u64,
-        force_reclone: bool,
-    },
-    Blocked {
-        state: &'static str,
-        message: String,
-    },
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1750,8 +1622,10 @@ mod tests {
     use crate::auth::{AuthConfig, AuthStore};
     use crate::grpc::proto::red_db_client::RedDbClient;
     use crate::replication::{CommitPolicy, ReplicationConfig};
+    use crate::runtime::replica_replay::REPLAY_PARKING;
     use crate::storage::profile::StorageDeployPreset;
     use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions};
+    use reddb_types::Value;
     use std::path::Path;
     struct DnsOverrideGuard(String);
     impl DnsOverrideGuard {
@@ -1886,11 +1760,7 @@ mod tests {
     }
     fn runtime_with_repl_cfg(cfg: JsonValue) -> RedDBRuntime {
         let rt = RedDBRuntime::mem();
-        rt.inner
-            .db
-            .snapshot()
-            .store()
-            .set_config_tree("replication", &cfg);
+        rt.db().store().set_config_tree("replication", &cfg);
         rt
     }
     #[tokio::test]
@@ -1902,9 +1772,7 @@ mod tests {
             writer.publish();
             writer.publish();
             let cursor = RedDBRuntime::replica_cursor_config(10, None, 12, Some(2)).unwrap();
-            rt.inner
-                .db
-                .snapshot()
+            rt.db()
                 .store()
                 .publish_replica_control(None, &cursor)
                 .unwrap();
@@ -1954,7 +1822,7 @@ mod tests {
             log.append_logical_record(rejected + 1, refresh(rejected + 1));
             assert_eq!(primary.primary_logical_head_lsn(), rejected + 1);
             replica.start_replica_loop(endpoint);
-            let metrics = &replica.inner.replica_apply_metrics;
+            let metrics = replica.replica_apply_metrics();
             let retried = tokio::time::timeout(Duration::from_secs(10), async {
                 while metrics.apply_error_total.load(AtomicOrdering::Relaxed)
                     + metrics.decode_error_total.load(AtomicOrdering::Relaxed)
@@ -1989,7 +1857,7 @@ mod tests {
         let replica = open_temp_replica(&endpoint, 20, Some(4));
         let log = primary.primary_replication().unwrap();
         let first = log.register_replica(replica.resolve_replica_id()) + 1;
-        let gaps = &replica.inner.replica_apply_metrics.gap_total;
+        let gaps = &replica.replica_apply_metrics().gap_total;
         let applied = || replica.config_u64("replication.last_applied_lsn", 0);
         let sent = || {
             log.replica_snapshots()
@@ -2492,9 +2360,7 @@ mod tests {
     fn repeated_replication_health_does_not_persist_a_new_timestamp() {
         let rt = RedDBRuntime::mem();
         rt.persist_replication_health("connecting", "primary unavailable", None, None);
-        rt.inner
-            .db
-            .snapshot()
+        rt.db()
             .store()
             .set_config_tree("replication", &crate::json!({ "updated_at_unix_ms": 7 }));
         rt.persist_replication_health("connecting", "primary unavailable", None, None);
@@ -3070,8 +2936,7 @@ mod tests {
         )
         .expect("replica");
         let auth = replica
-            .inner
-            .write_gate
+            .write_gate()
             .primary_replica_range_authority()
             .expect("default replica exposes primary-replica range authority");
         assert!(auth.min_ownership_epoch >= 1);
@@ -3119,9 +2984,11 @@ mod tests {
         })
         .await
         .expect("wait");
-        let staged =
-            super::impl_primary_replica_file::read_staged_wal_records_after(&stage_path, ddl_lsn)
-                .expect("read wal_stage.bin");
+        let staged = crate::runtime::impl_primary_replica_file::read_staged_wal_records_after(
+            &stage_path,
+            ddl_lsn,
+        )
+        .expect("read wal_stage.bin");
         assert_eq!(
             staged.len(),
             20,
@@ -3131,12 +2998,12 @@ mod tests {
             "replication.relay.pending.{}",
             reddb_types::encoding::hex::encode(&replica_id)
         );
-        let pending_bytes =
-            crate::replication::metadata::read(&replica.inner.db.snapshot().store(), &pending_key)
-                .expect("read pending relay metadata")
-                .expect("stage-backed bookmark present before seal threshold");
-        let bm = super::impl_primary_replica_file::StageRelayBookmark::decode(&pending_bytes)
-            .expect("pending relay entry must be a 56-byte RRP1 StageRelayBookmark");
+        let pending_bytes = crate::replication::metadata::read(&replica.db().store(), &pending_key)
+            .expect("read pending relay metadata")
+            .expect("stage-backed bookmark present before seal threshold");
+        let bm =
+            crate::runtime::impl_primary_replica_file::StageRelayBookmark::decode(&pending_bytes)
+                .expect("pending relay entry must be a 56-byte RRP1 StageRelayBookmark");
         assert_eq!(bm.start_lsn, ddl_lsn + 1);
         assert_eq!(bm.end_lsn, head_lsn);
         assert_eq!(bm.record_count, 20);
@@ -3146,58 +3013,6 @@ mod tests {
 }
 
 impl RedDBRuntime {
-    pub(super) fn replica_replay_watermark(&self) -> RedDBResult<Option<ReplicaReplayWatermark>> {
-        let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
-        let Some(Value::Text(saved)) = store.try_get_config("replication.replayed_wal")? else {
-            return Ok(None);
-        };
-        if saved.is_empty() {
-            return Ok(None);
-        }
-        let applied: ReplicaReplayWatermark = ::serde_json::from_str(&saved).map_err(|err| {
-            RedDBError::Internal(format!("invalid replica replay watermark: {err}"))
-        })?;
-        Ok(
-            (applied.last_lsn == self.config_u64("replication.last_applied_lsn", 0))
-                .then_some(applied),
-        )
-    }
-    pub(super) fn replica_cursor_config(
-        lsn: u64,
-        applied: Option<ReplicaReplayWatermark>,
-        primary_lsn: u64,
-        oldest_available_lsn: Option<u64>,
-    ) -> RedDBResult<JsonValue> {
-        let replayed_wal = applied
-            .map(|a| ::serde_json::to_string(&a).map_err(|e| RedDBError::Internal(e.to_string())))
-            .transpose()?
-            .unwrap_or_default();
-        let mut cursor = crate::json!({
-            "last_applied_lsn": lsn,
-            "replayed_wal": replayed_wal,
-            "last_seen_primary_lsn": primary_lsn,
-            "updated_at_unix_ms": replica_health_updated_at_unix_ms(),
-        });
-        if let Some(oldest) = oldest_available_lsn {
-            cursor["last_seen_oldest_lsn"] = crate::json!(oldest);
-        }
-        Ok(cursor)
-    }
-    pub(crate) fn resolve_replica_id(&self) -> String {
-        let configured = self.config_string("replication.replica_id", "");
-        if !configured.is_empty() {
-            return configured;
-        }
-        let generated = crate::crypto::uuid::Uuid::new_v4().to_string();
-        self.inner
-            .db
-            .snapshot()
-            .store()
-            .set_config_tree("replication", &crate::json!({ "replica_id": generated }));
-        generated
-    }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn state_after_failed_switch(
         &self,
         copies: &mut UnusableCopies,
@@ -3215,135 +3030,8 @@ impl RedDBRuntime {
             )
         }
     }
-    fn persist_replication_health(
-        &self,
-        state: &str,
-        last_error: &str,
-        primary_lsn: Option<u64>,
-        oldest_available_lsn: Option<u64>,
-    ) {
-        self.persist_replication_health_with_catchup_mode(
-            state,
-            last_error,
-            primary_lsn,
-            oldest_available_lsn,
-            None,
-        );
-    }
-    fn persist_replication_health_with_catchup_mode(
-        &self,
-        state: &str,
-        last_error: &str,
-        primary_lsn: Option<u64>,
-        oldest_available_lsn: Option<u64>,
-        catchup_mode: Option<reddb_file::ReplicaCatchupMode>,
-    ) {
-        let catchup_mode = catchup_mode.map_or("", reddb_file::ReplicaCatchupMode::as_str);
-        self.observe_replica_link_state(state);
-        if self.config_string("replication.state", "") == state
-            && self.config_string("replication.last_error", "") == last_error
-            && self.config_string("replication.catchup_mode", "") == catchup_mode
-            && primary_lsn
-                .is_none_or(|lsn| self.config_u64("replication.last_seen_primary_lsn", 0) == lsn)
-            && oldest_available_lsn
-                .is_none_or(|lsn| self.config_u64("replication.last_seen_oldest_lsn", 0) == lsn)
-        {
-            return;
-        }
-        let mut health = crate::json!({
-            "state": state,
-            "last_error": last_error,
-            "catchup_mode": catchup_mode,
-            "updated_at_unix_ms": replica_health_updated_at_unix_ms(),
-        });
-        if let Some(lsn) = primary_lsn {
-            health["last_seen_primary_lsn"] = crate::json!(lsn);
-        }
-        if let Some(lsn) = oldest_available_lsn {
-            health["last_seen_oldest_lsn"] = crate::json!(lsn);
-        }
-        let store = self.inner.db.snapshot().store();
-        if state == "healthy" {
-            if let Err(error) = store.publish_replica_control(None, &health) {
-                tracing::warn!(%error, "failed to persist replica health");
-            }
-        } else {
-            store.set_config_tree("replication", &health);
-        }
-    }
-    pub(super) fn publish_replica_watermark(&self, watermark: Option<ReplicaReplayWatermark>) {
-        self.inner
-            .replica_watermark_signal
-            .publish(watermark.map(|wm| LsnWatermark {
-                term: wm.term,
-                first_lsn: wm.first_lsn,
-                last_lsn: wm.last_lsn,
-            }));
-    }
-    pub(crate) fn mark_replica_rejoin_rewind_confirmed(
-        &self,
-        target_timeline: u64,
-        rewind_to_lsn: u64,
-    ) -> RedDBResult<()> {
-        self.inner.db.snapshot().store().try_set_config_tree(
-            "replication",
-            &crate::json!({
-                "rejoin_rewind_confirmed_timeline": target_timeline,
-                "rejoin_rewind_confirmed_lsn": rewind_to_lsn,
-                "last_applied_lsn": rewind_to_lsn,
-                "replayed_wal": "",
-            }),
-        )?;
-        self.publish_replica_watermark(None);
-        Ok(())
-    }
-    fn replica_rejoin_startup(&self, since_lsn: u64) -> ReplicaRejoinStartup {
-        let enter_rejoining = |lsn: u64| {
-            self.inner.db.snapshot().store().set_config_tree(
-                "replication",
-                &crate::json!({ "state": "rejoining", "last_applied_lsn": lsn }),
-            );
-            ReplicaRejoinStartup::Continue {
-                since_lsn: lsn,
-                force_reclone: false,
-            }
-        };
-        match self.config_string("replication.state", "").as_str() {
-            "rejoin_follow_wal" => {
-                enter_rejoining(self.config_u64("replication.rejoin_start_lsn", since_lsn))
-            }
-            "rejoin_rewind_required" => {
-                let rewind_to_lsn = self.config_u64("replication.rejoin_rewind_to_lsn", 0);
-                let target_timeline = self.config_u64("replication.rejoin_target_timeline", 0);
-                let confirmed_lsn = self.config_u64("replication.rejoin_rewind_confirmed_lsn", 0);
-                let confirmed_timeline =
-                    self.config_u64("replication.rejoin_rewind_confirmed_timeline", 0);
-                if confirmed_lsn == rewind_to_lsn
-                    && confirmed_timeline == target_timeline
-                    && rewind_to_lsn > 0
-                {
-                    return enter_rejoining(rewind_to_lsn);
-                }
-                ReplicaRejoinStartup::Blocked {
-                    state: "rejoin_rewind_required",
-                    message: format!(
-                        "timeline rejoin requires confirmed physical rewind to timeline {target_timeline} at LSN {rewind_to_lsn} before WAL apply can resume"
-                    ),
-                }
-            }
-            "reclone_required" => ReplicaRejoinStartup::Continue {
-                since_lsn: 0,
-                force_reclone: true,
-            },
-            _ => ReplicaRejoinStartup::Continue {
-                since_lsn,
-                force_reclone: false,
-            },
-        }
-    }
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
     fn can_combine_publications(&self) -> bool {
-        let store = self.inner.db.snapshot().store();
+        let store = self.db().store();
         store.config().embedded_wal_path.is_some() || store.wal_lane_count() > 0
     }
     #[cfg(all(feature = "server", not(target_family = "wasm")))]
@@ -3430,7 +3118,7 @@ impl RedDBRuntime {
                 .map_while(|r| ChangeRecord::decode(&r.data).ok())
                 .collect();
             if changes.len() == records.len() && changes.iter().all(is_plain_dml_change) {
-                let range_authority = self.inner.write_gate.primary_replica_range_authority();
+                let range_authority = self.write_gate().primary_replica_range_authority();
                 let mut final_watermark = *replayed_wal;
                 let mut last_lsn = since_lsn;
                 let mut chunk_relay: Vec<(u64, &[u8])> = Vec::with_capacity(records.len());
@@ -3458,7 +3146,7 @@ impl RedDBRuntime {
                     combine.then_some(&mut publish as &mut ReplicaProgressPublisher<'_>);
                 if applier
                     .apply_replica_batch_with_progress(
-                        self.inner.db.snapshot().as_ref(),
+                        self.db().as_ref(),
                         &changes,
                         range_authority.as_ref(),
                         publisher,
@@ -3479,16 +3167,14 @@ impl RedDBRuntime {
                     relay_deferral = RelayDeferral::Synced;
                 }
             } else {
-                replay_count =
-                    super::access_rules::metrics_replay_limit(&changes).unwrap_or(records.len());
+                replay_count = crate::runtime::access_rules::metrics_replay_limit(&changes)
+                    .unwrap_or(records.len());
             }
         }
         if !batch_fast_applied {
             for record in records.iter().take(replay_count) {
                 let Ok(change) = ChangeRecord::decode(&record.data) else {
-                    self.inner
-                        .replica_apply_metrics
-                        .record(ApplyErrorKind::Decode);
+                    self.replica_apply_metrics().record(ApplyErrorKind::Decode);
                     refuse_record(
                         "apply_error",
                         &format!("failed to decode logical WAL record at LSN {}", record.lsn),
@@ -3497,7 +3183,7 @@ impl RedDBRuntime {
                     );
                     break;
                 };
-                let range_authority = self.inner.write_gate.primary_replica_range_authority();
+                let range_authority = self.write_gate().primary_replica_range_authority();
                 let next_wm = ReplicaReplayWatermark::including(*replayed_wal, &change);
                 let combine = records.len() == 1
                     && change.operation == ChangeOperation::Insert
@@ -3519,7 +3205,7 @@ impl RedDBRuntime {
                 let publisher =
                     combine.then_some(&mut publish as &mut ReplicaProgressPublisher<'_>);
                 match applier.apply_fenced_with_progress(
-                    self.inner.db.snapshot().as_ref(),
+                    self.db().as_ref(),
                     &change,
                     ApplyMode::Replica,
                     range_authority.as_ref(),
@@ -3537,7 +3223,7 @@ impl RedDBRuntime {
                         break;
                     }
                     Err(err) => {
-                        self.inner.replica_apply_metrics.record(err.kind());
+                        self.replica_apply_metrics().record(err.kind());
                         let kind = emit_apply_error_event(
                             &err,
                             since_lsn,
@@ -3581,7 +3267,7 @@ impl RedDBRuntime {
                 return;
             }
         };
-        let opts = self.inner.db.snapshot().options().replication.clone();
+        let opts = self.db().options().replication.clone();
         let (poll_ms, max_count) = (opts.poll_interval_ms, opts.max_batch_size);
         let request_auth = match ReplicaRequestAuth::from_env() {
             Ok(auth) => auth,
@@ -3601,9 +3287,7 @@ impl RedDBRuntime {
                 );
                 return;
             }
-            self.inner
-                .db
-                .snapshot()
+            self.db()
                 .store()
                 .set_config_tree("replication", &crate::json!({ "replica_id": principal }));
             principal.to_string()
@@ -3737,7 +3421,7 @@ impl RedDBRuntime {
                         since_lsn,
                         starting_term,
                         self.shared_term_store(),
-                        self.inner.replica_apply_metrics.clone(),
+                        self.replica_apply_metrics().clone(),
                     ),
                 )),
                 health_writer: ReplicaHealthWriter::start(self.clone()),
@@ -3884,7 +3568,7 @@ impl ReplicaLoop {
             .needs_rebootstrap
             .then(|| catchup_mode_from_wire(chunk.catchup.as_ref()));
         let reason = chunk.invalidation_reason.as_deref().unwrap_or("unknown");
-        self.runtime.inner.db.begin_rebootstrap();
+        self.runtime.begin_rebootstrap();
         let staged_lsn = if self.runtime.config_string("replication.state", "")
             == "rebootstrap_ready"
         {
@@ -3942,7 +3626,7 @@ impl ReplicaLoop {
                             self.since_lsn,
                             self.runtime.current_replication_term(),
                             self.runtime.shared_term_store(),
-                            self.runtime.inner.replica_apply_metrics.clone(),
+                            self.runtime.replica_apply_metrics().clone(),
                         );
                     self.start_pipeline(true);
                     self.persist_health_catchup("healthy", "", current_lsn, oldest_lsn, catchup);
@@ -4340,17 +4024,10 @@ impl ReplicaLoop {
             let current_lsn = Some(primary_lsn);
             let oldest_lsn = chunk.oldest_available_lsn;
             if !chunk.needs_rebootstrap && self.installed_snapshot_token.is_some() {
-                if let Err(error) = self
-                    .runtime
-                    .inner
-                    .db
-                    .snapshot()
-                    .store()
-                    .try_set_config_tree(
-                        "replication",
-                        &crate::json!({ "rebootstrap_snapshot_token": "" }),
-                    )
-                {
+                if let Err(error) = self.runtime.db().store().try_set_config_tree(
+                    "replication",
+                    &crate::json!({ "rebootstrap_snapshot_token": "" }),
+                ) {
                     self.stream.reset_stream();
                     self.persist_health(
                         "cursor_error",
