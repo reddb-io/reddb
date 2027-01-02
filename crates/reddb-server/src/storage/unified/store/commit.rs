@@ -1875,6 +1875,46 @@ impl StoreCommitCoordinator {
     ) -> io::Result<CheckpointWalBatch> {
         self.append_actions_impl(actions, retain, true)
     }
+    /// Appends replica Stage-2 actions whose source records are already durable
+    /// in `wal_stage.bin` (`O_DIRECT | O_DSYNC`).
+    ///
+    /// Enqueues the atomic commit batch on lane 0 without blocking on a per-wave
+    /// `fsync`/`O_DSYNC`, flushing and syncing inline as a single coalesced wave
+    /// once queued bytes reach the watermark. Keeping coalesced bytes in
+    /// `lane.queue` until a single synced flush preserves the v4 WAL invariant
+    /// that wave `k` is durable before wave `k+1` is emitted. Durability before
+    /// any `wal_stage.bin` rewind or truncation is enforced by `sync_pending()`
+    /// on relay seal, `Drain`, `Shutdown`, `Checkpoint`, and `Drop`.
+    pub(super) fn append_stage_backed_replica_actions(
+        &self,
+        actions: &[StoreWalAction],
+        retain: bool,
+    ) -> io::Result<CheckpointWalBatch> {
+        self.check_write_error()?;
+        if actions.is_empty() {
+            return Ok(CheckpointWalBatch::default());
+        }
+        let lane = self.primary();
+        let _epoch = lane.queue.epoch.read();
+        let generation = self.wal_generation.load(Ordering::Acquire);
+        let (end, wal_bytes, references) = lane.enqueue_actions(actions, retain, generation)?;
+        let flush_watermark = self
+            .config
+            .max_wal_bytes
+            .clamp(64 * 1024, PING_PONG_MAX_RETAINED_CAPACITY as u64);
+        let should_flush = {
+            let mut state = lane.state.0.lock();
+            if let Some(error) = state.last_error.clone() {
+                return Err(io::Error::other(error));
+            }
+            state.note_queued(end, wal_bytes, 0);
+            lane.queue.queued_bytes() >= flush_watermark
+        };
+        if should_flush {
+            self.flush_lane_queue_inline(lane, end, generation)?;
+        }
+        Ok(references)
+    }
     fn encode_actions_payloads(actions: &[StoreWalAction]) -> (Vec<Vec<u8>>, u64) {
         let encoded: Vec<Vec<u8>> = actions.iter().map(StoreWalAction::encode).collect();
         let wal_bytes = encoded.iter().fold(0u64, |total, action| {
