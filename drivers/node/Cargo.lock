@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-crypto"
-version = "1.66.0"
+version = "1.67.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-engine"
-version = "1.66.0"
+version = "1.67.0"
 dependencies = [
  "crc32fast",
  "parking_lot",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-file"
-version = "1.66.0"
+version = "1.67.0"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-node"
-version = "1.66.0"
+version = "1.67.0"
 dependencies = [
  "napi",
  "napi-build",
@@ -906,14 +906,14 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-rql"
-version = "1.66.0"
+version = "1.67.0"
 dependencies = [
  "reddb-io-types",
 ]
 
 [[package]]
 name = "reddb-io-server"
-version = "1.66.0"
+version = "1.67.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-types"
-version = "1.66.0"
+version = "1.67.0"
 dependencies = [
  "jiff",
  "zstd",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-wire"
-version = "1.66.0"
+version = "1.67.0"
 dependencies = [
  "blake3",
  "hmac",

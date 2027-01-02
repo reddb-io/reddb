@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.67.0
+
+### Minor Changes
+
+- [#4605](https://github.com/reddb-io/reddb/pull/4605) [`efe4736`](https://github.com/reddb-io/reddb/commit/efe4736c0cd6d51bec31f2262a454fa736f8fc06) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Run `red server --role sensor` for offline capture with bounded local storage, automatic upload and optional relay forwarding. The embedded `Sensor` API supports collecting during uploads and retains the `Leaf` alias. Keep the sensor journal alongside the database and provision the final signer's public key before use.
+
 ## 1.66.0
 
 ### Minor Changes
