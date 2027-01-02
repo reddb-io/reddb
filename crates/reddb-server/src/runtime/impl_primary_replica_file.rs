@@ -3576,4 +3576,98 @@ mod tests {
         assert_eq!(res.result.records[0].get("s"), Some(&Value::Integer(1_000)));
         reopened.stop_replica_loop();
     }
+    #[test]
+    fn standalone_reopen_of_crashed_replica_recovers_staged_stage_wal_records() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_path = dir.path().join("primary_standalone_reopen.rdb");
+        let replica_path = dir.path().join("replica_standalone_reopen.rdb");
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&primary_path)
+                .with_durability_mode(crate::api::DurabilityMode::Strict)
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        primary.exec("CREATE KV late");
+        let ddl_lsn = primary.primary_logical_head_lsn();
+        for delta in [1i64, 2, 4] {
+            primary.exec(&format!("KV INCR late.hot BY {delta}"));
+        }
+        let repl = primary.primary_replication().expect("repl");
+        repl.sync_durable_projections().expect("sync projections");
+        let head = primary.primary_logical_head_lsn();
+        let all_records = repl.wal_buffer.read_since(0, 32);
+        let (ddl, dml) = all_records.split_at(usize::try_from(ddl_lsn).expect("ddl_lsn"));
+        let op_profile = crate::storage::StorageProfileSelection {
+            deploy_profile: crate::storage::DeployProfile::Embedded,
+            packaging: crate::storage::StoragePackaging::OperationalDirectory,
+            replica_count: 1,
+            managed_backup: false,
+            wal_retention: false,
+        };
+        {
+            let replica = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&replica_path)
+                    .with_storage_profile(op_profile)
+                    .expect("operational directory profile")
+                    .with_durability_mode(crate::api::DurabilityMode::Strict)
+                    .with_replication(crate::replication::ReplicationConfig::replica(
+                        "http://127.0.0.1:1",
+                    ))
+                    .with_replica_loop_enabled(false),
+            )
+            .expect("replica");
+            let replica_id = replica.resolve_replica_id();
+            let stage_path = replica.replica_stage_wal_path(&replica_id).expect("stage");
+            let applier = crate::replication::logical::LogicalChangeApplier::new(0);
+            for (_, raw) in ddl {
+                let ddl_change = crate::replication::cdc::ChangeRecord::decode(raw).expect("ddl");
+                applier
+                    .apply_fenced_with_progress(
+                        replica.inner.db.snapshot().as_ref(),
+                        &ddl_change,
+                        crate::replication::logical::ApplyMode::Replica,
+                        None,
+                        None,
+                    )
+                    .expect("apply ddl");
+            }
+            let ddl_refs: Vec<(u64, &[u8])> = ddl.iter().map(|(l, r)| (*l, r.as_slice())).collect();
+            let ddl_cursor = crate::json!({ "last_applied_lsn": ddl_lsn });
+            replica
+                .record_replica_relay_batch_with_cursor(
+                    &replica_id,
+                    &ddl_refs,
+                    ddl_lsn,
+                    Some(&ddl_cursor),
+                    crate::storage::unified::DeferredStoreWalActions::default(),
+                    false,
+                )
+                .expect("record ddl");
+            let mut stage_wal = ReplicaStageWal::open(&stage_path, ddl_lsn).expect("stage wal");
+            let refs: Vec<(u64, u64, &[u8])> =
+                dml.iter().map(|(l, r)| (*l, 1u64, r.as_slice())).collect();
+            stage_wal.append_batch_and_sync(&refs).expect("stage dml");
+            drop(stage_wal);
+        }
+        // Reopen offline in Standalone mode (without ReplicationConfig::replica):
+        // with_options must recover wal_stage.bin so no acknowledged Stage-1 state is lost.
+        let standalone = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&replica_path)
+                .with_storage_profile(op_profile)
+                .expect("operational directory profile")
+                .with_durability_mode(crate::api::DurabilityMode::Strict),
+        )
+        .expect("reopen standalone");
+        assert_eq!(
+            standalone.config_u64("replication.last_applied_lsn", 0),
+            head
+        );
+        let got = standalone.exec("KV GET late.hot");
+        assert_eq!(got.result.records[0].get("value"), Some(&Value::Integer(7)));
+        let next = standalone.exec("KV INCR late.hot BY 4");
+        assert_eq!(
+            next.result.records[0].get("value"),
+            Some(&Value::Integer(11))
+        );
+    }
 }

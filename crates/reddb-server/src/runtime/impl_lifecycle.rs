@@ -945,6 +945,27 @@ impl RedDBRuntime {
             if !replica_id.is_empty() {
                 runtime.validate_replica_relay_history(&replica_id)?;
             }
+        } else if options.mode.is_persistent() && !options.read_only {
+            let replica_id = runtime.replication_replica_id();
+            if !replica_id.is_empty()
+                && runtime
+                    .replica_stage_wal_path(&replica_id)
+                    .is_some_and(|path| path.is_file())
+            {
+                let recovered_lsn = runtime.recover_replica_stage_wal(&replica_id)?;
+                if recovered_lsn > 0 {
+                    if let Some(repl) = runtime.primary_replication() {
+                        repl.wal_buffer.set_current_lsn(recovered_lsn);
+                        if let Some(spool) = &repl.logical_wal_spool {
+                            spool.restore_lsn_floor(recovered_lsn);
+                        }
+                    }
+                    runtime
+                        .inner
+                        .logical_allocated_lsn
+                        .fetch_max(recovered_lsn, Ordering::AcqRel);
+                }
+            }
         }
         let needs_final_boot_publish = fresh_paged_boot || !deferred_system_contracts.is_empty();
         let overlay_written = {
@@ -1491,26 +1512,7 @@ impl RedDBRuntime {
                     && !runtime.db().options().read_only,
                 runtime.replication_role(),
             ) {
-                let configured_replica_id = runtime.config_string("replication.replica_id", "");
-                let stage_recovery_ok = if !configured_replica_id.is_empty() {
-                    match runtime.recover_replica_stage_wal(&configured_replica_id) {
-                        Ok(_) => true,
-                        Err(err) => {
-                            runtime.persist_replication_health(
-                                "cursor_error",
-                                &format!("failed to replay staged replica WAL: {err}"),
-                                None,
-                                None,
-                            );
-                            false
-                        }
-                    }
-                } else {
-                    true
-                };
-                if stage_recovery_ok {
-                    runtime.start_replica_loop(primary_addr);
-                }
+                runtime.start_replica_loop(primary_addr);
             }
         }
         runtime.inner.lifecycle.mark_ready();
