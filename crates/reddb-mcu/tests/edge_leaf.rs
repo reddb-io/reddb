@@ -291,6 +291,197 @@ fn prepare(sensor: &mut Sensor<impl VfsFile>, now_ms: u64) -> Upload {
     }
 }
 
+const QUEUED: &[u8] = br#"{"status":"queued","authorizes_eviction":false}"#;
+
+fn prepare_from(sensor: &mut Sensor<impl VfsFile>, now: u64, first: u64) -> Upload {
+    let upload = prepare(sensor, now);
+    let batch = decode_sync_batch_json(upload.body()).unwrap();
+    assert_eq!(batch.records[0].sequence, first);
+    upload
+}
+
+#[test]
+fn queued_batches_revisit_the_prefix_during_appends() -> Result<(), EdgeJournalError> {
+    let dir = tempfile::tempdir()?;
+    let mut sensor = open(&dir, Destination::ReplicatedCloud);
+    for i in 1..=10 {
+        sensor.append(i, b"offline")?;
+    }
+    let mut now = 0;
+    for (first, delay) in [
+        (1, 0),
+        (5, 0),
+        (9, 500),
+        (1, 500),
+        (1, 0),
+        (5, 0),
+        (9, 0),
+        (13, 1000),
+    ] {
+        let upload = prepare_from(&mut sensor, now, first);
+        if first == 9 && now == 0 {
+            for i in 11..=14 {
+                sensor.append(i, b"in flight")?;
+            }
+        }
+        assert_eq!(
+            sensor.finish_upload(now, upload, Ok((202, QUEUED)))?,
+            Progress::Retry {
+                reason: RetryReason::Http(202),
+                after_ms: delay
+            }
+        );
+        assert_eq!(sensor.stats().durable_receipt_seq, 0);
+        if delay > 0 {
+            now += delay;
+            assert!(matches!(
+                sensor.prepare_upload(now - 1, true)?,
+                Preparation::Progress(Progress::Waiting)
+            ));
+        }
+    }
+    assert_eq!(sensor.stats().unacked_sample_count, 14);
+    let ack = receipt(stream(), 14, CustodyTier::Cloud, 2, 7);
+    for first in [1, 5, 9, 13] {
+        let upload = prepare_from(&mut sensor, now, first);
+        assert!(matches!(
+            sensor.finish_upload(now, upload, Ok((200, &ack)))?,
+            Progress::Confirmed(_)
+        ));
+    }
+    assert_eq!(sensor.stats().durable_receipt_seq, 14);
+    assert_eq!(sensor.stats().unacked_sample_count, 0);
+    Ok(())
+}
+
+#[test]
+fn one_slot_relay_can_return_custody_before_the_next_batch() -> Result<(), EdgeJournalError> {
+    for count in [8, 11] {
+        let dir = tempfile::tempdir()?;
+        let mut sensor = open(&dir, Destination::Standalone);
+        for _ in 0..count {
+            sensor.append(1, b"offline")?;
+        }
+        let mut now = 0;
+        let mut cached = None;
+        let mut lose_receipt = count == 11;
+        for _ in 0..24 {
+            let durable = sensor.stats().durable_receipt_seq;
+            let upload = prepare(&mut sensor, now);
+            let batch = decode_sync_batch_json(upload.body()).unwrap();
+            let last = batch.records.last().unwrap().sequence;
+            let result = if cached != Some(last) {
+                cached = Some(last);
+                sensor.finish_upload(now, upload, Ok((202, QUEUED)))?
+            } else if lose_receipt {
+                lose_receipt = false;
+                cached = None;
+                sensor.finish_upload(now, upload, Err(io::ErrorKind::TimedOut.into()))?
+            } else {
+                let ack = receipt(stream(), last, CustodyTier::Cloud, 1, 7);
+                sensor.finish_upload(now, upload, Ok((200, &ack)))?
+            };
+            match result {
+                Progress::Retry { after_ms, .. } => {
+                    assert_eq!(sensor.stats().durable_receipt_seq, durable);
+                    now += after_ms;
+                }
+                Progress::Confirmed(outcome) => {
+                    assert_eq!(outcome.durable_receipt_seq, last);
+                    if last == count {
+                        break;
+                    }
+                }
+                other => panic!("unexpected relay progress {other:?}"),
+            }
+        }
+        assert!(!lose_receipt);
+        assert_eq!(sensor.stats().durable_receipt_seq, count);
+        assert_eq!(sensor.stats().unacked_sample_count, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_explicit_queue_acks_advance_and_lost_replies_rewind() -> Result<(), EdgeJournalError> {
+    let dir = tempfile::tempdir()?;
+    let mut sensor = open(&dir, Destination::Standalone);
+    for i in 1..=9 {
+        sensor.append(i, b"offline")?;
+    }
+    let mut oversized = QUEUED.to_vec();
+    oversized.resize(MAX_REPLY_BYTES + 1, b' ');
+    let mut now = 0;
+    for reply in [
+        oversized.as_slice(),
+        br#"{"status":"queued"}"#,
+        br#"{"status":"queued","authorizes_eviction":true}"#,
+        br#"{"status":"buffered","authorizes_eviction":false}"#,
+        b"",
+    ] {
+        let upload = prepare_from(&mut sensor, now, 1);
+        let Progress::Retry {
+            reason: RetryReason::Http(202),
+            after_ms,
+        } = sensor.finish_upload(now, upload, Ok((202, reply)))?
+        else {
+            panic!("expected HTTP retry");
+        };
+        assert!(after_ms > 0);
+        now += after_ms;
+    }
+    let upload = prepare_from(&mut sensor, now, 1);
+    sensor.finish_upload(now, upload, Ok((202, QUEUED)))?;
+    let upload = prepare_from(&mut sensor, now, 5);
+    let Progress::Retry {
+        reason: RetryReason::Transport,
+        after_ms,
+    } = sensor.finish_upload(now, upload, Err(io::ErrorKind::TimedOut.into()))?
+    else {
+        panic!("expected transport retry");
+    };
+    now += after_ms;
+    let upload = prepare_from(&mut sensor, now, 1);
+    sensor.finish_upload(now, upload, Ok((202, QUEUED)))?;
+    drop(sensor);
+    let mut sensor = open(&dir, Destination::Standalone);
+    assert_eq!(sensor.stats().unacked_sample_count, 9);
+    drop(prepare_from(&mut sensor, 0, 1));
+    Ok(())
+}
+
+#[test]
+fn signed_watermarks_supersede_the_provisional_cursor() -> Result<(), EdgeJournalError> {
+    for watermark in [0, 2, 4, 6, 8] {
+        let dir = tempfile::tempdir()?;
+        let mut sensor = open(&dir, Destination::Standalone);
+        for i in 1..=9 {
+            sensor.append(i, b"offline")?;
+        }
+        let upload = prepare_from(&mut sensor, 0, 1);
+        sensor.finish_upload(0, upload, Ok((202, QUEUED)))?;
+        let upload = prepare_from(&mut sensor, 0, 5);
+        let ack = receipt(stream(), watermark, CustodyTier::Cloud, 1, 7);
+        let result = sensor.finish_upload(0, upload, Ok((200, &ack)))?;
+        let now = if watermark == 0 {
+            assert_eq!(
+                result,
+                Progress::Retry {
+                    reason: RetryReason::Gap,
+                    after_ms: 500
+                }
+            );
+            500
+        } else {
+            assert!(matches!(result, Progress::Confirmed(_)));
+            0
+        };
+        assert_eq!(sensor.stats().durable_receipt_seq, watermark);
+        drop(prepare_from(&mut sensor, now, watermark + 1));
+    }
+    Ok(())
+}
+
 #[test]
 fn upload_does_not_confirm_samples_appended_in_flight() -> Result<(), EdgeJournalError> {
     let dir = tempfile::tempdir()?;
@@ -421,4 +612,221 @@ fn pending_reads_are_bounded_and_exclude_replay_history() -> Result<(), EdgeJour
     assert_eq!(sensor.read_pending(4, 1)?[0].sequence, 5);
     assert_eq!(sensor.stats().durable_receipt_seq, 2);
     Ok(())
+}
+
+mod relay_receipts {
+    use super::*;
+    use reddb_mcu::edge::{authentic_relay_watermark, verifies_relay_receipt};
+    use reddb_wire::edge_sync::{decode_custody_receipt_json, SampleRecord, SyncBatch};
+
+    fn batch() -> SyncBatch {
+        let records = (41..=42)
+            .map(|seq| SampleRecord::new(seq, 10, vec![1]).expect("valid sample"))
+            .collect();
+        SyncBatch::new(stream(), records).expect("valid batch")
+    }
+
+    fn pin() -> [u8; 32] {
+        SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> CustodyReceipt {
+        decode_custody_receipt_json(bytes).expect("valid receipt fixture")
+    }
+
+    fn replicated(id: StreamIdentity, seq: u64, signer: u8) -> CustodyReceipt {
+        decode(&receipt(id, seq, CustodyTier::Cloud, 2, signer))
+    }
+
+    #[test]
+    fn requires_the_pinned_signer_and_exact_stream_identity() {
+        let batch = batch();
+        let verifies = |ack: &CustodyReceipt| {
+            verifies_relay_receipt(Destination::ReplicatedCloud, pin(), &batch, ack)
+        };
+        let mut ack = replicated(stream(), 42, 7);
+        assert!(verifies(&ack));
+        for other in [
+            StreamIdentity {
+                tenant: "other".into(),
+                ..stream()
+            },
+            StreamIdentity {
+                device: "pump-2".into(),
+                ..stream()
+            },
+            StreamIdentity {
+                stream: "other".into(),
+                ..stream()
+            },
+            StreamIdentity {
+                generation: 2,
+                ..stream()
+            },
+        ] {
+            assert!(!verifies(&replicated(other, 42, 7)));
+        }
+        assert!(!verifies(&replicated(stream(), 42, 8)));
+        ack.payload.issued_at_ms += 1;
+        assert!(!verifies(&ack));
+        ack.payload.issued_at_ms -= 1;
+        ack.signature.truncate(63);
+        assert!(!verifies(&ack));
+    }
+
+    #[test]
+    fn authenticates_partial_watermarks_without_granting_full_coverage() {
+        let mut batch = batch();
+        let authentic = |batch: &SyncBatch, ack: &CustodyReceipt| {
+            authentic_relay_watermark(Destination::ReplicatedCloud, pin(), batch, ack)
+        };
+        let ack = replicated(stream(), 41, 7);
+        assert!(authentic(&batch, &ack));
+        assert!(authentic(&batch, &replicated(stream(), 0, 7)));
+        assert!(!authentic(&batch, &replicated(stream(), 41, 8)));
+        assert!(!authentic(
+            &batch,
+            &decode(&receipt(stream(), 41, CustodyTier::Cloud, 1, 7))
+        ));
+        batch.records.reverse();
+        assert!(!authentic(&batch, &ack));
+    }
+
+    #[test]
+    fn requires_full_coverage_of_a_valid_batch() {
+        let mut batch = batch();
+        let verifies = |batch: &SyncBatch, seq| {
+            verifies_relay_receipt(
+                Destination::ReplicatedCloud,
+                pin(),
+                batch,
+                &replicated(stream(), seq, 7),
+            )
+        };
+        assert!(verifies(&batch, 42));
+        assert!(verifies(&batch, 43));
+        assert!(!verifies(&batch, 41));
+        batch.records.reverse();
+        assert!(!verifies(&batch, 41));
+        batch.records.clear();
+        assert!(!verifies(&batch, 42));
+    }
+
+    #[test]
+    fn honors_explicit_standalone_and_redundant_gateway_policy() {
+        let batch = batch();
+        let verifies = |destination, ack: &CustodyReceipt| {
+            verifies_relay_receipt(destination, pin(), &batch, ack)
+        };
+        let mut single = decode(&receipt(stream(), 42, CustodyTier::Cloud, 1, 7));
+        let mut gateway = decode(&receipt(stream(), 42, CustodyTier::RedundantGateway, 2, 7));
+        assert!(verifies(Destination::Standalone, &single));
+        assert!(!verifies(Destination::ReplicatedCloud, &single));
+        assert!(!verifies(
+            Destination::RedundantGateway,
+            &replicated(stream(), 42, 7)
+        ));
+        assert!(verifies(Destination::RedundantGateway, &gateway));
+        assert!(!verifies(Destination::Standalone, &gateway));
+        assert!(!verifies(Destination::ReplicatedCloud, &gateway));
+        single.payload.durable_replica_count = 0;
+        gateway.payload.durable_replica_count = 1;
+        assert!(!verifies(Destination::Standalone, &single));
+        assert!(!verifies(Destination::RedundantGateway, &gateway));
+    }
+
+    #[test]
+    fn leaf_preserves_retry_reasons_and_accepts_a_partial_ack() -> Result<(), EdgeJournalError> {
+        let dir = tempfile::tempdir()?;
+        let mut sensor = open(&dir, Destination::ReplicatedCloud);
+        sensor.append(1, b"first")?;
+        sensor.append(2, b"second")?;
+        let mut now = 0;
+        for (seq, copies, signer, expected) in [
+            (2, 1, 8, RetryReason::InvalidReceipt),
+            (2, 1, 7, RetryReason::InsufficientCustody),
+            (0, 2, 7, RetryReason::Gap),
+        ] {
+            let upload = prepare(&mut sensor, now);
+            let ack = receipt(stream(), seq, CustodyTier::Cloud, copies, signer);
+            let result = sensor.finish_upload(now, upload, Ok((200, &ack)))?;
+            let Progress::Retry { reason, after_ms } = result else {
+                panic!("expected retry, got {result:?}");
+            };
+            assert_eq!(reason, expected);
+            assert_eq!(sensor.stats().unacked_sample_count, 2);
+            now += after_ms;
+        }
+        let upload = prepare(&mut sensor, now);
+        let batch = decode_sync_batch_json(upload.body()).expect("valid upload");
+        let ack = receipt(stream(), 1, CustodyTier::Cloud, 2, 7);
+        assert!(!verifies_relay_receipt(
+            Destination::ReplicatedCloud,
+            pin(),
+            &batch,
+            &decode(&ack)
+        ));
+        let result = sensor.finish_upload(now, upload, Ok((200, &ack)))?;
+        assert!(matches!(result, Progress::Confirmed(r) if r.durable_receipt_seq == 1));
+        assert_eq!(sensor.stats().unacked_sample_count, 1);
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "local storage measurement with 10 ms sample intervals"]
+fn capture_at_100_hz_and_reopen() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let open_journal = || {
+        let file = StdVfs
+            .open(&dir.path().join("capture"), OpenMode::create_keep())
+            .unwrap();
+        Sensor::open(
+            file,
+            1024 * 1024,
+            stream(),
+            Destination::ReplicatedCloud,
+            SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes(),
+        )
+        .unwrap()
+    };
+    let mut sensor = open_journal();
+    let mut times = Vec::with_capacity(1000);
+    let mut late = 0;
+    let start = Instant::now();
+    for i in 0..1000u64 {
+        let scheduled = start + Duration::from_millis(i * 10);
+        std::thread::sleep(scheduled.saturating_duration_since(Instant::now()));
+        let begin = Instant::now();
+        let seq = sensor.append(i as i64 * 10_000_000, &[42; 32]).unwrap();
+        let end = Instant::now();
+        assert_eq!(seq, i + 1);
+        times.push((end - begin).as_micros());
+        late += usize::from(end > scheduled + Duration::from_millis(10));
+    }
+    times.sort_unstable();
+    eprintln!(
+        "1000 durable 32-byte samples in {:?}, p50={}us p99={}us max={}us late={late}",
+        start.elapsed(),
+        times[499],
+        times[989],
+        times[999]
+    );
+    drop(sensor);
+    let reopened = open_journal();
+    assert_eq!(reopened.stats().unacked_sample_count, 1000);
+    assert_eq!(reopened.stats().durable_receipt_seq, 0);
+    let mut after = 0;
+    while after < 1000 {
+        let samples = reopened.read_pending(after, 4).unwrap();
+        assert!(!samples.is_empty());
+        for sample in samples {
+            assert_eq!(sample.sequence, after + 1);
+            assert_eq!(sample.event_time_ns, after as i64 * 10_000_000);
+            assert_eq!(sample.payload, [42; 32]);
+            after += 1;
+        }
+    }
+    assert_eq!(after, 1000);
 }

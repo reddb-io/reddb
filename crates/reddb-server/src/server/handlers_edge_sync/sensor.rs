@@ -26,6 +26,46 @@ fn journal_error(err: EdgeJournalError) -> HttpResponse {
 }
 
 impl RedDBServer {
+    pub(super) fn queue_sensor_batch(
+        &self,
+        batch: &SyncBatch,
+        hops: u8,
+        previous: &str,
+        compact: bool,
+    ) -> Option<HttpResponse> {
+        let sensor = self.sensor.as_ref()?;
+        if hops >= crate::edge_sync::EDGE_RELAY_MAX_HOPS {
+            return Some(map_edge_coordinator_error(
+                &EdgeCoordinatorError::RelayHopLimitExceeded {
+                    hop_count: hops,
+                    max_hops: crate::edge_sync::EDGE_RELAY_MAX_HOPS,
+                },
+            ));
+        }
+        let result = sensor.queue_relay(batch, hops, previous)?;
+        Some(match result {
+            Ok(Some(receipt)) if compact => compact_receipt(&receipt),
+            Ok(Some(receipt)) => match receipt.to_json_value() {
+                Ok(value) => serde_json_response(200, ::serde_json::json!({"receipt":value})),
+                Err(err) => map_edge_wire_error(&err),
+            },
+            Ok(None) => serde_json_response(
+                202,
+                ::serde_json::json!({
+                    "status":"queued", "authorizes_eviction":false
+                }),
+            ),
+            Err(err) => {
+                tracing::warn!(error=%err, "relay queue refused batch");
+                json_error_code(
+                    503,
+                    "SENSOR_RELAY_UNAVAILABLE",
+                    "relay could not queue batch",
+                )
+            }
+        })
+    }
+
     pub(super) fn reject_sensor_relay(
         &self,
         origin: &StreamIdentity,
@@ -93,16 +133,19 @@ impl RedDBServer {
             };
         }
         match sensor.status() {
-            Ok((stats, progress)) => serde_json_response(
-                200,
-                ::serde_json::json!({
+            Ok((stats, progress)) => {
+                let mut status = ::serde_json::json!({
                     "role": "sensor", "relay": sensor.relay_enabled(), "stream": identity,
                     "pending": stats.unacked_sample_count, "confirmed_seq": stats.durable_receipt_seq,
                     "next_seq": stats.next_seq, "used_segment_bytes": stats.used_segment_bytes,
                     "usable_budget_bytes": stats.usable_budget_bytes, "sync": progress,
                     "authorizes_eviction": false
-                }),
-            ),
+                });
+                if let Some(pending) = sensor.relay_pending() {
+                    status["relay_pending"] = pending.into();
+                }
+                serde_json_response(200, status)
+            }
             Err(err) => journal_error(err),
         }
     }
