@@ -1,5 +1,47 @@
 # @reddb-io/sdk
 
+## 1.66.0
+
+### Minor Changes
+
+- [#4556](https://github.com/reddb-io/reddb/pull/4556) [`af5eff8`](https://github.com/reddb-io/reddb/commit/af5eff87094ef62840b1fe2252d5e232c4a9286f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add atomic `runManySync(rows)` for prepared writes in the native Node driver. Reduce work for unique-key reads and short ordered pages, and lower initial memory use for automatically sized embedded databases on Linux.
+
+- [#4531](https://github.com/reddb-io/reddb/pull/4531) [`6e69eda`](https://github.com/reddb-io/reddb/commit/6e69eda12e310abce9d0bf79c909024e8ccfc6c2) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add `NativeStatement` with `better-sqlite3`-style `all`/`get`/`run`/`raw` sync & async methods, `db.transactionSync(fn)`, full TypeScript declarations (`querySync`, `executeSync`, `prepare`, `PreparedStatement`, `transactionSync`), zero-clone prepared execution (`Arc<PreparedStatement>` and `execute_prepared_direct`), fast prepared `UPDATE` / range-limit wiring, and selective `opt-level = 3` for hot Node addon decode crates.
+
+- [#4541](https://github.com/reddb-io/reddb/pull/4541) [`94e3e86`](https://github.com/reddb-io/reddb/commit/94e3e86b33f799b65b390afcbf1e4c00c995df25) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add support for partial indexes (`CREATE [UNIQUE] INDEX ... WHERE <predicate>`), including `ON CONFLICT (...) WHERE` inference, deterministic predicate validation, RBAC/masking enforcement on predicate columns, zero-heap-fetch partial covering B-tree scans, and full MVCC/checkpoint/reopen maintenance with zero `.rdb` format changes.
+
+- [#4542](https://github.com/reddb-io/reddb/pull/4542) [`3a88c92`](https://github.com/reddb-io/reddb/commit/3a88c92604ff097ee22d5597c24222c93c82bef3) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Persist the full-text `ContextIndex` inverted index on disk as a paged secondary B-tree (`\0reddb/fts-tokens-v1`) merged with a lightweight in-memory delta overlay so cold `SEARCH TEXT` executes directly from disk in milliseconds without scanning the table, with zero `.rdb` format version changes and full MVCC/RLS/masking/WAL-replay parity.
+
+### Patch Changes
+
+- [#4530](https://github.com/reddb-io/reddb/pull/4530) [`c54ce9a`](https://github.com/reddb-io/reddb/commit/c54ce9aac8741f67c90bb916a269f931ba37756b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up cold database `open()` by skipping unused B-tree descents on `CatalogResume` (including lazy `BackingRead.max_entity_id`), demand-zeroing `PageCache` shard metadata via `TAG_EMPTY = 0` (`page_id + 1` tags), and skipping open-time `fsync` and redundant WAL scans on clean empty WAL files while preserving crash-recovery durability on first subsequent commit.
+
+- [#4543](https://github.com/reddb-io/reddb/pull/4543) [`024d64a`](https://github.com/reddb-io/reddb/commit/024d64ab5e30293c21f13a53a0551841ddd98183) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Eliminate redundant boot superblock reads, file format probes, hardware envelope detections, `red.config` full scans, and eager B-tree proof-state allocations on cold `open()`, and defer background index/count worker wakeup past initial startup.
+
+- [#4537](https://github.com/reddb-io/reddb/pull/4537) [`2e8bb65`](https://github.com/reddb-io/reddb/commit/2e8bb65c13f549b96fc86f89d258ce1129c25983) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Support bounded multi-probe `IN (...)` and same-column equality `OR` predicates (up to 64 probes) in `covering_btree_scan` (including K-way merge for trailing `ORDER BY`) and multi-prefix `OrderedEnd`.
+
+- [#4571](https://github.com/reddb-io/reddb/pull/4571) [`2081e57`](https://github.com/reddb-io/reddb/commit/2081e57ad2571389e1e69ccbc5c321718f9041db) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Eliminate the global audit-sink thread leak, lazily start audit and deferred count-projection workers, merge embedded retention sweeping into the maintenance loop, consolidate fresh single-file database bootstrap into one metadata publication, and raise small-batch Rayon thresholds so embedded open/close stays fast and thread-clean.
+
+- [#4581](https://github.com/reddb-io/reddb/pull/4581) [`23402b9`](https://github.com/reddb-io/reddb/commit/23402b91a2278a094e161c44d8defec4e79e67e4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up embedded Node.js ordered range scans, point lookups, inside-transaction reads, and in-memory DML via batched resident segment visitation, shard-grouped and B-tree leaf range lookups, atomic segment mutation epochs, in-memory update WAL bypass, and a shared packed TypedArray N-API scratch buffer with cached JS row unpackers and automatic fallbacks.
+
+- [#4564](https://github.com/reddb-io/reddb/pull/4564) [`83b90c3`](https://github.com/reddb-io/reddb/commit/83b90c31b145254dea13d0e6ac749a9892588621) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Route native Node `runManySync` prepared inserts directly through the columnar batch path with rollback on secondary-index errors, and reduce per-row allocations on prepared point lookups and short ordered pages while preserving MVCC, durability, and policy guards.
+
+- [#4566](https://github.com/reddb-io/reddb/pull/4566) [`de3dd17`](https://github.com/reddb-io/reddb/commit/de3dd17d73093e3514a5349065c37c55956f6768) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add a default-enabled `server` feature to `reddb-io-server` so embedded native builds (`drivers/node`) compile directly against the core storage and query engine without server transports, cluster coordination, gRPC/HTTP/TLS stacks, or CLI layers, shrinking the release Node addon binary and dependency graph.
+
+- [#4550](https://github.com/reddb-io/reddb/pull/4550) [`a125f50`](https://github.com/reddb-io/reddb/commit/a125f50845650ce0dd3e9c05cf9833da17a5a037) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Read small ordered integer pages through eligible indexes and reduce in-memory result cache bookkeeping. The native Node driver reuses prepared point reads in eligible SQL transactions, shares background maintenance, and reports checkpoint errors on close.
+
+- [#4592](https://github.com/reddb-io/reddb/pull/4592) [`f05b841`](https://github.com/reddb-io/reddb/commit/f05b84123d6f7c0619bb313e4b9d656567b99a74) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Modularize `reddb-io-server` feature boundaries so embedded consumers (`drivers/node`, `reddb-io-ffi`, and `reddb-io-client` with `embedded`) compile without `cluster`, `reddb-io-topology`, `ec`, `edge_sync`, `backup_bootstrap`, server-only `presentation`/`replication` modules, `ai`, or outbound TLS/HTTP stacks (`ureq`, `rustls`, `ring`, `http`, `prost`, `snap`, `flate2`, `tracing-subscriber`, heavy `tokio` features).
+
+- [#4598](https://github.com/reddb-io/reddb/pull/4598) [`d03d6e9`](https://github.com/reddb-io/reddb/commit/d03d6e93357643090b045c779de2ec170ada5204) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add optional `url-parse` / `async-io` features on `reddb-io-wire` and optional `geo-h3` / `signed-writes` features on `reddb-io-server` (enabled by default under `server`), and gate server-only modules so embedded builds (`drivers/node`, `reddb-io-ffi`, `reddb-io-client --features embedded`) drop `geo`/`h3o`, `ed25519-dalek`, `url`/`idna`/`icu_*`, and `tokio/io-util`.
+
+- [#4529](https://github.com/reddb-io/reddb/pull/4529) [`ec2cdd7`](https://github.com/reddb-io/reddb/commit/ec2cdd7394d3b77b7984ad7e1653ef59e7aa4b9f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up cold `ContextIndex` hydration for `SEARCH TEXT` by honoring declared `context_index_fields`, lazily building `field_values` only when field search is used, and parallelizing entity tokenization with Rayon.
+
+- [#4532](https://github.com/reddb-io/reddb/pull/4532) [`95e12ba`](https://github.com/reddb-io/reddb/commit/95e12ba2d6bd945f0ba6dce0484afe5f0557aa6e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Unlock `covering_btree_scan`, covering B-tree aggregates, and `execute_fast_point_lookup_core` (plus fast int-IN and range-limit lookups) for `BEGIN READ ONLY` and non-dirtying `SnapshotIsolation`/`ReadCommitted` transactions using per-table MVCC proofs while keeping `BEGIN READ ONLY` out of global active-writer atomics and preserving full Snapshot Isolation and Serializable (SSI) guarantees.
+
+- [#4523](https://github.com/reddb-io/reddb/pull/4523) [`03040e8`](https://github.com/reddb-io/reddb/commit/03040e82de2e38d2e001e344622bfcc1bbaddfa1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Pool thread-local Zstd decompressors and remove double-copy text decoding, enable projected column decode on unfiltered scans and streaming Top-K, and emit shared-schema columnar records from batch runtime projections.
+
+- [#4544](https://github.com/reddb-io/reddb/pull/4544) [`99d062b`](https://github.com/reddb-io/reddb/commit/99d062b0464320e367d232d0669e5516b667afdd) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up serial numeric aggregations grouped by text on tables with an elastic SQL projection.
+
 ## 1.65.0
 
 ## 1.64.4
