@@ -1710,12 +1710,10 @@ jobs:
           publish_one reddb-io-grpc-proto
           publish_one reddb-io-client-connector
           publish_one reddb-io-topology
+          publish_one reddb-io-mcu
           publish_one reddb-io-server
           publish_one reddb-io-client
           publish_one reddb-io
-          # First-release bootstrap: the new engine/file versions must be
-          # visible in the crates.io index before this package is verified.
-          publish_one reddb-io-mcu
 
   publish-js-driver:
     name: Publish @reddb-io/sdk (npm)
@@ -2565,7 +2563,7 @@ jobs:
         # Pin every internal workspace dep to the exact RC version so generate-lockfile resolves.
         run: |
           RC_VERSION="${{ needs.rc-plan.outputs.rc_version }}"
-          sed -i -E "s/(package = \"reddb-io-[^\"]+\", version = \")[^\"]+(\")/\1=${RC_VERSION}\2/" Cargo.toml
+          sed -i -E "s/(package = \"reddb-io-[^\"]+\", [^}]*version = \")[^\"]+(\")/\1=${RC_VERSION}\2/" Cargo.toml crates/reddb-engine/Cargo.toml crates/reddb-mcu/Cargo.toml
 
       - name: Regenerate lockfile after version sync
         run: cargo generate-lockfile

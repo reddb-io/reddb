@@ -41,33 +41,45 @@ pub enum OperationalNodeRole {
     Witness,
     ClusterMember,
     Router,
+    Sensor,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OperationalNodeCapabilities {
+    pub collect: bool,
+    pub relay: bool,
 }
 
 impl OperationalNodeRole {
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Standalone,
+        Self::Serverless,
+        Self::Primary,
+        Self::Replica,
+        Self::Witness,
+        Self::ClusterMember,
+        Self::Router,
+        Self::Sensor,
+    ];
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "standalone" => Some(Self::Standalone),
-            "serverless" => Some(Self::Serverless),
-            "primary" => Some(Self::Primary),
-            "replica" => Some(Self::Replica),
-            "witness" => Some(Self::Witness),
-            "cluster-member" => Some(Self::ClusterMember),
-            "router" => Some(Self::Router),
-            _ => None,
+        Self::ALL.into_iter().find(|role| role.as_str() == raw)
+    }
+    pub const fn capabilities(self, relay_enabled: bool) -> OperationalNodeCapabilities {
+        let collect = matches!(self, Self::Sensor);
+        OperationalNodeCapabilities {
+            collect,
+            relay: collect && relay_enabled,
         }
     }
     pub const fn process_role(self) -> &'static str {
         match self {
-            Self::Primary => "primary",
-            Self::Replica => "replica",
-            Self::Witness => "witness",
-            Self::Router => "router",
-            Self::Standalone | Self::Serverless | Self::ClusterMember => "standalone",
+            Self::Serverless | Self::ClusterMember => "standalone",
+            _ => self.as_str(),
         }
     }
     pub const fn implied_topology(self) -> OperationalTopology {
         match self {
-            Self::Standalone => OperationalTopology::Standalone,
+            Self::Standalone | Self::Sensor => OperationalTopology::Standalone,
             Self::Serverless => OperationalTopology::Serverless,
             Self::Primary | Self::Replica | Self::Witness => OperationalTopology::PrimaryReplica,
             Self::ClusterMember | Self::Router => OperationalTopology::Cluster,
@@ -82,6 +94,7 @@ impl OperationalNodeRole {
             Self::Witness => "witness",
             Self::ClusterMember => "cluster-member",
             Self::Router => "router",
+            Self::Sensor => "sensor",
         }
     }
 }
@@ -126,9 +139,27 @@ pub fn resolve_operational_bootstrap(
     let topology = parse_optional_topology(input.topology.as_deref())?;
     let env_node_role = parse_optional_node_role(input.node_role.as_deref())?;
     let topology_node_role = topology.map(default_node_role_for_topology);
-    let node_role = if let Some(forced) = parse_process_role(input.forced_role.as_deref())? {
+    let forced_role = parse_process_role(input.forced_role.as_deref())?;
+    let role_flag = match parse_process_role(input.role_flag.as_deref()) {
+        Err(_) if forced_role.is_some() => None,
+        parsed => parsed?,
+    };
+    let roles = [forced_role, role_flag, env_node_role];
+    if roles.contains(&Some(OperationalNodeRole::Sensor)) {
+        if let Some(other) = roles
+            .into_iter()
+            .flatten()
+            .find(|role| role.implied_topology() != OperationalTopology::Standalone)
+        {
+            return Err(format!(
+                "sensor cannot be combined with role {:?}",
+                other.as_str()
+            ));
+        }
+    }
+    let node_role = if let Some(forced) = forced_role {
         forced
-    } else if let Some(role) = parse_process_role(input.role_flag.as_deref())? {
+    } else if let Some(role) = role_flag {
         [env_node_role, topology_node_role]
             .into_iter()
             .flatten()
@@ -146,6 +177,12 @@ pub fn resolve_operational_bootstrap(
     validate_topology_node_role(topology, node_role)?;
     let process_role = node_role.process_role().to_string();
     let storage_profile = resolve_storage_selection(&input, topology)?;
+    if node_role == OperationalNodeRole::Sensor
+        && (storage_profile.deploy_profile != DeployProfile::Embedded
+            || storage_profile.replica_count != 0)
+    {
+        return Err("sensor requires the embedded storage profile with zero replicas".into());
+    }
     let config_file_path = resolve_config_file_path(input.config_file_path.as_deref());
     Ok(OperationalBootstrapPlan {
         topology,
@@ -174,31 +211,24 @@ fn parse_optional_topology(raw: Option<&str>) -> Result<Option<OperationalTopolo
         .transpose()
 }
 
+fn invalid_role(kind: &str, value: &str) -> String {
+    let roles = OperationalNodeRole::ALL
+        .map(OperationalNodeRole::as_str)
+        .join(", ");
+    format!("{kind} role {value:?} is not recognised (expected {roles})")
+}
+
 fn parse_optional_node_role(raw: Option<&str>) -> Result<Option<OperationalNodeRole>, String> {
     raw.filter(|value| !value.trim().is_empty())
-        .map(|value| {
-            OperationalNodeRole::parse(value).ok_or_else(|| {
-                format!(
-                    "node role {value:?} is not recognised (expected standalone, serverless, primary, replica, witness, cluster-member, or router)"
-                )
-            })
-        })
+        .map(|value| OperationalNodeRole::parse(value).ok_or_else(|| invalid_role("node", value)))
         .transpose()
 }
 
 fn parse_process_role(raw: Option<&str>) -> Result<Option<OperationalNodeRole>, String> {
     raw.filter(|value| !value.trim().is_empty())
-        .map(|value| match value.trim().to_ascii_lowercase().as_str() {
-            "standalone" => Ok(OperationalNodeRole::Standalone),
-            "serverless" => Ok(OperationalNodeRole::Serverless),
-            "primary" => Ok(OperationalNodeRole::Primary),
-            "replica" => Ok(OperationalNodeRole::Replica),
-            "witness" => Ok(OperationalNodeRole::Witness),
-            "cluster-member" => Ok(OperationalNodeRole::ClusterMember),
-            "router" => Ok(OperationalNodeRole::Router),
-            _ => Err(format!(
-                "process role {value:?} is not recognised (expected standalone, serverless, primary, replica, witness, cluster-member, or router)"
-            )),
+        .map(|value| {
+            OperationalNodeRole::parse(&value.trim().to_ascii_lowercase())
+                .ok_or_else(|| invalid_role("process", value))
         })
         .transpose()
 }
@@ -220,7 +250,7 @@ fn validate_topology_node_role(
         (topology, node_role),
         (
             OperationalTopology::Standalone,
-            OperationalNodeRole::Standalone
+            OperationalNodeRole::Standalone | OperationalNodeRole::Sensor
         ) | (
             OperationalTopology::Serverless,
             OperationalNodeRole::Serverless
@@ -327,6 +357,88 @@ fn default_storage_selection(topology: OperationalTopology) -> StorageProfileSel
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sensor_collects_by_default_and_relay_is_opt_in() {
+        let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
+            role_flag: Some("sensor".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(plan.node_role, OperationalNodeRole::Sensor);
+        assert_eq!(plan.process_role, "sensor");
+        assert_eq!(plan.topology, OperationalTopology::Standalone);
+        assert_eq!(
+            plan.storage_profile,
+            StorageProfileSelection::embedded_single_file()
+        );
+        for relay in [false, true] {
+            assert_eq!(
+                plan.node_role.capabilities(relay),
+                OperationalNodeCapabilities {
+                    collect: true,
+                    relay,
+                }
+            );
+        }
+        for role in OperationalNodeRole::ALL {
+            if role != OperationalNodeRole::Sensor {
+                assert_eq!(
+                    role.capabilities(true),
+                    OperationalNodeCapabilities::default()
+                );
+            }
+        }
+    }
+    #[test]
+    fn sensor_requires_standalone_topology_and_local_storage() {
+        let sensor = OperationalBootstrapInput {
+            node_role: Some("sensor".into()),
+            ..Default::default()
+        };
+        for topology in ["cluster", "primary-replica", "serverless"] {
+            let err = resolve_operational_bootstrap(OperationalBootstrapInput {
+                topology: Some(topology.into()),
+                ..sensor.clone()
+            })
+            .unwrap_err();
+            assert!(err.contains("not valid for topology"), "{err}");
+        }
+        for preset in ["cluster", "primary-replica-dev", "serverless"] {
+            let err = resolve_operational_bootstrap(OperationalBootstrapInput {
+                storage_preset: Some(preset.into()),
+                ..sensor.clone()
+            })
+            .unwrap_err();
+            assert!(err.contains("embedded storage"), "{err}");
+        }
+        let err = resolve_operational_bootstrap(OperationalBootstrapInput {
+            replica_count: Some("1".into()),
+            ..sensor
+        })
+        .unwrap_err();
+        assert!(err.contains("zero replicas"), "{err}");
+    }
+    #[test]
+    fn sensor_cannot_be_combined_with_distributed_roles() {
+        for other in ["cluster-member", "router", "primary", "replica", "witness"] {
+            for (role, node_role) in [("sensor", other), (other, "sensor")] {
+                let err = resolve_operational_bootstrap(OperationalBootstrapInput {
+                    role_flag: Some(role.into()),
+                    node_role: Some(node_role.into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+                assert!(err.contains("sensor") && err.contains(other), "{err}");
+            }
+        }
+        let err = resolve_operational_bootstrap(OperationalBootstrapInput {
+            forced_role: Some("replica".into()),
+            node_role: Some("sensor".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.contains("sensor") && err.contains("replica"), "{err}");
+    }
     #[test]
     fn serverless_topology_defaults_to_serverless_storage_and_standalone_process() {
         let plan = resolve_operational_bootstrap(OperationalBootstrapInput {

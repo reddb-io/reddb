@@ -1,13 +1,23 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use reddb_file::edge_journal::{
-    EdgeJournal, EdgeJournalConfig, EdgeJournalError, EdgeJournalStats, ReclaimOutcome,
+    EdgeJournal, EdgeJournalConfig, EdgeJournalError, EdgeJournalStats, JournalSample,
+    ReclaimOutcome,
 };
 use reddb_file::VfsFile;
 use reddb_wire::edge_sync::{
     decode_custody_receipt_json, encode_sync_batch_json, CustodyTier, SampleRecord, SyncBatch,
 };
+use std::sync::{Arc, Weak};
 
 pub use reddb_wire::edge_sync::StreamIdentity;
+pub mod relay;
+
+fn valid_segment(s: &str) -> bool {
+    !matches!(s, "" | "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+}
+pub use Sensor as Leaf;
 
 pub const MAX_BATCH_BYTES: usize = 1024;
 pub const MAX_BATCH_RECORDS: usize = 4;
@@ -52,18 +62,42 @@ pub enum Progress {
     Confirmed(ReclaimOutcome),
 }
 
-pub struct Leaf<F: VfsFile> {
+pub enum Preparation {
+    Ready(Upload),
+    Progress(Progress),
+}
+
+pub struct Upload {
+    token: Arc<()>,
+    path: Arc<str>,
+    body: Vec<u8>,
+    after: u64,
+    last: u64,
+}
+
+impl Upload {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+}
+
+pub struct Sensor<F: VfsFile> {
     journal: EdgeJournal<F>,
     stream: StreamIdentity,
     destination: Destination,
     key: VerifyingKey,
-    path: String,
+    path: Arc<str>,
+    in_flight: Weak<()>,
     next_attempt_ms: u64,
     replay_after: Option<u64>,
     retry_ms: u64,
 }
 
-impl<F: VfsFile> Leaf<F> {
+impl<F: VfsFile> Sensor<F> {
     pub fn open(
         file: F,
         capacity_bytes: u64,
@@ -71,11 +105,6 @@ impl<F: VfsFile> Leaf<F> {
         destination: Destination,
         pinned_key: [u8; 32],
     ) -> Result<Self, EdgeJournalError> {
-        let valid_segment = |s: &str| {
-            !matches!(s, "." | "..")
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
-        };
         if stream.validate().is_err()
             || !valid_segment(&stream.device)
             || !valid_segment(&stream.stream)
@@ -125,7 +154,8 @@ impl<F: VfsFile> Leaf<F> {
             stream,
             destination,
             key,
-            path,
+            path: path.into(),
+            in_flight: Weak::new(),
             next_attempt_ms: 0,
             replay_after: None,
             retry_ms: 500,
@@ -146,6 +176,18 @@ impl<F: VfsFile> Leaf<F> {
         self.journal.stats()
     }
 
+    pub fn read_pending(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<JournalSample>, EdgeJournalError> {
+        self.journal.read_batch(
+            after_seq.max(self.stats().durable_receipt_seq),
+            limit.min(MAX_BATCH_RECORDS),
+            MAX_BATCH_BYTES,
+        )
+    }
+
     fn retry(&mut self, now: u64, reason: RetryReason) -> Progress {
         let after_ms = self.retry_ms;
         self.next_attempt_ms = now.saturating_add(after_ms);
@@ -160,17 +202,36 @@ impl<F: VfsFile> Leaf<F> {
         reply: &mut [u8; MAX_REPLY_BYTES],
         post: impl FnOnce(&str, &[u8], &mut [u8]) -> std::io::Result<(u16, usize)>,
     ) -> Result<Progress, EdgeJournalError> {
+        let upload = match self.prepare_upload(now_ms, connected)? {
+            Preparation::Progress(progress) => return Ok(progress),
+            Preparation::Ready(upload) => upload,
+        };
+        let response = post(upload.path(), upload.body(), reply)
+            .map(|(status, size)| (status, reply.get(..size).unwrap_or_default()));
+        self.finish_upload(now_ms, upload, response)
+    }
+
+    pub fn prepare_upload(
+        &mut self,
+        now_ms: u64,
+        connected: bool,
+    ) -> Result<Preparation, EdgeJournalError> {
+        if self.in_flight.upgrade().is_some() {
+            return Err(EdgeJournalError::InvalidConfig {
+                reason: "sensor upload already in progress",
+            });
+        }
         if !connected {
             self.next_attempt_ms = 0;
             self.retry_ms = 500;
-            return Ok(Progress::Offline);
+            return Ok(Preparation::Progress(Progress::Offline));
         }
         if now_ms < self.next_attempt_ms {
-            return Ok(Progress::Waiting);
+            return Ok(Preparation::Progress(Progress::Waiting));
         }
         let stats = self.stats();
         if stats.unacked_sample_count == 0 {
-            return Ok(Progress::Idle);
+            return Ok(Preparation::Progress(Progress::Idle));
         }
         let after = self.replay_after.unwrap_or(stats.durable_receipt_seq);
         let records = self
@@ -178,9 +239,9 @@ impl<F: VfsFile> Leaf<F> {
             .read_batch(after, MAX_BATCH_RECORDS, MAX_BATCH_BYTES)?;
         if records.first().is_some_and(|r| r.sequence > after + 1) {
             self.replay_after = None;
-            return Ok(Progress::RepairRequired {
+            return Ok(Preparation::Progress(Progress::RepairRequired {
                 missing_from: after + 1,
-            });
+            }));
         }
         let last = records
             .last()
@@ -198,21 +259,44 @@ impl<F: VfsFile> Leaf<F> {
             .map_err(invalid)?;
         let batch = SyncBatch::new(self.stream.clone(), rows).map_err(invalid)?;
         let body = encode_sync_batch_json(&batch).map_err(invalid)?;
-        drop(batch);
-        let Ok((status, size)) = post(&self.path, &body, reply) else {
+        let token = Arc::new(());
+        self.in_flight = Arc::downgrade(&token);
+        Ok(Preparation::Ready(Upload {
+            token,
+            path: Arc::clone(&self.path),
+            body,
+            after,
+            last,
+        }))
+    }
+
+    pub fn finish_upload(
+        &mut self,
+        now_ms: u64,
+        upload: Upload,
+        response: std::io::Result<(u16, &[u8])>,
+    ) -> Result<Progress, EdgeJournalError> {
+        if !Weak::ptr_eq(&self.in_flight, &Arc::downgrade(&upload.token)) {
+            return Err(EdgeJournalError::InvalidConfig {
+                reason: "upload does not match the active sensor request",
+            });
+        }
+        let after = upload.after;
+        let last = upload.last;
+        drop(upload);
+        let Ok((status, reply)) = response else {
             return Ok(self.retry(now_ms, RetryReason::Transport));
         };
-        drop(body);
         if matches!(status, 400 | 403 | 409 | 413 | 422) {
             return Ok(Progress::Rejected { status });
         }
         if status != 200 {
             return Ok(self.retry(now_ms, RetryReason::Http(status)));
         }
-        let Some(receipt) = reply
-            .get(..size)
-            .and_then(|bytes| decode_custody_receipt_json(bytes).ok())
-        else {
+        if reply.len() > MAX_REPLY_BYTES {
+            return Ok(self.retry(now_ms, RetryReason::InvalidReceipt));
+        }
+        let Ok(receipt) = decode_custody_receipt_json(reply) else {
             return Ok(self.retry(now_ms, RetryReason::InvalidReceipt));
         };
         let payload = &receipt.payload;
@@ -236,7 +320,7 @@ impl<F: VfsFile> Leaf<F> {
             return Ok(self.retry(now_ms, RetryReason::Gap));
         }
         self.replay_after = None;
-        if confirmed <= stats.durable_receipt_seq {
+        if confirmed <= self.stats().durable_receipt_seq {
             self.replay_after = Some(confirmed);
             return Ok(Progress::Replaying {
                 after_seq: confirmed,

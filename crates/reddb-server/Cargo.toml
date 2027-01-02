@@ -113,6 +113,7 @@ argon2 = "0.6.0"
 zeroize = "1"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+reddb-mcu = { workspace = true, features = ["edge-sync"], optional = true }
 reddb-grpc-proto = { workspace = true, optional = true }
 reddb-topology = { workspace = true, optional = true }
 tokio = { version = "1.53.3", default-features = false, features = ["sync", "time", "macros", "rt"] }
@@ -161,6 +162,7 @@ geo-h3 = ["dep:geo", "dep:h3o"]
 signed-writes = ["dep:ed25519-dalek"]
 ai = ["http-client", "http-types"]
 server = [
+    "dep:reddb-mcu",
     "ai",
     "geo-h3",
     "signed-writes",

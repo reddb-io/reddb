@@ -81,6 +81,7 @@ struct BoundTransport {
 }
 
 struct ServeContext {
+    sensor: Option<crate::edge_sync::sensor::SensorServer>,
     config: ServerCommandConfig,
     http_limits: Option<crate::server::HttpLimitsResolved>,
     runtime: RedDBRuntime,
@@ -130,6 +131,13 @@ impl ServerStartup {
             "witness" | "router" => Coordination::Local,
             _ => Coordination::resolve(topology)?,
         };
+        if role == "sensor"
+            && (topology != OperationalTopology::Standalone || coordination != Coordination::Local)
+        {
+            return Err(
+                "sensor requires standalone topology without cluster or supervisor peers".into(),
+            );
+        }
         Ok(Self {
             policy,
             coordination,
@@ -224,6 +232,17 @@ impl BootedNode {
             bound.starting = bound.listener.as_ref().and_then(StartingPort::answer);
         }
         let mut db_options = config.to_db_options()?;
+        if config.role == "sensor"
+            && (db_options.read_only
+                || config.primary_addr.is_some()
+                || db_options.storage_profile.deploy_profile != DeployProfile::Embedded
+                || db_options.storage_profile.replica_count != 0
+                || startup.coordination != Coordination::Local)
+        {
+            return Err(
+                "sensor requires writable embedded storage without replication or peers".into(),
+            );
+        }
         db_options.startup_policy = startup.policy;
         db_options.prepare_topology = startup.coordination != Coordination::Local
             || db_options.replication.role != crate::replication::ReplicationRole::Standalone;
@@ -268,6 +287,7 @@ impl BootedNode {
         let deferred = std::mem::take(&mut self.deferred);
         let mut readiness = std::mem::take(&mut self.readiness);
         let mut context = ServeContext {
+            sensor: None,
             config: self.config.clone(),
             http_limits: matches!(
                 ServerShape::detect(&self.config),
@@ -295,6 +315,23 @@ impl BootedNode {
                 }
             }
             context.readiness = readiness;
+            if self.config.role == "sensor" {
+                if !transports.iter().any(|bound| {
+                    bound.listener.is_some()
+                        && matches!(
+                            bound.descriptor.kind,
+                            TransportKind::Http | TransportKind::Https | TransportKind::Router
+                        )
+                }) {
+                    return Err("sensor requires an HTTP, HTTPS or shared listener".into());
+                }
+                let path = self
+                    .config
+                    .path
+                    .as_deref()
+                    .ok_or("sensor requires a persistent --path")?;
+                context.sensor = Some(crate::edge_sync::sensor::SensorServer::from_env(path)?);
+            }
             let peer = transports
                 .iter()
                 .map(|bound| &bound.descriptor)
@@ -1082,6 +1119,7 @@ fn serve_transport(
     context: &ServeContext,
 ) -> Result<TransportFuture, String> {
     let ServeContext {
+        sensor,
         config,
         http_limits,
         runtime,
@@ -1101,7 +1139,7 @@ fn serve_transport(
             let http_server = http_server.with_listener_limits(http_limits()?);
             let http_server = apply_websocket_allowed_origins(http_server, config);
             let mut http_server = apply_ui_bundle(http_server, config)?;
-            crate::edge_sync::apply_edge_sync_config_from_env(&mut http_server)?;
+            crate::edge_sync::sensor::configure_listener(&mut http_server, sensor.as_ref())?;
             let grpc_server = shared_grpc_server(grpc_server)?;
             let wire_runtime = Arc::new(runtime.clone());
             let cpus = rt_config.available_cpus;
@@ -1134,7 +1172,7 @@ fn serve_transport(
             let server = server.with_listener_limits(http_limits()?);
             let server = apply_websocket_allowed_origins(server, config);
             let mut server = apply_ui_bundle(server, config)?;
-            crate::edge_sync::apply_edge_sync_config_from_env(&mut server)?;
+            crate::edge_sync::sensor::configure_listener(&mut server, sensor.as_ref())?;
             Ok(Box::pin(async move {
                 tracing::info!(transport = "http", bind = %bind_addr, "listener online");
                 serve_kept_connections(server.clone(), kept).await;
@@ -1152,7 +1190,7 @@ fn serve_transport(
             let server = build_http_server(runtime.clone(), auth_store.clone(), bind_addr.clone());
             let server = server.with_listener_limits(http_limits()?);
             let mut server = apply_websocket_allowed_origins(server, config);
-            crate::edge_sync::apply_edge_sync_config_from_env(&mut server)?;
+            crate::edge_sync::sensor::configure_listener(&mut server, sensor.as_ref())?;
             Ok(Box::pin(async move {
                 tracing::info!(
                     transport = "https",
@@ -1465,6 +1503,22 @@ fn keep_owners_for_their_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sensor_bootstrap_rejects_primary_or_distributed_storage_from_library_callers() {
+        if crate::ran_with_test_env(&[]) {
+            return;
+        }
+        let mut config = super::super::tests::no_auth_test_config(true);
+        config.role = "sensor".into();
+        config.primary_addr = Some("http://127.0.0.1:1".into());
+        assert!(bootstrap_server(config.clone())
+            .err()
+            .unwrap()
+            .contains("sensor"));
+        config.primary_addr = None;
+        config.storage_profile = crate::storage::StorageDeployPreset::Cluster.selection();
+        assert!(bootstrap_server(config).err().unwrap().contains("sensor"));
+    }
     #[test]
     fn deferred_bind_failure_releases_the_bootstrapped_auth_store() {
         if crate::ran_with_test_env(&[]) {

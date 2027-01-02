@@ -203,6 +203,7 @@ syncCargoLock(path.join(root, 'drivers', 'node', 'Cargo.lock'), [
 ])
 syncCargoLock(path.join(root, 'drivers', 'python', 'Cargo.lock'), [
   'reddb-io',
+  'reddb-io-mcu',
   'reddb-io-types',
   'reddb-io-crypto',
   'reddb-io-file',
@@ -284,6 +285,11 @@ function apply(target) {
     if (!match) throw new Error(`no top-level version line`)
     before = match[1]
     updated = original.replace(/^version = ".*"/m, `version = "${version}"`)
+    if (target.label === 'Cargo.toml') {
+      const mcu = /^(reddb-mcu = \{ package = "reddb-io-mcu", version = ")[^"]+"/m
+      if (!mcu.test(updated)) throw new Error('missing MCU workspace dependency')
+      updated = updated.replace(mcu, (_, prefix) => prefix + version + '"')
+    }
   } else if (target.type === 'package-json') {
     const json = JSON.parse(original)
     before = json.version ?? null

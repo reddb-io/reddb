@@ -27,8 +27,9 @@ is reported before a prepared double-write frame is sealed.
 
 ## Offline sensors
 
-Enable `edge-sync` to use `reddb_mcu::edge::Leaf` on a Rust host with
+Enable `edge-sync` to use `reddb_mcu::edge::Sensor` on a Rust host with
 `std`. A sensor owns a journal and sends batches to a RedDB HTTP endpoint.
+Existing callers can keep using the `Leaf` alias.
 It can keep sampling without a connection. It does not join the voting group.
 The application supplies a durable `VfsFile`, a monotonic millisecond clock,
 connectivity state and a blocking POST callback with a bounded network timeout.
@@ -69,7 +70,78 @@ wear leveling and truthful sync completion belong to the board's storage
 adapter. The example runs on the host. It does not qualify an ESP32 board,
 its power-loss behavior or its peak RAM consumption.
 
+### Concurrent capture and forwarding
+
+Use `prepare_upload(now_ms, connected)` to get one owned `Upload`. Release
+the sensor lock, POST the supplied path and body, then reacquire the lock
+and pass the same upload and response to `finish_upload`. Dropping the upload
+cancels that attempt. A fresh attempt resends pending data. Only a receipt
+for the prepared stream can advance confirmation, at most through the last
+sequence sent. Use `read_pending(after_seq, limit)` to inspect pending data
+in pages of at most four readings and 1,024 payload bytes.
+
+An application that accepts traffic from nearby devices can opt in by
+calling `sensor.relay()`. Keep the returned adapter outside the capture
+lock. Bound input bytes before decoding, authenticate the originating device
+and pass its batch and previous hop count (zero for a direct sensor) to
+`forward`. The adapter accepts another device in the same tenant and forwards
+at most eight hops. It returns the upstream status and bytes to the origin.
+The origin verifies the signature with its own pinned key. The relay holds
+no durable copy. If the uplink is down, the origin keeps its data and retries.
+
+### Running a sensor server
+
+One server process owns one local stream. Provision the tenant, device,
+generation, upstream URL and final signer's public key before going offline.
+Use an authenticated HTTP listener and a token scoped to the upstream tenant.
+For example, with `CUSTODY_KEY_HEX` and `UPSTREAM_TOKEN` provisioned externally,
+start the server with these settings.
+
+```sh
+export REDDB_SENSOR_DEVICE=pump-7
+export REDDB_SENSOR_STREAM=telemetry
+export REDDB_SENSOR_TENANT=default
+export REDDB_SENSOR_GENERATION=1
+export REDDB_SENSOR_CAPACITY_BYTES=1048576
+export REDDB_SENSOR_DESTINATION=replicated_cloud
+export REDDB_SENSOR_UPSTREAM_KEY="$CUSTODY_KEY_HEX"
+export REDDB_EDGE_UPSTREAM_URL=https://ingest.example.org
+export REDDB_EDGE_UPSTREAM_TOKEN="$UPSTREAM_TOKEN"
+red server --role sensor --path ./pump.rdb --http-bind 127.0.0.1:8080
+```
+
+`REDDB_NODE_ROLE=sensor` also selects this profile. It uses writable local
+storage outside cluster membership. Keep `pump.rdb.sensor.rdej` beside the
+database across restarts. Include the journal in offline backups. The
+database file alone cannot restore pending readings. Never reuse a generation
+after losing or rolling back the journal. The journal budget defaults to
+1 MiB, in 4 KiB increments from 16 KiB to 1 GiB. This budget excludes the
+database, lock file, process memory and network buffers.
+
+Send a JSON object such as `{"event_time_ns":7,"payload":"YWJj"}` to
+`POST /v1/edge/streams/pump-7/telemetry/samples?generation=1` with the
+usual client credentials. Payloads use standard base64 and decode to at most
+1,024 bytes. The server assigns the sequence. HTTP 202 acknowledges local
+persistence only. A repeated POST records another reading. Producers needing
+retry deduplication should retain their own sequence and use the batch protocol.
+On HTTP 507 keep the rejected reading and retry after space becomes available.
+GET on the same path returns pending readings, with `after_seq` and `limit`.
+GET on the sibling `status` path reports `pending`, `confirmed_seq`, storage
+usage and sync state. For `rejected`, `repair_required` or `journal_error`,
+preserve the journal and correct the cause before restarting.
+
+Set `REDDB_SENSOR_RELAY=true` to forward other devices in the same tenant
+through this sensor. Children send batches with `receipt=required` and keep
+their own data until the final receipt verifies. Forwarding uses the
+configured upstream token. The sensor has no custody signing key. For
+embedded relays, update the next hop before enabling compact responses on
+`/relay?receipt=required&compact=1`. Older wrapped responses leave data pending.
+
 ### Choosing a destination
+
+The server defaults to `replicated_cloud`. Use `standalone` only when loss
+of the single destination disk is an acceptable risk. Select
+`redundant_gateway` to accept a durable gateway pair.
 
 | Leaf policy | Server configuration | Required signed proof |
 | --- | --- | --- |

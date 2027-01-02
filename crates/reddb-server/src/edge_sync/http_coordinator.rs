@@ -113,7 +113,7 @@ impl EdgeSyncServerConfig {
     pub fn from_env() -> Result<Self, String> {
         Self::from_env_lookup(|name| std::env::var(name).ok())
     }
-    fn from_env_lookup<F>(lookup: F) -> Result<Self, String>
+    pub(super) fn from_env_lookup<F>(lookup: F) -> Result<Self, String>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -247,15 +247,6 @@ impl EdgeSyncServerConfig {
         );
         Ok(Some(policy))
     }
-}
-
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-pub(crate) fn apply_edge_sync_config_from_env(
-    server: &mut crate::server::RedDBServer,
-) -> Result<(), String> {
-    let config = EdgeSyncServerConfig::from_env()?;
-    server.set_edge_sync_config(config);
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,6 +440,7 @@ impl HttpEdgeClient {
         let clamped = timeout_ms.clamp(EDGE_HTTP_TIMEOUT_MS_MIN, EDGE_HTTP_TIMEOUT_MS_MAX);
         let timeout = Duration::from_millis(clamped);
         let config = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
             .timeout_connect(Some(timeout))
             .timeout_send_request(Some(timeout))
             .timeout_recv_response(Some(timeout))
@@ -487,6 +479,22 @@ impl HttpEdgeClient {
         auth_header: Option<&str>,
         body: &[u8],
     ) -> Result<EdgeHttpReply, String> {
+        self.post_bounded(
+            url,
+            tenant,
+            auth_header,
+            body,
+            EDGE_HTTP_RESPONSE_BYTES_MAX as usize,
+        )
+    }
+    pub(super) fn post_bounded(
+        &self,
+        url: &str,
+        tenant: &str,
+        auth_header: Option<&str>,
+        body: &[u8],
+        max_bytes: usize,
+    ) -> Result<EdgeHttpReply, String> {
         let mut request = self
             .agent
             .post(url)
@@ -497,7 +505,10 @@ impl HttpEdgeClient {
             request = request.header("Authorization", auth);
         }
         let mut response = request.send(body).map_err(|err| err.to_string())?;
-        read_bounded_reply_raw(&mut response)
+        let status = response.status().as_u16();
+        let mut reader = response.body_mut().as_reader();
+        let body = read_bounded_body_retry_eintr(&mut reader, max_bytes)?;
+        Ok(EdgeHttpReply { status, body })
     }
 }
 
@@ -1272,7 +1283,7 @@ fn parse_upstream_cloud_keys(raw: &str) -> Result<BTreeMap<String, VerifyingKey>
     Ok(keys)
 }
 
-fn format_bearer_header(token: &str) -> String {
+pub(super) fn format_bearer_header(token: &str) -> String {
     let trimmed = token.trim();
     if trimmed.starts_with("Bearer ") {
         trimmed.to_string()
@@ -1636,7 +1647,8 @@ mod tests {
     fn apply_edge_sync_config_from_env_wires_default_server_cleanly() {
         let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
         let mut server = crate::server::RedDBServer::new(runtime);
-        apply_edge_sync_config_from_env(&mut server).expect("apply default env edge config");
+        super::super::sensor::configure_listener(&mut server, None)
+            .expect("apply default env edge config");
     }
     #[test]
     fn read_bounded_body_retries_eintr_in_place_and_enforces_byte_limit() {

@@ -256,6 +256,7 @@ pub struct RedDBServer {
     pub(crate) cursor_registry: Arc<output_stream::CursorRegistry>,
     pub(crate) http_prepared_cache: Arc<handlers_query::HttpPreparedPlanCache>,
     edge_sync_config: crate::edge_sync::EdgeSyncServerConfig,
+    pub(crate) sensor: Option<crate::edge_sync::sensor::SensorServer>,
     edge_sync_service: Arc<std::sync::Mutex<Option<crate::edge_sync::EdgeSyncService>>>,
 }
 
@@ -384,6 +385,7 @@ impl RedDBServer {
             cursor_registry: output_stream::CursorRegistry::new(),
             http_prepared_cache: handlers_query::HttpPreparedPlanCache::new(),
             edge_sync_config: crate::edge_sync::EdgeSyncServerConfig::default(),
+            sensor: None,
             edge_sync_service: Arc::new(std::sync::Mutex::new(None)),
         }
     }

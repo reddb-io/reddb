@@ -53,6 +53,12 @@ const EDGE_STREAM_ROUTES: &[RouteEntry] = &[
         edge_stream_samples,
     ),
     RouteEntry::new(
+        "streams.edge.samples.append",
+        RouteMethod::Post,
+        "/v1/edge/streams/:device/:stream/samples",
+        edge_append_sample,
+    ),
+    RouteEntry::new(
         "streams.edge.batches",
         RouteMethod::Post,
         "/v1/edge/streams/:device/:stream/batches",
@@ -115,6 +121,10 @@ fn edge_stream_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
 
 fn edge_stream_samples(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.handle_edge_stream_samples(req))
+}
+
+fn edge_append_sample(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_sensor_append(req))
 }
 
 fn edge_ingest_batch(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

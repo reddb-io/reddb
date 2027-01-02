@@ -3055,6 +3055,7 @@ dependencies = [
  "reddb-io-engine",
  "reddb-io-file",
  "reddb-io-grpc-proto",
+ "reddb-io-mcu",
  "reddb-io-rql",
  "reddb-io-topology",
  "reddb-io-types",

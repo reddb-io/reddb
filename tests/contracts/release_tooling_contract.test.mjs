@@ -49,12 +49,21 @@ test("the release site builds the caller's artifacts with read-only runner acces
   assert.match(site, /name: docs-site/);
   assert.match(workflowJob(release, "publish-github"), /needs\.documentation\.result == 'success'/);
 });
+test("RC builds pin the server's sensor dependency and the MCU's local dependencies", () => {
+  const release = workflowJob(read(".github/workflows/release.yml"), "rc-build-linux");
+  const requirement = read("Cargo.toml").match(/^reddb-mcu = \{ package = "reddb-io-mcu", version = "=?([^"]+)", path = "crates\/reddb-mcu"/m);
+  assert.ok(requirement);
+  assert.equal(requirement[1], read("crates/reddb-mcu/Cargo.toml").match(/^version = "([^"]+)"/m)[1]);
+  assert.match(read("crates/reddb-server/Cargo.toml"), /^reddb-mcu = \{ workspace = true, features = \["edge-sync"\], optional = true \}/m);
+  assert.match(release, /sed -i -E .*RC_VERSION.* Cargo\.toml crates\/reddb-engine\/Cargo\.toml crates\/reddb-mcu\/Cargo\.toml/);
+});
 test("the MCU package is versioned, qualified and published after its engine dependencies", () => {
   const release = read(".github/workflows/release.yml");
   const enginePublish = release.indexOf("publish_one reddb-io-engine");
   const mcuPublish = release.indexOf("publish_one reddb-io-mcu");
   assert.notEqual(enginePublish, -1);
   assert.ok(enginePublish < mcuPublish, "the engine must reach crates.io before the MCU package");
+  assert.ok(mcuPublish < release.indexOf("publish_one reddb-io-server"), "the server needs the MCU sensor API");
   const sync = read("scripts/release/sync-version.js");
   assert.match(sync, /crates\/reddb-mcu\/Cargo\.toml/);
   assert.match(sync, /'reddb-io-mcu'/);

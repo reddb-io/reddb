@@ -2077,6 +2077,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "reddb-io-mcu"
+version = "1.66.0"
+dependencies = [
+ "ed25519-dalek",
+ "reddb-io-engine",
+ "reddb-io-file",
+ "reddb-io-types",
+ "reddb-io-wire",
+]
+
+[[package]]
 name = "reddb-io-python"
 version = "1.66.0"
 dependencies = [
@@ -2137,6 +2148,7 @@ dependencies = [
  "reddb-io-engine",
  "reddb-io-file",
  "reddb-io-grpc-proto",
+ "reddb-io-mcu",
  "reddb-io-rql",
  "reddb-io-topology",
  "reddb-io-types",
