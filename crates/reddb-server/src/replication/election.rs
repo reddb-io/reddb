@@ -398,5 +398,36 @@ enum CollectResult {
     TimedOut(usize),
 }
 
+impl crate::replication::cascade::ReplicaClass {
+    pub fn from_member(member: &Member) -> Self {
+        match (member.kind, member.is_voter()) {
+            (MemberKind::Data, false) => Self::AsyncReadReplica,
+            _ => Self::Voting,
+        }
+    }
+}
+
+#[cfg(test)]
+mod cascade_class_tests {
+    use super::*;
+    use crate::replication::cascade::ReplicaClass;
+
+    #[test]
+    fn class_from_member_keeps_voters_direct() {
+        assert_eq!(
+            ReplicaClass::from_member(&Member::data_voting("v")),
+            ReplicaClass::Voting
+        );
+        assert_eq!(
+            ReplicaClass::from_member(&Member::witness("w")),
+            ReplicaClass::Voting
+        );
+        assert_eq!(
+            ReplicaClass::from_member(&Member::data_catching_up("c")),
+            ReplicaClass::AsyncReadReplica
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests;

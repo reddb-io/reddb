@@ -13,7 +13,7 @@ use reddb_rql::ast::{InsertQuery, PartitionSpec, PlacementOptionsSpec, QueryExpr
 use reddb_types::Value;
 
 use crate::api::{RedDBError, RedDBResult};
-use crate::replication::cdc::RangeAuthority;
+use crate::replication::cdc::{ChangeRecord, RangeAuthority};
 use crate::replication::CommitPolicy;
 use crate::runtime::write_gate::CooperativeHandoffOutcome;
 use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
@@ -442,6 +442,37 @@ pub(crate) fn run_replica_loop(
     }
 }
 
+pub(crate) trait OpDedupReplicationPort: Send + Sync {
+    fn verify_record(&self, rec: &ChangeRecord, fence: Option<&RangeAuthority>) -> RedDBResult<()>;
+    fn stage_record(&self, store: &UnifiedStore, rec: &ChangeRecord) -> RedDBResult<()>;
+}
+
+static OP_DEDUP_REPLICATION_PORT: OnceLock<&'static dyn OpDedupReplicationPort> = OnceLock::new();
+
+pub(crate) fn register_op_dedup_replication_port(port: &'static dyn OpDedupReplicationPort) {
+    let _ = OP_DEDUP_REPLICATION_PORT.set(port);
+}
+
+#[inline]
+pub(crate) fn op_dedup_replication_port() -> Option<&'static dyn OpDedupReplicationPort> {
+    OP_DEDUP_REPLICATION_PORT.get().copied()
+}
+
+pub(crate) type CommandCatalogLookupFn = fn(command_id: &str) -> bool;
+
+static COMMAND_CATALOG_LOOKUP: OnceLock<CommandCatalogLookupFn> = OnceLock::new();
+
+pub(crate) fn register_command_catalog_lookup(lookup: CommandCatalogLookupFn) {
+    let _ = COMMAND_CATALOG_LOOKUP.set(lookup);
+}
+
+#[inline]
+pub(crate) fn command_catalog_has(command_id: &str) -> bool {
+    COMMAND_CATALOG_LOOKUP
+        .get()
+        .is_none_or(|lookup| lookup(command_id))
+}
+
 #[cfg(test)]
 mod boundary_audit_tests {
     use std::collections::BTreeSet;
@@ -472,6 +503,14 @@ mod boundary_audit_tests {
         "crate::replication::failover",
         "crate::replication::reconnect",
         "crate::replication::topology_advertiser",
+        "crate::replication::control_plane",
+        "crate::replication::dst",
+        "crate::replication::mirror_shipper",
+        "crate::replication::request_auth",
+        "crate::replication::rollback",
+        "crate::replication::signal_plane",
+        "crate::replication::supervisor",
+        "crate::replication::witness",
     ];
 
     const SERVER_CRATE_PREFIXES: &[&str] = &[
@@ -483,11 +522,13 @@ mod boundary_audit_tests {
         "prost::",
     ];
 
-    /// Strict shrinking allowlist of files under `runtime/` and `storage/` that still hold
-    /// direct non-test references to server-only modules or crates.
-    /// `storage/` has zero allowlisted entries, and `runtime/` retains only the single
-    /// composition-root `crate::server_ports::install_server_ports()` bootstrap call in
-    /// `runtime/impl_lifecycle.rs` until physical `crates/reddb-runtime` crate extraction.
+    /// Strict shrinking allowlist across the entire slim embedded core under
+    /// `crates/reddb-server/src/` for files that still hold direct non-test references to
+    /// server-only modules or crates.
+    /// Every slim module (`storage/`, `runtime/`, `replication/` slim files, `presentation/` slim
+    /// files, `operational_bootstrap.rs`, `rpc_stdio.rs`, etc.) now has zero upward references
+    /// except the single composition-root `crate::server_ports::install_server_ports()` bootstrap
+    /// call in `runtime/impl_lifecycle.rs` until physical `crates/reddb-runtime` crate extraction.
     const UPWARD_SERVER_REF_ALLOWLIST: &[&str] = &["runtime/impl_lifecycle.rs"];
 
     const TEST_ONLY_MODULES: &[&str] = &["runtime/cold_keyed_models.rs"];
@@ -594,16 +635,71 @@ mod boundary_audit_tests {
         None
     }
 
+    const SERVER_TOP_LEVEL_EXCLUDES: &[&str] = &[
+        "acp",
+        "backup_bootstrap",
+        "cli",
+        "cluster",
+        "document_migration",
+        "ec",
+        "edge_sync",
+        "grpc",
+        "lib",
+        "mcp",
+        "modules",
+        "notifications",
+        "pager_zone_migration",
+        "regress",
+        "server",
+        "server_ports",
+        "service_cli",
+        "service_router",
+        "streams",
+        "wire",
+    ];
+
+    const SERVER_SUBMODULE_EXCLUDES: &[&str] = &[
+        "auth/browser_token",
+        "presentation/admin_json.rs",
+        "presentation/capabilities_json.rs",
+        "presentation/catalog_json.rs",
+        "presentation/cluster_status_json.rs",
+        "presentation/deployment_json.rs",
+        "presentation/graph_json.rs",
+        "presentation/native_json.rs",
+        "presentation/native_state_json.rs",
+        "presentation/ops_json.rs",
+        "presentation/query_json.rs",
+        "presentation/query_plan_json.rs",
+        "presentation/query_result_json.rs",
+        "presentation/query_result_server.rs",
+        "presentation/query_result_toon.rs",
+        "presentation/query_view.rs",
+        "presentation/serverless_json.rs",
+        "replication/control_plane",
+        "replication/dst",
+        "replication/election",
+        "replication/failover",
+        "replication/mirror_shipper",
+        "replication/reconnect",
+        "replication/request_auth",
+        "replication/rollback",
+        "replication/signal_plane",
+        "replication/supervisor",
+        "replication/topology_advertiser",
+        "replication/witness",
+    ];
+
     #[test]
     fn runtime_and_storage_upward_server_refs_confined_to_allowlist() {
         let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = vec![src_root.join("runtime.rs")];
-        collect_rs_files(&src_root.join("runtime"), &mut files);
-        collect_rs_files(&src_root.join("storage"), &mut files);
+        let mut files = Vec::new();
+        collect_rs_files(&src_root, &mut files);
         files.sort();
 
         let allowlist: BTreeSet<&str> = UPWARD_SERVER_REF_ALLOWLIST.iter().copied().collect();
         let test_only: BTreeSet<&str> = TEST_ONLY_MODULES.iter().copied().collect();
+        let server_top: BTreeSet<&str> = SERVER_TOP_LEVEL_EXCLUDES.iter().copied().collect();
         let mut found_in_allowlist = BTreeSet::new();
         let mut violations = Vec::new();
 
@@ -613,7 +709,14 @@ mod boundary_audit_tests {
                 .expect("under src")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel.ends_with("_tests.rs")
+            let top = rel.split('/').next().unwrap_or("").trim_end_matches(".rs");
+            if server_top.contains(top)
+                || SERVER_SUBMODULE_EXCLUDES.iter().any(|prefix| {
+                    rel == *prefix
+                        || rel.starts_with(&format!("{prefix}/"))
+                        || rel.starts_with(&format!("{prefix}."))
+                })
+                || rel.ends_with("_tests.rs")
                 || rel.ends_with("_test.rs")
                 || test_only.contains(rel.as_str())
             {

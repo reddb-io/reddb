@@ -78,6 +78,7 @@ pub mod multi_raft_service;
 pub(crate) mod replica_loop;
 pub(crate) mod replica_snapshot;
 pub(crate) mod scan_json;
+pub mod stdio_remote;
 pub mod supervisor_service;
 pub mod topology_service;
 pub(crate) mod volume_topology;

@@ -2685,7 +2685,7 @@ fn qwp_result_to_response(
             )),
         };
     }
-    QueryResponse::Frame(crate::presentation::query_result::envelope_frame(
+    QueryResponse::Frame(crate::presentation::query_result_server::envelope_frame(
         correlation_id,
         result.map_err(crate::api::client_facing_message),
     ))
@@ -2705,7 +2705,7 @@ fn try_run_fast_point_select_inline(
                 ));
             }
             Some(QueryResponse::Frame(
-                crate::presentation::query_result::summary_frame(
+                crate::presentation::query_result_server::summary_frame(
                     frame.correlation_id,
                     result.as_ref().map_err(crate::api::client_facing_message),
                 ),
@@ -2751,7 +2751,7 @@ fn run_query(runtime: &RedDBRuntime, prepared: &PreparedRegistry, frame: &Frame)
     if let Err(crate::api::RedDBError::MovedRedirect(moved)) = &result {
         return reddb_wire::build_moved_redirect_frame(frame.correlation_id, moved);
     }
-    crate::presentation::query_result::summary_frame(
+    crate::presentation::query_result_server::summary_frame(
         frame.correlation_id,
         result
             .as_ref()

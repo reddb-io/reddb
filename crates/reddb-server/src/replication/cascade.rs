@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 
 use crate::replication::bookmark::CausalBookmark;
-#[cfg(all(feature = "server", not(target_family = "wasm")))]
-use crate::replication::election::{Member, MemberKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReplicaClass {
@@ -12,13 +10,6 @@ pub enum ReplicaClass {
 }
 
 impl ReplicaClass {
-    #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    pub fn from_member(member: &Member) -> Self {
-        match (member.kind, member.is_voter()) {
-            (MemberKind::Data, false) => ReplicaClass::AsyncReadReplica,
-            _ => ReplicaClass::Voting,
-        }
-    }
     pub fn may_cascade(self) -> bool {
         matches!(self, ReplicaClass::AsyncReadReplica)
     }
@@ -221,21 +212,6 @@ mod tests {
         let (choice, refusal) = plan_upstream("self", ReplicaClass::AsyncReadReplica, Some(&up));
         assert_eq!(choice, UpstreamChoice::Primary);
         assert_eq!(refusal, Some(CascadeRefusal::SelfReference));
-    }
-    #[test]
-    fn class_from_member_keeps_voters_direct() {
-        assert_eq!(
-            ReplicaClass::from_member(&Member::data_voting("v")),
-            ReplicaClass::Voting
-        );
-        assert_eq!(
-            ReplicaClass::from_member(&Member::witness("w")),
-            ReplicaClass::Voting
-        );
-        assert_eq!(
-            ReplicaClass::from_member(&Member::data_catching_up("c")),
-            ReplicaClass::AsyncReadReplica
-        );
     }
     #[test]
     fn relay_with_no_downstream_reports_own_applied_frontier() {
