@@ -248,3 +248,21 @@ fn distributed_join_guide_query_executes() {
         Some(&reddb_types::Value::Integer(350))
     );
 }
+
+#[test]
+fn distributed_explain_guide_query_executes() {
+    let rt = RedDBRuntime::in_memory().unwrap();
+    rt.execute_query("CREATE TABLE customers (id INT PRIMARY KEY, name TEXT)")
+        .unwrap();
+    rt.execute_query("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, amount INT)")
+        .unwrap();
+    rt.execute_query("CREATE TABLE order_items (id INT PRIMARY KEY, order_id INT, sku TEXT)")
+        .unwrap();
+    let queries = guide_sql_block("docs/pages/deploy-cluster.html", "distributed-explain");
+    assert_eq!(queries.len(), 1);
+    assert!(queries[0].starts_with("EXPLAIN "));
+    let res = rt
+        .execute_query(&queries[0])
+        .unwrap_or_else(|err| panic!("{}: {err:?}", queries[0]));
+    assert!(!res.result.records.is_empty());
+}
