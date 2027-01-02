@@ -72,6 +72,52 @@ fn failed_flush_requires_reopen_before_upload_or_reclaim() {
     ));
 }
 
+#[cfg(feature = "host-flash-model")]
+#[test]
+fn recovered_tail_must_survive_power_loss_before_replay() {
+    use reddb_mcu::flash_emulator::{FlashEmulatorFile, FlashGeometry};
+
+    let fail = Arc::new(AtomicBool::new(false));
+    let open_flash = |file: &FlashEmulatorFile| {
+        Sensor::open(
+            FailFlush(file.try_clone().unwrap(), fail.clone()),
+            16384,
+            stream(),
+            Destination::Standalone,
+            SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes(),
+        )
+    };
+    for retry_open in [false, true] {
+        let file = FlashEmulatorFile::new(FlashGeometry::with_capacity(16384));
+        let mut sensor = open_flash(&file).unwrap();
+        sensor.append(1, b"saved").unwrap();
+        fail.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            sensor.append(2, b"uncertain"),
+            Err(EdgeJournalError::Io(_))
+        ));
+        drop(sensor);
+
+        fail.store(true, Ordering::Relaxed);
+        assert!(matches!(open_flash(&file), Err(EdgeJournalError::Io(_))));
+        let replay = retry_open.then(|| {
+            let mut reopened = open_flash(&file).unwrap();
+            let batch = decode_sync_batch_json(prepare(&mut reopened, 0).body()).unwrap();
+            assert_eq!(batch.records.len(), 2);
+            assert_eq!(batch.records[1].payload, b"uncertain");
+            batch.records
+        });
+        let mut rebooted = open_flash(&file.power_cycle().unwrap()).unwrap();
+        let batch = decode_sync_batch_json(prepare(&mut rebooted, 0).body()).unwrap();
+        if let Some(records) = replay {
+            assert_eq!(batch.records, records);
+        } else {
+            assert_eq!(batch.records.len(), 1);
+            assert_eq!(batch.records[0].payload, b"saved");
+        }
+    }
+}
+
 #[test]
 fn capture_continues_during_an_unanswered_exchange() {
     let dir = tempfile::tempdir().unwrap();

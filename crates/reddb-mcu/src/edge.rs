@@ -192,6 +192,9 @@ impl<F: VfsFile> Sensor<F> {
             segment_size_bytes: 4096,
             ..EdgeJournalConfig::new(capacity_bytes)
         };
+        if file.file_len()? > 0 {
+            file.sync_all()?;
+        }
         let mut journal = EdgeJournal::create_or_open_for_stream(
             file,
             config,
