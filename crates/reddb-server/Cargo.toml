@@ -1,6 +1,6 @@
 [package]
 name = "reddb-io-server"
-version = "1.65.0"
+version = "1.66.0"
 edition.workspace = true
 # Register integration targets explicitly so domain cases share one binary.
 # See tests/README.md and crates/reddb-server/AGENTS.md.

@@ -1,6 +1,6 @@
 [package]
 name = "reddb-io-topology"
-version = "1.65.0"
+version = "1.66.0"
 edition.workspace = true
 authors.workspace = true
 description = "Pure, zero-Tokio, zero-IO cluster topology, membership, range ownership, failure-domain, partitioning, routing, and placement domain authority for RedDB."

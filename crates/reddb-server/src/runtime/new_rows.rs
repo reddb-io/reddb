@@ -49,12 +49,15 @@ impl RedDBRuntime {
         ids: &[EntityId],
         records: Option<StatementRecords<'_>>,
     ) -> RedDBResult<Vec<u64>> {
-        let Some(records) = records else {
+        let Some(mut records) = records else {
             return self.cdc_emit_insert_batch_no_cache_invalidate(collection, ids, kind);
         };
+        let ship_res = records.ship_now();
         let ids = ids.iter().map(|id| id.raw());
         let lsns = self.log_changes(ChangeOperation::Insert, collection, kind, ids);
-        records.send()?;
+        records.finish_retired();
+        drop(records);
+        ship_res?;
         Ok(lsns)
     }
     pub(crate) fn add_row(

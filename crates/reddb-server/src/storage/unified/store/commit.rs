@@ -886,13 +886,33 @@ impl WalAppendQueue {
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "WAL action offset overflow")
                 })?;
-            CheckpointWalBatch::from_precomputed(
+            let mut batch = CheckpointWalBatch::from_precomputed(
                 &prepared.collection,
                 &prepared.row_refs,
                 action_offset,
                 wal_generation,
                 lane_id,
-            )?
+            )?;
+            let mut cursor = primary_offset
+                .checked_add(prepared.preframed.bytes().len())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "WAL action offset overflow")
+                })?;
+            for extra in extra_encoded {
+                cursor = cursor
+                    .checked_add(std::mem::size_of::<u32>())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "WAL action offset overflow")
+                    })?;
+                let extra_offset = start_lsn.checked_add(cursor as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "WAL action offset overflow")
+                })?;
+                batch.visit_action_on_lane(extra_offset, extra, wal_generation, lane_id)?;
+                cursor = cursor.checked_add(extra.len()).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "WAL action offset overflow")
+                })?;
+            }
+            batch
         } else {
             CheckpointWalBatch::default()
         };
@@ -5065,6 +5085,85 @@ impl UnifiedStore {
         self.append_deferred_store_wal_actions(actions)?;
         Ok(None)
     }
+    pub(crate) fn enqueue_preframed_store_wal_actions_with_sync_target(
+        &self,
+        prepared: PreparedBulkWalAction,
+        mut extra_actions: DeferredStoreWalActions,
+        sync_coalesce_target: u8,
+        pipeline_strict_insert: bool,
+    ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
+        if prepared.row_count == 0 {
+            return self.enqueue_deferred_store_wal_actions_with_sync_target(
+                extra_actions,
+                sync_coalesce_target,
+                pipeline_strict_insert,
+            );
+        }
+        let mode = self.effective_durability_mode();
+        if self.config.embedded_wal_path.is_none()
+            && (mode != DurabilityMode::Strict || pipeline_strict_insert)
+        {
+            if let Some(commit) = &self.commit {
+                self.full_compact_clean.store(false, Ordering::Release);
+                self.ensure_pager_writeback_available()?;
+                let room = self.take_disk_room_with_preframed(
+                    prepared.action_bytes().len() as u64,
+                    &extra_actions.actions,
+                )?;
+                let _publication = self.vault_publication_lock.lock();
+                if self.get_collection(&prepared.collection).is_none() {
+                    drop(room);
+                    return self.enqueue_deferred_store_wal_actions_with_sync_target(
+                        extra_actions,
+                        sync_coalesce_target,
+                        pipeline_strict_insert,
+                    );
+                }
+                self.check_deferred_wal_test_faults()?;
+                if mode == DurabilityMode::Strict {
+                    extra_actions.leave_out_rows_that_are_gone(self);
+                }
+                let mut extra = extra_actions.actions;
+                let epoch_guard = self.append_result_cache_epoch_action_for_preframed(
+                    &prepared.collection,
+                    &mut extra,
+                )?;
+                let wait = if mode == DurabilityMode::Strict {
+                    PagedWait::Strict(sync_coalesce_target)
+                } else {
+                    PagedWait::Configured(sync_coalesce_target)
+                };
+                let (epoch, lane_id, wal_gen, target, bytes, async_ms, references) = commit
+                    .enqueue_preframed_paged_action(&prepared, &extra, true)
+                    .map_err(StoreError::Io)?;
+                self.remember_precomputed_with_extra_checkpoint_rows(
+                    &prepared.collection,
+                    prepared.action_bytes(),
+                    &prepared.row_refs,
+                    extra,
+                    references,
+                );
+                return Ok(Some((
+                    PendingResultCacheAppend::paged(
+                        room,
+                        commit,
+                        (epoch, lane_id, wal_gen, target, bytes, async_ms),
+                        wait,
+                        epoch_guard,
+                    ),
+                    Vec::new(),
+                )));
+            }
+        }
+        let primary_action =
+            StoreWalAction::decode(prepared.action_bytes()).map_err(StoreError::Io)?;
+        extra_actions.actions.insert(0, primary_action);
+        self.enqueue_deferred_store_wal_actions_with_sync_target(
+            extra_actions,
+            sync_coalesce_target,
+            pipeline_strict_insert,
+        )
+    }
     pub(crate) fn append_deferred_store_wal_actions(
         &self,
         actions: DeferredStoreWalActions,
@@ -5973,6 +6072,31 @@ impl UnifiedStore {
             self.format_version(),
             &self.config.manager_config,
         )?;
+        self.apply_replayed_upsert_btree(collection, id, record, update_btrees)
+    }
+    pub(crate) fn apply_prepared_upsert_direct(
+        &self,
+        collection: &str,
+        entity: UnifiedEntity,
+        record: &[u8],
+        update_btrees: bool,
+    ) -> Result<(), StoreError> {
+        let collection = Self::canonical_collection(collection);
+        let id = self.resident.apply_prepared_upsert_entity(
+            collection,
+            entity,
+            None,
+            &self.config.manager_config,
+        )?;
+        self.apply_replayed_upsert_btree(collection, id, record, update_btrees)
+    }
+    fn apply_replayed_upsert_btree(
+        &self,
+        collection: &str,
+        id: EntityId,
+        record: &[u8],
+        update_btrees: bool,
+    ) -> Result<(), StoreError> {
         if update_btrees && !self.immutable_paged_base()? {
             self.with_mutable_btree(collection, true, |btree| {
                 let key = id.raw().to_be_bytes();

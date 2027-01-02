@@ -1,10 +1,10 @@
 pub(crate) use reddb_engine::catalog::enforcement::contract_enforces_model;
 use reddb_engine::catalog::enforcement::{
     build_row_update_contract_plan_for_contract, collection_model_allows, collection_model_name,
-    find_row_uniqueness_conflict_for_contract, normalize_row_fields_for_contract_with_default_time,
-    resolved_uniqueness_rules, row_uniqueness_error, uniqueness_columns_match, value_signature,
-    CollectionContractEnforcer, ContractRow, DefaultTtlPlan, InsertNormalizer, NormalizeMode,
-    UniquenessConflict,
+    find_row_uniqueness_conflict_for_contract, normalize_columnar_batch_direct,
+    normalize_row_fields_for_contract_with_default_time, resolved_uniqueness_rules,
+    row_uniqueness_error, uniqueness_columns_match, value_signature, CollectionContractEnforcer,
+    ContractRow, DefaultTtlPlan, InsertNormalizer, NormalizeMode, UniquenessConflict,
 };
 pub(crate) use reddb_engine::catalog::schema::has_contract_expressions;
 
@@ -617,6 +617,11 @@ mod write_adapter {
             let Some(contract) = self.db.collection_contract_arc(self.collection) else {
                 return Ok(true);
             };
+            if let Some(handled) =
+                normalize_columnar_batch_direct(&contract, self.collection, schema, rows)?
+            {
+                return Ok(handled);
+            }
             let now_ms = current_unix_ms_u64();
             let default_time_ms = crate::runtime::sql_transaction_timestamp_ms();
             if let Some(normalizer) =
@@ -637,13 +642,19 @@ mod write_adapter {
             let Some(contract) = self.db.collection_contract_arc(self.collection) else {
                 return Ok(true);
             };
-            let now_ms = current_unix_ms_u64();
-            let default_time_ms = crate::runtime::sql_transaction_timestamp_ms();
-            if let Some(normalizer) =
-                InsertNormalizer::new(&contract, self.collection, now_ms, default_time_ms)?
-            {
-                if !normalizer.normalize_columnar_batch(schema, rows)? {
-                    return Ok(false);
+            match normalize_columnar_batch_direct(&contract, self.collection, schema, rows)? {
+                Some(false) => return Ok(false),
+                Some(true) => {}
+                None => {
+                    let now_ms = current_unix_ms_u64();
+                    let default_time_ms = crate::runtime::sql_transaction_timestamp_ms();
+                    if let Some(normalizer) =
+                        InsertNormalizer::new(&contract, self.collection, now_ms, default_time_ms)?
+                    {
+                        if !normalizer.normalize_columnar_batch(schema, rows)? {
+                            return Ok(false);
+                        }
+                    }
                 }
             }
             if contract.declared_model != crate::catalog::CollectionModel::TABLE {

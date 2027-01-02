@@ -116,6 +116,67 @@ impl PreparedBulkWalAction {
             row_count: entities.len(),
         })
     }
+    pub(crate) fn build_from_preencoded_entities(
+        collection: &str,
+        entities: &[UnifiedEntity],
+        preencoded_bodies: &[(Vec<u8>, usize)],
+    ) -> std::io::Result<Self> {
+        if entities.len() != preencoded_bodies.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "preencoded bulk entity count mismatch",
+            ));
+        }
+        let body_bytes: usize = preencoded_bodies
+            .iter()
+            .map(|(buf, start)| buf.len().saturating_sub(*start).saturating_add(16))
+            .sum();
+        let mut action_bytes = Vec::with_capacity(body_bytes.saturating_add(collection.len() + 32));
+        reddb_file::write_bulk_upsert_action_header(&mut action_bytes, collection, entities.len())?;
+        let mut row_refs = Vec::with_capacity(entities.len());
+        for (entity, (buf, entity_start)) in entities.iter().zip(preencoded_bodies) {
+            let body = buf.get(*entity_start..).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "preencoded bulk entity offset out of bounds",
+                )
+            })?;
+            let len_pos = action_bytes.len();
+            action_bytes.extend_from_slice(&0u32.to_le_bytes());
+            let rec_start = action_bytes.len();
+            reddb_file::native_store::encode_native_record_with_names_into(
+                &mut action_bytes,
+                body,
+                None,
+                &[],
+            );
+            let rec_len = action_bytes.len() - rec_start;
+            let rec_len_u32 = u32::try_from(rec_len).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "serialized entity record length exceeds u32",
+                )
+            })?;
+            action_bytes[len_pos..len_pos + 4].copy_from_slice(&rec_len_u32.to_le_bytes());
+            if changes_in_place(&entity.kind) {
+                let checksum = crc32fast::hash(&action_bytes[rec_start..rec_start + rec_len]);
+                row_refs.push(PrecomputedWalRowRef {
+                    entity_id: entity.id,
+                    offset: rec_start,
+                    length: rec_len_u32,
+                    checksum,
+                    plain_record: true,
+                });
+            }
+        }
+        let preframed = reddb_file::PreframedCommitAction::new(action_bytes)?;
+        Ok(Self {
+            collection: collection.to_string(),
+            preframed,
+            row_refs,
+            row_count: entities.len(),
+        })
+    }
     #[inline]
     pub(crate) fn action_bytes(&self) -> &[u8] {
         self.preframed.bytes()
@@ -340,6 +401,22 @@ impl CheckpointWalBatch {
             batch.bytes += bytes;
             Ok(())
         })
+    }
+    pub(super) fn visit_action_on_lane(
+        &mut self,
+        action_offset: u64,
+        action: &[u8],
+        generation: u64,
+        lane: u8,
+    ) -> std::io::Result<()> {
+        let before = self.rows.len();
+        self.visit_action(action_offset, action, generation)?;
+        if self.rows.len() > before {
+            for row in &mut self.rows[before..] {
+                row.reference.lane = lane;
+            }
+        }
+        Ok(())
     }
     pub(super) fn relocate(&mut self, start_lsn: u64) -> std::io::Result<()> {
         self.relocate_on_lane(start_lsn, 0)
@@ -1878,6 +1955,146 @@ mod tests {
                 assert_eq!(fast.reference.length, legacy.reference.length);
                 assert_eq!(fast.reference.checksum, legacy.reference.checksum);
                 assert_eq!(fast.reference.plain_record, legacy.reference.plain_record);
+            }
+        }
+        #[test]
+        fn preframed_primary_bulk_with_extra_outbox_matches_scanned_encode_and_handles_overflow() {
+            let schema = Arc::new(vec!["id".to_string(), "amount".to_string()]);
+            let format_version = reddb_file::native_store::STORE_VERSION_CURRENT;
+            let mut entities = Vec::with_capacity(16);
+            let mut preencoded_bodies = Vec::with_capacity(16);
+            for i in 1u64..=16 {
+                let mut row = crate::storage::RowData::new(vec![
+                    reddb_types::Value::Integer(i as i64),
+                    reddb_types::Value::Integer((i * 10) as i64),
+                ]);
+                row.schema = Some(Arc::clone(&schema));
+                let mut e = UnifiedEntity::new(
+                    EntityId::new(100 + i),
+                    EntityKind::TableRow {
+                        table: Arc::from("orders"),
+                        row_id: i,
+                    },
+                    EntityData::Row(row),
+                );
+                e.set_xmin(42);
+                let mut buf = vec![0xAA; 24];
+                let entity_start = buf.len();
+                reddb_engine::storage::entity_codec::write_entity_binary(
+                    &mut buf,
+                    &e,
+                    format_version,
+                );
+                preencoded_bodies.push((buf, entity_start));
+                entities.push(e);
+            }
+            let prepared = PreparedBulkWalAction::build_from_preencoded_entities(
+                "orders",
+                &entities,
+                &preencoded_bodies,
+            )
+            .expect("");
+            let outbox_row = UnifiedEntity::new(
+                EntityId::new(9_001),
+                EntityKind::TableRow {
+                    table: Arc::from("red.storage.metadata"),
+                    row_id: 0,
+                },
+                EntityData::Row(crate::storage::RowData::with_names(
+                    vec![
+                        reddb_types::Value::text("replication.transaction_outbox"),
+                        reddb_types::Value::Blob(b"RBO1payload".to_vec()),
+                    ],
+                    vec!["key".into(), "value".into()],
+                )),
+            );
+            let extra_actions = vec![
+                StoreWalAction::upsert_entity_uncompressed(
+                    "red.storage.metadata",
+                    &outbox_row,
+                    None,
+                    format_version,
+                ),
+                StoreWalAction::DeleteEntityRecord {
+                    collection: "red.storage.metadata".into(),
+                    entity_id: 8_999,
+                },
+            ];
+            let extra_encoded: Vec<Vec<u8>> =
+                extra_actions.iter().map(StoreWalAction::encode).collect();
+            let tx_id = 77u64;
+            let generation = 5u64;
+            let start_lsn = 8_192u64;
+            let lane = 1u8;
+            let mut legacy_actions = vec![prepared.action_bytes().to_vec()];
+            legacy_actions.extend(extra_encoded.iter().cloned());
+            let (legacy_blob, mut legacy_batch) =
+                CheckpointWalBatch::encode(tx_id, &legacy_actions, generation).expect("");
+            legacy_batch.relocate_on_lane(start_lsn, lane).expect("");
+            let mut fast_blob = Vec::new();
+            let primary_offset = reddb_file::encode_preframed_tx_commit_batch_into(
+                tx_id,
+                &prepared.preframed,
+                &extra_encoded,
+                crate::storage::wal::record::WAL_DEFAULT_TERM,
+                &mut fast_blob,
+            )
+            .expect("");
+            let mut fast_batch = CheckpointWalBatch::from_precomputed(
+                &prepared.collection,
+                &prepared.row_refs,
+                start_lsn + primary_offset as u64,
+                generation,
+                lane,
+            )
+            .expect("");
+            let mut cursor = primary_offset + prepared.preframed.bytes().len();
+            for extra in &extra_encoded {
+                cursor += std::mem::size_of::<u32>();
+                fast_batch
+                    .visit_action_on_lane(start_lsn + cursor as u64, extra, generation, lane)
+                    .expect("");
+                cursor += extra.len();
+            }
+            assert_eq!(fast_blob, legacy_blob);
+            assert_eq!(fast_batch.unlisted, legacy_batch.unlisted);
+            assert_eq!(fast_batch.bytes, legacy_batch.bytes);
+            assert_eq!(fast_batch.rows.len(), legacy_batch.rows.len());
+            for (fast, legacy) in fast_batch.rows.iter().zip(legacy_batch.rows.iter()) {
+                assert_eq!(fast.collection, legacy.collection);
+                assert_eq!(fast.id, legacy.id);
+                assert_eq!(fast.reference.generation, legacy.reference.generation);
+                assert_eq!(fast.reference.lane, legacy.reference.lane);
+                assert_eq!(fast.reference.offset, legacy.reference.offset);
+                assert_eq!(fast.reference.length, legacy.reference.length);
+                assert_eq!(fast.reference.checksum, legacy.reference.checksum);
+                assert_eq!(fast.reference.plain_record, legacy.reference.plain_record);
+            }
+            // Boundary check: overflowing ROW_REFERENCES_MAX on an extra action must transition
+            // cleanly to Unlisted::Collections without panicking in visit_action_on_lane.
+            let full_refs: Vec<PrecomputedWalRowRef> = (1..=ROW_REFERENCES_MAX as u64)
+                .map(|id| PrecomputedWalRowRef {
+                    entity_id: EntityId::new(id),
+                    offset: 16,
+                    length: 32,
+                    checksum: id as u32,
+                    plain_record: true,
+                })
+                .collect();
+            let mut boundary_batch =
+                CheckpointWalBatch::from_precomputed("orders", &full_refs, 64, generation, lane)
+                    .expect("");
+            assert_eq!(boundary_batch.rows.len(), ROW_REFERENCES_MAX);
+            boundary_batch
+                .visit_action_on_lane(4096, &extra_encoded[0], generation, lane)
+                .expect("");
+            assert!(boundary_batch.rows.is_empty());
+            match &boundary_batch.unlisted {
+                Unlisted::Collections(names) => {
+                    assert!(names.contains("orders"));
+                    assert!(names.contains("red.storage.metadata"));
+                }
+                other => panic!("expected Unlisted::Collections, got {other:?}"),
             }
         }
     }

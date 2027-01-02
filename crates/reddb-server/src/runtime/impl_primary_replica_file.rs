@@ -2971,6 +2971,131 @@ mod tests {
             .expect("");
     }
     #[test]
+    fn strict_replica_wal_only_stage2_control_recovers_rows_and_cursor_on_reopen() {
+        let dir = tempfile::tempdir().expect("");
+        let primary_path = dir.path().join("primary_strict_s2.rdb");
+        let replica_path = dir.path().join("replica_strict_s2.rdb");
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&primary_path)
+                .with_durability_mode(crate::api::DurabilityMode::Strict)
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("");
+        primary.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER)");
+        let ddl_lsn = primary.primary_logical_head_lsn();
+        for i in 1..=16i64 {
+            primary.exec(&format!(
+                "INSERT INTO orders (id, amount) VALUES ({i}, {})",
+                i * 10
+            ));
+        }
+        let repl = primary.primary_replication().expect("");
+        repl.sync_durable_projections().expect("");
+        let head = primary.primary_logical_head_lsn();
+        let all_records = repl.wal_buffer.read_since(0, 64);
+        assert_eq!(head, ddl_lsn + 16);
+        let (ddl, dml) = all_records.split_at(usize::try_from(ddl_lsn).expect(""));
+        let replica_opts = || {
+            RedDBOptions::persistent(&replica_path)
+                .with_durability_mode(crate::api::DurabilityMode::Strict)
+                .with_replication(crate::replication::ReplicationConfig::replica(
+                    "http://127.0.0.1:1",
+                ))
+                .with_replica_loop_enabled(false)
+        };
+        let replica_id = {
+            let replica = RedDBRuntime::with_options(replica_opts()).expect("");
+            let replica_id = replica.resolve_replica_id();
+            let stage_path = replica.replica_stage_wal_path(&replica_id).expect("");
+            let applier = crate::replication::logical::LogicalChangeApplier::new(0);
+            for (_, raw) in ddl {
+                let ddl_change = crate::replication::cdc::ChangeRecord::decode(raw).expect("");
+                applier
+                    .apply_fenced_with_progress(
+                        replica.inner.db.snapshot().as_ref(),
+                        &ddl_change,
+                        crate::replication::logical::ApplyMode::Replica,
+                        None,
+                        None,
+                    )
+                    .expect("");
+            }
+            let ddl_refs: Vec<(u64, &[u8])> = ddl.iter().map(|(l, r)| (*l, r.as_slice())).collect();
+            let ddl_cursor = crate::json!({ "last_applied_lsn": ddl_lsn });
+            replica
+                .record_replica_relay_batch_with_cursor(
+                    &replica_id,
+                    &ddl_refs,
+                    ddl_lsn,
+                    Some(&ddl_cursor),
+                    crate::storage::unified::DeferredStoreWalActions::default(),
+                    false,
+                )
+                .expect("");
+            let mut stage_wal = ReplicaStageWal::open(&stage_path, ddl_lsn).expect("");
+            for wave in dml.chunks(4) {
+                let refs: Vec<(u64, u64, &[u8])> =
+                    wave.iter().map(|(l, r)| (*l, 1u64, r.as_slice())).collect();
+                let (_, start_off, end_off) = stage_wal.append_batch_and_sync(&refs).expect("");
+                let wave_first = wave.first().expect("wave").0;
+                let wave_last = wave.last().expect("wave").0;
+                let changes: Vec<_> = wave
+                    .iter()
+                    .map(|(_, r)| crate::replication::cdc::ChangeRecord::decode(r).expect(""))
+                    .collect();
+                let mut publish = |actions: crate::storage::unified::DeferredStoreWalActions| {
+                    let cursor = crate::json!({ "last_applied_lsn": wave_last });
+                    let deferral = replica.record_replica_stage_backed_relay_with_cursor(
+                        &replica_id,
+                        wave_first,
+                        wave_last,
+                        wave.len() as u64,
+                        start_off,
+                        end_off,
+                        &cursor,
+                        actions,
+                    )?;
+                    assert_eq!(deferral, RelayDeferral::Buffered);
+                    Ok(())
+                };
+                applier
+                    .apply_replica_batch_with_progress(
+                        replica.inner.db.snapshot().as_ref(),
+                        &changes,
+                        None,
+                        Some(
+                            &mut publish
+                                as &mut crate::replication::logical::ReplicaProgressPublisher<'_>,
+                        ),
+                    )
+                    .expect("");
+            }
+            drop(stage_wal);
+            replica_id
+        };
+        let reopened = RedDBRuntime::with_options(replica_opts()).expect("");
+        assert_eq!(reopened.config_u64("replication.last_applied_lsn", 0), head);
+        let res = reopened.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM orders");
+        assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(16)));
+        assert_eq!(res.result.records[0].get("s"), Some(&Value::Integer(1_360)));
+        reopened
+            .validate_replica_relay_history(&replica_id)
+            .expect("");
+        let manifest = reopened
+            .replica_relay_manifest(&replica_id)
+            .expect("")
+            .expect("sealed relay manifest after WAL-only strict Stage-2 reopen");
+        assert_eq!(manifest.applied_lsn, head);
+        assert!(manifest
+            .segments
+            .iter()
+            .any(|s| s.start_lsn == ddl_lsn + 1 && s.end_lsn == head));
+        let plan = reopened.primary_replica_file_plan().expect("");
+        manifest
+            .validate_segments(plan.relay_dir(&replica_id))
+            .expect("");
+    }
+    #[test]
     fn replica_stage_wal_wrap_without_rezeroing_stops_at_lower_lsn_tail() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("wal_stage.bin");

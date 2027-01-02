@@ -912,6 +912,7 @@ pub struct PrimaryReplication {
     full_resync_count: std::sync::atomic::AtomicU64,
     durable_projection_lsn: Arc<AtomicU64>,
     written_projection_lsn: Arc<AtomicU64>,
+    projected_enqueued_lsn: AtomicU64,
     projection_broken: Arc<AtomicBool>,
     waiting_projections: Arc<AtomicUsize>,
     waiting_projection_bytes: Arc<AtomicUsize>,
@@ -1239,6 +1240,7 @@ impl PrimaryReplication {
             full_resync_count: std::sync::atomic::AtomicU64::new(0),
             durable_projection_lsn: Arc::new(AtomicU64::new(current_lsn)),
             written_projection_lsn: Arc::new(AtomicU64::new(current_lsn)),
+            projected_enqueued_lsn: AtomicU64::new(current_lsn),
             projection_broken: Arc::new(AtomicBool::new(false)),
             waiting_projections: Arc::new(AtomicUsize::new(0)),
             waiting_projection_bytes: Arc::new(AtomicUsize::new(0)),
@@ -1662,9 +1664,9 @@ impl PrimaryReplication {
                                     Ok(()) if sync_disk => {
                                         let sync_res = sync_now();
                                         if let Err(error) = &sync_res {
-                                            failed(error);
                                             boot_projection_reconcile_needed
                                                 .store(true, Ordering::Release);
+                                            failed(error);
                                         }
                                         sync_res
                                     }
@@ -1683,8 +1685,8 @@ impl PrimaryReplication {
                             let res = if sync_disk {
                                 let sync_res = sync_now();
                                 if let Err(error) = &sync_res {
-                                    failed(error);
                                     boot_projection_reconcile_needed.store(true, Ordering::Release);
+                                    failed(error);
                                 }
                                 sync_res
                             } else {
@@ -1773,6 +1775,8 @@ impl PrimaryReplication {
             self.waiting_projection_bytes
                 .fetch_add(bytes, Ordering::AcqRel);
             if tx.send(ProjectionMsg::Append(shared)).is_ok() {
+                self.projected_enqueued_lsn
+                    .fetch_max(last_lsn, Ordering::Release);
                 return Ok(());
             }
             self.waiting_projections.fetch_sub(1, Ordering::AcqRel);
@@ -1788,7 +1792,12 @@ impl PrimaryReplication {
                 .map(|(lsn, data)| (lsn, data.to_vec()))
                 .collect();
             if !owned.is_empty() {
-                return self.try_append_logical_records_with_mode(&mut owned, false);
+                let res = self.try_append_logical_records_with_mode(&mut owned, false);
+                if res.is_err() {
+                    self.boot_projection_reconcile_needed
+                        .store(true, Ordering::Release);
+                }
+                return res;
             }
             return Ok(());
         }
@@ -1886,6 +1895,9 @@ impl PrimaryReplication {
             cvar.notify_all();
             self.wal_published.notify_waiters();
         }
+        drop(latest);
+        self.projected_enqueued_lsn
+            .fetch_max(last_lsn, Ordering::Release);
         Ok(())
     }
     pub fn is_demoted(&self) -> bool {
@@ -2511,6 +2523,9 @@ impl PrimaryReplication {
             .as_ref()
             .map_or(0, |spool| spool.current_lsn());
         spool_lsn.max(self.wal_buffer.current_lsn())
+    }
+    pub(crate) fn projected_enqueued_lsn(&self) -> u64 {
+        self.projected_enqueued_lsn.load(Ordering::Acquire)
     }
     pub(crate) fn pg_identify_system(&self) -> io::Result<(u64, u64, u64)> {
         const KEY: &str = "replication.pg_system_id";

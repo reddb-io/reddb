@@ -3034,7 +3034,6 @@ impl RedDBRuntime {
         } else if is_primary && !has_pg_pubs {
             let term = self.current_replication_term();
             let timestamp = crate::utils::now_unix_millis();
-            let mut ser = Vec::with_capacity(entities.len());
             let mut rcb1 = Vec::with_capacity(entities.len());
             for e in &entities {
                 let mut buf = Vec::with_capacity(64 + col.len() + 192);
@@ -3048,13 +3047,13 @@ impl RedDBRuntime {
                         col,
                         |out| reddb_engine::storage::entity_codec::write_entity_binary(out, e, fv),
                     );
-                ser.push(reddb_file::encode_native_entity_record_frame(
-                    &buf[entity_start..],
-                    None,
-                ));
                 rcb1.push((buf, entity_start));
             }
-            (Some(ser), None, Some((term, rcb1)), None)
+            let canon = UnifiedStore::canonical_collection(col);
+            let prep =
+                PreparedBulkWalAction::build_from_preencoded_entities(canon, &entities, &rcb1)
+                    .map_err(|e| err!(Internal, "preframe primary bulk WAL: {e}"))?;
+            (None, Some(prep), Some((term, rcb1)), None)
         } else if is_primary {
             let ser = UnifiedStore::serialize_entity_records_batch(&entities, fv);
             let pb = entities
@@ -3178,20 +3177,36 @@ impl RedDBRuntime {
                 return Ok(PRes::Fallback(recovered));
             }
             let _pub = idx_store.begin_insert_publication(col, writer_xid);
+            if is_primary && primary_preencoded.is_some() {
+                store
+                    .validate_bulk_insert_entities(col, &entities)
+                    .map_err(entity_write_error)?;
+            }
             let (ids, pending_wal, staged_primary) = if is_primary {
                 let _pub_guard = store.vault_publication_lock.lock();
-                let (ids, row_action) = store
-                    .bulk_insert_preserialized_staged(col, &manager, entities, pre_ser)
-                    .map_err(entity_write_error)?;
-                let staged_res = if let Some((pre_term, preencoded)) = primary_preencoded {
-                    self.enqueue_autocommit_primary_preencoded_batch_outbox_with_actions(
-                        col, &ids, pre_term, preencoded, row_action,
-                    )
+                let (ids, staged_res) = if let Some((pre_term, preencoded)) = primary_preencoded {
+                    let ids = store
+                        .bulk_insert_preframed_staged(
+                            col,
+                            &manager,
+                            entities,
+                            pre_wal.as_ref(),
+                            true,
+                        )
+                        .map_err(entity_write_error)?;
+                    let res = self.enqueue_autocommit_primary_preframed_batch_outbox(
+                        col, &ids, pre_term, preencoded, pre_wal,
+                    );
+                    (ids, res)
                 } else {
+                    let (ids, row_action) = store
+                        .bulk_insert_preserialized_staged(col, &manager, entities, pre_ser)
+                        .map_err(entity_write_error)?;
                     let pb = primary_bytes.expect("primary bytes pre-serialized");
-                    self.enqueue_autocommit_primary_batch_outbox_with_actions(
+                    let res = self.enqueue_autocommit_primary_batch_outbox_with_actions(
                         col, &ids, "row", pb, row_action,
-                    )
+                    );
+                    (ids, res)
                 };
                 match staged_res {
                     Ok(staged) => {
@@ -3236,7 +3251,9 @@ impl RedDBRuntime {
                     })
                     .map(|logged| {
                         if let Some(r) = &mut records {
-                            r.record_logged(logged);
+                            r.record_logged_with_retired(logged);
+                        } else {
+                            self.apply_retired_under_fence_now(&logged.2);
                         }
                     })
                 } else if let Some((pending, fallback)) = pending_wal {
@@ -3314,7 +3331,9 @@ impl RedDBRuntime {
                 }
             })?;
             if let Some(r) = &mut records {
-                r.record_logged(logged);
+                r.record_logged_with_retired(logged);
+            } else {
+                self.apply_retired_under_fence_now(&logged.2);
             }
         } else if let Some((pending, fallback)) = pending_wal {
             if let Err(err) = store.complete_preframed_batch_commit(col, &ids, pending, fallback) {
@@ -3322,9 +3341,10 @@ impl RedDBRuntime {
                 bail!(Internal, "{err:?}");
             }
         }
-        route_hypertable_timestamps(&db, col, &ht_ts);
         self.invalidate_result_cache();
-        let lsns = self.announce_new_rows(col, "row", &ids, records)?;
+        let announce_res = self.announce_new_rows(col, "row", &ids, records);
+        route_hypertable_timestamps(&db, col, &ht_ts);
+        let lsns = announce_res?;
         if !suppress_events {
             self.emit_insert_events_for_collection(col, &ids, &lsns)?;
         }

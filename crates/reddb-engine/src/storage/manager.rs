@@ -3670,24 +3670,56 @@ impl SegmentManager {
             });
         } else if workers > 1 && segments.len() == 1 {
             let guard = segments[0].read_fast();
-            if let Some(slice) = guard.live_flat_slice() {
+            if let Some((slice, has_deleted)) = guard.flat_slice_and_has_deleted() {
                 const MIN_PARALLEL_FLAT_ROWS: usize = 16_384;
                 let n = slice.len();
                 let eff_workers = workers
                     .min(n / (MIN_PARALLEL_FLAT_ROWS / 2))
                     .min(rayon::current_num_threads());
                 if n >= MIN_PARALLEL_FLAT_ROWS && eff_workers > 1 {
+                    guard.note_full_walk();
+                    let guard_ref = &*guard;
+                    let scan_flat_chunk = |entities: &[UnifiedEntity]| {
+                        if !has_deleted {
+                            return scan_slice(entities);
+                        }
+                        let mut local = init();
+                        for entity in entities {
+                            if !guard_ref.is_deleted_id(entity.id)
+                                && Self::scan_entity_visible_fast(
+                                    snapshot,
+                                    no_mod_ref,
+                                    fast_mvcc_xid,
+                                    entity,
+                                )
+                            {
+                                fold(&mut local, entity);
+                            }
+                        }
+                        local
+                    };
                     let mut partials = Vec::with_capacity(eff_workers - 1);
                     partials.resize_with(eff_workers - 1, || None);
-                    let first = rayon::in_place_scope(|scope| {
-                        let scan_slice = &scan_slice;
+                    let mut first = rayon::in_place_scope(|scope| {
+                        let scan_flat_chunk = &scan_flat_chunk;
                         for (i, slot) in partials.iter_mut().enumerate() {
                             let start = n * (i + 1) / eff_workers;
                             let end = n * (i + 2) / eff_workers;
                             let chunk = &slice[start..end];
-                            scope.spawn(move |_| *slot = Some(scan_slice(chunk)));
+                            scope.spawn(move |_| *slot = Some(scan_flat_chunk(chunk)));
                         }
-                        scan_slice(&slice[..n / eff_workers])
+                        scan_flat_chunk(&slice[..n / eff_workers])
+                    });
+                    guard.for_each_overflow_fast(|entity| {
+                        if Self::scan_entity_visible_fast(
+                            snapshot,
+                            no_mod_ref,
+                            fast_mvcc_xid,
+                            entity,
+                        ) {
+                            fold(&mut first, entity);
+                        }
+                        true
                     });
                     return partials.into_iter().fold(first, |acc, partial| {
                         reduce(acc, partial.expect("flat chunk scan completed"))
@@ -6399,5 +6431,63 @@ mod tests {
             );
         }
         assert!(m.get_metadata(ids[9]).unwrap().has("os"));
+    }
+    #[test]
+    fn scan_fold_with_workers_parallelizes_mixed_flat_overflow_and_deleted_segment() {
+        let cfg = ManagerConfig {
+            segment_config: SegmentConfig {
+                max_entities: 100_000,
+                max_bytes: 256 * 1024 * 1024,
+                ..SegmentConfig::default()
+            },
+            ..ManagerConfig::default()
+        };
+        let m = SegmentManager::with_config("orders", cfg);
+        let schema = Arc::new(vec!["id".to_string(), "amount".to_string()]);
+        m.set_column_schema_if_empty((*schema).clone());
+        let mk = |eid: u64, amount: i64| {
+            let mut row = RowData::new(vec![Value::Integer(eid as i64), Value::Integer(amount)]);
+            row.schema = Some(Arc::clone(&schema));
+            UnifiedEntity::new(
+                EntityId::new(eid),
+                EntityKind::TableRow {
+                    table: Arc::from("orders"),
+                    row_id: eid,
+                },
+                EntityData::Row(row),
+            )
+        };
+        // Populate 17,000 flat rows in contiguous batches.
+        let batch: Vec<_> = (100u64..17_100).map(|i| mk(i, (i % 97) as i64)).collect();
+        m.bulk_insert(batch).expect("");
+        // Insert out-of-order single rows below base_entity_id so overflow `entities` is non-empty.
+        for eid in [5u64, 17, 42, 77] {
+            m.insert(mk(eid, eid as i64)).expect("");
+        }
+        // Tombstone both a flat row and an overflow row so `deleted` is non-empty.
+        assert!(m.delete(EntityId::new(500)).expect(""));
+        assert!(m.delete(EntityId::new(17)).expect(""));
+        let fold_sum = |workers: usize| {
+            m.scan_fold_with_workers(
+                None,
+                workers,
+                || (0u64, 0i64),
+                |acc, e| {
+                    if let Some(row) = e.data.as_row() {
+                        if let Some(Value::Integer(v)) = row.columns.get(1) {
+                            acc.0 += 1;
+                            acc.1 += *v;
+                        }
+                    }
+                },
+                |a, b| (a.0 + b.0, a.1 + b.1),
+            )
+        };
+        let walked_before = m.rows_walked_in_memory();
+        let single = fold_sum(1);
+        let parallel = fold_sum(4);
+        assert_eq!(parallel, single);
+        assert_eq!(parallel.0, 17_000 + 4 - 2);
+        assert!(m.rows_walked_in_memory() > walked_before);
     }
 }

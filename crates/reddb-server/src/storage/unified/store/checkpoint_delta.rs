@@ -2300,20 +2300,99 @@ impl UnifiedStore {
         row_refs: &[PrecomputedWalRowRef],
         references: CheckpointWalBatch,
     ) {
+        self.remember_precomputed_with_extra_checkpoint_rows(
+            c,
+            bytes,
+            row_refs,
+            Vec::new(),
+            references,
+        );
+    }
+    pub(super) fn remember_precomputed_with_extra_checkpoint_rows(
+        &self,
+        c: &str,
+        bytes: &[u8],
+        row_refs: &[PrecomputedWalRowRef],
+        extra_actions: Vec<StoreWalAction>,
+        references: CheckpointWalBatch,
+    ) {
+        use StoreWalAction as A;
         if self.pager.is_none() || self.commit.is_none() {
             return;
         }
         let limit = self.checkpoint_rows_budget() / 2;
-        let skip = row_refs.len() > CHECKPOINT_MUTATIONS_MAX;
-        let mut ret = self.checkpoint_durable_rows.write();
-        ret.record_dirty_bytes(c, bytes.len() as u64);
-        let all_refs = ret
-            .references
-            .remember(references, self.row_references_limit());
-        if !skip && !all_refs {
-            for r in row_refs {
-                if let Some(s) = bytes.get(r.offset..r.offset + r.length as usize) {
-                    ret.remember_preparsed(c, r.entity_id, s, limit);
+        let confirm = self.config.resident_memory_bytes_max.is_some() && !self.is_read_only();
+        let extra_total: usize = extra_actions
+            .iter()
+            .map(|a| match a {
+                A::UpsertEntityRecord { .. } => 1,
+                A::BulkUpsertEntityRecords { records, .. } => records.len(),
+                _ => 0,
+            })
+            .sum();
+        let skip = row_refs.len().saturating_add(extra_total) > CHECKPOINT_MUTATIONS_MAX;
+        let mut removed: Vec<(String, EntityId)> = Vec::new();
+        {
+            let mut ret = self.checkpoint_durable_rows.write();
+            ret.record_dirty_bytes(c, bytes.len() as u64);
+            let all_refs = ret
+                .references
+                .remember(references, self.row_references_limit());
+            if !skip && !all_refs {
+                for r in row_refs {
+                    if let Some(s) = bytes.get(r.offset..r.offset + r.length as usize) {
+                        ret.remember_preparsed(c, r.entity_id, s, limit);
+                    }
+                }
+            }
+            for action in extra_actions {
+                match action {
+                    A::UpsertEntityRecord { collection, record } => {
+                        ret.record_dirty_bytes(&collection, record.len() as u64);
+                        if !skip && !all_refs {
+                            ret.remember(&collection, record, limit);
+                        }
+                    }
+                    A::BulkUpsertEntityRecords {
+                        collection,
+                        records,
+                    } => {
+                        ret.record_dirty_bytes(
+                            &collection,
+                            records.iter().map(|r| r.len() as u64).sum(),
+                        );
+                        if !skip && !all_refs {
+                            for record in records {
+                                ret.remember(&collection, record, limit);
+                            }
+                        }
+                    }
+                    A::DeleteEntityRecord {
+                        collection,
+                        entity_id: id,
+                    } if confirm => {
+                        removed.push((collection, EntityId::new(id)));
+                    }
+                    A::BulkDeleteEntityRecords {
+                        collection,
+                        entity_ids,
+                    } if confirm => {
+                        removed.extend(
+                            entity_ids
+                                .into_iter()
+                                .map(|id| (collection.clone(), EntityId::new(id))),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !removed.is_empty() {
+            removed.sort_unstable_by(|l, r| l.0.cmp(&r.0));
+            for grp in removed.chunk_by(|l, r| l.0 == r.0) {
+                if let Some(mgr) = self.get_collection(&grp[0].0) {
+                    let ids: Vec<_> = grp.iter().map(|(_, id)| *id).collect();
+                    mgr.confirm_logged_removals(&ids);
                 }
             }
         }
