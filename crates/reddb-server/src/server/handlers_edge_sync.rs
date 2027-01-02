@@ -189,6 +189,9 @@ impl RedDBServer {
                 }
             }
             EdgeSyncService::PeerRelay(relay) if compact => {
+                if let Some(response) = self.queue_sensor_batch(&batch, 0, "", true) {
+                    return response;
+                }
                 match relay.forward_for_receipt(
                     &caller_tenant,
                     batch,
@@ -269,6 +272,14 @@ impl RedDBServer {
                     .then(|| extract_auth_header(req.headers))
                     .flatten();
                 if req.query.get("receipt").is_some_and(|v| v == "required") {
+                    if let Some(response) = self.queue_sensor_batch(
+                        &envelope.batch,
+                        envelope.hop_count,
+                        &envelope.relay_peer_id,
+                        compact,
+                    ) {
+                        return response;
+                    }
                     return match relay.forward_for_receipt(
                         &caller_tenant,
                         envelope.batch,

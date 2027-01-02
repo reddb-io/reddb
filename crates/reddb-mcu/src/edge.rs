@@ -4,13 +4,16 @@ use reddb_file::edge_journal::{
     ReclaimOutcome,
 };
 use reddb_file::VfsFile;
+use reddb_types::serde_json::{from_slice, Value};
 use reddb_wire::edge_sync::{
-    decode_custody_receipt_json, encode_sync_batch_json, CustodyTier, SampleRecord, SyncBatch,
+    decode_custody_receipt_json, encode_sync_batch_json, CustodyReceipt, CustodyTier, SampleRecord,
+    SyncBatch,
 };
 use std::sync::{Arc, Weak};
 
 pub use reddb_wire::edge_sync::StreamIdentity;
 pub mod relay;
+pub mod routes;
 
 fn valid_segment(s: &str) -> bool {
     !matches!(s, "" | "." | "..")
@@ -22,6 +25,7 @@ pub use Sensor as Leaf;
 pub const MAX_BATCH_BYTES: usize = 1024;
 pub const MAX_BATCH_RECORDS: usize = 4;
 pub const MAX_REPLY_BYTES: usize = 2048;
+const INITIAL_RETRY_MS: u64 = 500;
 const MAX_RETRY_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +36,29 @@ pub enum Destination {
 }
 
 impl Destination {
+    fn verify_receipt(
+        self,
+        key: &VerifyingKey,
+        stream: &StreamIdentity,
+        receipt: &CustodyReceipt,
+    ) -> Result<(), RetryReason> {
+        let payload = &receipt.payload;
+        if &payload.stream != stream {
+            return Err(RetryReason::InvalidReceipt);
+        }
+        let signature = Signature::try_from(receipt.signature.as_slice())
+            .map_err(|_| RetryReason::InvalidReceipt)?;
+        let message = payload
+            .canonical_signing_bytes()
+            .map_err(|_| RetryReason::InvalidReceipt)?;
+        key.verify_strict(&message, &signature)
+            .map_err(|_| RetryReason::InvalidReceipt)?;
+        if !self.accepts(payload.custody_tier, payload.durable_replica_count) {
+            return Err(RetryReason::InsufficientCustody);
+        }
+        Ok(())
+    }
+
     fn accepts(self, tier: CustodyTier, copies: u16) -> bool {
         match self {
             Self::Standalone => tier == CustodyTier::Cloud && copies >= 1,
@@ -39,6 +66,43 @@ impl Destination {
             Self::RedundantGateway => tier == CustodyTier::RedundantGateway && copies >= 2,
         }
     }
+}
+
+pub fn verifies_relay_receipt(
+    destination: Destination,
+    pin: [u8; 32],
+    batch: &SyncBatch,
+    receipt: &CustodyReceipt,
+) -> bool {
+    let Some(last) = batch.records.last() else {
+        return false;
+    };
+    receipt.payload.contiguous_seq >= last.sequence
+        && authentic_relay_watermark(destination, pin, batch, receipt)
+}
+
+pub fn authentic_relay_watermark(
+    destination: Destination,
+    pin: [u8; 32],
+    batch: &SyncBatch,
+    receipt: &CustodyReceipt,
+) -> bool {
+    if batch.validate().is_err() {
+        return false;
+    }
+    VerifyingKey::from_bytes(&pin).is_ok_and(|key| {
+        destination
+            .verify_receipt(&key, &batch.stream, receipt)
+            .is_ok()
+    })
+}
+
+fn queued_ack(reply: &[u8]) -> bool {
+    reply.len() <= MAX_REPLY_BYTES
+        && from_slice::<Value>(reply).is_ok_and(|ack| {
+            ack["status"].as_str() == Some("queued")
+                && ack["authorizes_eviction"].as_bool() == Some(false)
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +149,11 @@ impl Upload {
     }
 }
 
+enum ForwardPass {
+    Sending { after: u64, through: u64 },
+    ProbeHead,
+}
+
 pub struct Sensor<F: VfsFile> {
     journal: EdgeJournal<F>,
     stream: StreamIdentity,
@@ -94,6 +163,7 @@ pub struct Sensor<F: VfsFile> {
     in_flight: Weak<()>,
     next_attempt_ms: u64,
     replay_after: Option<u64>,
+    forwarding: Option<ForwardPass>,
     retry_ms: u64,
 }
 
@@ -158,7 +228,8 @@ impl<F: VfsFile> Sensor<F> {
             in_flight: Weak::new(),
             next_attempt_ms: 0,
             replay_after: None,
-            retry_ms: 500,
+            forwarding: None,
+            retry_ms: INITIAL_RETRY_MS,
         })
     }
 
@@ -190,8 +261,12 @@ impl<F: VfsFile> Sensor<F> {
 
     fn retry(&mut self, now: u64, reason: RetryReason) -> Progress {
         let after_ms = self.retry_ms;
-        self.next_attempt_ms = now.saturating_add(after_ms);
         self.retry_ms = (after_ms * 2).min(MAX_RETRY_MS);
+        self.retry_after(now, reason, after_ms)
+    }
+
+    fn retry_after(&mut self, now: u64, reason: RetryReason, after_ms: u64) -> Progress {
+        self.next_attempt_ms = now.saturating_add(after_ms);
         Progress::Retry { reason, after_ms }
     }
 
@@ -223,7 +298,7 @@ impl<F: VfsFile> Sensor<F> {
         }
         if !connected {
             self.next_attempt_ms = 0;
-            self.retry_ms = 500;
+            self.retry_ms = INITIAL_RETRY_MS;
             return Ok(Preparation::Progress(Progress::Offline));
         }
         if now_ms < self.next_attempt_ms {
@@ -233,11 +308,15 @@ impl<F: VfsFile> Sensor<F> {
         if stats.unacked_sample_count == 0 {
             return Ok(Preparation::Progress(Progress::Idle));
         }
-        let after = self.replay_after.unwrap_or(stats.durable_receipt_seq);
+        let after = match self.forwarding {
+            Some(ForwardPass::Sending { after, .. }) => after,
+            _ => self.replay_after.unwrap_or(stats.durable_receipt_seq),
+        };
         let records = self
             .journal
             .read_batch(after, MAX_BATCH_RECORDS, MAX_BATCH_BYTES)?;
         if records.first().is_some_and(|r| r.sequence > after + 1) {
+            self.forwarding = None;
             self.replay_after = None;
             return Ok(Preparation::Progress(Progress::RepairRequired {
                 missing_from: after + 1,
@@ -284,11 +363,32 @@ impl<F: VfsFile> Sensor<F> {
         let after = upload.after;
         let last = upload.last;
         drop(upload);
+        let forwarding = self.forwarding.take();
         let Ok((status, reply)) = response else {
             return Ok(self.retry(now_ms, RetryReason::Transport));
         };
         if matches!(status, 400 | 403 | 409 | 413 | 422) {
             return Ok(Progress::Rejected { status });
+        }
+        if status == 202 && queued_ack(reply) {
+            let reason = RetryReason::Http(status);
+            let through = match forwarding {
+                Some(ForwardPass::ProbeHead) => {
+                    return Ok(self.retry_after(now_ms, reason, INITIAL_RETRY_MS));
+                }
+                Some(ForwardPass::Sending { through, .. }) => through,
+                None => self.stats().next_seq - 1,
+            };
+            if last < through {
+                self.forwarding = Some(ForwardPass::Sending {
+                    after: last,
+                    through,
+                });
+                return Ok(self.retry_after(now_ms, reason, 0));
+            }
+            if forwarding.is_some() {
+                self.forwarding = Some(ForwardPass::ProbeHead);
+            }
         }
         if status != 200 {
             return Ok(self.retry(now_ms, RetryReason::Http(status)));
@@ -299,28 +399,20 @@ impl<F: VfsFile> Sensor<F> {
         let Ok(receipt) = decode_custody_receipt_json(reply) else {
             return Ok(self.retry(now_ms, RetryReason::InvalidReceipt));
         };
-        let payload = &receipt.payload;
-        let valid = payload.stream == self.stream
-            && Signature::try_from(receipt.signature.as_slice()).is_ok_and(|sig| {
-                payload
-                    .canonical_signing_bytes()
-                    .is_ok_and(|msg| self.key.verify_strict(&msg, &sig).is_ok())
-            });
-        if !valid {
-            return Ok(self.retry(now_ms, RetryReason::InvalidReceipt));
-        }
-        if !self
+        if let Err(reason) = self
             .destination
-            .accepts(payload.custody_tier, payload.durable_replica_count)
+            .verify_receipt(&self.key, &self.stream, &receipt)
         {
-            return Ok(self.retry(now_ms, RetryReason::InsufficientCustody));
+            return Ok(self.retry(now_ms, reason));
         }
+        let payload = &receipt.payload;
         let confirmed = payload.contiguous_seq.min(last);
-        if confirmed == after {
+        let durable = self.stats().durable_receipt_seq;
+        if confirmed == after.min(durable) {
             return Ok(self.retry(now_ms, RetryReason::Gap));
         }
         self.replay_after = None;
-        if confirmed <= self.stats().durable_receipt_seq {
+        if confirmed <= durable {
             self.replay_after = Some(confirmed);
             return Ok(Progress::Replaying {
                 after_seq: confirmed,
@@ -332,7 +424,7 @@ impl<F: VfsFile> Sensor<F> {
             payload.custody_tier == CustodyTier::RedundantGateway,
             true,
         )?;
-        self.retry_ms = 500;
+        self.retry_ms = INITIAL_RETRY_MS;
         self.next_attempt_ms = 0;
         Ok(Progress::Confirmed(reclaimed))
     }

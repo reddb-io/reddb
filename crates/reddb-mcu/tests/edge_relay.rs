@@ -163,3 +163,128 @@ fn passes_through_raw_replies_and_transport_errors_with_bounded_buffers() {
         .expect_err("timeout");
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 }
+
+mod routes_tests {
+    use reddb_mcu::edge::{
+        relay::MAX_RELAY_HOPS,
+        routes::{Routes, ROUTE_TTL_MS},
+    };
+    use reddb_wire::edge_sync::EDGE_ID_LEN_MAX;
+
+    #[test]
+    fn advert_loss_cut_failover_and_recovery() {
+        assert_eq!(ROUTE_TTL_MS, 15_000);
+        let direct = ["exit"].map(str::to_owned);
+        let alternate = ["other", "uplink"].map(str::to_owned);
+        for loss_percent in [0, 30, 60, 90] {
+            let mut routes = Routes::new("local".into());
+            let mut last_seen = 0;
+            let mut delivered = 0;
+            for tick in 0..100 {
+                let now = tick * 1_000;
+                assert!(routes.observe(now, "other", &alternate, 0));
+                if (tick * 7) % 10 < (100 - loss_percent) / 10 {
+                    assert!(routes.observe(now, "exit", &direct, 90));
+                    last_seen = now;
+                    delivered += 1;
+                }
+                assert_eq!(routes.best(now, "origin"), Some(direct.as_slice()));
+            }
+            assert_eq!(delivered, 100 - loss_percent);
+            let cut = last_seen + ROUTE_TTL_MS;
+            assert!(routes.observe(cut - 1, "other", &alternate, 0));
+            assert_eq!(routes.best(cut - 1, "origin"), Some(direct.as_slice()));
+            assert_eq!(routes.best(cut, "origin"), Some(alternate.as_slice()));
+            let offline = cut - 1 + ROUTE_TTL_MS;
+            assert_eq!(routes.best(offline, "origin"), None);
+            assert!(routes.observe(offline, "exit", &direct, 0));
+            assert_eq!(routes.best(offline, "origin"), Some(direct.as_slice()));
+        }
+    }
+
+    #[test]
+    fn stable_ties_load_jitter_and_peer_scoped_withdrawals() {
+        let mut routes = Routes::new("local".into());
+        let a = ["a", "exit"].map(str::to_owned);
+        let b = ["b", "exit"].map(str::to_owned);
+        assert!(routes.observe(0, "b", &b, 90));
+        assert!(routes.observe(0, "a", &a, 60));
+        assert_eq!(routes.best(0, ""), Some(a.as_slice()));
+        for load in [60, 59, 61, 59] {
+            assert!(routes.observe(1, "b", &b, load));
+            assert_eq!(routes.best(1, ""), Some(a.as_slice()));
+        }
+        assert!(routes.observe(2, "b", &b, 30));
+        assert_eq!(routes.best(2, ""), Some(b.as_slice()));
+        assert!(routes.observe(3, "a", &a, 0));
+        assert_eq!(routes.best(3, ""), Some(a.as_slice()));
+        assert!(routes.observe(4, "a", &a, 100));
+        assert_eq!(routes.best(4, ""), Some(b.as_slice()));
+        assert!(routes.observe(5, "b", &[], 0));
+        assert_eq!(routes.best(5, ""), None);
+        assert!(routes.observe(6, "a", &a, 99));
+        assert_eq!(routes.best(6, ""), Some(a.as_slice()));
+    }
+
+    #[test]
+    fn failure_survives_adverts_withdrawal_and_path_change() {
+        let mut routes = Routes::new("local".into());
+        let a = ["a"].map(str::to_owned);
+        let changed = ["a", "new-exit"].map(str::to_owned);
+        let b = ["b", "via", "exit"].map(str::to_owned);
+        assert!(routes.observe(0, "a", &a, 0));
+        assert!(routes.observe(0, "b", &b, 30));
+        routes.failed(100, "a");
+        assert!(routes.observe(101, "a", &a, 0));
+        assert_eq!(routes.best(101, ""), Some(b.as_slice()));
+        assert!(routes.observe(102, "a", &[], 0));
+        assert!(routes.observe(103, "a", &changed, 0));
+        assert_eq!(routes.best(5_099, ""), Some(b.as_slice()));
+        for origin in ["b", "via", "exit"] {
+            assert_eq!(routes.best(5_099, origin), None);
+        }
+        assert_eq!(routes.best(5_100, ""), Some(changed.as_slice()));
+        assert_eq!(routes.best(5_100, "new-exit"), Some(b.as_slice()));
+    }
+
+    #[test]
+    fn invalid_adverts_neither_replace_nor_refresh_the_peer() {
+        let mut routes = Routes::new("local".into());
+        let path: Vec<_> = (0..MAX_RELAY_HOPS).map(|i| format!("p{i}")).collect();
+        assert!(routes.observe(0, "p0", &path, 30));
+        let mut too_long = path.clone();
+        too_long.push("extra".into());
+        assert!(!routes.observe(1, "p0", &too_long, 0));
+        assert!(!routes.observe(1, "p0", &path, 101));
+        assert!(!routes.observe(1, "p0", &["p1".into()], 100));
+        assert!(!routes.observe(1, "local", &[], 0));
+        assert!(!routes.observe(1, "bad/id", &[], 0));
+        assert!(!routes.observe(1, "p0", &["p0".into(), "x".repeat(EDGE_ID_LEN_MAX + 1)], 0));
+        for bad in ["", ".", "..", "a/b", "x?y", "local", "p0", "via"] {
+            let invalid = ["p0", "via", bad, "exit"].map(str::to_owned);
+            assert!(!routes.observe(1, "p0", &invalid, 0));
+        }
+        assert_eq!(routes.best(ROUTE_TTL_MS - 1, ""), Some(path.as_slice()));
+        assert_eq!(routes.best(ROUTE_TTL_MS, ""), None);
+    }
+
+    #[test]
+    fn sixteen_slots_allow_refresh_and_reuse_only_after_withdrawal_or_expiry() {
+        let mut routes = Routes::new("local".into());
+        for i in 0..16 {
+            let peer = format!("p{i}");
+            assert!(routes.observe(0, &peer, std::slice::from_ref(&peer), 60));
+        }
+        let next = ["next"].map(str::to_owned);
+        assert!(!routes.observe(1, "next", &next, 0));
+        assert!(routes.observe(1, "p1", &["p1".into()], 30));
+        assert!(routes.observe(1, "p0", &[], 0));
+        assert!(routes.observe(1, "next", &next, 90));
+        assert!(!routes.observe(1, "p0", &["p0".into()], 0));
+        assert!(routes.observe(ROUTE_TTL_MS, "p0", &["p0".into()], 90));
+        assert_eq!(
+            routes.best(ROUTE_TTL_MS, "").expect("refreshed peer")[0],
+            "p1"
+        );
+    }
+}

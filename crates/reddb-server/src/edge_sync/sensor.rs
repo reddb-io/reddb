@@ -8,7 +8,15 @@ use reddb_file::{vfs::StdFile, OpenMode, StdVfs, Vfs};
 use reddb_mcu::edge::{Destination, Preparation, Progress, Sensor, StreamIdentity};
 use reddb_types::encoding::hex;
 
-use super::http_coordinator::format_bearer_header;
+use super::http_coordinator::{format_bearer_header, stream_relay_path};
+use super::EdgeHttpReply;
+use mesh::Mesh;
+use outbox::Outbox;
+use reddb_wire::edge_sync::{CustodyReceipt, SyncBatch};
+
+mod mesh;
+mod outbox;
+mod spool;
 use super::{EdgeNodeRole, EdgeSyncServerConfig, HttpEdgeClient};
 use crate::operational_bootstrap::OperationalNodeRole;
 use crate::server::RedDBServer;
@@ -36,6 +44,8 @@ struct Settings {
     capacity: u64,
     relay: bool,
     config: EdgeSyncServerConfig,
+    mesh: Option<mesh::Config>,
+    spool_bytes: Option<u64>,
 }
 
 impl Settings {
@@ -77,7 +87,30 @@ impl Settings {
                 "sensor requires a single pinned destination, not a gateway configuration".into(),
             );
         }
-        required("REDDB_EDGE_UPSTREAM_URL")?;
+        let mesh = mesh::Config::parse(get, relay)?;
+        if mesh.is_none() {
+            required("REDDB_EDGE_UPSTREAM_URL")?;
+        }
+        if mesh.is_some()
+            && config.peer_token.is_some()
+            && config.peer_token.as_deref().map(format_bearer_header)
+                == config.upstream_token.as_deref().map(format_bearer_header)
+        {
+            return Err("mesh peers require credentials distinct from the upstream token".into());
+        }
+        let spool_bytes = if get("REDDB_SENSOR_SPOOL_BYTES").is_some() || (mesh.is_some() && relay)
+        {
+            let size = number("REDDB_SENSOR_SPOOL_BYTES", 1024 * 1024)?;
+            if !relay || !(8192..=64 * 1024 * 1024).contains(&size) || size % 4096 != 0 {
+                return Err(
+                    "sensor spool requires relay and a multiple of 4096 from 8 KiB to 64 MiB"
+                        .into(),
+                );
+            }
+            Some(size)
+        } else {
+            None
+        };
         let stream = StreamIdentity::new(
             get("REDDB_SENSOR_TENANT").unwrap_or_else(|| "default".into()),
             required("REDDB_SENSOR_DEVICE")?,
@@ -107,6 +140,8 @@ impl Settings {
             pin,
             capacity,
             relay: caps.relay,
+            mesh,
+            spool_bytes,
             config,
         })
     }
@@ -121,6 +156,7 @@ struct Inner {
     config: EdgeSyncServerConfig,
     state: Mutex<State>,
     wake: mpsc::SyncSender<()>,
+    outbox: Option<Arc<Outbox>>,
     _writer: File,
 }
 
@@ -170,21 +206,18 @@ impl SensorServer {
             .sync_dir(parent)
             .map_err(|err| format!("sync sensor directory: {err}"))?;
         let (wake, incoming) = mpsc::sync_channel(1);
-        let upstream = settings
-            .config
-            .upstream_url
-            .clone()
-            .ok_or("missing sensor upstream")?;
         let worker = Uploader {
             client: HttpEdgeClient::new(settings.config.http_timeout_ms),
-            upstream,
+            upstream: settings.config.upstream_url.clone(),
             auth: settings
                 .config
                 .upstream_token
                 .as_deref()
                 .map(format_bearer_header),
             tenant: settings.stream.tenant.clone(),
+            mesh: Mesh::start(&settings)?,
         };
+        let outbox = Outbox::open(path, &settings, &worker)?;
         let inner = Arc::new(Inner {
             stream: settings.stream,
             relay: settings.relay,
@@ -194,6 +227,7 @@ impl SensorServer {
                 progress: "starting",
             }),
             wake,
+            outbox,
             _writer: writer,
         });
         let weak = Arc::downgrade(&inner);
@@ -214,6 +248,22 @@ impl SensorServer {
         self.relay_enabled()
             && self.stream().tenant == stream.tenant
             && self.stream().device != stream.device
+    }
+
+    pub(crate) fn queue_relay(
+        &self,
+        batch: &SyncBatch,
+        prior_hops: u8,
+        previous: &str,
+    ) -> Option<Result<Option<CustodyReceipt>, String>> {
+        self.0
+            .outbox
+            .as_ref()
+            .map(|q| q.enqueue(batch, prior_hops, previous))
+    }
+
+    pub(crate) fn relay_pending(&self) -> Option<usize> {
+        self.0.outbox.as_ref()?.pending()
     }
 
     pub(crate) fn append(&self, time: i64, payload: &[u8]) -> Result<u64, EdgeJournalError> {
@@ -246,15 +296,71 @@ impl Inner {
     }
 }
 
+#[derive(Clone)]
 struct Uploader {
+    mesh: Option<Arc<Mesh>>,
     client: HttpEdgeClient,
-    upstream: String,
+    upstream: Option<String>,
     auth: Option<String>,
     tenant: String,
 }
 
 impl Uploader {
+    fn send(
+        &self,
+        path: &str,
+        body: &[u8],
+        origin: &str,
+        previous: &str,
+        hops: u8,
+    ) -> Result<EdgeHttpReply, String> {
+        let post = |client: &HttpEdgeClient, base: &str, auth: Option<&str>| {
+            client.post_bounded(
+                &format!("{base}{path}"),
+                &self.tenant,
+                auth,
+                body,
+                reddb_mcu::edge::MAX_REPLY_BYTES,
+            )
+        };
+        let direct = || {
+            post(
+                &self.client,
+                self.upstream.as_deref().ok_or("no direct upstream")?,
+                self.auth.as_deref(),
+            )
+        };
+        let Some(mesh) = &self.mesh else {
+            return direct();
+        };
+        let try_direct = mesh.direct() && self.upstream.is_some();
+        if try_direct {
+            if let Ok(reply) = direct() {
+                if reply.status < 500 {
+                    return Ok(reply);
+                }
+            }
+        }
+        for _ in 0..2 {
+            let Some((peer, url)) = mesh.next(origin, previous, hops) else {
+                break;
+            };
+            let reply = post(&mesh.client, &url, mesh.peer_auth.as_deref());
+            if reply.as_ref().is_ok_and(|r| matches!(r.status, 200 | 202)) {
+                return reply;
+            }
+            mesh.failed(&peer);
+        }
+        if !try_direct && self.upstream.is_some() {
+            return direct();
+        }
+        Err("mesh relay unavailable".into())
+    }
+
     fn run(self, weak: Weak<Inner>, incoming: mpsc::Receiver<()>) {
+        let Some(device) = weak.upgrade().map(|i| i.stream.device.clone()) else {
+            return;
+        };
         let clock = Instant::now();
         let now = || clock.elapsed().as_millis() as u64;
         while let Some(inner) = weak.upgrade() {
@@ -268,13 +374,7 @@ impl Uploader {
             drop(inner);
             let result = match prepared {
                 Ok(Preparation::Ready(upload)) => {
-                    let result = self.client.post_bounded(
-                        &format!("{}{}", self.upstream, upload.path()),
-                        &self.tenant,
-                        self.auth.as_deref(),
-                        upload.body(),
-                        reddb_mcu::edge::MAX_REPLY_BYTES,
-                    );
+                    let result = self.send(upload.path(), upload.body(), &device, "", 0);
                     let Some(current) = weak.upgrade() else {
                         return;
                     };

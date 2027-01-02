@@ -92,7 +92,8 @@ no durable copy. If the uplink is down, the origin keeps its data and retries.
 ### Running a sensor server
 
 One server process owns one local stream. Provision the tenant, device,
-generation, upstream URL and final signer's public key before going offline.
+generation, final signer's public key and an upstream URL or mesh access
+before going offline.
 Use an authenticated HTTP listener and a token scoped to the upstream tenant.
 For example, with `CUSTODY_KEY_HEX` and `UPSTREAM_TOKEN` provisioned externally,
 start the server with these settings.
@@ -130,12 +131,88 @@ GET on the sibling `status` path reports `pending`, `confirmed_seq`, storage
 usage and sync state. For `rejected`, `repair_required` or `journal_error`,
 preserve the journal and correct the cause before restarting.
 
-Set `REDDB_SENSOR_RELAY=true` to forward other devices in the same tenant
-through this sensor. Children send batches with `receipt=required` and keep
-their own data until the final receipt verifies. Forwarding uses the
-configured upstream token. The sensor has no custody signing key. For
-embedded relays, update the next hop before enabling compact responses on
-`/relay?receipt=required&compact=1`. Older wrapped responses leave data pending.
+### Relay discovery and store-and-forward
+
+Set `REDDB_SENSOR_RELAY=true` to forward batches from other devices in the
+same tenant. With a fixed upstream, forwarding is synchronous by default.
+Set `REDDB_SENSOR_SPOOL_BYTES` on the relay to queue batches across outages
+and restarts. Mesh relays enable this queue automatically.
+
+To enable discovery, add the first three settings below to each sensor server.
+Add the last three only on relays. Give each device a unique ID. Keep
+`REDDB_EDGE_UPSTREAM_URL` and its token on nodes with a direct uplink.
+At least one node must eventually reach the destination.
+
+```sh
+export REDDB_SENSOR_MESH_KEY="$SITE_DISCOVERY_KEY_HEX"
+export REDDB_SENSOR_MESH_CA_FILE=/etc/reddb/site-ca.pem
+export REDDB_EDGE_PEER_TOKEN="$RELAY_TOKEN"
+
+export REDDB_SENSOR_RELAY=true
+export REDDB_SENSOR_MESH_ADDR=10.20.0.7:9443
+export REDDB_SENSOR_SPOOL_BYTES=1048576
+```
+
+Share a random, nonzero 32-byte discovery secret as 64 hex digits within
+one trust group. Discovery stays off by default. Probes and replies require
+HMAC-SHA256 authentication with matching tenant, destination policy, signer
+pin and transport.
+Allow local IPv4 multicast to `239.255.82.68:49418` and unicast UDP replies
+on port 49418 within the private subnet. Advertise the relay's reachable
+HTTPS endpoint on the IP that sends discovery replies. Configure a trusted
+TLS certificate covering that IP from the configured site CA and enforce authentication at the listener.
+Scope the peer token to this tenant's relay requests and use a distinct
+`REDDB_EDGE_UPSTREAM_TOKEN` for the configured HTTPS upstream. Reserve
+`REDDB_SENSOR_MESH_HTTP=true` for isolated tests with disposable credentials.
+
+Routing prefers connected paths over disconnected relays that can store
+data. It tracks up to 16 peers, expires routes after 15 seconds and limits
+forwarding to eight hops. This is IP discovery for the server profile.
+It supplies no Zigbee driver, custody signature or high-availability guarantee.
+
+Send batches with `receipt=required`. HTTP 202 with
+`{"status":"queued","authorizes_eviction":false}` lets the sender try later
+batches. It keeps unconfirmed readings and retries from the durable cursor
+or an earlier gap. This temporary progress resets on restart.
+A full spool returns HTTP 503 for new batches. A signed gap keeps the
+relay available for repair. It forwards earlier batches directly to the
+receiver during repair, bypassing cached receipts and requiring contact
+with the next hop. Retry with the original
+sequences. The relay forwards independently and caches the final receipt
+for an exact batch retry until the completed slot is reused. It marks a
+batch complete only after verifying a signed contiguous receipt through
+the batch's last sequence.
+
+Only HTTP 200 with a valid receipt from the pinned signer can advance the
+origin's durable cursor. The tenant, device, stream and generation must match
+and the signed tier and replica count must satisfy the destination policy.
+The origin confirms the contiguous prefix up to the last sequence sent and
+reclaims only fully covered segments. Monitor local `pending`, `confirmed_seq`
+and the relay's `relay_pending` batch count separately.
+
+Preserve `pump.rdb.relay-<scope>.rdes` alongside the sensor journal. Drain
+before changing tenant, destination policy or signer pin, as each combination
+selects a separate spool. Upgrade receivers and next hops first so they
+support `/relay?receipt=required&compact=1`. Older wrapped responses leave
+data pending. Keep fixed upstreams during rollout until discovery and
+receipt verification work on each link.
+
+### Sizing a stream sampled every 10 ms
+
+At 100 readings per second, one hour offline adds 360,000 readings. Size the
+origin for the entire interval until final confirmation, including catch-up.
+The journal reserves 20% rounded up to 4 KiB, with an 8 KiB minimum. Each
+4 KiB data segment holds `floor((4096 - 128) / (44 + payload_bytes))`
+fixed-size readings. With 32-byte payloads, an empty 1 MiB journal holds
+10,608 readings (about 106 seconds). A 40 MiB journal holds 425,984.
+
+Budget the relay separately across all sources. The spool accepts 8 KiB to
+64 MiB in 4 KiB steps. One page is reserved and each batch uses one page.
+The 1 MiB default holds 255 batches, or 10.2 seconds for one stream with
+four readings per batch. These are theoretical capacities. Test durable
+append latency, flash endurance and recovery on the target hardware.
+To drain a backlog while sampling, sustain more than 100 confirmed readings
+per second per stream.
 
 ### Choosing a destination
 

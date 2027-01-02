@@ -437,19 +437,56 @@ pub struct HttpEdgeClient {
 
 impl HttpEdgeClient {
     pub fn new(timeout_ms: u64) -> Self {
+        Self::build(timeout_ms, None)
+    }
+
+    pub fn with_peer_ca(timeout_ms: u64, pem: &[u8]) -> Result<Self, String> {
+        use ureq::tls::{parse_pem, PemItem, RootCerts, TlsConfig};
+
+        let mut roots = Vec::new();
+        let mut store = rustls::RootCertStore::empty();
+        for item in parse_pem(pem) {
+            let PemItem::Certificate(cert) =
+                item.map_err(|e| format!("invalid peer CA PEM: {e}"))?
+            else {
+                return Err("peer CA bundle must contain only certificates".into());
+            };
+            let (rest, parsed) = x509_parser::parse_x509_certificate(cert.der())
+                .map_err(|_| "invalid peer CA certificate")?;
+            if !rest.is_empty() || !parsed.is_ca() {
+                return Err("expected a peer CA certificate".into());
+            }
+            store
+                .add(cert.der().into())
+                .map_err(|e| format!("invalid peer trust anchor: {e}"))?;
+            roots.push(cert);
+        }
+        if roots.is_empty() {
+            return Err("peer CA bundle contains no certificates".into());
+        }
+        let tls = TlsConfig::builder()
+            .root_certs(RootCerts::Specific(Arc::new(roots)))
+            .build();
+        Ok(Self::build(timeout_ms, Some(tls)))
+    }
+
+    fn build(timeout_ms: u64, peer_tls: Option<ureq::tls::TlsConfig>) -> Self {
         let clamped = timeout_ms.clamp(EDGE_HTTP_TIMEOUT_MS_MIN, EDGE_HTTP_TIMEOUT_MS_MAX);
         let timeout = Duration::from_millis(clamped);
-        let config = ureq::Agent::config_builder()
+        let builder = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             .timeout_connect(Some(timeout))
             .timeout_send_request(Some(timeout))
             .timeout_recv_response(Some(timeout))
             .http_status_as_error(false)
             .max_redirects(0)
-            .max_idle_connections(0)
-            .build();
+            .max_idle_connections(0);
+        let config = match peer_tls {
+            Some(tls) => builder.https_only(true).proxy(None).tls_config(tls),
+            None => builder,
+        };
         let agent = ureq::Agent::with_parts(
-            config,
+            config.build(),
             EintrRetryConnector::default(),
             ureq::unversioned::resolver::DefaultResolver::default(),
         );
@@ -1345,7 +1382,7 @@ fn stream_batches_path(stream: &StreamIdentity) -> String {
     )
 }
 
-fn stream_relay_path(stream: &StreamIdentity) -> String {
+pub(super) fn stream_relay_path(stream: &StreamIdentity) -> String {
     format!(
         "/v1/edge/streams/{}/{}/relay",
         percent_encode_path_segment(&stream.device),
@@ -1542,6 +1579,77 @@ mod tests {
     use super::*;
     use crate::edge_sync::uploader::EDGE_RELAY_MAX_HOPS;
     use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn peer_ca_rejects_empty_and_malformed_certificates() {
+        for pem in [
+            "",
+            "invalid PEM",
+            "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",
+        ] {
+            assert!(HttpEdgeClient::with_peer_ca(3000, pem.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn peer_https_accepts_only_the_configured_ca() -> Result<(), Box<dyn std::error::Error>> {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+        use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig, ServerConnection, StreamOwned};
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let mut params = CertificateParams::new(Vec::new())?;
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate()?;
+        let ca = params.self_signed(&ca_key)?;
+        let other_ca = params.self_signed(&KeyPair::generate()?)?;
+        let issuer = Issuer::new(params, ca_key);
+        let server_key = KeyPair::generate()?;
+        let server_cert =
+            CertificateParams::new(vec!["127.0.0.1".into()])?.signed_by(&server_key, &issuer)?;
+        assert!(HttpEdgeClient::with_peer_ca(3000, server_cert.pem().as_bytes()).is_err());
+        let config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![server_cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
+                )?;
+        let config = Arc::new(config);
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("https://{}/", listener.local_addr()?);
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            for trusted in [false, true] {
+                let (socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+                socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+                let conn = ServerConnection::new(config.clone()).expect("valid TLS configuration");
+                let mut stream = StreamOwned::new(conn, socket);
+                let mut verb = [0; 4];
+                let read = stream.read_exact(&mut verb);
+                if !trusted {
+                    assert!(read.is_err(), "unexpected request using the wrong CA");
+                    continue;
+                }
+                read?;
+                assert_eq!(&verb, b"GET ");
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")?;
+                stream.flush()?;
+            }
+            Ok(())
+        });
+
+        let wrong = HttpEdgeClient::with_peer_ca(3000, other_ca.pem().as_bytes())?;
+        assert!(wrong.get_json(&url, "tenant", None).is_err());
+        let client = HttpEdgeClient::with_peer_ca(3000, ca.pem().as_bytes())?;
+        let reply = client.get_json(&url, "tenant", None)?;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"{}");
+        server.join().expect("loopback TLS server")?;
+        Ok(())
+    }
+
     fn sample_key_hex(seed_byte: u8) -> String {
         let sk = SigningKey::from_bytes(&[seed_byte; 32]);
         hex::encode(sk.verifying_key().to_bytes())
