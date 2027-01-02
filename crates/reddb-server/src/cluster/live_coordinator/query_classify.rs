@@ -2,7 +2,8 @@ use super::*;
 
 impl LiveClusterCoordinator {
     pub(super) fn range_trace_enabled() -> bool {
-        crate::runtime::current_query_request_options().is_some_and(|opts| opts.range_trace)
+        crate::server::query_envelope::current_query_request_options()
+            .is_some_and(|opts| opts.range_trace)
     }
     pub(super) fn logical_partition_id_for_range(
         &self,
@@ -51,7 +52,7 @@ impl LiveClusterCoordinator {
             ownership_epoch,
             kind,
         });
-        crate::runtime::record_query_range_trace(trace);
+        crate::server::query_envelope::record_query_range_trace(trace);
     }
     pub(super) fn emit_multi_range_trace(
         &self,
@@ -73,7 +74,7 @@ impl LiveClusterCoordinator {
                 kind,
             });
         }
-        crate::runtime::record_query_range_trace(trace);
+        crate::server::query_envelope::record_query_range_trace(trace);
     }
     pub(super) fn ordered_partition_spec_for(
         &self,

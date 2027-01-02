@@ -1,5 +1,6 @@
 use crate::json::{Map, Value as JsonValue};
-use crate::runtime::{QueryEnvelopeMetadata, RuntimeQueryResult, RuntimeStats};
+use crate::runtime::{RuntimeQueryResult, RuntimeStats};
+use crate::server::query_envelope::QueryEnvelopeMetadata;
 use crate::storage::query::is_universal_entity_source as is_universal_query_source;
 use crate::storage::query::unified::{QueryStats, UnifiedRecord, UnifiedResult};
 use reddb_rql::ast::QueryExpr;

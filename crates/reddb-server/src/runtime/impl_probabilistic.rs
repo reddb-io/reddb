@@ -2376,7 +2376,7 @@ mod recovery_tests {
                     crate::replication::logical::ApplyMode::Replica,
                 )
                 .expect("");
-            super::super::impl_replica_loop::sync_replicated_change_aux_state(replica, change);
+            super::super::replica_replay::sync_replicated_change_aux_state(replica, change);
             if one_by_one {
                 replica.drop_own_sketch_rows(std::slice::from_ref(change));
             }
