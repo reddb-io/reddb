@@ -75,6 +75,43 @@ fn accepts_only_fixed_http_origins() {
 }
 
 #[tokio::test]
+async fn gateway_crash_after_reading_an_append_never_acknowledges_or_replays() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = routes(Some(&origin), TIMEOUT).unwrap();
+    let payload = br#"{"payload":"AA==","event_time_ns":7}"#;
+    let request = HttpRequest::post(format!("{STREAM}/samples?generation=1"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.as_slice()))
+        .unwrap();
+    let mut upload = tokio::spawn(async move { call(&app, request).await });
+    let (mut socket, _) = tokio::time::timeout(TIMEOUT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut received = Vec::new();
+    tokio::time::timeout(TIMEOUT, async {
+        while !received.ends_with(payload) {
+            assert!(socket.read_buf(&mut received).await.unwrap() > 0);
+        }
+    })
+    .await
+    .unwrap();
+    drop(socket);
+    let response = tokio::select! {
+        biased;
+        _ = listener.accept() => panic!("router repeated a sample append"),
+        response = &mut upload => response.unwrap(),
+    };
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let error: ::serde_json::Value = ::serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error_code"], "EDGE_UPSTREAM_UNAVAILABLE");
+    assert!(error.get("authorizes_eviction").is_none());
+}
+
+#[tokio::test]
 async fn disabled_and_excluded_paths_never_reach_a_gateway() {
     let disabled = routes(None, TIMEOUT).expect("disabled");
     let req = HttpRequest::post(format!("{STREAM}/batches"))
