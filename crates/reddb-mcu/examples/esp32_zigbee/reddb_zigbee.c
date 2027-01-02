@@ -2,9 +2,10 @@
 
 #include <esp_zigbee.h>
 #include <freertos/queue.h>
+#include <freertos/task.h>
 #include <string.h>
 
-enum { FRAME_BYTES = 127, RX_DEPTH = 4, FIRST_RESERVED_ADDRESS = 0xfff8 };
+enum { MIN_MTU = 20, FRAME_BYTES = 127, RX_DEPTH = 4, FIRST_RESERVED_ADDRESS = 0xfff8 };
 
 typedef struct {
     uint8_t length;
@@ -66,8 +67,7 @@ static void confirm(const ezb_apsde_data_confirm_t *result)
 
 bool reddb_zigbee_init(const reddb_zigbee_config_t *settings)
 {
-    if (rx || !settings || !settings->max_payload || settings->max_payload > FRAME_BYTES ||
-        !settings->timeout_ticks || settings->timeout_ticks >= portMAX_DELAY ||
+    if (rx || !settings || settings->max_payload < MIN_MTU || settings->max_payload > FRAME_BYTES ||
         !settings->local_endpoint || settings->local_endpoint > 240 ||
         !settings->peer_endpoint || settings->peer_endpoint > 240 || !settings->profile_id) {
         return false;
@@ -122,12 +122,28 @@ static bool submit(const uint8_t *bytes, size_t length)
     return true;
 }
 
-int reddb_zigbee_send(const uint8_t *bytes, size_t length)
+static TickType_t wait_ticks(uint32_t timeout_ms)
+{
+    uint64_t ticks = (uint64_t)timeout_ms * configTICK_RATE_HZ / 1000;
+    return ticks >= portMAX_DELAY ? portMAX_DELAY - 1 : (TickType_t)ticks;
+}
+
+int reddb_zigbee_send(const uint8_t *bytes, size_t length, uint32_t timeout_ms)
 {
     if (!rx || !bytes || !length || length > config.max_payload) {
         return -1;
     }
-    if (!esp_zigbee_lock_acquire(config.timeout_ticks)) {
+    TickType_t remaining = wait_ticks(timeout_ms);
+    if (!remaining) {
+        return 0;
+    }
+    TimeOut_t timeout;
+    vTaskSetTimeOutState(&timeout);
+    if (!esp_zigbee_lock_acquire(remaining)) {
+        return 0;
+    }
+    if (xTaskCheckForTimeOut(&timeout, &remaining) == pdTRUE) {
+        esp_zigbee_lock_release();
         return 0;
     }
     bool submitted = submit(bytes, length);
@@ -137,19 +153,21 @@ int reddb_zigbee_send(const uint8_t *bytes, size_t length)
     }
 
     uint8_t ok;
-    if (xQueueReceive(confirmations, &ok, config.timeout_ticks) != pdTRUE) {
+    if (xTaskCheckForTimeOut(&timeout, &remaining) == pdTRUE ||
+        xQueueReceive(confirmations, &ok, remaining) != pdTRUE) {
         return 0;
     }
     return ok ? (int)length : -1;
 }
 
-int reddb_zigbee_receive(uint8_t *out, size_t capacity)
+int reddb_zigbee_receive(uint8_t *out, size_t capacity, uint32_t timeout_ms)
 {
     if (!rx || !out || !capacity) {
         return -1;
     }
+    TickType_t remaining = wait_ticks(timeout_ms);
     frame_t frame;
-    if (xQueueReceive(rx, &frame, config.timeout_ticks) != pdTRUE) {
+    if (!remaining || xQueueReceive(rx, &frame, remaining) != pdTRUE) {
         return 0;
     }
     if (frame.length > capacity) {

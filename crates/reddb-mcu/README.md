@@ -70,6 +70,13 @@ wear leveling and truthful sync completion belong to the board's storage
 adapter. The example runs on the host. It does not qualify an ESP32 board,
 its power-loss behavior or its peak RAM consumption.
 
+### Packet transports
+
+Use [the sensor transport guide](TRANSPORTS.md) for UDP on Ethernet,
+IP-capable Wi-Fi mesh and IPv6 Thread networks, or for the optional
+Bluetooth LE, Zigbee and LoRa board adapters. The same signed receipt
+rules apply on every link.
+
 ### Concurrent capture and forwarding
 
 Use `prepare_upload(now_ms, connected)` to get one owned `Upload`. Release

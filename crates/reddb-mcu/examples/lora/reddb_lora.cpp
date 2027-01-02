@@ -48,6 +48,17 @@ int reddb_lora_flush(reddb_lora *link) {
     return status;
 }
 
+int reddb_lora_cancel(reddb_lora *link) {
+    if (!valid(link)) {
+        return REDDB_LORA_INVALID;
+    }
+    if (link->pending_size == 0) {
+        return REDDB_LORA_EMPTY;
+    }
+    link->pending_size = 0;
+    return REDDB_LORA_OK;
+}
+
 int reddb_lora_receive(reddb_lora *link, uint8_t *out, size_t capacity, size_t *length,
                        uint16_t timeout_ms) {
     if (!length) {
@@ -60,8 +71,13 @@ int reddb_lora_receive(reddb_lora *link, uint8_t *out, size_t capacity, size_t *
     if (capacity < link->packet_limit) {
         return REDDB_LORA_SIZE;
     }
+    constexpr uint16_t software_timeout_tick_ms = 1;
+    if (timeout_ms <= software_timeout_tick_ms) {
+        return RADIOLIB_ERR_RX_TIMEOUT;
+    }
     uint8_t packet[REDDB_LORA_MAX_PACKET] = {};
-    const int status = link->radio.receive(packet, sizeof packet, timeout_ms);
+    const auto radio_timeout_ms = timeout_ms - software_timeout_tick_ms;
+    const int status = link->radio.receive(packet, sizeof packet, radio_timeout_ms);
     if (status != RADIOLIB_ERR_NONE) {
         return status;
     }

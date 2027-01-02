@@ -23,6 +23,7 @@ enum {
 
 int reddb_lora_enqueue(reddb_lora *link, const uint8_t *packet, size_t length);
 int reddb_lora_flush(reddb_lora *link);
+int reddb_lora_cancel(reddb_lora *link);
 int reddb_lora_receive(reddb_lora *link, uint8_t *out, size_t capacity, size_t *length,
                        uint16_t timeout_ms);
 

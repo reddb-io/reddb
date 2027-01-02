@@ -77,6 +77,21 @@ target_compile_definitions(${bt_lib} PRIVATE
    the fragment when full. Allow 512 bytes of host stack for the receive buffer
    in addition to the call chain. Process the copy on the sensor task.
 
+### Rust handoff
+
+Include [link.rs](link.rs) in the board application. Call `pair(session, mtu)`
+once per secure subscription with the same fixed payload limit as the gateway.
+Pass the returned link to `Transport::new` on the sensor worker. Keep its
+`Host` on the NimBLE task. From the receive callback pass the borrowed slice
+to `host.receive(session, packet)` and return its boolean result. Schedule
+`host.pump` on the NimBLE task often enough to meet the worker deadline.
+Its closure calls `reddb_ble_send(session, bytes, len)` and translates zero
+to `Ok(())` and other statuses to an I/O error. It handles one notification
+per call. A failed notification leaves the batch pending. The handoff holds
+at most one outbound and four inbound fragments. Drop the pair on disconnect,
+revocation or renegotiation below the selected MTU. Recreate the transport
+for the new session, retaining the original sensor journal.
+
 ## Host check
 
 With a C compiler and BSD `sys/queue.h`, run from this directory against the
