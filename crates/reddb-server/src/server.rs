@@ -1,6 +1,7 @@
 pub(crate) use crate::application::json_input::{
     json_bool_field, json_f32_field, json_string_field, json_usize_field,
 };
+pub(crate) use crate::server_ports::RedDBRuntimeServerExt;
 pub(crate) use crate::application::{
     AdminUseCases, CreateDocumentInput, CreateEdgeInput, CreateEntityOutput, CreateKvInput,
     CreateNodeEmbeddingInput, CreateNodeGraphLinkInput, CreateNodeInput, CreateNodeTableLinkInput,
@@ -122,7 +123,7 @@ mod handlers_keyed;
 mod handlers_log;
 #[cfg(test)]
 pub(crate) use handlers_log::handle_log_query;
-mod handlers_metrics;
+pub(crate) mod handlers_metrics;
 mod handlers_ops;
 mod handlers_ops_policy;
 pub mod ui_auth;

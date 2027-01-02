@@ -147,6 +147,8 @@ pub mod prelude {
     pub use crate::catalog::{
         snapshot_store, CatalogModelSnapshot, CollectionDescriptor, CollectionModel, SchemaMode,
     };
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
+    pub use crate::ec::{RedDBEcExt, RedDBRuntimeEcExt};
     #[allow(deprecated)]
     pub use crate::engine::{EngineInfo, EngineStats, RedDBEngine};
     #[cfg(all(feature = "server", not(target_family = "wasm")))]
@@ -178,6 +180,8 @@ pub mod prelude {
     };
     #[cfg(all(feature = "server", not(target_family = "wasm")))]
     pub use crate::server::{RedDBServer, ServerOptions, ServerReplicationState};
+    #[cfg(all(feature = "server", not(target_family = "wasm")))]
+    pub use crate::server_ports::RedDBRuntimeServerExt;
     pub use crate::storage::{
         DeployProfile, StorageDeployPreset, StoragePackaging, StorageProfileSelection,
     };
@@ -196,6 +200,8 @@ pub use crate::application::{
 pub use crate::catalog::{
     snapshot_store, CatalogModelSnapshot, CollectionDescriptor, CollectionModel, SchemaMode,
 };
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub use crate::ec::{RedDBEcExt, RedDBRuntimeEcExt};
 #[allow(deprecated)]
 pub use crate::engine::{EngineInfo, EngineStats, RedDBEngine};
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
@@ -235,6 +241,8 @@ pub use crate::runtime::{
 };
 #[cfg(all(feature = "server", not(target_family = "wasm")))]
 pub use crate::server::{RedDBServer, ServerOptions, ServerReplicationState};
+#[cfg(all(feature = "server", not(target_family = "wasm")))]
+pub use crate::server_ports::RedDBRuntimeServerExt;
 pub use reddb_file::{TimelineHistory, TimelineId};
 
 pub use crate::storage::*;

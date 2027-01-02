@@ -18,6 +18,7 @@ use crate::auth::browser_token::{
 use crate::cluster::live_coordinator::{
     self, ClusterBloomShadowMode, LiveClusterCoordinator, CLUSTER_BLOOM_SHADOW_CONFIG_KEY,
 };
+use crate::cluster::op_dedup_store::OpDedupStoreExt;
 use crate::cluster::range_causal_wait::IndexedWatermarkProvider;
 use crate::cluster::CollectionId;
 use crate::ec::config::{EcFieldConfig, EcRegistry};
@@ -46,13 +47,21 @@ pub(crate) fn install_server_ports() {
             crate::cluster::ownership_gate::create_ownership_admission,
         );
         ports::register_replica_loop_runner(|runtime, primary_addr, stopped, shutdown_notify| {
-            runtime.run_replica_loop(primary_addr, stopped, shutdown_notify);
+            crate::grpc::replica_loop::run_replica_loop(
+                runtime,
+                primary_addr,
+                stopped,
+                shutdown_notify,
+            );
         });
         ports::register_op_dedup_replication_port(&SERVER_OP_DEDUP_REPLICATION_PORT);
         ports::register_command_catalog_lookup(|command_id| {
             crate::server::command_catalog()
                 .command(command_id)
                 .is_some()
+        });
+        ports::register_reddb_ec_consolidate_all(|db| {
+            crate::ec::RedDBEcExt::ec_consolidate_all(db)
         });
     });
 }
@@ -515,7 +524,7 @@ impl EcPort for ServerEcPort {
         runtime: &RedDBRuntime,
         cutover: &parking_lot::RwLockWriteGuard<'_, ()>,
     ) {
-        runtime.start_ec_worker_if_needed(cutover);
+        crate::ec::runtime_ext::start_ec_worker_if_needed(runtime, cutover);
     }
 
     fn stop_worker(&self) {
@@ -533,18 +542,21 @@ impl ReplicaLinkMetricsPort for ReplicaLinkMetrics {
     }
 }
 
-impl RedDBRuntime {
-    pub fn attach_cluster_coordinator(&self, coordinator: Arc<LiveClusterCoordinator>) {
+pub trait RedDBRuntimeServerExt {
+    fn attach_cluster_coordinator(&self, coordinator: Arc<LiveClusterCoordinator>);
+    fn cluster_coordinator(&self) -> Option<Arc<LiveClusterCoordinator>>;
+    fn set_browser_token_authority(&self, authority: Option<Arc<BrowserTokenAuthority>>);
+    fn browser_token_authority(&self) -> Option<Arc<BrowserTokenAuthority>>;
+}
+
+impl RedDBRuntimeServerExt for RedDBRuntime {
+    fn attach_cluster_coordinator(&self, coordinator: Arc<LiveClusterCoordinator>) {
         install_server_ports();
         self.attach_cluster_port(Arc::new(LiveClusterPort(coordinator)));
     }
 
-    pub fn detach_cluster_coordinator(&self) {
-        self.detach_cluster_port();
-    }
-
     #[inline]
-    pub fn cluster_coordinator(&self) -> Option<Arc<LiveClusterCoordinator>> {
+    fn cluster_coordinator(&self) -> Option<Arc<LiveClusterCoordinator>> {
         self.cluster_port()?
             .as_any_arc()
             .downcast::<LiveClusterPort>()
@@ -552,7 +564,7 @@ impl RedDBRuntime {
             .map(|port| Arc::clone(&port.0))
     }
 
-    pub fn set_browser_token_authority(&self, authority: Option<Arc<BrowserTokenAuthority>>) {
+    fn set_browser_token_authority(&self, authority: Option<Arc<BrowserTokenAuthority>>) {
         install_server_ports();
         if let (Some(authority), Some(registry)) =
             (&authority, self.persistent_credential_registry())
@@ -562,14 +574,38 @@ impl RedDBRuntime {
         self.set_browser_token_port(authority.map(|a| a as Arc<dyn BrowserTokenPort>));
     }
 
-    pub fn browser_token_authority(&self) -> Option<Arc<BrowserTokenAuthority>> {
+    fn browser_token_authority(&self) -> Option<Arc<BrowserTokenAuthority>> {
         self.browser_token_port()?
             .as_any_arc()
             .downcast::<BrowserTokenAuthority>()
             .ok()
     }
+}
 
-    pub(crate) fn server_ec_port(&self) -> &ServerEcPort {
+pub(crate) trait RedDBRuntimeServerInternalExt {
+    fn server_ec_port(&self) -> &ServerEcPort;
+    fn ec_registry(&self) -> &Arc<EcRegistry>;
+    fn ec_worker(&self) -> &EcWorker;
+    fn ec_pending_sizes(
+        &self,
+    ) -> &parking_lot::Mutex<std::collections::HashMap<String, crate::ec::runtime_ext::PendingSizes>>;
+    fn volume_observations(
+        &self,
+    ) -> &parking_lot::Mutex<crate::grpc::volume_topology::Observations>;
+    #[cfg(test)]
+    fn install_fast_lookup_sim_hook(
+        &self,
+        hook: Option<crate::cluster::live_coordinator::deterministic_sim::ActorHandle>,
+    );
+    #[cfg(test)]
+    fn fast_lookup_sim_arrive(
+        &self,
+        point: crate::cluster::live_coordinator::deterministic_sim::Point,
+    ) -> crate::cluster::live_coordinator::deterministic_sim::Decision;
+}
+
+impl RedDBRuntimeServerInternalExt for RedDBRuntime {
+    fn server_ec_port(&self) -> &ServerEcPort {
         self.ec_port()
             .expect("server build initializes EcPort via install_server_ports")
             .as_any()
@@ -577,22 +613,22 @@ impl RedDBRuntime {
             .expect("server EcPort concrete type")
     }
 
-    pub(crate) fn ec_registry(&self) -> &Arc<EcRegistry> {
+    fn ec_registry(&self) -> &Arc<EcRegistry> {
         &self.server_ec_port().registry
     }
 
-    pub(crate) fn ec_worker(&self) -> &EcWorker {
+    fn ec_worker(&self) -> &EcWorker {
         &self.server_ec_port().worker
     }
 
-    pub(crate) fn ec_pending_sizes(
+    fn ec_pending_sizes(
         &self,
     ) -> &parking_lot::Mutex<std::collections::HashMap<String, crate::ec::runtime_ext::PendingSizes>>
     {
         &self.server_ec_port().pending_sizes
     }
 
-    pub(crate) fn volume_observations(
+    fn volume_observations(
         &self,
     ) -> &parking_lot::Mutex<crate::grpc::volume_topology::Observations> {
         self.volume_observations_slot()
@@ -606,7 +642,7 @@ impl RedDBRuntime {
     }
 
     #[cfg(test)]
-    pub(crate) fn install_fast_lookup_sim_hook(
+    fn install_fast_lookup_sim_hook(
         &self,
         hook: Option<crate::cluster::live_coordinator::deterministic_sim::ActorHandle>,
     ) {
@@ -615,7 +651,7 @@ impl RedDBRuntime {
     }
 
     #[cfg(test)]
-    pub(crate) fn fast_lookup_sim_arrive(
+    fn fast_lookup_sim_arrive(
         &self,
         point: crate::cluster::live_coordinator::deterministic_sim::Point,
     ) -> crate::cluster::live_coordinator::deterministic_sim::Decision {
@@ -635,9 +671,42 @@ impl RedDBRuntime {
     }
 }
 
+/// Maps a cluster F1 [`reddb_topology::online_schema::SchemaElementState`] to its
+/// local runtime [`IndexLifecycleState`].
+#[inline]
+pub const fn index_lifecycle_state_from_schema_element(
+    state: reddb_topology::online_schema::SchemaElementState,
+) -> Option<IndexLifecycleState> {
+    match state {
+        reddb_topology::online_schema::SchemaElementState::Absent => None,
+        reddb_topology::online_schema::SchemaElementState::DeleteOnly => {
+            Some(IndexLifecycleState::DeleteOnly)
+        }
+        reddb_topology::online_schema::SchemaElementState::WriteOnly
+        | reddb_topology::online_schema::SchemaElementState::Backfill => {
+            Some(IndexLifecycleState::WriteOnly)
+        }
+        reddb_topology::online_schema::SchemaElementState::Public => {
+            Some(IndexLifecycleState::Public)
+        }
+    }
+}
+
+impl IndexedWatermarkProvider for IndexStore {
+    fn collection_indexed_lsn(&self, collection: &str) -> u64 {
+        IndexStore::collection_indexed_lsn(self, collection)
+    }
+
+    fn collection_indexed_notify(&self, collection: &str) -> Arc<tokio::sync::Notify> {
+        IndexStore::collection_indexed_notify(self, collection)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn ask_primary_refusal_maps_daily_cost_cap_to_quota_exceeded() {
@@ -661,31 +730,241 @@ mod tests {
             RedDBError::QuotaExceeded(_)
         ));
     }
-}
 
-impl IndexedWatermarkProvider for IndexStore {
-    fn collection_indexed_lsn(&self, collection: &str) -> u64 {
-        IndexStore::collection_indexed_lsn(self, collection)
+    #[test]
+    fn from_schema_element_state_maps_every_f1_phase() {
+        use reddb_topology::online_schema::SchemaElementState;
+        assert_eq!(
+            index_lifecycle_state_from_schema_element(SchemaElementState::Absent),
+            None
+        );
+        assert_eq!(
+            index_lifecycle_state_from_schema_element(SchemaElementState::DeleteOnly),
+            Some(IndexLifecycleState::DeleteOnly)
+        );
+        assert_eq!(
+            index_lifecycle_state_from_schema_element(SchemaElementState::WriteOnly),
+            Some(IndexLifecycleState::WriteOnly)
+        );
+        assert_eq!(
+            index_lifecycle_state_from_schema_element(SchemaElementState::Backfill),
+            Some(IndexLifecycleState::WriteOnly)
+        );
+        assert_eq!(
+            index_lifecycle_state_from_schema_element(SchemaElementState::Public),
+            Some(IndexLifecycleState::Public)
+        );
     }
 
-    fn collection_indexed_notify(&self, collection: &str) -> Arc<tokio::sync::Notify> {
-        IndexStore::collection_indexed_notify(self, collection)
-    }
-}
-
-impl IndexLifecycleState {
-    /// Maps a cluster F1 [`reddb_topology::online_schema::SchemaElementState`] to its
-    /// local runtime [`IndexLifecycleState`].
-    #[inline]
-    pub const fn from_schema_element_state(
-        state: reddb_topology::online_schema::SchemaElementState,
-    ) -> Option<Self> {
-        match state {
-            reddb_topology::online_schema::SchemaElementState::Absent => None,
-            reddb_topology::online_schema::SchemaElementState::DeleteOnly => Some(Self::DeleteOnly),
-            reddb_topology::online_schema::SchemaElementState::WriteOnly
-            | reddb_topology::online_schema::SchemaElementState::Backfill => Some(Self::WriteOnly),
-            reddb_topology::online_schema::SchemaElementState::Public => Some(Self::Public),
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
         }
+    }
+
+    fn parse_declared_type_name(trimmed: &str) -> Option<&str> {
+        let mut rest = trimmed;
+        if let Some(after) = rest.strip_prefix("pub") {
+            let after = after.trim_start();
+            if let Some(after_paren) = after.strip_prefix('(') {
+                let close = after_paren.find(')')?;
+                rest = after_paren[close + 1..].trim_start();
+            } else if after.is_empty() || after.starts_with(char::is_whitespace) {
+                rest = after.trim_start();
+            } else {
+                return None;
+            }
+        }
+        let after_kw = rest
+            .strip_prefix("struct ")
+            .or_else(|| rest.strip_prefix("enum "))?;
+        let name = after_kw
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()?;
+        name.starts_with(|c: char| c.is_ascii_uppercase())
+            .then_some(name)
+    }
+
+    fn parse_impl_header(trimmed: &str) -> Option<(Option<&str>, &str)> {
+        let after_impl = trimmed.strip_prefix("impl")?;
+        let mut rest = if after_impl.starts_with('<') {
+            let mut depth = 0usize;
+            let mut end = None;
+            for (idx, ch) in after_impl.char_indices() {
+                match ch {
+                    '<' => depth += 1,
+                    '>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(idx + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            after_impl[end?..].trim_start()
+        } else if after_impl.starts_with(char::is_whitespace) {
+            after_impl.trim_start()
+        } else {
+            return None;
+        };
+        rest = rest.split('{').next().unwrap_or(rest).trim();
+        if let Some((trait_part, type_part)) = rest.split_once(" for ") {
+            let trait_path = trait_part.trim().split('<').next().unwrap_or("").trim();
+            let target_path = type_part
+                .trim()
+                .split(|c: char| c.is_whitespace() || c == '<')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if target_path.is_empty() {
+                return None;
+            }
+            Some((Some(trait_path), target_path))
+        } else {
+            let target_path = rest
+                .split(|c: char| c.is_whitespace() || c == '<')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if target_path.is_empty() {
+                return None;
+            }
+            Some((None, target_path))
+        }
+    }
+
+    fn is_external_trait(trait_path: &str) -> bool {
+        const EXTERNAL_PREFIXES: &[&str] = &[
+            "std::", "core::", "alloc::", "tonic::", "axum::", "hyper::", "serde::", "prost::",
+            "reddb_",
+        ];
+        const STD_SHORT_TRAITS: &[&str] = &[
+            "Display",
+            "Debug",
+            "Error",
+            "From",
+            "TryFrom",
+            "Into",
+            "Default",
+            "Clone",
+            "Drop",
+            "PartialEq",
+            "Eq",
+            "Hash",
+            "Connected",
+        ];
+        EXTERNAL_PREFIXES.iter().any(|p| trait_path.starts_with(p))
+            || STD_SHORT_TRAITS.contains(&trait_path)
+    }
+
+    /// Ratchet guarding physical `crates/reddb-runtime` extraction against Rust's orphan rule:
+    /// server-only modules must never define inherent `impl <SlimType>` blocks or implement
+    /// external traits for types owned by the slim embedded core (use extension traits or free
+    /// functions in the server layer instead).
+    #[test]
+    fn server_files_have_no_orphan_impls_on_slim_types() {
+        let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_root, &mut files);
+        files.sort();
+
+        let mut slim_types: BTreeMap<String, String> = BTreeMap::new();
+        let mut server_sources: Vec<(String, String, BTreeSet<String>)> = Vec::new();
+        let mut all_server_types: BTreeSet<String> = BTreeSet::new();
+
+        for path in files {
+            let rel = path
+                .strip_prefix(&src_root)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == "lib.rs" {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).expect("read source");
+            if crate::runtime::ports::boundary_audit_tests::is_server_only_source(&rel) {
+                let mut local_types = BTreeSet::new();
+                for line in content.lines() {
+                    if let Some(name) = parse_declared_type_name(line.trim()) {
+                        local_types.insert(name.to_string());
+                        all_server_types.insert(name.to_string());
+                    }
+                }
+                server_sources.push((rel, content, local_types));
+            } else {
+                for line in content.lines() {
+                    if let Some(name) = parse_declared_type_name(line.trim()) {
+                        slim_types
+                            .entry(name.to_string())
+                            .or_insert_with(|| rel.clone());
+                    }
+                }
+            }
+        }
+
+        const CANONICAL_SLIM_TYPES: &[&str] = &[
+            "RedDBRuntime",
+            "RedDB",
+            "RedDBOptions",
+            "UnifiedStore",
+            "IndexStore",
+            "IndexLifecycleState",
+            "ReplicaClass",
+            "RuntimeQueryResult",
+            "UnifiedEntity",
+            "SegmentManager",
+        ];
+
+        let mut violations = Vec::new();
+        for (rel, content, local_types) in &server_sources {
+            for (idx, raw_line) in content.lines().enumerate() {
+                let code = raw_line.split("//").next().unwrap_or("").trim();
+                let Some((trait_opt, target_path)) = parse_impl_header(code) else {
+                    continue;
+                };
+                let base_ty = target_path.rsplit("::").next().unwrap_or(target_path);
+                let Some(slim_owner) = slim_types.get(base_ty) else {
+                    continue;
+                };
+                if local_types.contains(base_ty) {
+                    continue;
+                }
+                let is_canonical = CANONICAL_SLIM_TYPES.contains(&base_ty);
+                if !is_canonical
+                    && !target_path.contains("::")
+                    && all_server_types.contains(base_ty)
+                {
+                    continue;
+                }
+                match trait_opt {
+                    None => violations.push(format!(
+                        "{rel}:{}: inherent `impl {target_path}` on slim type owned by `{slim_owner}`",
+                        idx + 1
+                    )),
+                    Some(trait_path) if is_external_trait(trait_path) => violations.push(format!(
+                        "{rel}:{}: external trait `impl {trait_path} for {target_path}` on slim type owned by `{slim_owner}`",
+                        idx + 1
+                    )),
+                    Some(_) => {}
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "server modules must not define orphan-rule-violating impls on slim types \
+             (use an extension trait or free function instead):\n{}",
+            violations.join("\n")
+        );
     }
 }

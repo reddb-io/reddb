@@ -7,6 +7,7 @@ use crate::server::routes::common::{
     PUBLIC_NO_QUOTA_MIDDLEWARE, PUBLIC_SURFACES, STANDARD_MIDDLEWARE,
 };
 use crate::server::*;
+use crate::server_ports::RedDBRuntimeServerExt;
 
 const ADMIN_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public, ListenerSurface::Admin];
 const OPS_READ_CLUSTER_MIDDLEWARE: &[RouteMiddleware] = &[

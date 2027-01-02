@@ -4,6 +4,8 @@
     clippy::cast_possible_truncation
 )]
 
+use crate::server_ports::RedDBRuntimeServerExt;
+
 use serde::Deserialize;
 
 use crate::cluster::changefeed::{

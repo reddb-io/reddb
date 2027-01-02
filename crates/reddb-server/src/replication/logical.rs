@@ -2140,7 +2140,7 @@ mod tests {
     use super::*;
     use crate::application::entity::metadata_to_json;
     #[cfg(all(feature = "server", not(target_family = "wasm")))]
-    use crate::ec::{config::EcFieldConfig, consolidation};
+    use crate::ec::{config::EcFieldConfig, consolidation, RedDBRuntimeEcExt};
     use crate::replication::cdc::{change_record_from_entity, ChangeOperation as Op};
     use crate::replication::ReplicationConfig;
     use crate::storage::unified::store::ROW_VERSION_WALKS;
@@ -3501,6 +3501,7 @@ mod tests {
             compute_request_fingerprint, encode_record, OpDedupRecord, OpOutcomeSummary,
             OperationId,
         };
+        use crate::cluster::op_dedup_store::OpDedupStoreExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mirror_op_dedup.rdb");
         let auth = fence(4, 2, 3);

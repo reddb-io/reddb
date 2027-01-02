@@ -4,6 +4,8 @@
     clippy::cast_possible_truncation
 )]
 
+use crate::server_ports::RedDBRuntimeServerExt;
+
 use std::sync::Arc;
 
 use reddb_grpc_proto::dist_txn::red_db_dist_txn_server::{RedDbDistTxn, RedDbDistTxnServer};

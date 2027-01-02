@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::server_ports::RedDBRuntimeServerExt;
 use reddb_grpc_proto::supervisor::red_db_supervisor_server::{
     RedDbSupervisor, RedDbSupervisorServer,
 };

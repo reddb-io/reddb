@@ -934,7 +934,9 @@ impl LiveClusterCoordinator {
             Some(policy),
             timeout,
             || {
-                let ids = runtime.insert_cluster_metrics(collection, write)?;
+                let ids = crate::server::handlers_metrics::insert_cluster_metrics(
+                    &runtime, collection, write,
+                )?;
                 let count = ids.len() as u64;
                 let changes = ids.into_iter().map(|id| {
                     (

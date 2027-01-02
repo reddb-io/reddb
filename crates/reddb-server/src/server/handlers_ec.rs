@@ -1,4 +1,5 @@
 use super::transport::{json_error, json_response, map_runtime_error, HttpResponse};
+use crate::ec::RedDBRuntimeEcExt;
 use crate::json::{from_slice as json_from_slice, Map, Value as JsonValue};
 use crate::runtime::RedDBRuntime;
 

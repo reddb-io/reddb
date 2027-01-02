@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::server_ports::RedDBRuntimeServerExt;
+
 use parking_lot::Mutex;
 use reddb_file::control_store::DurableControlPlaneLogState;
 use reddb_file::{

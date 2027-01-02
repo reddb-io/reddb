@@ -1,5 +1,6 @@
 use crate::auth::registry::ConfigRegistryEntry;
 use crate::cluster::{BootstrapDisposition, VaultBootstrapPlan};
+use crate::server_ports::RedDBRuntimeServerExt;
 use crate::runtime::config_watcher::ConfigWatcher;
 use crate::runtime::query_audit::QueryAuditConfig;
 use crate::storage::backend::AtomicHttpBackend;

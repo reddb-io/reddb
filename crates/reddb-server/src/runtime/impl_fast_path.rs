@@ -13,6 +13,8 @@ use crate::runtime::collection_contract::{CollectionContractGate, MutationKind};
 use crate::runtime::index_store::{CollectionMutationState, IndexMethodKind};
 use crate::runtime::locking::LockerGuard;
 use crate::runtime::write_gate::WriteKind;
+#[cfg(all(test, feature = "server", not(target_family = "wasm")))]
+use crate::server_ports::RedDBRuntimeServerInternalExt;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::storage::transaction::snapshot::ClosedVersion;
 use crate::storage::unified::hash_index::{HashCandidates, ShardedHashIndex};

@@ -129,52 +129,88 @@ fn check_existing_record_conflict(
     Ok(existing_bytes.as_slice() == encoded_incoming)
 }
 
-impl UnifiedStore {
-    fn read_op_dedup_key_value(&self, key: &str) -> RedDBResult<Option<reddb_types::Value>> {
-        let Some(manager) = self.get_collection(OP_DEDUP_COLLECTION) else {
-            return Ok(None);
-        };
-        let _publication = manager
-            .has_backing()
-            .then(|| self.vault_publication_lock.lock());
-        let mut latest: Option<(EntityId, Option<reddb_types::Value>)> = None;
-        manager
-            .try_for_each_key_entity(key, |entity| {
-                if let EntityData::Row(row) = &entity.data {
-                    let key_matches = matches!(
-                        row.get_field("key"),
-                        Some(reddb_types::Value::Text(stored)) if stored.as_ref() == key
-                    );
-                    if key_matches
-                        && latest
-                            .as_ref()
-                            .is_none_or(|(prev_id, _)| entity.id >= *prev_id)
-                    {
-                        latest = Some((entity.id, row.get_field("value").cloned()));
-                    }
+fn read_op_dedup_key_value(
+    store: &UnifiedStore,
+    key: &str,
+) -> RedDBResult<Option<reddb_types::Value>> {
+    let Some(manager) = store.get_collection(OP_DEDUP_COLLECTION) else {
+        return Ok(None);
+    };
+    let _publication = manager
+        .has_backing()
+        .then(|| store.vault_publication_lock.lock());
+    let mut latest: Option<(EntityId, Option<reddb_types::Value>)> = None;
+    manager
+        .try_for_each_key_entity(key, |entity| {
+            if let EntityData::Row(row) = &entity.data {
+                let key_matches = matches!(
+                    row.get_field("key"),
+                    Some(reddb_types::Value::Text(stored)) if stored.as_ref() == key
+                );
+                if key_matches
+                    && latest
+                        .as_ref()
+                        .is_none_or(|(prev_id, _)| entity.id >= *prev_id)
+                {
+                    latest = Some((entity.id, row.get_field("value").cloned()));
                 }
-                true
-            })
-            .map_err(RedDBError::from)?;
-        match latest {
-            None => Ok(None),
-            Some((_, Some(value))) => Ok(Some(value)),
-            Some((_, None)) => Err(RedDBError::Internal(format!(
-                "corrupt op-dedup row at key {key:?}: missing value field"
-            ))),
-        }
+            }
+            true
+        })
+        .map_err(RedDBError::from)?;
+    match latest {
+        None => Ok(None),
+        Some((_, Some(value))) => Ok(Some(value)),
+        Some((_, None)) => Err(RedDBError::Internal(format!(
+            "corrupt op-dedup row at key {key:?}: missing value field"
+        ))),
     }
-    fn read_op_dedup_floor(&self, collection: &str, range_id: u64) -> RedDBResult<Option<u64>> {
-        let key = op_dedup_floor_key(collection, range_id);
-        match self.read_op_dedup_key_value(&key)? {
-            None => Ok(None),
-            Some(reddb_types::Value::Blob(bytes)) => decode_floor_blob(&bytes).map(Some),
-            Some(_) => Err(RedDBError::Internal(format!(
-                "corrupt op-dedup floor row at key {key:?}: expected binary blob"
-            ))),
-        }
+}
+
+fn read_op_dedup_floor(
+    store: &UnifiedStore,
+    collection: &str,
+    range_id: u64,
+) -> RedDBResult<Option<u64>> {
+    let key = op_dedup_floor_key(collection, range_id);
+    match read_op_dedup_key_value(store, &key)? {
+        None => Ok(None),
+        Some(reddb_types::Value::Blob(bytes)) => decode_floor_blob(&bytes).map(Some),
+        Some(_) => Err(RedDBError::Internal(format!(
+            "corrupt op-dedup floor row at key {key:?}: expected binary blob"
+        ))),
     }
-    pub(crate) fn stage_op_dedup_record(
+}
+
+pub(crate) trait OpDedupStoreExt {
+    fn stage_op_dedup_record(
+        &self,
+        collection: &str,
+        range_id: u64,
+        record: &OpDedupRecord,
+    ) -> RedDBResult<()>;
+    fn stage_op_dedup_floor(
+        &self,
+        collection: &str,
+        range_id: u64,
+        floor_ts_ms: u64,
+    ) -> RedDBResult<u64>;
+    fn load_range_op_dedup_table(
+        &self,
+        collection: &str,
+        range_id: u64,
+    ) -> RedDBResult<RangeOpDedupTable>;
+    fn stage_op_dedup_snapshot(
+        &self,
+        collection: &str,
+        range_id: u64,
+        snapshot_bytes: &[u8],
+        min_floor_ts_ms: u64,
+    ) -> RedDBResult<RangeOpDedupTable>;
+}
+
+impl OpDedupStoreExt for UnifiedStore {
+    fn stage_op_dedup_record(
         &self,
         collection: &str,
         range_id: u64,
@@ -184,7 +220,7 @@ impl UnifiedStore {
         let encoded = encode_record(record).map_err(map_op_dedup_error)?;
         let key = op_dedup_record_key(collection, range_id, &record.operation_id.client_op_id);
         let _publication = self.vault_publication_lock.lock();
-        if let Some(existing_value) = self.read_op_dedup_key_value(&key)? {
+        if let Some(existing_value) = read_op_dedup_key_value(self, &key)? {
             let identical = check_existing_record_conflict(&key, existing_value, record, &encoded)?;
             if identical {
                 return Ok(());
@@ -198,7 +234,7 @@ impl UnifiedStore {
         )?;
         Ok(())
     }
-    pub(crate) fn stage_op_dedup_floor(
+    fn stage_op_dedup_floor(
         &self,
         collection: &str,
         range_id: u64,
@@ -206,7 +242,7 @@ impl UnifiedStore {
     ) -> RedDBResult<u64> {
         validate_target_collection(collection)?;
         let _publication = self.vault_publication_lock.lock();
-        let existing = self.read_op_dedup_floor(collection, range_id)?;
+        let existing = read_op_dedup_floor(self, collection, range_id)?;
         let previous = existing.unwrap_or(0);
         let effective_floor = previous.max(floor_ts_ms);
         if existing.is_some() && effective_floor == previous {
@@ -226,7 +262,7 @@ impl UnifiedStore {
         );
         Ok(effective_floor)
     }
-    pub(crate) fn load_range_op_dedup_table(
+    fn load_range_op_dedup_table(
         &self,
         collection: &str,
         range_id: u64,
@@ -299,7 +335,7 @@ impl UnifiedStore {
         }
         Ok(table)
     }
-    pub(crate) fn stage_op_dedup_snapshot(
+    fn stage_op_dedup_snapshot(
         &self,
         collection: &str,
         range_id: u64,
@@ -308,7 +344,7 @@ impl UnifiedStore {
     ) -> RedDBResult<RangeOpDedupTable> {
         validate_target_collection(collection)?;
         let _publication = self.vault_publication_lock.lock();
-        let existing_floor = self.read_op_dedup_floor(collection, range_id)?.unwrap_or(0);
+        let existing_floor = read_op_dedup_floor(self, collection, range_id)?.unwrap_or(0);
         let effective_min_floor = existing_floor.max(min_floor_ts_ms);
         let table =
             RangeOpDedupTable::decode_snapshot_with_min_floor(snapshot_bytes, effective_min_floor)
@@ -317,7 +353,7 @@ impl UnifiedStore {
         for record in table.entries().values() {
             let encoded = encode_record(record).map_err(map_op_dedup_error)?;
             let key = op_dedup_record_key(collection, range_id, &record.operation_id.client_op_id);
-            if let Some(existing_value) = self.read_op_dedup_key_value(&key)? {
+            if let Some(existing_value) = read_op_dedup_key_value(self, &key)? {
                 let identical =
                     check_existing_record_conflict(&key, existing_value, record, &encoded)?;
                 if identical {
@@ -389,13 +425,13 @@ impl UnifiedStore {
 mod tests {
     use super::*;
     use crate::api::DurabilityMode;
+    use crate::cluster::op_dedup::{
+        compute_request_fingerprint, OpDedupLookup, OpOutcomeSummary, OperationId,
+    };
     use crate::storage::unified::entity::RowData;
     use crate::storage::unified::store::{StoreWalCaptureGuard, UnifiedStoreConfig};
     use crate::storage::unified::UnifiedEntity;
     use std::sync::Arc;
-    use crate::cluster::op_dedup::{
-        compute_request_fingerprint, OpDedupLookup, OpOutcomeSummary, OperationId,
-    };
     fn make_record(
         collection: &str,
         range_id: u64,
