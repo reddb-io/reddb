@@ -42,6 +42,7 @@ check "crates/reddb-crypto"      "$(grep -m1 '^version' crates/reddb-crypto/Carg
 check "crates/reddb-file"        "$(grep -m1 '^version' crates/reddb-file/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 check "crates/reddb-engine"      "$(grep -m1 '^version' crates/reddb-engine/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 check "crates/reddb-mcu"         "$(grep -m1 '^version' crates/reddb-mcu/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+check "Cargo.toml reddb-io-mcu requirement" "$(sed -nE 's/^reddb-mcu = .*version = "=?([^"]+)".*/\1/p' Cargo.toml)"
 nano=crates/reddb-mcu/firmware/nano-esp32
 check "$nano" "$(grep -m1 '^version' "$nano/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')"
 for package in reddb-mcu-nano-esp32 reddb-io-{mcu,engine,file,rql,types}; do

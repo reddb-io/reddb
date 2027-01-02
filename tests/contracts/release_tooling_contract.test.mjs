@@ -51,7 +51,9 @@ test("the release site builds the caller's artifacts with read-only runner acces
 });
 test("RC builds pin the server's sensor dependency and the MCU's local dependencies", () => {
   const release = workflowJob(read(".github/workflows/release.yml"), "rc-build-linux");
-  assert.match(read("Cargo.toml"), /^reddb-mcu = \{ package = "reddb-io-mcu", version = "[^"]+", path = "crates\/reddb-mcu"/m);
+  const requirement = read("Cargo.toml").match(/^reddb-mcu = \{ package = "reddb-io-mcu", version = "=?([^"]+)", path = "crates\/reddb-mcu"/m);
+  assert.ok(requirement);
+  assert.equal(requirement[1], read("crates/reddb-mcu/Cargo.toml").match(/^version = "([^"]+)"/m)[1]);
   assert.match(read("crates/reddb-server/Cargo.toml"), /^reddb-mcu = \{ workspace = true, features = \["edge-sync"\], optional = true \}/m);
   assert.match(release, /sed -i -E .*RC_VERSION.* Cargo\.toml crates\/reddb-engine\/Cargo\.toml crates\/reddb-mcu\/Cargo\.toml/);
 });
