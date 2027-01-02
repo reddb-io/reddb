@@ -18,7 +18,7 @@ reddb-server = { workspace = true }
 reddb-types = { workspace = true }
 
 [target.'cfg(target_os = "wasi")'.dependencies]
-reddb-server = { workspace = true, features = ["http-types"] }
+reddb-server = { workspace = true, features = ["ai", "geo-h3"] }
 
 [dev-dependencies]
 tempfile = "3"

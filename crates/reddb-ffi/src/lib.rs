@@ -24,6 +24,19 @@ use reddb_server::runtime::query_request::{
 use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
+#[cfg(target_os = "wasi")]
+const _: () = {
+    // Browser embedded WASM (`@reddb-io/browser` and docs playground) requires
+    // `ai` (including `http-types` for `browser_rest`, plus `ASK` and
+    // `AUTO EMBED`) and `geo-h3` (`H3_*` functions). Enforce both at compile
+    // time so slim-feature refactors cannot silently drop them from WASI builds.
+    let _ = reddb_server::ai::DEFAULT_OPENAI_EMBEDDING_MODEL;
+    assert!(
+        reddb_server::HAS_GEO_H3,
+        "WASI reddb-io-ffi builds must enable reddb-server/geo-h3"
+    );
+};
+
 pub use kv::{
     reddb_kv_close, reddb_kv_delete, reddb_kv_get, reddb_kv_open, reddb_kv_put_blob,
     reddb_kv_put_bool, reddb_kv_put_double, reddb_kv_put_int64, reddb_kv_put_null,
